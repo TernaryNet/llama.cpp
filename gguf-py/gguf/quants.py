@@ -858,7 +858,7 @@ class P5_1(__Quant, qtype=GGMLQuantizationType.P5_1):
     # fork (type 64): five-level codes, one fp16 scale per 128 weights, 40-byte blocks (layout in ggml-common.h).
     # quantize: an exact lattice (codes * one fp16 scale, |code| <= 1 tried before <= 2) is kept exactly, else the
     # clipping search of the C reference. Its float sums can round differently from C's, so the two quantizers may
-    # disagree on such blocks; exact-lattice blocks (tq's codes * scales) always match.
+    # disagree on such blocks; exact-lattice blocks (the exporter's codes * scales) always match.
     @staticmethod
     def _pack(codes: np.ndarray) -> np.ndarray:
         n = codes.shape[0]

@@ -1202,7 +1202,7 @@ static void mul_mat_vec_q_moe_launch(
     // of 4 warps with 2 rows, and its time follows the block count, not the weights it reads (16-19 us on an RTX PRO
     // 6000 against 8 us for the one-token layout, which has 8 rows a block; reading each expert of the batch only
     // once made it slower). Every row's sum is the same arithmetic.
-    // Default 8 on sm_90 (H100: ao27 with the DSpark drafter, K=3 251.6 tok/s against 249.9 with 4 and 240.9 with 2) and
+    // Default 8 on sm_90 (H100: ternary Inkling 2 Mini with the DSpark drafter, K=3 251.6 tok/s against 249.9 with 4 and 240.9 with 2) and
     // 4 on sm_120 (RTX PRO 6000 Blackwell: 303.7 against 301.1 with 8 and 299.6 with 2), under GGML_CUDA_ARCH_LAYOUT;
     // elsewhere 2. GGML_CUDA_MOE_RPB = 2, 4 or 8 sets it.
     static const int rpb_env = [] {
@@ -1255,7 +1255,7 @@ static int ggml_cuda_ink_mmvq_rpb(const int cc) {
         const char * e = getenv("GGML_CUDA_INK_MMVQ");
         return e ? atoi(e) : -1;
     }();
-    // sm_90 (H100, with the one-warp layout): ao27 tg128 208.8 / 208.3 tok/s against 206.9 / 206.6; sm_120 (RTX PRO
+    // sm_90 (H100, with the one-warp layout): ternary Inkling 2 Mini tg128 208.8 / 208.3 tok/s against 206.9 / 206.6; sm_120 (RTX PRO
     // 6000 Blackwell): 224.0 / 225.1 against 223.1 / 223.0
     const bool four = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == 1100;
     const int v = env >= 0 ? env : (four || ggml_cuda_arch_layout(cc, GGML_CUDA_CC_HOPPER) || ggml_cuda_arch_layout(cc, GGML_CUDA_CC_BLACKWELL) ? 4 : 8);
@@ -1450,7 +1450,7 @@ static int ggml_cuda_mmvq_rpb_override(const int ncols_dst, const int cc) {
     const bool thor = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == 1100;
     int v = 0;
     if (ncols_dst == 1) {
-        // one column on sm_90 (H100): 4 rows a block, ao27 tg128 211.6 / 211.3 tok/s against 206.8 / 206.6; on sm_120
+        // one column on sm_90 (H100): 4 rows a block, ternary Inkling 2 Mini tg128 211.6 / 211.3 tok/s against 206.8 / 206.6; on sm_120
         // (RTX PRO 6000 Blackwell): 2, 224.0 / 224.7 against 223.5 / 223.0
         const int arch1 = ggml_cuda_arch_layout(cc, GGML_CUDA_CC_HOPPER) ? 4 : ggml_cuda_arch_layout(cc, GGML_CUDA_CC_BLACKWELL) ? 2 : 0;
         v = env1 >= 0 ? env1 : (thor ? GGML_CUDA_MMVQ_RPB_THOR1 : arch1);

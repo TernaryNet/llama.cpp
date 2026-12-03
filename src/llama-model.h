@@ -371,7 +371,7 @@ struct llama_layer {
     struct ggml_tensor * ffn_down_exps     = nullptr;
     struct ggml_tensor * ffn_up_exps       = nullptr;
     struct ggml_tensor * ffn_gate_up_exps  = nullptr;
-    // Rotated experts (tq): x -> H (D x) before the expert matmuls; D = signs, H = block Hadamard
+    // Rotated experts: x -> H (D x) before the expert matmuls; D = signs, H = block Hadamard
     struct ggml_tensor * ffn_rot_lat_signs = nullptr;
     struct ggml_tensor * ffn_rot_lat_had   = nullptr;
     struct ggml_tensor * ffn_rot_ff_signs  = nullptr;

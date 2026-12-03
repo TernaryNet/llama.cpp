@@ -1263,7 +1263,7 @@ struct llm_graph_context {
 
     // build MoE FFN without bias tensors
     // x -> H (D x) along dim 0: D = diag(signs), H = a symmetric b x b block applied to each run of b values
-    // (the activation side of tq's rotated weights W D H).
+    // (the activation side of the rotated weights W D H).
     ggml_tensor * build_rot(ggml_tensor * x, ggml_tensor * signs, ggml_tensor * had) const;
 
     // When set (per layer, by the model graph), build_moe_ffn rotates the experts' input after routing and the down
