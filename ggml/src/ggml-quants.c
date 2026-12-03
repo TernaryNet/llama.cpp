@@ -106,6 +106,290 @@ void quantize_row_q2_0_ref(const float * GGML_RESTRICT x, block_q2_0 * GGML_REST
     }
 }
 
+// T3_1 (fork): the 32 codes (-1..1) of chunk c of a block, in weight order (see ggml-common.h)
+static inline int t3_1_digit(int b, int n) {
+    static const int pw[5] = {1, 3, 9, 27, 81};
+    return (((b * pw[n]) & 0xFF) * 3) >> 8;
+}
+
+static inline void t3_1_unpack_chunk(const block_t3_1 * GGML_RESTRICT x, int c, int8_t * GGML_RESTRICT q) {
+    const uint8_t * w = x->qs + 4*c;
+    const int x0 = x->qs[16 + 2*c];
+    const int x1 = x->qs[17 + 2*c];
+    const int s  = x->qh[c >> 1];
+    const int p  = 2*(c & 1);
+    for (int i = 0; i < 5; i++) {
+        for (int k = 0; k < 4; k++) {
+            q[4*i + k] = (int8_t) (t3_1_digit(w[k], i) - 1);
+        }
+    }
+    for (int k = 0; k < 4; k++) {
+        q[20 + k] = (int8_t) (t3_1_digit(x0, k) - 1);
+        q[24 + k] = (int8_t) (t3_1_digit(x1, k) - 1);
+    }
+    q[28] = (int8_t) (t3_1_digit(x0, 4) - 1);
+    q[29] = (int8_t) (t3_1_digit(x1, 4) - 1);
+    q[30] = (int8_t) (t3_1_digit(s, p) - 1);
+    q[31] = (int8_t) (t3_1_digit(s, p + 1) - 1);
+}
+
+// T3_1 reference quantizer: per block d = max |x|, code = round(x / d) clipped to -1..1 (as Q2_0's). Exact on
+// codes * d with d an fp16 value (an all-zero block keeps d = 0). tq writes its own codes (t3_1_ref.py packs them); this
+// serves the tests and ggml_quantize_chunk (there is no llama-quantize ftype for T3_1).
+void quantize_row_t3_1_ref(const float * GGML_RESTRICT x, block_t3_1 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_T3_1 == 0);
+    const int64_t nb = k / QK_T3_1;
+    for (int64_t i = 0; i < nb; i++) {
+        const float * xb = x + i*QK_T3_1;
+        float amax = 0.0f;
+        for (int j = 0; j < QK_T3_1; j++) {
+            const float a = fabsf(xb[j]);
+            if (a > amax) amax = a;
+        }
+        const float id = amax > 0.0f ? 1.0f/amax : 0.0f;
+        y[i].d = GGML_FP32_TO_FP16(amax);
+
+        int t[QK_T3_1];
+        for (int j = 0; j < QK_T3_1; j++) {
+            int q = (int) roundf(xb[j]*id);
+            q = q < -1 ? -1 : (q > 1 ? 1 : q);
+            t[j] = q + 1;
+        }
+        // the trits of each byte, digit 0 first: dg[0..1] = qh[0..1], dg[2..25] = qs[0..23]
+        int dg[26][5];
+        memset(dg, 0, sizeof(dg));
+        for (int c = 0; c < 4; c++) {
+            const int * tc = t + 32*c;
+            for (int n = 0; n < 5; n++) {
+                for (int kk = 0; kk < 4; kk++) {
+                    dg[2 + 4*c + kk][n] = tc[4*n + kk];
+                }
+            }
+            for (int kk = 0; kk < 4; kk++) {
+                dg[18 + 2*c][kk] = tc[20 + kk];
+                dg[19 + 2*c][kk] = tc[24 + kk];
+            }
+            dg[18 + 2*c][4] = tc[28];
+            dg[19 + 2*c][4] = tc[29];
+            dg[c >> 1][2*(c & 1)]     = tc[30];
+            dg[c >> 1][2*(c & 1) + 1] = tc[31];
+        }
+        for (int b = 0; b < 2; b++) {
+            const int q = ((dg[b][0]*3 + dg[b][1])*3 + dg[b][2])*3 + dg[b][3];
+            y[i].qh[b] = (uint8_t) ((q*256 + 80) / 81);
+        }
+        for (int b = 0; b < 24; b++) {
+            const int * g = dg[2 + b];
+            const int q = (((g[0]*3 + g[1])*3 + g[2])*3 + g[3])*3 + g[4];
+            y[i].qs[b] = (uint8_t) ((q*256 + 242) / 243);
+        }
+    }
+}
+
+void dequantize_row_t3_1(const block_t3_1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_T3_1 == 0);
+    const int64_t nb = k / QK_T3_1;
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int c = 0; c < 4; c++) {
+            int8_t q[32];
+            t3_1_unpack_chunk(&x[i], c, q);
+            for (int r = 0; r < 32; r++) {
+                y[i*QK_T3_1 + 32*c + r] = (float) q[r] * d;
+            }
+        }
+    }
+}
+
+size_t quantize_t3_1(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_t3_1_ref(src, dst, nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_T3_1, n_per_row);
+}
+
+// U9_1 (fork): digit n (0..4) of a trit byte b
+static inline int u9_1_digit(int b, int n) {
+    static const int pw[5] = {1, 3, 9, 27, 81};
+    return (((b * pw[n]) & 0xFF) * 3) >> 8;
+}
+
+// U9_1: the 32 trits (0..2) of chunk c of one plane (qs: its 24 five-trit bytes, qh: its 2 four-trit bytes)
+static inline void u9_1_plane_chunk(const uint8_t * GGML_RESTRICT qs, const uint8_t * GGML_RESTRICT qh, int c, int * GGML_RESTRICT t) {
+    const uint8_t * w = qs + 4*c;
+    const int x0 = qs[16 + 2*c];
+    const int x1 = qs[17 + 2*c];
+    const int s  = qh[c >> 1];
+    const int p  = 2*(c & 1);
+    for (int i = 0; i < 5; i++) {
+        for (int k = 0; k < 4; k++) {
+            t[4*i + k] = u9_1_digit(w[k], i);
+        }
+    }
+    for (int k = 0; k < 4; k++) {
+        t[20 + k] = u9_1_digit(x0, k);
+        t[24 + k] = u9_1_digit(x1, k);
+    }
+    t[28] = u9_1_digit(x0, 4);
+    t[29] = u9_1_digit(x1, 4);
+    t[30] = u9_1_digit(s, p);
+    t[31] = u9_1_digit(s, p + 1);
+}
+
+// U9_1: the 32 codes (-4..4) of chunk c of a block, in weight order (see ggml-common.h)
+static inline void u9_1_unpack_chunk(const block_u9_1 * GGML_RESTRICT x, int c, int8_t * GGML_RESTRICT q) {
+    int ta[32];
+    int tb[32];
+    u9_1_plane_chunk(x->qsa, x->qha, c, ta);
+    u9_1_plane_chunk(x->qsb, x->qhb, c, tb);
+    for (int r = 0; r < 32; r++) {
+        q[r] = (int8_t) (3*ta[r] + tb[r] - 4);
+    }
+}
+
+// U9_1: the 26 trit bytes of one plane from its 128 trits t (0..2, weight order)
+static inline void u9_1_pack_plane(const int * GGML_RESTRICT t, uint8_t * GGML_RESTRICT qs, uint8_t * GGML_RESTRICT qh) {
+    // the trits of each byte, digit 0 first: dg[0..1] = qh[0..1], dg[2..25] = qs[0..23]
+    int dg[26][5];
+    memset(dg, 0, sizeof(dg));
+    for (int c = 0; c < 4; c++) {
+        const int * tc = t + 32*c;
+        for (int n = 0; n < 5; n++) {
+            for (int kk = 0; kk < 4; kk++) {
+                dg[2 + 4*c + kk][n] = tc[4*n + kk];
+            }
+        }
+        for (int kk = 0; kk < 4; kk++) {
+            dg[18 + 2*c][kk] = tc[20 + kk];
+            dg[19 + 2*c][kk] = tc[24 + kk];
+        }
+        dg[18 + 2*c][4] = tc[28];
+        dg[19 + 2*c][4] = tc[29];
+        dg[c >> 1][2*(c & 1)]     = tc[30];
+        dg[c >> 1][2*(c & 1) + 1] = tc[31];
+    }
+    for (int b = 0; b < 2; b++) {
+        const int q = ((dg[b][0]*3 + dg[b][1])*3 + dg[b][2])*3 + dg[b][3];
+        qh[b] = (uint8_t) ((q*256 + 80) / 81);
+    }
+    for (int b = 0; b < 24; b++) {
+        const int * g = dg[2 + b];
+        const int q = (((g[0]*3 + g[1])*3 + g[2])*3 + g[3])*3 + g[4];
+        qs[b] = (uint8_t) ((q*256 + 242) / 243);
+    }
+}
+
+// U9_1 reference quantizer. Per block, with amax = max |x|:
+//  1. exact candidates: for m = 4, 3, 2, 1 and then each sign: d = +-fp16(amax / m), code = round(x / d) clipped to
+//     -4..4; the first whose codes * d reproduce every x bit for bit (signed zeros included) wins. So x = codes * d with
+//     d an fp16 value comes back bit for bit (as the same pair whenever max |code| = 4 and d > 0 or a code is 0; else
+//     possibly an equivalent pair such as -codes, -d);
+//  2. otherwise U9_0's search: clipping points amax / {4, 4.5, ..., 6.5}, the scale refit by least squares, the lowest
+//     squared error wins.
+// An all-zero block gets d = +0 and code -1 where x is -0 (so even the zeros' signs come back). tq writes its own codes
+// (u9_1_ref.py packs them); this serves the tests and ggml_quantize_chunk (there is no llama-quantize ftype for U9_1).
+void quantize_row_u9_1_ref(const float * GGML_RESTRICT x, block_u9_1 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_U9_1 == 0);
+    const int64_t nb = k / QK_U9_1;
+    for (int64_t i = 0; i < nb; i++) {
+        const float * xb = x + i*QK_U9_1;
+        float amax = 0.0f;
+        for (int j = 0; j < QK_U9_1; j++) {
+            const float a = fabsf(xb[j]);
+            if (a > amax) amax = a;
+        }
+        int q[QK_U9_1];
+        float d = 0.0f;
+        int found = 0;
+        if (!(amax > 0.0f)) {
+            for (int j = 0; j < QK_U9_1; j++) {
+                q[j] = signbit(xb[j]) ? -1 : 0;
+            }
+            found = 1;
+        }
+        for (int m = 4; m >= 1 && !found; m--) {
+            const float da = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(amax / (float) m));
+            if (!(da > 0.0f) || !isfinite(da)) {
+                continue;
+            }
+            // +d first; -d reproduces the -0.0 of a negative-scale block's zero codes
+            for (int sgn = 0; sgn < 2 && !found; sgn++) {
+                const float dm = sgn ? -da : da;
+                const float id = 1.0f/dm;
+                int exact = 1;
+                for (int j = 0; j < QK_U9_1; j++) {
+                    int v = (int) roundf(xb[j]*id);
+                    v = v < -4 ? -4 : (v > 4 ? 4 : v);
+                    q[j] = v;
+                    const float r = (float) v * dm;
+                    exact = exact && r == xb[j] && !signbit(r) == !signbit(xb[j]);
+                }
+                if (exact) {
+                    d = dm;
+                    found = 1;
+                }
+            }
+        }
+        if (!found) {
+            static const float ks[6] = {4.0f, 4.5f, 5.0f, 5.5f, 6.0f, 6.5f};
+            float best_err = INFINITY;
+            for (int c = 0; c < 6; c++) {
+                const float id = ks[c] / amax;
+                int qc[QK_U9_1];
+                float sxq = 0.0f, sqq = 0.0f;
+                for (int j = 0; j < QK_U9_1; j++) {
+                    int v = (int) roundf(xb[j]*id);
+                    v = v < -4 ? -4 : (v > 4 ? 4 : v);
+                    qc[j] = v;
+                    sxq += xb[j]*v;
+                    sqq += (float) (v*v);
+                }
+                const float dc = sqq > 0.0f ? sxq/sqq : 0.0f;
+                float err = 0.0f;
+                for (int j = 0; j < QK_U9_1; j++) {
+                    const float e = xb[j] - dc*qc[j];
+                    err += e*e;
+                }
+                if (err < best_err) {
+                    best_err = err;
+                    d = dc;
+                    memcpy(q, qc, sizeof(q));
+                }
+            }
+        }
+        y[i].d = GGML_FP32_TO_FP16(d);
+        int ta[QK_U9_1];
+        int tb[QK_U9_1];
+        for (int j = 0; j < QK_U9_1; j++) {
+            const int u = q[j] + 4;
+            ta[j] = u / 3;
+            tb[j] = u % 3;
+        }
+        u9_1_pack_plane(ta, y[i].qsa, y[i].qha);
+        u9_1_pack_plane(tb, y[i].qsb, y[i].qhb);
+    }
+}
+
+void dequantize_row_u9_1(const block_u9_1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_U9_1 == 0);
+    const int64_t nb = k / QK_U9_1;
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int c = 0; c < 4; c++) {
+            int8_t q[32];
+            u9_1_unpack_chunk(&x[i], c, q);
+            for (int r = 0; r < 32; r++) {
+                y[i*QK_U9_1 + 32*c + r] = (float) q[r] * d;
+            }
+        }
+    }
+}
+
+size_t quantize_u9_1(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_u9_1_ref(src, dst, nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_U9_1, n_per_row);
+}
+
 // reference implementation for deterministic creation of model files
 void quantize_row_q4_0_ref(const float * GGML_RESTRICT x, block_q4_0 * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK4_0;
@@ -457,6 +741,407 @@ void dequantize_row_q2_0(const block_q2_0 * GGML_RESTRICT x, float * GGML_RESTRI
             y[i*qk + j] = ((int)q - 1) * d;
         }
     }
+}
+
+// P5_0 (fork): see ggml-common.h. Reference quantizer: round-to-nearest, the clipping point searched per block and the
+// scale refit by least squares (tq writes its own codes; this serves llama-quantize and the tests).
+static inline uint8_t p5_0_pack3(int d0, int d1, int d2) {
+    const int q = 25*d0 + 5*d1 + d2;
+    return (uint8_t) ((q*256 + 124) / 125);
+}
+
+static inline int p5_0_digit(uint8_t b, int n) {
+    static const int pw[3] = {1, 5, 25};
+    return (((b * pw[n]) & 0xFF) * 5) >> 8;
+}
+
+void quantize_row_p5_0_ref(const float * GGML_RESTRICT x, block_p5_0 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_P5_0 == 0);
+    const int nb = k / QK_P5_0;
+    for (int i = 0; i < nb; i++) {
+        float amax = 0.0f;
+        for (int j = 0; j < QK_P5_0; j++) {
+            const float a = fabsf(x[i*QK_P5_0 + j]);
+            if (a > amax) amax = a;
+        }
+        // a few clipping points, each refit by least squares; the lowest squared error wins
+        static const float ks[6] = {2.0f, 2.25f, 2.5f, 2.75f, 3.0f, 3.25f};
+        float best_err = INFINITY, d = 0.0f;
+        int codes[QK_P5_0];
+        for (int c = 0; c < 6 && amax > 0.0f; c++) {
+            const float id = ks[c] / amax;
+            int q[QK_P5_0];
+            float sxq = 0.0f, sqq = 0.0f;
+            for (int j = 0; j < QK_P5_0; j++) {
+                int v = (int) roundf(x[i*QK_P5_0 + j] * id);
+                v = v < -2 ? -2 : (v > 2 ? 2 : v);
+                q[j] = v;
+                sxq += x[i*QK_P5_0 + j] * v;
+                sqq += (float) (v * v);
+            }
+            const float dc = sqq > 0.0f ? sxq / sqq : 0.0f;
+            float err = 0.0f;
+            for (int j = 0; j < QK_P5_0; j++) {
+                const float e = x[i*QK_P5_0 + j] - dc * q[j];
+                err += e * e;
+            }
+            if (err < best_err) {
+                best_err = err;
+                d = dc;
+                memcpy(codes, q, sizeof(codes));
+            }
+        }
+        if (!(amax > 0.0f)) {
+            memset(codes, 0, sizeof(codes));
+        }
+        y[i].d = GGML_FP32_TO_FP16(d);
+        for (int h = 0; h < 2; h++) {
+            int dig[33];
+            for (int j = 0; j < 33; j++) {
+                dig[j] = j < 32 ? codes[32*h + j] + 2 : 2;
+            }
+            for (int b = 0; b < P5_0_HALF_BYTES; b++) {
+                y[i].qs[h*P5_0_HALF_BYTES + b] = p5_0_pack3(dig[3*b], dig[3*b + 1], dig[3*b + 2]);
+            }
+        }
+    }
+}
+
+void dequantize_row_p5_0(const block_p5_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_P5_0 == 0);
+    const int nb = k / QK_P5_0;
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int h = 0; h < 2; h++) {
+            for (int j = 0; j < 32; j++) {
+                const uint8_t b = x[i].qs[h*P5_0_HALF_BYTES + j/3];
+                y[i*QK_P5_0 + 32*h + j] = (p5_0_digit(b, j % 3) - 2) * d;
+            }
+        }
+    }
+}
+
+size_t quantize_p5_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_p5_0_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_P5_0, n_per_row);
+}
+
+// U9_0 (fork): see ggml-common.h. Reference quantizer: round-to-nearest, the clipping point searched per block and the
+// scale refit by least squares (tq writes its own codes; this serves llama-quantize and the tests).
+static inline uint16_t u9_0_pack5(const int * dg) {
+    // q * 65536 overflows a 32-bit int above q = 32767: 64-bit arithmetic
+    const uint64_t q = (uint64_t) ((((dg[0]*9 + dg[1])*9 + dg[2])*9 + dg[3])*9 + dg[4]);
+    return (uint16_t) ((q*65536 + 59048) / 59049);
+}
+
+static inline int u9_0_digit(uint32_t b, int n) {
+    static const uint32_t pw[5] = {1, 9, 81, 729, 6561};
+    return (int) ((((b * pw[n]) & 0xFFFF) * 9) >> 16);
+}
+
+static inline uint32_t u9_0_word(const uint8_t * qs, int w) {
+    return (uint32_t) qs[2*w] | ((uint32_t) qs[2*w + 1] << 8);
+}
+
+void quantize_row_u9_0_ref(const float * GGML_RESTRICT x, block_u9_0 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_U9_0 == 0);
+    const int nb = k / QK_U9_0;
+    for (int i = 0; i < nb; i++) {
+        float amax = 0.0f;
+        for (int j = 0; j < QK_U9_0; j++) {
+            const float a = fabsf(x[i*QK_U9_0 + j]);
+            if (a > amax) amax = a;
+        }
+        // a few clipping points, each refit by least squares; the lowest squared error wins
+        static const float ks[6] = {4.0f, 4.5f, 5.0f, 5.5f, 6.0f, 6.5f};
+        float best_err = INFINITY, d = 0.0f;
+        int codes[QK_U9_0];
+        for (int c = 0; c < 6 && amax > 0.0f; c++) {
+            const float id = ks[c] / amax;
+            int q[QK_U9_0];
+            float sxq = 0.0f, sqq = 0.0f;
+            for (int j = 0; j < QK_U9_0; j++) {
+                int v = (int) roundf(x[i*QK_U9_0 + j] * id);
+                v = v < -4 ? -4 : (v > 4 ? 4 : v);
+                q[j] = v;
+                sxq += x[i*QK_U9_0 + j] * v;
+                sqq += (float) (v * v);
+            }
+            const float dc = sqq > 0.0f ? sxq / sqq : 0.0f;
+            float err = 0.0f;
+            for (int j = 0; j < QK_U9_0; j++) {
+                const float e = x[i*QK_U9_0 + j] - dc * q[j];
+                err += e * e;
+            }
+            if (err < best_err) {
+                best_err = err;
+                d = dc;
+                memcpy(codes, q, sizeof(codes));
+            }
+        }
+        if (!(amax > 0.0f)) {
+            memset(codes, 0, sizeof(codes));
+        }
+        y[i].d = GGML_FP32_TO_FP16(d);
+        for (int h = 0; h < 2; h++) {
+            int dig[35];
+            for (int j = 0; j < 35; j++) {
+                dig[j] = j < 32 ? codes[32*h + j] + 4 : 4;
+            }
+            for (int w = 0; w < 7; w++) {
+                const uint16_t b = u9_0_pack5(dig + 5*w);
+                y[i].qs[h*U9_0_HALF_BYTES + 2*w]     = (uint8_t) (b & 0xFF);
+                y[i].qs[h*U9_0_HALF_BYTES + 2*w + 1] = (uint8_t) (b >> 8);
+            }
+        }
+    }
+}
+
+void dequantize_row_u9_0(const block_u9_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_U9_0 == 0);
+    const int nb = k / QK_U9_0;
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int h = 0; h < 2; h++) {
+            for (int j = 0; j < 32; j++) {
+                const uint32_t b = u9_0_word(x[i].qs + h*U9_0_HALF_BYTES, j/5);
+                y[i*QK_U9_0 + 32*h + j] = (u9_0_digit(b, j % 5) - 4) * d;
+            }
+        }
+    }
+}
+
+size_t quantize_u9_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_u9_0_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_U9_0, n_per_row);
+}
+
+// T3_0 (fork): see ggml-common.h. Reference quantizer: the scale by least squares over a few thresholds (tq writes its own
+// codes; this serves llama-quantize and the tests).
+static inline uint8_t t3_0_pack5(const int * dg) {
+    const uint32_t q = (uint32_t) ((((dg[0]*3 + dg[1])*3 + dg[2])*3 + dg[3])*3 + dg[4]);
+    return (uint8_t) ((q*256 + 242) / 243);
+}
+
+static inline int t3_0_digit(uint32_t b, int n) {
+    static const uint32_t pw[5] = {1, 3, 9, 27, 81};
+    return (int) ((((b * pw[n]) & 0xFF) * 3) >> 8);
+}
+
+void quantize_row_t3_0_ref(const float * GGML_RESTRICT x, block_t3_0 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_T3_0 == 0);
+    const int nb = k / QK_T3_0;
+    for (int i = 0; i < nb; i++) {
+        float amax = 0.0f;
+        for (int j = 0; j < QK_T3_0; j++) {
+            const float a = fabsf(x[i*QK_T3_0 + j]);
+            if (a > amax) amax = a;
+        }
+        // thresholds t * amax: |x| > t * amax -> +-1; the scale refit by least squares; the lowest squared error wins
+        static const float ts[6] = {0.2f, 0.3f, 0.4f, 0.5f, 0.6f, 0.7f};
+        float best_err = INFINITY, d = 0.0f;
+        int codes[QK_T3_0];
+        for (int c = 0; c < 6 && amax > 0.0f; c++) {
+            int q[QK_T3_0];
+            float sxq = 0.0f, sqq = 0.0f;
+            for (int j = 0; j < QK_T3_0; j++) {
+                const float v = x[i*QK_T3_0 + j];
+                q[j] = fabsf(v) > ts[c] * amax ? (v > 0.0f ? 1 : -1) : 0;
+                sxq += v * q[j];
+                sqq += (float) (q[j] * q[j]);
+            }
+            const float dc = sqq > 0.0f ? sxq / sqq : 0.0f;
+            float err = 0.0f;
+            for (int j = 0; j < QK_T3_0; j++) {
+                const float e = x[i*QK_T3_0 + j] - dc * q[j];
+                err += e * e;
+            }
+            if (err < best_err) {
+                best_err = err;
+                d = dc;
+                memcpy(codes, q, sizeof(codes));
+            }
+        }
+        if (!(amax > 0.0f)) {
+            memset(codes, 0, sizeof(codes));
+        }
+        y[i].d = GGML_FP32_TO_FP16(d);
+        for (int h = 0; h < QK_T3_0/32; h++) {
+            int dig[35];
+            for (int j = 0; j < 35; j++) {
+                dig[j] = j < 32 ? codes[32*h + j] + 1 : 1;
+            }
+            for (int b = 0; b < T3_0_CHUNK_BYTES; b++) {
+                y[i].qs[h*T3_0_CHUNK_BYTES + b] = t3_0_pack5(dig + 5*b);
+            }
+        }
+    }
+}
+
+void dequantize_row_t3_0(const block_t3_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_T3_0 == 0);
+    const int nb = k / QK_T3_0;
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int h = 0; h < QK_T3_0/32; h++) {
+            for (int j = 0; j < 32; j++) {
+                const uint32_t b = x[i].qs[h*T3_0_CHUNK_BYTES + j/5];
+                y[i*QK_T3_0 + 32*h + j] = (t3_0_digit(b, j % 5) - 1) * d;
+            }
+        }
+    }
+}
+
+size_t quantize_t3_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_t3_0_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_T3_0, n_per_row);
+}
+
+// P5_1 (fork): see ggml-common.h. Codes of one block <-> its 38 code bytes.
+static void p5_1_encode(const int8_t * GGML_RESTRICT q, uint8_t * GGML_RESTRICT qs) {
+    uint64_t h = 0;
+    for (int c = 0; c < 4; c++) {
+        const int8_t * qc = q + 32*c;
+        for (int j = 0; j < 4; j++) {
+            const int ta = 25*(qc[j]      + 2) + 5*(qc[4 + j]  + 2) + (qc[8 + j]  + 2);
+            const int tb = 25*(qc[12 + j] + 2) + 5*(qc[16 + j] + 2) + (qc[20 + j] + 2);
+            const int p  =  5*(qc[24 + j] + 2) +   (qc[28 + j] + 2);
+            const int fa = (ta*128 + 124) / 125;
+            const int fb = (tb*128 + 124) / 125;
+            const int fp = (p*32 + 24) / 25;
+            qs[8*c + j]     = (uint8_t) ((fa << 1) | (fp & 1));
+            qs[8*c + 4 + j] = (uint8_t) ((fb << 1) | ((fp >> 1) & 1));
+            h |= (uint64_t) (fp >> 2) << (12*c + 3*j);
+        }
+    }
+    for (int b = 0; b < 6; b++) {
+        qs[32 + b] = (uint8_t) (h >> (8*b));
+    }
+}
+
+static void p5_1_decode(const uint8_t * GGML_RESTRICT qs, int8_t * GGML_RESTRICT q) {
+    uint64_t h = 0;
+    for (int b = 0; b < 6; b++) {
+        h |= (uint64_t) qs[32 + b] << (8*b);
+    }
+    for (int c = 0; c < 4; c++) {
+        int8_t * qc = q + 32*c;
+        for (int j = 0; j < 4; j++) {
+            const int a = qs[8*c + j];
+            const int b = qs[8*c + 4 + j];
+            int f = a & 0xFE;
+            for (int n = 0; n < 3; n++) {
+                const int t = 5*f;
+                qc[4*n + j] = (int8_t) ((t >> 8) - 2);
+                f = t & 0xFF;
+            }
+            f = b & 0xFE;
+            for (int n = 0; n < 3; n++) {
+                const int t = 5*f;
+                qc[12 + 4*n + j] = (int8_t) ((t >> 8) - 2);
+                f = t & 0xFF;
+            }
+            f = ((a & 1) | ((b & 1) << 1) | (int) (((h >> (12*c + 3*j)) & 7) << 2)) << 3;
+            for (int n = 0; n < 2; n++) {
+                const int t = 5*f;
+                qc[24 + 4*n + j] = (int8_t) ((t >> 8) - 2);
+                f = t & 0xFF;
+            }
+        }
+    }
+}
+
+// x == code*d exactly for one fp16 d = amax/lim and every |code| <= lim: keeps tq's codes and scale. lim 1 is tried
+// before 2, so a block whose nonzero values all share one magnitude a is stored as {-1,0,1}*a (the values are the same
+// as {-2,0,2}*(a/2); which of the two tq wrote cannot be told from the values).
+static bool p5_1_exact(const float * GGML_RESTRICT x, float amax, int lim, int8_t * GGML_RESTRICT q, ggml_half * GGML_RESTRICT dh) {
+    const ggml_half h = GGML_FP32_TO_FP16(amax / lim);
+    const float d = GGML_FP16_TO_FP32(h);
+    if (!(d > 0.0f)) {
+        return false;
+    }
+    for (int j = 0; j < QK_P5_1; j++) {
+        const float v = roundf(x[j] / d);
+        if (fabsf(v) > (float) lim || v * d != x[j]) {
+            return false;
+        }
+        q[j] = (int8_t) v;
+    }
+    *dh = h;
+    return true;
+}
+
+// Reference quantizer: an exact lattice (values that are codes * one fp16 scale) is kept exactly; otherwise
+// round-to-nearest with the clipping point searched per block and the scale refit by least squares (tq writes its
+// own codes; this serves llama-quantize and the tests).
+void quantize_row_p5_1_ref(const float * GGML_RESTRICT x, block_p5_1 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_P5_1 == 0);
+    const int nb = k / QK_P5_1;
+    for (int i = 0; i < nb; i++) {
+        const float * xb = x + (int64_t) i*QK_P5_1;
+        float amax = 0.0f;
+        for (int j = 0; j < QK_P5_1; j++) {
+            const float a = fabsf(xb[j]);
+            if (a > amax) amax = a;
+        }
+        int8_t codes[QK_P5_1];
+        ggml_half dh = GGML_FP32_TO_FP16(0.0f);
+        if (!(amax > 0.0f)) {
+            memset(codes, 0, sizeof(codes));
+        } else if (!p5_1_exact(xb, amax, 1, codes, &dh) && !p5_1_exact(xb, amax, 2, codes, &dh)) {
+            static const float ks[6] = {2.0f, 2.25f, 2.5f, 2.75f, 3.0f, 3.25f};
+            float best_err = INFINITY, d = 0.0f;
+            memset(codes, 0, sizeof(codes));
+            for (int c = 0; c < 6; c++) {
+                const float id = ks[c] / amax;
+                int8_t q[QK_P5_1];
+                float sxq = 0.0f, sqq = 0.0f;
+                for (int j = 0; j < QK_P5_1; j++) {
+                    int v = (int) roundf(xb[j] * id);
+                    v = v < -2 ? -2 : (v > 2 ? 2 : v);
+                    q[j] = (int8_t) v;
+                    sxq += xb[j] * v;
+                    sqq += (float) (v * v);
+                }
+                const float dc = sqq > 0.0f ? sxq / sqq : 0.0f;
+                float err = 0.0f;
+                for (int j = 0; j < QK_P5_1; j++) {
+                    const float e = xb[j] - dc * q[j];
+                    err += e * e;
+                }
+                if (err < best_err) {
+                    best_err = err;
+                    d = dc;
+                    memcpy(codes, q, sizeof(codes));
+                }
+            }
+            dh = GGML_FP32_TO_FP16(d);
+        }
+        y[i].d = dh;
+        p5_1_encode(codes, y[i].qs);
+    }
+}
+
+void dequantize_row_p5_1(const block_p5_1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_P5_1 == 0);
+    const int nb = k / QK_P5_1;
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        int8_t q[QK_P5_1];
+        p5_1_decode(x[i].qs, q);
+        for (int j = 0; j < QK_P5_1; j++) {
+            y[(int64_t) i*QK_P5_1 + j] = q[j] * d;
+        }
+    }
+}
+
+size_t quantize_p5_1(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_p5_1_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_P5_1, n_per_row);
 }
 
 void dequantize_row_q4_0(const block_q4_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
@@ -5628,9 +6313,33 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_q1_0, data, nb);
             } break;
+        case GGML_TYPE_U9_1:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_u9_1, data, nb);
+            } break;
+        case GGML_TYPE_T3_1:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_t3_1, data, nb);
+            } break;
         case GGML_TYPE_Q2_0:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_q2_0, data, nb);
+            } break;
+        case GGML_TYPE_P5_1:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_p5_1, data, nb);
+            } break;
+        case GGML_TYPE_T3_0:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_t3_0, data, nb);
+            } break;
+        case GGML_TYPE_U9_0:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_u9_0, data, nb);
+            } break;
+        case GGML_TYPE_P5_0:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_p5_0, data, nb);
             } break;
         case GGML_TYPE_Q4_0:
             {

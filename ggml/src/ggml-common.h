@@ -96,8 +96,26 @@ typedef sycl::half2 ggml_half2;
 #define QI1_0 (QK1_0 / 32)
 #define QR1_0 1
 
+#define QI_U9_1 (QK_U9_1 / 32)
+#define QR_U9_1 1
+
+#define QI_T3_1 (QK_T3_1 / 32)
+#define QR_T3_1 1
+
 #define QI2_0 (QK2_0 / 32)
 #define QR2_0 1
+
+#define QI_P5_1 (QK_P5_1 / 32)
+#define QR_P5_1 1
+
+#define QI_T3_0 (QK_T3_0 / 32)
+#define QR_T3_0 1
+
+#define QI_U9_0 (QK_U9_0 / 32)
+#define QR_U9_0 1
+
+#define QI_P5_0 (QK_P5_0 / 32)
+#define QR_P5_0 1
 
 
 #define QI4_0 (QK4_0 / (4 * QR4_0))
@@ -184,12 +202,85 @@ typedef struct {
 } block_q1_0;
 static_assert(sizeof(block_q1_0) == sizeof(ggml_half) + QK1_0 / 8, "wrong q1_0 block size/padding");
 
+// U9_1 (fork, id 65): 128 weights in {-4..4} * d, 54 bytes (3.375 bpw): two trit planes sharing d, code = 3a + b
+// (a, b in {-1, 0, 1}); plane a in qha / qsa, plane b in qsb / qhb, each laid out as qh / qs of the 28-byte ternary type (id 63). A byte of n trits
+// t = trit + 1 (digit 0 most significant) stores ceil(256 q / 3^n), q = sum t_j 3^(n-1-j); digit j =
+// ((b * 3^j) & 255) * 3 >> 8. Weight 32c + 4i + k (chunk c, int i, lane k), in each plane: i <= 4: qs[4c+k] digit i;
+// i = 5, 6: qs[16+2c], qs[17+2c] digit k; i = 7: k = 0, 1: qs[16+2c+k] digit 4; k = 2, 3: qh[c/2] digit 2(c%2)+k-2.
+// The first 28 bytes are an id-63 ternary block of plane a. sizeof 54 = 2 x 27: blocks are 2-byte aligned.
+#define QK_U9_1 128
+typedef struct {
+    ggml_half d;      // scale
+    uint8_t qha[2];   // plane a (weight 3): 4-trit bytes, qha[h] shared by chunks 2h and 2h+1
+    uint8_t qsa[24];  // plane a: 5-trit bytes
+    uint8_t qsb[24];  // plane b (weight 1): 5-trit bytes
+    uint8_t qhb[2];   // plane b: 4-trit bytes
+} block_u9_1;
+static_assert(sizeof(block_u9_1) == sizeof(ggml_half) + 52, "wrong u9_1 block size/padding");
+
+// T3_1 (fork, id 63): 128 weights in {-1, 0, 1} * d, 28 bytes (1.75 bpw). qs holds 5-trit bytes, qh 4-trit bytes:
+// q = sum t_j 3^(n-1-j) over the byte's n trits t = code + 1 (digit 0 most significant), stored ceil(256 q / 3^n);
+// digit j = ((b * 3^j) & 255) * 3 >> 8. Weight 32c + 4i + k (chunk c, int i, lane k): i <= 4: qs[4c+k] digit i;
+// i = 5, 6: qs[16+2c], qs[17+2c] digit k; i = 7: k = 0, 1: qs[16+2c+k] digit 4; k = 2, 3: qh[c/2] digit 2(c%2)+k-2.
+// Each 32-weight chunk decodes from 6 private bytes and 2 trits of qh; the size keeps every block 4-byte aligned.
+#define QK_T3_1 128
+typedef struct {
+    ggml_half d;     // scale
+    uint8_t qh[2];   // 4-trit bytes, qh[h] shared by chunks 2h and 2h+1
+    uint8_t qs[24];  // 5-trit bytes
+} block_t3_1;
+static_assert(sizeof(block_t3_1) == sizeof(ggml_half) + 26, "wrong t3_1 block size/padding");
+
 #define QK2_0 64
 typedef struct {
     ggml_half d;              // delta (scale)
     uint8_t qs[QK2_0 / 4];   // 2 bits per element
 } block_q2_0;
 static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 block size/padding");
+
+// P5_1 (fork, type 64): 128 weights in {-2..2} * d, 2.5 bits a weight. qs[0..31] are eight little-endian uint32 words;
+// chunk c (weights 32c..32c+31) owns words 2c (A) and 2c+1 (B) and bits 12c..12c+11 of the 48-bit little-endian field
+// qs[32..37] (H). With u_i = code_{32c+i} + 2: byte j of A = ceil(q*128/125) << 1 | (P_j & 1), q = 25u_j + 5u_{4+j} +
+// u_{8+j}; byte j of B likewise for u_{12+j}, u_{16+j}, u_{20+j}, with bit 0 = P_j bit 1; P_j = ceil(p*32/25),
+// p = 5u_{24+j} + u_{28+j}, P_j bits 2..4 = H bits 12c+3j..12c+3j+2. Decode a byte fraction f = byte & 0xFE (or P_j << 3):
+// per digit, t = 5*f, digit = t >> 8, f = t & 0xFF.
+#define QK_P5_1 128
+#define P5_1_QS_BYTES 38
+typedef struct {
+    uint8_t   qs[P5_1_QS_BYTES]; // code words and the pair-bit field
+    ggml_half d;                 // scale (last, so the code words are 4-byte aligned)
+} block_p5_1;
+static_assert(sizeof(block_p5_1) == P5_1_QS_BYTES + sizeof(ggml_half), "wrong p5_1 block size/padding");
+
+// T3_0 (fork): 128 weights in {-1, 0, 1} * d. Four 32-weight chunks of 7 bytes; byte k of a chunk holds weights
+// 5k..5k+4 as base-3 digits (q = sum d_n 3^(4-n), stored ceil(q*256/243); digit n = ((b*3^n) & 255)*3 >> 8).
+#define QK_T3_0 128
+#define T3_0_CHUNK_BYTES 7
+typedef struct {
+    ggml_half d;
+    uint8_t qs[4*T3_0_CHUNK_BYTES];
+} block_t3_0;
+static_assert(sizeof(block_t3_0) == sizeof(ggml_half) + 4*T3_0_CHUNK_BYTES, "wrong t3_0 block size/padding");
+
+// U9_0 (fork): 64 weights in {-4..4} * d. Two 32-weight halves of 14 bytes = seven LE 16-bit words; word w holds
+// weights 5w..5w+4 as base-9 digits (q = sum d_n 9^(4-n), stored ceil(q*65536/59049); digit n = ((b*9^n) & 0xFFFF)*9 >> 16).
+#define QK_U9_0 64
+#define U9_0_HALF_BYTES 14
+typedef struct {
+    ggml_half d;
+    uint8_t qs[2*U9_0_HALF_BYTES];
+} block_u9_0;
+static_assert(sizeof(block_u9_0) == sizeof(ggml_half) + 2*U9_0_HALF_BYTES, "wrong u9_0 block size/padding");
+
+// P5_0 (fork): 64 weights in {-2..2} * d. Two 32-weight halves of 11 bytes; byte k of a half holds weights
+// 3k..3k+2 as base-5 digits (q = 25*d0 + 5*d1 + d2, stored ceil(q*256/125); digit n = ((b*5^n) & 255)*5 >> 8).
+#define QK_P5_0 64
+#define P5_0_HALF_BYTES 11
+typedef struct {
+    ggml_half d;
+    uint8_t qs[2*P5_0_HALF_BYTES];
+} block_p5_0;
+static_assert(sizeof(block_p5_0) == sizeof(ggml_half) + 2*P5_0_HALF_BYTES, "wrong p5_0 block size/padding");
 
 #define QK4_0 32
 typedef struct {

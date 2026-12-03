@@ -1397,6 +1397,427 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     *s = sumf;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// fork (neon_patch.py): NEON vec_dot for T3_1 (id 63), P5_1 (id 64) and U9_1 (id 65) against Q8_0 activations.
+//
+// Each 128-weight block is decoded chunk by chunk into int8x16 vectors of signed codes in activation order (chunk c =
+// Q8_0 block 4i + c: weights 32c..32c+15 and 32c+16..32c+31), dotted with the Q8_0 quants by ggml_vdotq_s32 (SDOT
+// with dotprod, stock llama.cpp's emulation without), and the per-chunk integer sums are scaled in exactly the scalar
+// (_generic) path's float order, written as the same C expressions, so the result is bit-identical to it.
+//
+// T3_1 / U9_1 planes: every code byte is base-3 (TQ1_0's ceil encoding). A source vector holds, in each lane, the byte
+// whose trit that lane needs (one DUP, then one TBX for the second vector), times 3^n mod 256 for the lane's digit n
+// (one MUL). The digit is (3 q) >> 8 for that product q: 0 below 86, 1 below 171, else 2, so the signed trit is two
+// compares and a subtract, (q < 86 ? -1 : 0) - (q >= 171 ? -1 : 0). U9_1 = 3 a + b (one MLA).
+// P5_1: a triple byte (bit 0 masked) or a pair value (P << 3) is an 8-bit fraction f; digit n is floor(5 q / 256) with
+// q = 5^n f mod 256 (one MUL), = (q + (q >> 2)) >> 6: a halving add and a shift-right-accumulate onto -2.
+//
+// nrc == 2 (two weight rows x two activation columns, used by mul_mat at even batch sizes; .nrows = 2 in the type
+// traits): each block is decoded once per row and dotted with both columns. The four outputs' float tails run as
+// lanes of one vector, each lane doing the scalar path's operations in its order (GCC / clang vector operators, so FMA
+// contraction is decided as for the scalar statements).
+// ---------------------------------------------------------------------------------------------------------------------
+
+#if defined(__ARM_NEON) && defined(__aarch64__)
+
+#if defined(__GNUC__) || defined(__clang__)
+#define GGML_NEON_TERNARY_NRC2 1
+#else
+#define GGML_NEON_TERNARY_NRC2 0
+#endif
+
+// signed trits of the bytes in src for the digit multipliers in mul (lane-wise)
+static inline int8x16_t ggml_neon_trits(const uint8x16_t src, const uint8x16_t mul) {
+    const uint8x16_t q = vmulq_u8(src, mul);
+    return vreinterpretq_s8_u8(vsubq_u8(vcltq_u8(q, vdupq_n_u8(86)), vcgeq_u8(q, vdupq_n_u8(171))));
+}
+
+// signed base-5 digits (u - 2) of the 8-bit fractions in f for the digit multipliers in mul (5^n mod 256, lane-wise)
+static inline int8x16_t ggml_neon_quints(const uint8x16_t f, const uint8x16_t mul) {
+    const uint8x16_t q = vmulq_u8(f, mul);
+    return vreinterpretq_s8_u8(vsraq_n_u8(vdupq_n_u8(0xFE), vhaddq_u8(q, vshrq_n_u8(q, 2)), 5));
+}
+
+// the integer dot of one 32-weight chunk (codes lo, hi) with one Q8_0 block, as four partial lanes
+static inline int32x4_t ggml_neon_dot32(const int8x16_t lo, const int8x16_t hi, const block_q8_0 * GGML_RESTRICT y) {
+    return ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), lo, vld1q_s8(y->qs)), hi, vld1q_s8(y->qs + 16));
+}
+
+// T3_1 plane. Vector lo of chunk c (ints 0..3) is digits 0..3 of the chunk's four qs bytes: the source is those 4 bytes
+// in every u32 lane (DUP of lane c of w = qs[0..15]), times 1, 3, 9, 27. Vector hi (ints 4..7) is digit 4 of the same
+// 4 bytes (x81), digits 0..3 of x0 = qs[16 + 2c] and of x1 = qs[17 + 2c] (x1, 3, 9, 27), then digit 4 of x0 and x1 and
+// digits 2 (c & 1), 2 (c & 1) + 1 of s = qh[c >> 1]: its source is the DUP vector with lanes 4..15 replaced by a TBX
+// from a 16-byte table X holding x0, x1 and s (index 0xFF is out of range, so lanes 0..3 keep the DUP's bytes).
+// T3_1 / U9_1 plane a: X = qs[16..23] (bytes 0..7), then block bytes 0..7 (qh[0], qh[1] at 10, 11).
+static const uint8_t ggml_t3_1_neon_idx[4][16] = {
+    {255, 255, 255, 255, 0, 0, 0, 0, 1, 1, 1, 1, 0, 1, 10, 10},
+    {255, 255, 255, 255, 2, 2, 2, 2, 3, 3, 3, 3, 2, 3, 10, 10},
+    {255, 255, 255, 255, 4, 4, 4, 4, 5, 5, 5, 5, 4, 5, 11, 11},
+    {255, 255, 255, 255, 6, 6, 6, 6, 7, 7, 7, 7, 6, 7, 11, 11},
+};
+// U9_1 plane b: X = block bytes 38..53 = qsb[10..23], qhb[0..1] (qsb[16 + j] at 6 + j, qhb[h] at 14 + h)
+static const uint8_t ggml_u9_1b_neon_idx[4][16] = {
+    {255, 255, 255, 255,  6,  6,  6,  6,  7,  7,  7,  7,  6,  7, 14, 14},
+    {255, 255, 255, 255,  8,  8,  8,  8,  9,  9,  9,  9,  8,  9, 14, 14},
+    {255, 255, 255, 255, 10, 10, 10, 10, 11, 11, 11, 11, 10, 11, 15, 15},
+    {255, 255, 255, 255, 12, 12, 12, 12, 13, 13, 13, 13, 12, 13, 15, 15},
+};
+// digit multipliers: vector lo; vector hi for even / odd c
+static const uint8_t ggml_t3_1_neon_mul_lo[16]    = {1, 1, 1, 1, 3, 3, 3, 3, 9, 9, 9, 9, 27, 27, 27, 27};
+static const uint8_t ggml_t3_1_neon_mul_hi[2][16] = {
+    {81, 81, 81, 81, 1, 3, 9, 27, 1, 3, 9, 27, 81, 81, 1,  3},
+    {81, 81, 81, 81, 1, 3, 9, 27, 1, 3, 9, 27, 81, 81, 9, 27},
+};
+
+struct ggml_t3_1_neon_consts {
+    uint8x16_t mlo, mhi0, mhi1;
+    uint8x16_t ia[4];  // plane a (T3_1) TBX indices
+    uint8x16_t ib[4];  // U9_1 plane b TBX indices
+};
+
+static inline void ggml_t3_1_neon_consts_init(struct ggml_t3_1_neon_consts * K) {
+    K->mlo  = vld1q_u8(ggml_t3_1_neon_mul_lo);
+    K->mhi0 = vld1q_u8(ggml_t3_1_neon_mul_hi[0]);
+    K->mhi1 = vld1q_u8(ggml_t3_1_neon_mul_hi[1]);
+    for (int c = 0; c < 4; ++c) {
+        K->ia[c] = vld1q_u8(ggml_t3_1_neon_idx[c]);
+        K->ib[c] = vld1q_u8(ggml_u9_1b_neon_idx[c]);
+    }
+}
+
+// plane sources of one block: w = qs[0..15] as u32 lanes, X = the TBX table
+#define GGML_T3_1_NEON_LOAD_A(w, X, b)                                                                              \
+    const uint32x4_t w = vreinterpretq_u32_u8(vld1q_u8((b) + 4));                                                   \
+    const uint8x16_t X = vcombine_u8(vld1_u8((b) + 20), vld1_u8(b))
+#define GGML_U9_1_NEON_LOAD_B(w, X, b)                                                                              \
+    const uint32x4_t w = vreinterpretq_u32_u8(vld1q_u8((b) + 28));                                                  \
+    const uint8x16_t X = vld1q_u8((b) + 38)
+
+// codes lo, hi of chunk c (a literal) of a T3_1 plane
+#define GGML_T3_1_NEON_CHUNK(lo, hi, w, X, idx, c, K)                                                               \
+    do {                                                                                                            \
+        const uint8x16_t src_ = vreinterpretq_u8_u32(vdupq_laneq_u32((w), (c)));                                   \
+        (lo) = ggml_neon_trits(src_, (K).mlo);                                                                      \
+        (hi) = ggml_neon_trits(vqtbx1q_u8(src_, (X), (idx)[(c)]), ((c) & 1) ? (K).mhi1 : (K).mhi0);                 \
+    } while (0)
+
+// codes lo, hi of chunk c of a U9_1 block: 3 a + b
+#define GGML_U9_1_NEON_CHUNK(lo, hi, wa, Xa, wb, Xb, c, K)                                                          \
+    do {                                                                                                            \
+        int8x16_t alo_, ahi_;                                                                                       \
+        GGML_T3_1_NEON_CHUNK(alo_, ahi_, wa, Xa, (K).ia, c, K);                                                     \
+        GGML_T3_1_NEON_CHUNK(lo, hi, wb, Xb, (K).ib, c, K);                                                         \
+        (lo) = vmlaq_s8((lo), alo_, vdupq_n_s8(3));                                                                 \
+        (hi) = vmlaq_s8((hi), ahi_, vdupq_n_s8(3));                                                                 \
+    } while (0)
+
+// P5_1: the 48-bit pair field's sixteen 3-bit groups (group g = bits 3g..3g+2; chunk c owns groups 4c..4c+3), one per
+// byte, from 24 of its bits: spread 12-bit halves 32 bits apart, then 6-bit quarters 16 apart, then 3-bit groups 8 apart
+static inline uint64_t ggml_p5_1_spread24(uint64_t x) {
+    x = (x | (x << 20)) & 0x00000FFF00000FFFull;
+    x = (x | (x << 10)) & 0x003F003F003F003Full;
+    x = (x | (x <<  5)) & 0x0707070707070707ull;
+    return x;
+}
+
+// P5_1 tables. Vector lo of chunk c = [A digit 0, A digit 1, A digit 2, B digit 0] is a TBL of the masked half-block m
+// (bytes 0..15 or 16..31; chunk c's A at 8 (c & 1), B at 8 (c & 1) + 4). Vector hi = [B digit 1, B digit 2, pair
+// digit 0, pair digit 1] is a TBL of z = [B(2h), B(2h + 1), fraction(2h), fraction(2h + 1)] for half h = c >> 1.
+static const uint8_t ggml_p5_1_neon_idx_lo[2][16] = {
+    {0, 1,  2,  3, 0, 1,  2,  3, 0, 1,  2,  3,  4,  5,  6,  7},
+    {8, 9, 10, 11, 8, 9, 10, 11, 8, 9, 10, 11, 12, 13, 14, 15},
+};
+static const uint8_t ggml_p5_1_neon_idx_hi[2][16] = {
+    {0, 1, 2, 3, 0, 1, 2, 3,  8,  9, 10, 11,  8,  9, 10, 11},
+    {4, 5, 6, 7, 4, 5, 6, 7, 12, 13, 14, 15, 12, 13, 14, 15},
+};
+// 5^n mod 256 per lane
+static const uint8_t ggml_p5_1_neon_mul_lo[16] = {1, 1, 1, 1, 5, 5, 5, 5, 25, 25, 25, 25, 1, 1, 1, 1};
+static const uint8_t ggml_p5_1_neon_mul_hi[16] = {5, 5, 5, 5, 25, 25, 25, 25, 1, 1, 1, 1, 5, 5, 5, 5};
+
+struct ggml_p5_1_neon_consts {
+    uint8x16_t mlo, mhi;
+    uint8x16_t ilo[2], ihi[2];
+};
+
+static inline void ggml_p5_1_neon_consts_init(struct ggml_p5_1_neon_consts * K) {
+    K->mlo = vld1q_u8(ggml_p5_1_neon_mul_lo);
+    K->mhi = vld1q_u8(ggml_p5_1_neon_mul_hi);
+    for (int j = 0; j < 2; ++j) {
+        K->ilo[j] = vld1q_u8(ggml_p5_1_neon_idx_lo[j]);
+        K->ihi[j] = vld1q_u8(ggml_p5_1_neon_idx_hi[j]);
+    }
+}
+
+// the four TBL tables of one P5_1 block: m0, m1 (masked words of chunks 0, 1 / 2, 3) and z0, z1
+static inline void ggml_p5_1_neon_tables(const uint8_t * GGML_RESTRICT qs, uint8x16_t t[4]) {
+    const uint8x16_t V0 = vld1q_u8(qs);       // A0 B0 A1 B1
+    const uint8x16_t V1 = vld1q_u8(qs + 16);  // A2 B2 A3 B3
+    uint64_t h;
+    memcpy(&h, qs + 32, sizeof(h));           // the pair field (bytes 32..37) and d
+    const uint8x16_t hg = vcombine_u8(vcreate_u8(ggml_p5_1_spread24(h & 0xFFFFFF)),
+                                      vcreate_u8(ggml_p5_1_spread24((h >> 24) & 0xFFFFFF)));
+    const uint32x4_t A = vuzp1q_u32(vreinterpretq_u32_u8(V0), vreinterpretq_u32_u8(V1));
+    const uint32x4_t B = vuzp2q_u32(vreinterpretq_u32_u8(V0), vreinterpretq_u32_u8(V1));
+    // P = (A & 1) | (B & 1) << 1 | h << 2, fraction P << 3
+    const uint8x16_t fp = vshlq_n_u8(vsliq_n_u8(vreinterpretq_u8_u32(A), vsliq_n_u8(vreinterpretq_u8_u32(B), hg, 1), 1), 3);
+    const uint8x16_t mask = vdupq_n_u8(0xFE);
+    const uint64x2_t bm = vreinterpretq_u64_u8(vandq_u8(vreinterpretq_u8_u32(B), mask));
+    t[0] = vandq_u8(V0, mask);
+    t[1] = vandq_u8(V1, mask);
+    t[2] = vreinterpretq_u8_u64(vzip1q_u64(bm, vreinterpretq_u64_u8(fp)));
+    t[3] = vreinterpretq_u8_u64(vzip2q_u64(bm, vreinterpretq_u64_u8(fp)));
+}
+
+// codes lo, hi of chunk c (0..3) of a P5_1 block from its tables
+static inline void ggml_p5_1_neon_chunk(int8x16_t * lo, int8x16_t * hi, const uint8x16_t t[4], const int c,
+                                        const struct ggml_p5_1_neon_consts * K) {
+    *lo = ggml_neon_quints(vqtbl1q_u8(t[c >> 1], K->ilo[c & 1]), K->mlo);
+    *hi = ggml_neon_quints(vqtbl1q_u8(t[2 + (c >> 1)], K->ihi[c & 1]), K->mhi);
+}
+
+// four per-chunk dot vectors (one row, one column) -> int32x4, lane c = chunk c's sum
+static inline int32x4_t ggml_neon_hsum4(const int32x4_t a0, const int32x4_t a1, const int32x4_t a2, const int32x4_t a3) {
+    return vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3));
+}
+
+#if GGML_NEON_TERNARY_NRC2
+// fp16 scales of rows / columns 0 and 1 as [s0, s1, s0, s1] / [s0, s0, s1, s1]
+static inline float32x4_t ggml_neon_f16x2_0101(ggml_half a, ggml_half b) {
+    const float fa = GGML_CPU_FP16_TO_FP32(a), fb = GGML_CPU_FP16_TO_FP32(b);
+    return vcombine_f32(vset_lane_f32(fb, vdup_n_f32(fa), 1), vset_lane_f32(fb, vdup_n_f32(fa), 1));
+}
+static inline float32x4_t ggml_neon_f16x2_0011(ggml_half a, ggml_half b) {
+    return vcombine_f32(vdup_n_f32(GGML_CPU_FP16_TO_FP32(a)), vdup_n_f32(GGML_CPU_FP16_TO_FP32(b)));
+}
+#endif
+
+#endif // __ARM_NEON && __aarch64__
+
+void ggml_vec_dot_t3_1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    assert(n % QK_T3_1 == 0);
+    const int nb = n / QK_T3_1;
+    struct ggml_t3_1_neon_consts K;
+    ggml_t3_1_neon_consts_init(&K);
+#if GGML_NEON_TERNARY_NRC2
+    assert(nrc == 1 || nrc == 2);
+    if (nrc == 2) {
+        // rows x0, x1 (bx apart) x columns y0, y1 (by apart); lanes x0y0, x1y0, x0y1, x1y1 -> s[0], s[1], s[bs], s[bs+1]
+        const block_t3_1 * GGML_RESTRICT x0 = vx;
+        const block_t3_1 * GGML_RESTRICT x1 = (const block_t3_1 *) ((const uint8_t *) vx + bx);
+        const block_q8_0 * GGML_RESTRICT y0 = vy;
+        const block_q8_0 * GGML_RESTRICT y1 = (const block_q8_0 *) ((const uint8_t *) vy + by);
+        float32x4_t sumf = vdupq_n_f32(0.0f);
+        for (int i = 0; i < nb; i++) {
+            GGML_T3_1_NEON_LOAD_A(w0, X0, (const uint8_t *) &x0[i]);
+            GGML_T3_1_NEON_LOAD_A(w1, X1, (const uint8_t *) &x1[i]);
+            int32x4_t S[4];
+#define GGML_T3_1_NEON_NRC2_CHUNK(c)                                                                                \
+            do {                                                                                                    \
+                int8x16_t l0, h0, l1, h1;                                                                           \
+                GGML_T3_1_NEON_CHUNK(l0, h0, w0, X0, K.ia, c, K);                                                   \
+                GGML_T3_1_NEON_CHUNK(l1, h1, w1, X1, K.ia, c, K);                                                   \
+                S[c] = ggml_neon_hsum4(ggml_neon_dot32(l0, h0, &y0[4*i + (c)]), ggml_neon_dot32(l1, h1, &y0[4*i + (c)]), \
+                                       ggml_neon_dot32(l0, h0, &y1[4*i + (c)]), ggml_neon_dot32(l1, h1, &y1[4*i + (c)])); \
+            } while (0)
+            GGML_T3_1_NEON_NRC2_CHUNK(0);
+            GGML_T3_1_NEON_NRC2_CHUNK(1);
+            GGML_T3_1_NEON_NRC2_CHUNK(2);
+            GGML_T3_1_NEON_NRC2_CHUNK(3);
+#undef GGML_T3_1_NEON_NRC2_CHUNK
+            // per lane, the scalar order: sumb += d8 * sumi per chunk, then sumf += d * sumb
+            float32x4_t sumb = vdupq_n_f32(0.0f);
+            for (int c = 0; c < 4; c++) {
+                sumb = sumb + ggml_neon_f16x2_0011(y0[4*i + c].d, y1[4*i + c].d) * vcvtq_f32_s32(S[c]);
+            }
+            sumf = sumf + ggml_neon_f16x2_0101(x0[i].d, x1[i].d) * sumb;
+        }
+        vst1_f32(s,      vget_low_f32(sumf));
+        vst1_f32(s + bs, vget_high_f32(sumf));
+        return;
+    }
+#else
+    assert(nrc == 1);
+#endif
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    const block_t3_1 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        GGML_T3_1_NEON_LOAD_A(w, X, (const uint8_t *) &x[i]);
+        int8x16_t l0, h0, l1, h1, l2, h2, l3, h3;
+        GGML_T3_1_NEON_CHUNK(l0, h0, w, X, K.ia, 0, K);
+        GGML_T3_1_NEON_CHUNK(l1, h1, w, X, K.ia, 1, K);
+        GGML_T3_1_NEON_CHUNK(l2, h2, w, X, K.ia, 2, K);
+        GGML_T3_1_NEON_CHUNK(l3, h3, w, X, K.ia, 3, K);
+        const float32x4_t fs = vcvtq_f32_s32(ggml_neon_hsum4(
+            ggml_neon_dot32(l0, h0, &y[4*i + 0]), ggml_neon_dot32(l1, h1, &y[4*i + 1]),
+            ggml_neon_dot32(l2, h2, &y[4*i + 2]), ggml_neon_dot32(l3, h3, &y[4*i + 3])));
+        // the scalar path's order: per chunk sumb += d8 * sumi, then sumf += d * sumb
+        float sumb = 0.0f;
+        sumb += GGML_CPU_FP16_TO_FP32(y[4*i + 0].d) * vgetq_lane_f32(fs, 0);
+        sumb += GGML_CPU_FP16_TO_FP32(y[4*i + 1].d) * vgetq_lane_f32(fs, 1);
+        sumb += GGML_CPU_FP16_TO_FP32(y[4*i + 2].d) * vgetq_lane_f32(fs, 2);
+        sumb += GGML_CPU_FP16_TO_FP32(y[4*i + 3].d) * vgetq_lane_f32(fs, 3);
+        sumf += GGML_CPU_FP16_TO_FP32(x[i].d) * sumb;
+    }
+    *s = sumf;
+#else
+    ggml_vec_dot_t3_1_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_u9_1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    assert(n % QK_U9_1 == 0);
+    const int nb = n / QK_U9_1;
+    struct ggml_t3_1_neon_consts K;
+    ggml_t3_1_neon_consts_init(&K);
+#if GGML_NEON_TERNARY_NRC2
+    assert(nrc == 1 || nrc == 2);
+    if (nrc == 2) {
+        const block_u9_1 * GGML_RESTRICT x0 = vx;
+        const block_u9_1 * GGML_RESTRICT x1 = (const block_u9_1 *) ((const uint8_t *) vx + bx);
+        const block_q8_0 * GGML_RESTRICT y0 = vy;
+        const block_q8_0 * GGML_RESTRICT y1 = (const block_q8_0 *) ((const uint8_t *) vy + by);
+        float32x4_t sumf = vdupq_n_f32(0.0f);
+        for (int i = 0; i < nb; i++) {
+            const uint8_t * b0 = (const uint8_t *) &x0[i];
+            const uint8_t * b1 = (const uint8_t *) &x1[i];
+            GGML_T3_1_NEON_LOAD_A(wa0, Xa0, b0);
+            GGML_U9_1_NEON_LOAD_B(wb0, Xb0, b0);
+            GGML_T3_1_NEON_LOAD_A(wa1, Xa1, b1);
+            GGML_U9_1_NEON_LOAD_B(wb1, Xb1, b1);
+            int32x4_t S[4];
+#define GGML_U9_1_NEON_NRC2_CHUNK(c)                                                                                \
+            do {                                                                                                    \
+                int8x16_t l0, h0, l1, h1;                                                                           \
+                GGML_U9_1_NEON_CHUNK(l0, h0, wa0, Xa0, wb0, Xb0, c, K);                                             \
+                GGML_U9_1_NEON_CHUNK(l1, h1, wa1, Xa1, wb1, Xb1, c, K);                                             \
+                S[c] = ggml_neon_hsum4(ggml_neon_dot32(l0, h0, &y0[4*i + (c)]), ggml_neon_dot32(l1, h1, &y0[4*i + (c)]), \
+                                       ggml_neon_dot32(l0, h0, &y1[4*i + (c)]), ggml_neon_dot32(l1, h1, &y1[4*i + (c)])); \
+            } while (0)
+            GGML_U9_1_NEON_NRC2_CHUNK(0);
+            GGML_U9_1_NEON_NRC2_CHUNK(1);
+            GGML_U9_1_NEON_NRC2_CHUNK(2);
+            GGML_U9_1_NEON_NRC2_CHUNK(3);
+#undef GGML_U9_1_NEON_NRC2_CHUNK
+            float32x4_t sumb = vdupq_n_f32(0.0f);
+            for (int c = 0; c < 4; c++) {
+                sumb = sumb + ggml_neon_f16x2_0011(y0[4*i + c].d, y1[4*i + c].d) * vcvtq_f32_s32(S[c]);
+            }
+            sumf = sumf + ggml_neon_f16x2_0101(x0[i].d, x1[i].d) * sumb;
+        }
+        vst1_f32(s,      vget_low_f32(sumf));
+        vst1_f32(s + bs, vget_high_f32(sumf));
+        return;
+    }
+#else
+    assert(nrc == 1);
+#endif
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    const block_u9_1 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        const uint8_t * b = (const uint8_t *) &x[i];
+        GGML_T3_1_NEON_LOAD_A(wa, Xa, b);  // plane a: the first 28 bytes are a T3_1 block
+        GGML_U9_1_NEON_LOAD_B(wb, Xb, b);
+        int8x16_t l0, h0, l1, h1, l2, h2, l3, h3;
+        GGML_U9_1_NEON_CHUNK(l0, h0, wa, Xa, wb, Xb, 0, K);
+        GGML_U9_1_NEON_CHUNK(l1, h1, wa, Xa, wb, Xb, 1, K);
+        GGML_U9_1_NEON_CHUNK(l2, h2, wa, Xa, wb, Xb, 2, K);
+        GGML_U9_1_NEON_CHUNK(l3, h3, wa, Xa, wb, Xb, 3, K);
+        const float32x4_t fs = vcvtq_f32_s32(ggml_neon_hsum4(
+            ggml_neon_dot32(l0, h0, &y[4*i + 0]), ggml_neon_dot32(l1, h1, &y[4*i + 1]),
+            ggml_neon_dot32(l2, h2, &y[4*i + 2]), ggml_neon_dot32(l3, h3, &y[4*i + 3])));
+        float sumb = 0.0f;
+        sumb += GGML_CPU_FP16_TO_FP32(y[4*i + 0].d) * vgetq_lane_f32(fs, 0);
+        sumb += GGML_CPU_FP16_TO_FP32(y[4*i + 1].d) * vgetq_lane_f32(fs, 1);
+        sumb += GGML_CPU_FP16_TO_FP32(y[4*i + 2].d) * vgetq_lane_f32(fs, 2);
+        sumb += GGML_CPU_FP16_TO_FP32(y[4*i + 3].d) * vgetq_lane_f32(fs, 3);
+        sumf += GGML_CPU_FP16_TO_FP32(x[i].d) * sumb;
+    }
+    *s = sumf;
+#else
+    ggml_vec_dot_u9_1_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_p5_1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    assert(n % QK_P5_1 == 0);
+    const int nb = n / QK_P5_1;
+    struct ggml_p5_1_neon_consts K;
+    ggml_p5_1_neon_consts_init(&K);
+#if GGML_NEON_TERNARY_NRC2
+    assert(nrc == 1 || nrc == 2);
+    if (nrc == 2) {
+        const block_p5_1 * GGML_RESTRICT x0 = vx;
+        const block_p5_1 * GGML_RESTRICT x1 = (const block_p5_1 *) ((const uint8_t *) vx + bx);
+        const block_q8_0 * GGML_RESTRICT y0 = vy;
+        const block_q8_0 * GGML_RESTRICT y1 = (const block_q8_0 *) ((const uint8_t *) vy + by);
+        float32x4_t sumf = vdupq_n_f32(0.0f);
+        for (int i = 0; i < nb; i++) {
+            uint8x16_t t0[4], t1[4];
+            ggml_p5_1_neon_tables(x0[i].qs, t0);
+            ggml_p5_1_neon_tables(x1[i].qs, t1);
+            const float32x4_t d = ggml_neon_f16x2_0101(x0[i].d, x1[i].d);
+            for (int c = 0; c < 4; c++) {
+                int8x16_t l0, h0, l1, h1;
+                ggml_p5_1_neon_chunk(&l0, &h0, t0, c, &K);
+                ggml_p5_1_neon_chunk(&l1, &h1, t1, c, &K);
+                const int32x4_t S = ggml_neon_hsum4(ggml_neon_dot32(l0, h0, &y0[4*i + c]), ggml_neon_dot32(l1, h1, &y0[4*i + c]),
+                                                    ggml_neon_dot32(l0, h0, &y1[4*i + c]), ggml_neon_dot32(l1, h1, &y1[4*i + c]));
+                // per lane, the scalar order: sumf += d * d8 * sumi
+                sumf = sumf + d * ggml_neon_f16x2_0011(y0[4*i + c].d, y1[4*i + c].d) * vcvtq_f32_s32(S);
+            }
+        }
+        vst1_f32(s,      vget_low_f32(sumf));
+        vst1_f32(s + bs, vget_high_f32(sumf));
+        return;
+    }
+#else
+    assert(nrc == 1);
+#endif
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    const block_p5_1 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        uint8x16_t t[4];
+        ggml_p5_1_neon_tables(x[i].qs, t);
+        int8x16_t l0, h0, l1, h1, l2, h2, l3, h3;
+        ggml_p5_1_neon_chunk(&l0, &h0, t, 0, &K);
+        ggml_p5_1_neon_chunk(&l1, &h1, t, 1, &K);
+        ggml_p5_1_neon_chunk(&l2, &h2, t, 2, &K);
+        ggml_p5_1_neon_chunk(&l3, &h3, t, 3, &K);
+        const float32x4_t fs = vcvtq_f32_s32(ggml_neon_hsum4(
+            ggml_neon_dot32(l0, h0, &y[4*i + 0]), ggml_neon_dot32(l1, h1, &y[4*i + 1]),
+            ggml_neon_dot32(l2, h2, &y[4*i + 2]), ggml_neon_dot32(l3, h3, &y[4*i + 3])));
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+        // the scalar path's order: sumf += d * d8 * sumi per chunk
+        sumf += d * GGML_CPU_FP16_TO_FP32(y[4*i + 0].d) * vgetq_lane_f32(fs, 0);
+        sumf += d * GGML_CPU_FP16_TO_FP32(y[4*i + 1].d) * vgetq_lane_f32(fs, 1);
+        sumf += d * GGML_CPU_FP16_TO_FP32(y[4*i + 2].d) * vgetq_lane_f32(fs, 2);
+        sumf += d * GGML_CPU_FP16_TO_FP32(y[4*i + 3].d) * vgetq_lane_f32(fs, 3);
+    }
+    *s = sumf;
+#else
+    ggml_vec_dot_p5_1_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
 void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);
