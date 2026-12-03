@@ -1388,6 +1388,11 @@ struct llama_model::impl {
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
 
+    // stack_weights: the stacked weights of each buffer type, allocated together (one buffer each) after
+    // pre_alloc_tensors; and their parts, (part, stacked weight), to undo if that fails
+    std::map<ggml_backend_buffer_type_t, ggml_context_ptr> stack_ctxs;
+    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> stack_parts;
+
     buft_list_t cpu_buft_list;
     std::map<ggml_backend_dev_t, buft_list_t> gpu_buft_list;
 
@@ -2093,6 +2098,35 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
+    // stacked weights: their parts become views, which the buffers below do not hold; one buffer per buffer type holds
+    // all the stacked weights of that type (separate small allocations would each round up)
+    pre_alloc_tensors(ml);
+    for (auto & [buft, ctx_ptr] : pimpl->stack_ctxs) {
+        ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx_ptr.get(), buft) };
+        if (!buffer) {
+            // keep the parts apart: the graph uses the stacked weights only where they have data
+            LLAMA_LOG_WARN("%s: could not allocate the stacked weights in %s, the parts stay apart\n", __func__, ggml_backend_buft_name(buft));
+            for (auto & [part, stacked] : pimpl->stack_parts) {
+                if (part->view_src == stacked && ggml_get_tensor(ctx_ptr.get(), ggml_get_name(stacked)) == stacked) {
+                    part->view_src  = nullptr;
+                    part->view_offs = 0;
+                }
+            }
+            continue;
+        }
+        // the zero rows (and the device's row padding)
+        ggml_backend_buffer_clear(buffer.get(), 0);
+        ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        LLAMA_LOG_INFO("%s: %12s stacked weights buffer size = %8.2f MiB\n", __func__, ggml_backend_buft_name(buft),
+                ggml_backend_buffer_get_size(buffer.get()) / 1024.0 / 1024.0);
+
+        std::vector<ggml_backend_buffer_ptr> buffers;
+        buffers.emplace_back(std::move(buffer));
+        pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::move(buffers));
+    }
+    pimpl->stack_ctxs.clear();
+    pimpl->stack_parts.clear();
+
     // create the backend buffers
     // note: the buffers are owned by pimpl->ctxs_bufs, this is a raw-pointer view used to load the data
     std::vector<std::pair<ggml_context *, std::vector<ggml_backend_buffer_t>>> ctx_bufs;
@@ -2160,6 +2194,23 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                 }
             } else {
                 buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft); // real buffer
+            }
+            if (buf == nullptr && !ml.no_alloc) {
+                // a context of views only (stack_weights): they point into their stacked weights, no buffer of its own
+                bool all_views = true;
+                for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr && all_views; t = ggml_get_next_tensor(ctx, t)) {
+                    all_views = t->view_src != nullptr && t->view_src->buffer != nullptr;
+                }
+                if (all_views) {
+                    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+                        if (t->buffer == nullptr && ggml_backend_view_init(t) != GGML_STATUS_SUCCESS) {
+                            throw std::runtime_error(format("unable to initialize the view %s", ggml_get_name(t)));
+                        }
+                    }
+                    pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::vector<ggml_backend_buffer_ptr>());
+                    ctx_bufs.emplace_back(ctx, std::vector<ggml_backend_buffer_t>());
+                    continue;
+                }
             }
             if (buf == nullptr) {
                 throw std::runtime_error(format("unable to allocate %s buffer", ggml_backend_buft_name(buft)));
@@ -2253,7 +2304,132 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
 
+    post_load_data();
+
     return true;
+}
+
+ggml_tensor * llama_model_base::new_derived_weight(const ggml_tensor * like, ggml_type type, int64_t ne0, int64_t ne1, const char * name) {
+    if (like->buffer == nullptr) {
+        return nullptr;
+    }
+
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(like->buffer);
+    // CPU extra buffer types (e.g. CPU_REPACK) only accept tensors they can repack
+    if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
+        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            buft = ggml_backend_dev_buffer_type(dev);
+        }
+    }
+
+    ggml_init_params params = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(params) };
+    if (!ctx) {
+        return nullptr;
+    }
+
+    ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), type, ne0, ne1);
+    ggml_set_name(t, name);
+
+    ggml_backend_buffer_ptr buffer { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+    if (!buffer) {
+        return nullptr;
+    }
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    std::vector<ggml_backend_buffer_ptr> buffers;
+    buffers.emplace_back(std::move(buffer));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+
+    return t;
+}
+
+ggml_tensor * llama_model_base::stack_weights(llama_model_loader & ml, const std::vector<ggml_tensor *> & parts, int64_t n_zero_rows, const char * name) {
+    if (ml.no_alloc || parts.empty() || !parts[0] || n_zero_rows < 0 || !hdmd.weight_blocks.empty() || !hdmd.inverse_blocks.empty()) {
+        return nullptr;
+    }
+    const ggml_tensor * p0 = parts[0];
+
+    // the context of the first part: its buffer type, not a lazy one
+    ggml_context * ctx_parts = nullptr;
+    ggml_backend_buffer_type_t buft = nullptr;
+    for (const auto & [key, ctx_ptr] : ml.ctx_map) {
+        if (ctx_ptr && ggml_get_tensor(ctx_ptr.get(), ggml_get_name(p0)) == p0) {
+            if (key.lazy) {
+                return nullptr;
+            }
+            ctx_parts = ctx_ptr.get();
+            buft      = key.buft;
+            break;
+        }
+    }
+    if (!ctx_parts) {
+        return nullptr;
+    }
+
+    // the default buffer type of its device, and a buffer of its own: the loop in load_tensors wraps the file mapping
+    // instead when mmap is on and the device takes host pointers (CPU, Metal), and then the parts stay separate
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (!dev) {
+        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    }
+    if (!dev || buft != ggml_backend_dev_buffer_type(dev)) {
+        return nullptr;
+    }
+    ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(dev, &props);
+    if (ml.use_mmap && props.caps.buffer_from_host_ptr) {
+        return nullptr;
+    }
+
+    const size_t align = ggml_backend_buft_get_alignment(buft);
+    int64_t ne1  = n_zero_rows;
+    size_t  offs = 0;
+    for (ggml_tensor * p : parts) {
+        if (!p || ggml_get_tensor(ctx_parts, ggml_get_name(p)) != p || p->type != p0->type || p->ne[0] != p0->ne[0] ||
+            p->ne[2] != 1 || p->ne[3] != 1 || !ggml_is_contiguous(p) || p->view_src || p->data || p->buffer ||
+            get_w_scale(p) || prec_policy.prec_acc.count(p) || prec_policy.prec_src1.count(p) || offs % align != 0) {
+            return nullptr;
+        }
+        ne1  += p->ne[1];
+        offs += ggml_nbytes(p);
+    }
+
+    // the context of the stacked weights of this buffer type, allocated in load_tensors after pre_alloc_tensors
+    auto it = pimpl->stack_ctxs.find(buft);
+    if (it == pimpl->stack_ctxs.end()) {
+        ggml_init_params params = {
+            /*.mem_size   =*/ ggml_tensor_overhead()*std::max<size_t>(ml.n_tensors, 1),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context_ptr ctx { ggml_init(params) };
+        if (!ctx) {
+            return nullptr;
+        }
+        it = pimpl->stack_ctxs.emplace(buft, std::move(ctx)).first;
+    }
+
+    ggml_tensor * t = ggml_new_tensor_2d(it->second.get(), p0->type, p0->ne[0], ne1);
+    if (!t) {
+        return nullptr;
+    }
+    ggml_set_name(t, name);
+
+    // the parts: views of consecutive rows, initialised when their own context is allocated (views take no space there)
+    offs = 0;
+    for (ggml_tensor * p : parts) {
+        p->view_src  = t;
+        p->view_offs = offs;
+        offs += ggml_nbytes(p);
+        pimpl->stack_parts.emplace_back(p, t);
+    }
+
+    return t;
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)

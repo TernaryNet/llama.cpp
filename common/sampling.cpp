@@ -611,6 +611,168 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+// Whether the sampler returns the token with the largest logit whatever the other logits are: no grammar, no reasoning
+// budget, no requested probabilities, the chain ends in the greedy sampler (temperature 0, or top-k 1 last) and every
+// sampler before it either is switched off or keeps the largest logit (top-k, top-p, min-p, top-n-sigma, temperature).
+// Logit biases are handled by the caller. LLAMA_SAMPLER_GREEDY_FAST=0: never (the chain always runs).
+// LLAMA_SAMPLER_GREEDY_FAST: 0 the sampler chain always runs; 1 the argmax by a plain loop; 2 (default) by vector maxima
+static int common_sampler_greedy_fast_level() {
+    static const int level = [] {
+        const char * e = getenv("LLAMA_SAMPLER_GREEDY_FAST");
+        return e != nullptr ? atoi(e) : 2;
+    }();
+    return level;
+}
+
+static bool common_sampler_is_plain_greedy(const struct common_sampler * gsmpl) {
+    static const bool off = common_sampler_greedy_fast_level() == 0;
+    const auto & p = gsmpl->params;
+    if (off || gsmpl->grmr || gsmpl->rbudget || p.mirostat != 0 || p.n_probs != 0 || p.samplers.empty()) {
+        return false;
+    }
+    const bool greedy =
+        (p.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && p.temp == 0.0f && p.dynatemp_range == 0.0f) ||
+        (p.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && p.top_k == 1);
+    if (!greedy) {
+        return false;
+    }
+    for (const auto type : p.samplers) {
+        switch (type) {
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (p.penalty_last_n != 0 && (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f)) {
+                    return false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_DRY:
+                if (p.dry_multiplier != 0.0f) {
+                    return false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                if (p.typ_p < 1.0f) {
+                    return false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_XTC:
+                if (p.xtc_probability > 0.0f) {
+                    return false;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_K:
+            case COMMON_SAMPLER_TYPE_TOP_P:
+            case COMMON_SAMPLER_TYPE_MIN_P:
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+            case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                break;
+            default:
+                return false;
+        }
+    }
+    return true;
+}
+
+// A plain greedy request (common_sampler_is_plain_greedy) with host logits: the argmax of the row, without building
+// the candidate array of the whole vocabulary (12 bytes a token) and running the chain over it: 0.15-0.35 ms a row for
+// a 200k vocabulary, and a speculative verify step samples up to K + 1 rows. A biased or suppressed token that wins,
+// or would win with its bias, leaves the row to the chain. On success the candidates are the one token (p = 1).
+static bool common_sampler_sample_greedy_fast(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, llama_token & id) {
+    if (!common_sampler_is_plain_greedy(gsmpl)) {
+        return false;
+    }
+    // a backend sampler has the row
+    if (llama_get_sampled_token_ith(ctx, idx) != LLAMA_TOKEN_NULL || llama_get_sampled_probs_ith(ctx, idx) != nullptr ||
+            llama_get_sampled_logits_ith(ctx, idx) != nullptr) {
+        return false;
+    }
+    const float * logits = llama_get_logits_ith(ctx, idx);
+    if (logits == nullptr) {
+        return false;
+    }
+    const llama_vocab * vocab   = llama_model_get_vocab(llama_get_model(ctx));
+    const int           n_vocab = llama_vocab_n_tokens(vocab);
+    if (n_vocab <= 0) {
+        return false;
+    }
+
+    llama_token best = 0;
+    if (common_sampler_greedy_fast_level() >= 2) {
+        // the largest value from eight independent running maxima (a loop the compiler turns into vector maxima), then
+        // its first position, a block of 64 at a time: about 10 us for 200k logits against 60-100 us for the loop
+        // below, whose every step depends on the one before
+        float m[8];
+        for (float & v : m) {
+            v = -INFINITY;
+        }
+        int i = 0;
+        for (; i + 8 <= n_vocab; i += 8) {
+            for (int j = 0; j < 8; ++j) {
+                m[j] = logits[i + j] > m[j] ? logits[i + j] : m[j];
+            }
+        }
+        float top = m[0];
+        for (int j = 1; j < 8; ++j) {
+            top = m[j] > top ? m[j] : top;
+        }
+        for (; i < n_vocab; ++i) {
+            top = logits[i] > top ? logits[i] : top;
+        }
+        if (!(top > -INFINITY)) {
+            return false;
+        }
+        bool found = false;
+        for (int b = 0; b < n_vocab && !found; b += 64) {
+            const int e = std::min(n_vocab, b + 64);
+            int any = 0;
+            for (int k = b; k < e; ++k) {
+                any |= logits[k] == top;
+            }
+            if (any) {
+                for (int k = b; k < e; ++k) {
+                    if (logits[k] == top) {
+                        best  = k;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!found) {
+            return false;
+        }
+    } else {
+        for (llama_token i = 1; i < n_vocab; ++i) {
+            if (logits[i] > logits[best]) {
+                best = i;
+            }
+        }
+    }
+    if (!(logits[best] > -INFINITY)) {
+        return false;
+    }
+
+    const auto biased_wins = [&](llama_token token, float bias) {
+        return token >= 0 && token < n_vocab && (token == best || logits[token] + bias >= logits[best]);
+    };
+    for (const auto & b : gsmpl->params.logit_bias) {
+        if (biased_wins(b.token, b.bias)) {
+            return false;
+        }
+    }
+    int32_t n_suppress = 0;
+    const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+    for (int32_t i = 0; i < n_suppress; ++i) {
+        if (biased_wins(suppress[i], -INFINITY)) {
+            return false;
+        }
+    }
+
+    gsmpl->cur.resize(1);
+    gsmpl->cur[0] = llama_token_data{best, logits[best], 1.0f};
+    gsmpl->cur_p  = { gsmpl->cur.data(), 1, 0, true };
+    id = best;
+    return true;
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
@@ -618,6 +780,10 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     const auto tm = gsmpl->tm();
 
     llama_token id = LLAMA_TOKEN_NULL;
+
+    if (common_sampler_sample_greedy_fast(gsmpl, ctx, idx, id)) {
+        return id;
+    }
 
     auto & grmr  = gsmpl->grmr;
     auto & rbudget = gsmpl->rbudget;

@@ -45,6 +45,25 @@ struct llama_cparams {
     bool auto_fhc;
     bool fused_top_k_mask;   // use fused top-k sparse attention mask
     bool auto_ftkm;
+    bool fused_rel_bias_mask; // build the per-head relative-bias mask with one op (ggml_rel_bias_mask)
+    bool auto_frbm;
+    bool fused_rel_bias_sink; // subtract the attention sink logits inside ggml_rel_bias_mask_ext (its sinks input)
+    bool auto_frbs;
+    bool rel_bias_unpadded;   // with the sinks inside: the unpadded bias table and the op's implicit zero bin (no per-token pad)
+    bool fused_mix_views;     // Inkling: read the mix outputs and the loop messages as views (no ggml_cont copy)
+    bool shared_zero_sink;    // Inkling: one zero attention sink for all layers (not one ggml_fill per layer)
+    bool fused_clip_rows;     // Inkling: the row clip of Q, K and R as one op (ggml_clip_rows)
+    bool auto_fclip;
+    bool fused_short_conv;    // Inkling: convolve() and the residual add after it as one op (ggml_short_conv)
+    bool auto_fsconv;
+    bool fused_depth_mix;     // Inkling: mix(), the attention over the depth, as one op (ggml_depth_mix)
+    bool auto_fdmix;
+    bool fused_situ;          // Inkling: the SITU expert activation and the down rotation's sign flip as one op
+    bool auto_fsitu;
+    bool fused_rms_norm_cat;  // Inkling: the two rms norms and the concat of the loop control input (ggml_rms_norm_cat)
+    bool auto_fnormcat;
+    bool fused_gated_update;  // Inkling: the gated update of the loop control (ggml_gated_update)
+    bool auto_fgupd;
     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
     bool auto_fkvr;
     bool no_perf;

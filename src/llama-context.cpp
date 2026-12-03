@@ -7,6 +7,9 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid.h"
+#include "llama-memory-hybrid-iswa.h"
+#include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -159,6 +162,60 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.name             =*/ "fused top-k mask",
     /*.n_tokens_per_seq =*/ 1,
 };
+
+static const llm_fused_op_probe llm_fused_op_rel_bias_mask_probe = {
+    /*.op               =*/ LLM_FUSED_OP_REL_BIAS_MASK,
+    /*.name             =*/ "fused relative-bias mask",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_rel_bias_sink_probe = {
+    /*.op               =*/ LLM_FUSED_OP_REL_BIAS_SINK,
+    /*.name             =*/ "attention sinks inside the relative-bias mask",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_clip_rows_probe = {
+    /*.op               =*/ LLM_FUSED_OP_CLIP_ROWS,
+    /*.name             =*/ "fused row clip",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_short_conv_probe = {
+    /*.op               =*/ LLM_FUSED_OP_SHORT_CONV,
+    /*.name             =*/ "fused short convolution",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_depth_mix_probe = {
+    /*.op               =*/ LLM_FUSED_OP_DEPTH_MIX,
+    /*.name             =*/ "fused depth mix",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_situ_probe = {
+    /*.op               =*/ LLM_FUSED_OP_SITU,
+    /*.name             =*/ "fused SITU activation",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_rms_norm_cat_probe = {
+    /*.op               =*/ LLM_FUSED_OP_RMS_NORM_CAT,
+    /*.name             =*/ "fused rms norm + concat",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_gated_update_probe = {
+    /*.op               =*/ LLM_FUSED_OP_GATED_UPDATE,
+    /*.name             =*/ "fused gated update",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+// a boolean environment switch: set and not 0
+static bool llama_env_flag(const char * name) {
+    const char * v = getenv(name);
+    return v && atoi(v) != 0;
+}
 
 llama_context::llama_context(
         const llama_model & model,
@@ -336,6 +393,67 @@ llama_context::llama_context(
     // only the indexer models build this mask, skip the probe for the others
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
+
+    // only the models with a relative-position bias build this mask (Inkling); LLAMA_REL_BIAS_MASK_DISABLE=1 keeps the
+    // unfused gather / add / cast chain, for A/B checks
+    {
+        const char * LLAMA_REL_BIAS_MASK_DISABLE = getenv("LLAMA_REL_BIAS_MASK_DISABLE");
+        const bool disable = LLAMA_REL_BIAS_MASK_DISABLE && atoi(LLAMA_REL_BIAS_MASK_DISABLE) != 0;
+
+        cparams.fused_rel_bias_mask = !disable;
+        cparams.auto_frbm           = !disable && hparams.n_relative > 0;
+
+        if (disable && hparams.n_relative > 0) {
+            LLAMA_LOG_INFO("%s: LLAMA_REL_BIAS_MASK_DISABLE set, using the unfused relative-bias mask\n", __func__);
+        }
+
+        // the sink logits subtracted inside the fused mask (needs a kernel with the sinks input: probed), bit for bit;
+        // LLAMA_REL_BIAS_SINK_DISABLE=1 keeps the ggml_sub. Opt-in, NOT bit for bit: LLAMA_REL_BIAS_UNPADDED=1 drops the
+        // per-token ggml_pad of the bias table (the op's implicit zero bin takes the padded bin): the table matmul then
+        // has 1024 rows instead of 1025, and the CPU (tinyBLAS takes one, ggml's dot product the other) and possibly
+        // cuBLAS pick another kernel for it, which rounds a few bias values differently (test-inkling-fuse)
+        const bool disable_sink = llama_env_flag("LLAMA_REL_BIAS_SINK_DISABLE");
+
+        cparams.fused_rel_bias_sink = !disable && !disable_sink;
+        cparams.auto_frbs           = cparams.fused_rel_bias_sink && hparams.n_relative > 0;
+        cparams.rel_bias_unpadded   = llama_env_flag("LLAMA_REL_BIAS_UNPADDED");
+
+        if (hparams.n_relative > 0 && (disable_sink || cparams.rel_bias_unpadded)) {
+            LLAMA_LOG_INFO("%s: relative-bias sinks inside the mask: %s, unpadded table: %s\n", __func__,
+                    cparams.fused_rel_bias_sink ? "on" : "off", cparams.rel_bias_unpadded ? "on" : "off");
+        }
+    }
+
+    // Inkling: the mix outputs and loop messages as views (value-identical; LLAMA_MIX_VIEWS_DISABLE=1 keeps the copies)
+    cparams.fused_mix_views = !llama_env_flag("LLAMA_MIX_VIEWS_DISABLE");
+
+    // Inkling: one zero sink for all layers (value-identical; LLAMA_SHARED_ZERO_SINK_DISABLE=1 fills one per layer)
+    cparams.shared_zero_sink = !llama_env_flag("LLAMA_SHARED_ZERO_SINK_DISABLE");
+
+    // Inkling's fused element-wise chains: one op each, probed (a backend without the kernel keeps the old chain on its
+    // own device); LLAMA_<OP>_DISABLE=1 keeps the old chain everywhere
+    {
+        const bool inkling = hparams.n_relative > 0;
+
+        cparams.fused_clip_rows = !llama_env_flag("LLAMA_CLIP_ROWS_DISABLE");
+        cparams.auto_fclip      = cparams.fused_clip_rows && inkling;
+
+        cparams.fused_short_conv = !llama_env_flag("LLAMA_SHORT_CONV_DISABLE");
+        cparams.auto_fsconv      = cparams.fused_short_conv && inkling;
+
+        // bit for bit on CPU; on a backend whose old chain sums in cuBLAS, within the FUSE_SPEC.md tolerance
+        cparams.fused_depth_mix = !llama_env_flag("LLAMA_DEPTH_MIX_DISABLE");
+        cparams.auto_fdmix      = cparams.fused_depth_mix && inkling;
+
+        cparams.fused_situ = !llama_env_flag("LLAMA_SITU_DISABLE");
+        cparams.auto_fsitu = cparams.fused_situ && inkling;
+
+        // the loop control (inkling2_loop only: the probe finds no fused node elsewhere and keeps the flag)
+        cparams.fused_rms_norm_cat = !llama_env_flag("LLAMA_RMS_NORM_CAT_DISABLE");
+        cparams.auto_fnormcat      = cparams.fused_rms_norm_cat && inkling;
+        cparams.fused_gated_update = !llama_env_flag("LLAMA_GATED_UPDATE_DISABLE");
+        cparams.auto_fgupd         = cparams.fused_gated_update && inkling;
+    }
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
@@ -634,6 +752,8 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+    sched_slots_free();
+
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -729,6 +849,53 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
     }
+
+    // after flash attention: the type of the mask follows it
+    // the sinks variant first: a backend that rejects it (a kernel without the sinks input) loses the sink fusion
+    // only, then the plain fused mask is probed on its own
+    if (cparams.auto_frbs) {
+        if (cparams.fused_rel_bias_mask) {
+            resolve(llm_fused_op_rel_bias_sink_probe, cparams.fused_rel_bias_sink);
+        } else {
+            cparams.fused_rel_bias_sink = false;
+        }
+        cparams.auto_frbs = false;
+    }
+
+    if (cparams.auto_fclip) {
+        resolve(llm_fused_op_clip_rows_probe, cparams.fused_clip_rows);
+        cparams.auto_fclip = false;
+    }
+
+    if (cparams.auto_fsconv) {
+        resolve(llm_fused_op_short_conv_probe, cparams.fused_short_conv);
+        cparams.auto_fsconv = false;
+    }
+
+    if (cparams.auto_fdmix) {
+        resolve(llm_fused_op_depth_mix_probe, cparams.fused_depth_mix);
+        cparams.auto_fdmix = false;
+    }
+
+    if (cparams.auto_fsitu) {
+        resolve(llm_fused_op_situ_probe, cparams.fused_situ);
+        cparams.auto_fsitu = false;
+    }
+
+    if (cparams.auto_fnormcat) {
+        resolve(llm_fused_op_rms_norm_cat_probe, cparams.fused_rms_norm_cat);
+        cparams.auto_fnormcat = false;
+    }
+
+    if (cparams.auto_fgupd) {
+        resolve(llm_fused_op_gated_update_probe, cparams.fused_gated_update);
+        cparams.auto_fgupd = false;
+    }
+
+    if (cparams.auto_frbm) {
+        resolve(llm_fused_op_rel_bias_mask_probe, cparams.fused_rel_bias_mask);
+        cparams.auto_frbm = false;
+    }
 }
 
 static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
@@ -779,6 +946,55 @@ void llama_context::sched_new(const sched_params & params) {
     sched_params_cur = params;
 }
 
+void llama_context::sched_select(int kind) {
+    if (kind == sched_kind) {
+        return;
+    }
+
+    {
+        auto & slot = sched_slots[sched_kind];
+        std::swap(slot.sched,              sched);
+        std::swap(slot.gf_res_prev,        gf_res_prev);
+        std::swap(slot.gf_res_prev_active, gf_res_prev_active);
+    }
+    {
+        auto & slot = sched_slots[kind];
+        std::swap(slot.sched,              sched);
+        std::swap(slot.gf_res_prev,        gf_res_prev);
+        std::swap(slot.gf_res_prev_active, gf_res_prev_active);
+    }
+    sched_kind = kind;
+
+    if (!sched) {
+        const auto & params = sched_params_cur;
+
+        LLAMA_LOG_DEBUG("%s: new scheduler for graph kind %d\n", __func__, kind);
+
+        sched.reset(ggml_backend_sched_new(
+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+
+        ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+        ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+
+        for (auto & res : gf_res_prev) {
+            res = std::make_unique<llm_graph_result>(graph_max_nodes());
+        }
+        gf_res_prev_active = nullptr;
+    }
+}
+
+void llama_context::sched_slots_free() {
+    sched_select(0);
+
+    for (auto & slot : sched_slots) {
+        slot.gf_res_prev_active = nullptr;
+        for (auto & res : slot.gf_res_prev) {
+            res.reset();
+        }
+        slot.sched.reset();
+    }
+}
+
 void llama_context::sched_reserve() {
     if (!sched_need_reserve) {
         return;
@@ -789,6 +1005,8 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
     synchronize();
+
+    sched_slots_free();
 
     const int64_t t_start_us = ggml_time_us();
 
@@ -1055,6 +1273,14 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
+        for (auto & slot : sched_slots) {
+            for (auto & res : slot.gf_res_prev) {
+                if (res) {
+                    res->reset();
+                }
+            }
+            slot.gf_res_prev_active = nullptr;
+        }
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -1813,6 +2039,46 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
+    }
+
+    // the scheduler and graph results of this ubatch's graph kind, see sched_slots
+    {
+        // LLAMA_SCHED_SLOTS: 0 one scheduler; 1 only the embd input of a draft context has its own (kind 1); unset or
+        // 2: also one per small token batch and per small row count of that embd input
+        static const int slots_mode = [] {
+            const char * e = getenv("LLAMA_SCHED_SLOTS");
+            return e == nullptr ? 2 : atoi(e);
+        }();
+        if (slots_mode > 0 && !graph_reuse_disable && !sched_params_cur.parallel) {
+            const bool small = slots_mode >= 2 && ubatch.n_tokens >= 1 && ubatch.n_tokens <= SCHED_KIND_SMALL_MAX;
+
+            int kind = 0;
+            if (ubatch.embd || ubatch.embd_row) {
+                kind = cparams.ctx_other != nullptr ? 1 : 0;
+                // the rows a draft context is given after a verify step: one graph per row count, so drafts of
+                // different lengths (a verify batch of 1 to 8 rows) do not rebuild it at every change
+                if (kind == 1 && small) {
+                    kind = 1 + 2*SCHED_KIND_SMALL_MAX + (int) ubatch.n_tokens;
+                }
+            } else if (gtype != LLM_GRAPH_TYPE_ENCODER && small) {
+                // a decode batch (its graph type is the context's: DEFAULT or DECODER_MTP)
+                kind = 1 + (int) ubatch.n_tokens;
+
+                // a ubatch that zero-initialises recurrent state builds another graph
+                const llama_memory_recurrent_context * recr = nullptr;
+                if (const auto * m = dynamic_cast<const llama_memory_recurrent_context *>(mctx)) {
+                    recr = m;
+                } else if (const auto * m = dynamic_cast<const llama_memory_hybrid_context *>(mctx)) {
+                    recr = m->get_recr();
+                } else if (const auto * m = dynamic_cast<const llama_memory_hybrid_iswa_context *>(mctx)) {
+                    recr = m->get_recr();
+                }
+                if (recr && recr->get_rs_z() >= 0) {
+                    kind += SCHED_KIND_SMALL_MAX;
+                }
+            }
+            sched_select(kind);
+        }
     }
 
     auto * res = get_gf_res_prev();
@@ -2994,6 +3260,8 @@ ggml_cgraph * llama_context::graph_reserve(
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
 
+    sched_slots_free();
+
     ggml_backend_sched_reset(sched.get());
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
@@ -3166,7 +3434,11 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
             for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
                 const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
-                GGML_ASSERT(id >= 0 && id < n_expert);
+                // a negative id is a skipped slot (ctx_negid_patch.py): it names no expert to copy
+                if (id < 0) {
+                    continue;
+                }
+                GGML_ASSERT(id < n_expert);
                 st.used[id] = true;
             }
         }
@@ -4141,6 +4413,11 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ggml_backend_t             backend = backend_ptr.get();
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
             ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+            for (const auto & slot : sched_slots) {
+                if (slot.sched) {
+                    ret[buft].compute += ggml_backend_sched_get_buffer_size(slot.sched.get(), backend);
+                }
+            }
         }
     }
     return ret;

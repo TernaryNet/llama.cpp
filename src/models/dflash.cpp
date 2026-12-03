@@ -64,7 +64,11 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     LLAMA_LOG_INFO("%s: DFlash extract_layers = [%s]\n", __func__, layers.c_str());
 
     ml.get_key(LLM_KV_HYPER_CONNECTION_COUNT, hparams.dsv4_hc_mult, false);
-    if (hparams.dsv4_hc_mult > 0) {
+    if (ml.get_arr_n(LLM_KV_DFLASH_CONTEXT_MIX, hparams.n_dflash_ctx_mix, false) && hparams.n_dflash_ctx_mix > 0) {
+        ml.get_arr(LLM_KV_DFLASH_CONTEXT_MIX, hparams.dflash_ctx_mix);
+        load_hparams_inkling2(ml);
+        backbone = BACKBONE_INKLING2;
+    } else if (hparams.dsv4_hc_mult > 0) {
         load_hparams_dsv4(ml);
         backbone = hparams.dsv4_hc_single_pass ? BACKBONE_DSV41 : BACKBONE_DSV4;
     } else if (ml.get_key(LLM_KV_ATTENTION_KV_LORA_RANK, hparams.n_lora_kv, false)) {
@@ -86,6 +90,11 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
 void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
     LLAMA_LOAD_LOCALS;
+
+    if (backbone == BACKBONE_INKLING2) {
+        load_tensors_inkling2();
+        return;
+    }
 
     const int64_t n_embd_inp = hparams.n_embd_inp_enc();
 
@@ -122,6 +131,7 @@ void llama_model_dflash::load_arch_tensors(llama_model_loader &) {
         case BACKBONE_DSV4:
         case BACKBONE_DSV41:          load_tensors_layers_dsv4();           break;
         case BACKBONE_MISTRAL_LARGE4: load_tensors_layers_mistral_large4(); break;
+        case BACKBONE_INKLING2:       GGML_ABORT("unreachable");
     }
 }
 
@@ -189,6 +199,8 @@ ggml_tensor * llama_model_dflash::graph<true>::build_inp_embd_enc() const {
 // DFlash Encoder: processes target model features through feature fusion layer
 template <>
 llama_model_dflash::graph<true>::graph(const llm_graph_params & params) : llm_graph_context(params) {
+    GGML_ASSERT(model.fc != nullptr && "this DFlash draft has no feature fusion layer (encoder)");
+
     ggml_tensor * cur = build_inp_embd_enc();
 
     cur = build_lora_mm(model.fc, cur, model.fc_s);
@@ -204,7 +216,7 @@ llama_model_dflash::graph<true>::graph(const llm_graph_params & params) : llm_gr
 }
 
 // target features of an injection batch: host embd rows, or rows of the target's layer input device buffer
-static ggml_tensor * build_inp_target_features(llm_graph_context & g, llm_graph_input_embd & inp, int64_t n_embd_inp) {
+ggml_tensor * llama_model_dflash::build_inp_target_features(llm_graph_context & g, llm_graph_input_embd & inp, int64_t n_embd_inp) {
     if (g.ubatch.embd_row) {
         GGML_ASSERT(g.layer_inp_src != nullptr && g.layer_inp_src->ne[0] == n_embd_inp);
 
@@ -245,6 +257,18 @@ ggml_tensor * llama_model_dflash::get_tok_embd(const llm_graph_context & g, cons
 
     GGML_ASSERT(model_other->tok_embd != nullptr && "DFlash draft requires the target model's token embeddings");
     return model_other->tok_embd;
+}
+
+// token embedding norm from the target model (shared via ctx_other) when the draft has none
+ggml_tensor * llama_model_dflash::get_tok_norm(const llm_graph_context & g, const llama_model & model) {
+    if (model.tok_norm) {
+        return model.tok_norm;
+    }
+    GGML_ASSERT(g.cparams.ctx_other != nullptr);
+    const auto * model_other = llama_get_model(g.cparams.ctx_other);
+
+    GGML_ASSERT(model_other->tok_norm != nullptr && "this DFlash draft requires the target model's token embedding norm");
+    return model_other->tok_norm;
 }
 
 // lm_head and its scale from the target model (shared via ctx_other) when the draft has none
@@ -540,6 +564,7 @@ std::unique_ptr<llm_graph_context> llama_model_dflash::build_arch_graph(const ll
                 case BACKBONE_DSV4:           return std::make_unique<graph_dsv4>(params);
                 case BACKBONE_DSV41:          return std::make_unique<graph_dsv41>(params);
                 case BACKBONE_MISTRAL_LARGE4: return std::make_unique<graph_mistral_large4>(params);
+                case BACKBONE_INKLING2:       return std::make_unique<graph_inkling2>(params);
             }
             switch (variant) {
                 case VARIANT_DFLASH:   return std::make_unique<graph_dflash>(params);

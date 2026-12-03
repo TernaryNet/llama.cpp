@@ -304,6 +304,11 @@ struct llama_hparams {
     uint32_t dflash_conv_group_size  = 0;
     uint32_t dflash_selector_rank    = 0;
     uint32_t dflash_selector_top_k   = 0;
+    // Inkling2 DSpark: per draft layer (then the Markov head) the softmaxed weights of the target taps, row-major
+    std::array<float, 64> dflash_ctx_mix = {};
+    uint32_t n_dflash_ctx_mix        = 0;
+    // the Markov head reads a context state (f_rnn) from the batch state embedding
+    bool     dspark_rnn_ctx          = false;
     uint32_t lilicorr_hidden_size    = 0;
     uint32_t lilicorr_candidate_topk = 0;
     uint32_t lilicorr_num_heads      = 0;
