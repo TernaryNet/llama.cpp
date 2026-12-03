@@ -5045,7 +5045,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 // Inkling's expert input rotation (signs, transform) and down rotation (transform). Returns the nodes to skip.
 // On by default; GGML_CUDA_FWHT_QUANT_FUSE=0 disables it. It removes 144 kernels a decode token: on the Jetson Thor
 // tg128 did not change measurably (54.89 tok/s with it, 54.88 without, three alternating rounds), on the RTX PRO 6000
-// Blackwell ao27 tg128 went from 223.0 to 227.5 tok/s (two rounds).
+// Blackwell ternary Inkling 2 Mini tg128 went from 223.0 to 227.5 tok/s (two rounds).
 static int ggml_cuda_try_fuse_fwht_quant(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     static const bool enabled = [] {
         const bool on = ggml_cuda_env_int("GGML_CUDA_FWHT_QUANT_FUSE", 1) != 0;

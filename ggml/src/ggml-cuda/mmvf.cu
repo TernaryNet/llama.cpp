@@ -524,7 +524,7 @@ static int ggml_cuda_mmvf_k64_rpw(const int cc) {
         const char * e = getenv("GGML_CUDA_MMVF_K64_RPW");
         return e ? atoi(e) : -1;
     }();
-    // sm_90 (H100): 8, ao27 tg128 208.2 / 208.0 tok/s against 206.9 / 206.5; sm_120 (RTX PRO 6000 Blackwell): 4,
+    // sm_90 (H100): 8, ternary Inkling 2 Mini tg128 208.2 / 208.0 tok/s against 206.9 / 206.5; sm_120 (RTX PRO 6000 Blackwell): 4,
     // 224.8 / 223.6 against 223.0 / 223.1
     const int arch = ggml_cuda_arch_layout(cc, GGML_CUDA_CC_HOPPER) ? 8 : ggml_cuda_arch_layout(cc, GGML_CUDA_CC_BLACKWELL) ? 4 : 1;
     const int v = env >= 0 ? env : (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == 1100 ? 8 : arch);
@@ -632,7 +632,7 @@ void launch_mul_mat_vec_f_cuda(
         return env ? atoi(env) : -1;
     }();
     const int  cc_dev  = ggml_cuda_info().devices[device].cc;
-    // also sm_120 (RTX PRO 6000 Blackwell): ao27 tg128 224.5 / 224.5 tok/s against 223.0 / 223.1; no change on sm_90
+    // also sm_120 (RTX PRO 6000 Blackwell): ternary Inkling 2 Mini tg128 224.5 / 224.5 tok/s against 223.0 / 223.1; no change on sm_90
     const bool unroll4 = (unroll_env >= 0 ? unroll_env == 4 : ((GGML_CUDA_CC_IS_NVIDIA(cc_dev) && cc_dev == 1100) ||
                 ggml_cuda_arch_layout(cc_dev, GGML_CUDA_CC_BLACKWELL))) &&
         ncols_dst == 1 && !is_multi_token_id && !has_fusion;

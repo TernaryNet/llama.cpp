@@ -1767,7 +1767,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
     // GGML_METAL_MV_ID_DEDUPE=1: T3_1 / P5_1 / U9_1 experts of a 2-8 token batch go through kernel_mul_mv_id_dd_*, where
     // the first pair naming an expert computes every pair naming it (repeats read the rows from the cache). Off by
     // default: on an M2 Pro these mat-vecs are bound by the LUT decode, not by bandwidth (80-110 GB/s), so the repeats
-    // save little and running a group in one threadgroup costs parallelism (ao27 MTP K=3: 31.18 -> 28.52 tok/s), although
+    // save little and running a group in one threadgroup costs parallelism (ternary Inkling 2 Mini MTP K=3: 31.18 -> 28.52 tok/s), although
     // a 4-token verify batch names only 18.9 distinct experts for its 31.3 picks
     static const bool dedupe = [] {
         const char * e = getenv("GGML_METAL_MV_ID_DEDUPE");

@@ -134,7 +134,7 @@ static inline void t3_1_unpack_chunk(const block_t3_1 * GGML_RESTRICT x, int c, 
 }
 
 // T3_1 reference quantizer: per block d = max |x|, code = round(x / d) clipped to -1..1 (as Q2_0's). Exact on
-// codes * d with d an fp16 value (an all-zero block keeps d = 0). tq writes its own codes (t3_1_ref.py packs them); this
+// codes * d with d an fp16 value (an all-zero block keeps d = 0). The exporter writes its own codes; this
 // serves the tests and ggml_quantize_chunk (there is no llama-quantize ftype for T3_1).
 void quantize_row_t3_1_ref(const float * GGML_RESTRICT x, block_t3_1 * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_T3_1 == 0);
@@ -285,7 +285,7 @@ static inline void u9_1_pack_plane(const int * GGML_RESTRICT t, uint8_t * GGML_R
 //     possibly an equivalent pair such as -codes, -d);
 //  2. otherwise U9_0's search: clipping points amax / {4, 4.5, ..., 6.5}, the scale refit by least squares, the lowest
 //     squared error wins.
-// An all-zero block gets d = +0 and code -1 where x is -0 (so even the zeros' signs come back). tq writes its own codes
+// An all-zero block gets d = +0 and code -1 where x is -0 (so even the zeros' signs come back). The exporter writes its own codes
 // (u9_1_ref.py packs them); this serves the tests and ggml_quantize_chunk (there is no llama-quantize ftype for U9_1).
 void quantize_row_u9_1_ref(const float * GGML_RESTRICT x, block_u9_1 * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_U9_1 == 0);
@@ -744,7 +744,7 @@ void dequantize_row_q2_0(const block_q2_0 * GGML_RESTRICT x, float * GGML_RESTRI
 }
 
 // P5_0 (fork): see ggml-common.h. Reference quantizer: round-to-nearest, the clipping point searched per block and the
-// scale refit by least squares (tq writes its own codes; this serves llama-quantize and the tests).
+// scale refit by least squares (the exporter writes its own codes; this serves llama-quantize and the tests).
 static inline uint8_t p5_0_pack3(int d0, int d1, int d2) {
     const int q = 25*d0 + 5*d1 + d2;
     return (uint8_t) ((q*256 + 124) / 125);
@@ -828,7 +828,7 @@ size_t quantize_p5_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
 }
 
 // U9_0 (fork): see ggml-common.h. Reference quantizer: round-to-nearest, the clipping point searched per block and the
-// scale refit by least squares (tq writes its own codes; this serves llama-quantize and the tests).
+// scale refit by least squares (the exporter writes its own codes; this serves llama-quantize and the tests).
 static inline uint16_t u9_0_pack5(const int * dg) {
     // q * 65536 overflows a 32-bit int above q = 32767: 64-bit arithmetic
     const uint64_t q = (uint64_t) ((((dg[0]*9 + dg[1])*9 + dg[2])*9 + dg[3])*9 + dg[4]);
@@ -918,7 +918,7 @@ size_t quantize_u9_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
     return nrow * ggml_row_size(GGML_TYPE_U9_0, n_per_row);
 }
 
-// T3_0 (fork): see ggml-common.h. Reference quantizer: the scale by least squares over a few thresholds (tq writes its own
+// T3_0 (fork): see ggml-common.h. Reference quantizer: the scale by least squares over a few thresholds (the exporter writes its own
 // codes; this serves llama-quantize and the tests).
 static inline uint8_t t3_0_pack5(const int * dg) {
     const uint32_t q = (uint32_t) ((((dg[0]*3 + dg[1])*3 + dg[2])*3 + dg[3])*3 + dg[4]);
@@ -1054,9 +1054,9 @@ static void p5_1_decode(const uint8_t * GGML_RESTRICT qs, int8_t * GGML_RESTRICT
     }
 }
 
-// x == code*d exactly for one fp16 d = amax/lim and every |code| <= lim: keeps tq's codes and scale. lim 1 is tried
+// x == code*d exactly for one fp16 d = amax/lim and every |code| <= lim: keeps the exporter's codes and scale. lim 1 is tried
 // before 2, so a block whose nonzero values all share one magnitude a is stored as {-1,0,1}*a (the values are the same
-// as {-2,0,2}*(a/2); which of the two tq wrote cannot be told from the values).
+// as {-2,0,2}*(a/2); which of the two the exporter wrote cannot be told from the values).
 static bool p5_1_exact(const float * GGML_RESTRICT x, float amax, int lim, int8_t * GGML_RESTRICT q, ggml_half * GGML_RESTRICT dh) {
     const ggml_half h = GGML_FP32_TO_FP16(amax / lim);
     const float d = GGML_FP16_TO_FP32(h);
@@ -1075,7 +1075,7 @@ static bool p5_1_exact(const float * GGML_RESTRICT x, float amax, int lim, int8_
 }
 
 // Reference quantizer: an exact lattice (values that are codes * one fp16 scale) is kept exactly; otherwise
-// round-to-nearest with the clipping point searched per block and the scale refit by least squares (tq writes its
+// round-to-nearest with the clipping point searched per block and the scale refit by least squares (the exporter writes its
 // own codes; this serves llama-quantize and the tests).
 void quantize_row_p5_1_ref(const float * GGML_RESTRICT x, block_p5_1 * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_P5_1 == 0);
