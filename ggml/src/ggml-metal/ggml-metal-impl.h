@@ -102,6 +102,44 @@
 #define N_R0_TQ2_0 4
 #define N_SG_TQ2_0 2
 
+// fork types T3_1 / P5_1 / U9_1 (kernel_mul_mv_{t3_1,p5_1,u9_1}_f32, mul_mv.metal). A simdgroup's lanes form
+// 32/N_NQ row groups of N_NQ lanes; each group takes N_RG rows (rows per simdgroup N_R0 = N_RG*32/N_NQ). N_NQ = 4 keeps
+// every lane busy at any K (e928b11b9's mapping is N_NQ = 32, N_RG = its N_R0). INK_MV_LUT: byte -> digit tables in
+// threadgroup memory (0: e928b11b9's float-floor decode); INK_MV_LUT_HALF: half (1) or float (0) table entries.
+// Measured on an M2 Pro (Inkling decode, the MUL_MAT_ID nodes' GPU time per token, GGML_METAL_PROFILE=3): previous
+// kernels 16.0 ms; these defaults 8.7 ms; INK_MV_LUT 0 10.3; INK_MV_LUT_HALF 0 11.2; N_RG 1 (T3_1, P5_1) 10.9; N_RG 4
+// 9.0; N_SG 4 8.6; N_NQ 8 9.5.
+#define INK_MV_LUT      1
+#define INK_MV_LUT_HALF 1
+#define INK_MV_SMEM_T3  (INK_MV_LUT ? (INK_MV_LUT_HALF ? 2560 : 5120) : 0)
+#define INK_MV_SMEM_P5  (INK_MV_LUT ? (INK_MV_LUT_HALF ? 2176 : 4352) : 0)
+
+#define N_NQ_t3_1 4
+#define N_RG_t3_1 2
+#define N_SG_T3_1 2
+#define N_R0_T3_1 (N_RG_t3_1*32/N_NQ_t3_1)
+
+#define N_NQ_p5_1 4
+#define N_RG_p5_1 2
+#define N_SG_P5_1 2
+#define N_R0_P5_1 (N_RG_p5_1*32/N_NQ_p5_1)
+
+#define N_NQ_u9_1 4
+#define N_RG_u9_1 1
+#define N_SG_U9_1 2
+#define N_R0_U9_1 (N_RG_u9_1*32/N_NQ_u9_1)
+
+// GGML_METAL_INK_MV=0: the previous T3_1 / P5_1 / U9_1 mat-vec kernels (kernel_mul_mv0_*) and their settings. Batch-1
+// times on an M2 Pro at 2304 x 1152 and 1152 x 2304: N_R0 = 4 was fastest for T3_1 / P5_1 and 2 for U9_1 (of 1, 2, 4, 8)
+#define N_R0_T3_1_V0 4
+#define N_SG_T3_1_V0 2
+
+#define N_R0_P5_1_V0 4
+#define N_SG_P5_1_V0 2
+
+#define N_R0_U9_1_V0 2
+#define N_SG_U9_1_V0 2
+
 // function constants offsets
 #define FC_FLASH_ATTN_EXT_PAD          100
 #define FC_FLASH_ATTN_EXT_BLK          200
@@ -1228,6 +1266,140 @@ typedef struct {
     uint64_t nb2;
     uint64_t nb3;
 } ggml_metal_kargs_tri;
+
+// GGML_OP_REL_BIAS_MASK: table [n_bins, n_head, n_tokens] f32, idx [n_kv, n_tokens] i32,
+// mask [n_kv, n_tq, 1, n_stream] f16 / f32, sinks [n_head, n_tokens] f32 or none,
+// dst [n_kv, n_tq, n_head, n_stream] f16 / f32
+typedef struct {
+    int32_t  n_kv;
+    int32_t  n_tq;
+    int32_t  n_head;
+    int32_t  n_bins;    // table->ne[0]: a bin b == n_bins is the implicit zero bin
+    uint64_t nbt0;
+    uint64_t nbt1;
+    uint64_t nbt2;
+    uint64_t nbi0;
+    uint64_t nbi1;
+    uint64_t nbm0;
+    uint64_t nbm1;
+    uint64_t nbm3;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    uint64_t nbs0;      // sinks
+    uint64_t nbs1;
+    int32_t  has_sinks;
+    int32_t  pad1;
+} ggml_metal_kargs_rel_bias_mask;
+
+// GGML_OP_SITU: gate_up [2*n_ff, ne1, ne2] f32 (row-strided), signs [n_ff] f32 or none, dst [n_ff, ne1, ne2] f32
+typedef struct {
+    int32_t  n_ff;
+    int32_t  ne1;
+    int32_t  has_signs;
+    int32_t  pad0;
+    uint64_t nb1;
+    uint64_t nb2;
+    float    beta;
+    float    inv_beta;
+    float    lb;
+    float    inv_lb;
+    float    bias;      // a runtime 0: the bias of the chain's ggml_scale (kernel_unary computes scale*x + bias)
+} ggml_metal_kargs_situ;
+
+// GGML_OP_GATED_UPDATE: c, m, f, g [d, n_rows] f32 (row-strided), dst [d, n_rows] f32
+typedef struct {
+    int32_t  n;
+    int32_t  pad0;
+    uint64_t nbc1;
+    uint64_t nbm1;
+    uint64_t nbf1;
+    uint64_t nbg1;
+} ggml_metal_kargs_gated_update;
+
+// GGML_OP_RMS_NORM_CAT: a [da, n_rows], b [db, n_rows] f32 (row-strided), dst [da + db, n_rows] f32
+typedef struct {
+    int32_t  ne00[2];   // da, db
+    int32_t  ne00_t[2]; // in units of the kernel's vector type
+    uint64_t nb01[2];   // the row strides of a and b
+    uint64_t offs[2];   // byte offset of each half in a dst row
+    uint64_t nb1;
+    float    eps;
+} ggml_metal_kargs_rms_norm_cat;
+
+// GGML_OP_DEPTH_MIX: query [d, Q] f32, states k x [d, T] f32 (row-strided), dst [d, Q, T] f32
+#define GGML_METAL_DEPTH_MIX_MAX_K 9
+typedef struct {
+    int32_t  d;
+    int32_t  d_t;       // in units of the kernel's vector type
+    int32_t  Q;
+    int32_t  k;
+    float    eps;
+    float    scale;
+    uint64_t nbq1;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nbs1[GGML_METAL_DEPTH_MIX_MAX_K];
+} ggml_metal_kargs_depth_mix;
+
+// GGML_OP_CLIP_ROWS: a [m, n1, n2, n3] f32 (row-strided), scale and post f32 broadcast like ggml_mul's src1,
+// dst [m, n1, n2, n3] f32 contiguous
+typedef struct {
+    int32_t  ne00;      // m, in units of the kernel's vector type
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  has_scale;
+    int32_t  nes0;      // scale, in elements (ne0 is 1 or m)
+    int32_t  nes1;
+    int32_t  nes2;
+    int32_t  nes3;
+    int32_t  has_post;
+    uint64_t nbs1;
+    uint64_t nbs2;
+    uint64_t nbs3;
+    int32_t  nep0;      // post
+    int32_t  nep1;
+    int32_t  nep2;
+    int32_t  nep3;
+    uint64_t nbp1;
+    uint64_t nbp2;
+    uint64_t nbp3;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    float    threshold;
+    float    eps;
+    float    one;       // runtime 1, 0, 1: the scale_bias(1, eps) and clamp(0, 1) arguments of the chain
+    float    cmin;
+    float    cmax;
+} ggml_metal_kargs_clip_rows;
+
+// GGML_OP_SHORT_CONV: past [n_conv-1, C, n_seqs], x [C, n_tokens], w [n_conv, C], taps [n_conv*H, n_tokens],
+// residual [C, n_tokens] f32; dst [C, n_tokens + (n_conv-1)*n_seqs] f32 contiguous
+typedef struct {
+    int32_t  C;
+    int32_t  n_t;
+    int32_t  n_seqs;
+    int32_t  ch_per_head;  // C/H (taps only)
+    uint64_t nbp1;         // past
+    uint64_t nbp2;
+    uint64_t nbx1;         // x
+    uint64_t nbw1;         // w
+    uint64_t nbt1;         // taps
+    uint64_t nbr1;         // residual
+    int32_t  has_taps;
+    int32_t  has_res;
+    float    scale;
+    float    bias;         // a runtime 0: the bias of the chain's ggml_scale
+    uint64_t nbs1;         // the fused state store: the cache's row stride (one row per sequence)
+    int32_t  has_state;    // 1: the new state is also written into the cache (the state store's CPY skipped)
+    int32_t  pad0;
+} ggml_metal_kargs_short_conv;
 
 typedef struct {
     int32_t  ne00;

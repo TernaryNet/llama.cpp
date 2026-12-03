@@ -431,3 +431,101 @@ typedef decltype(kernel_geglu_quick<float>) kernel_geglu_quick_t;
 
 template [[host_name("kernel_geglu_quick_f32")]] kernel kernel_geglu_quick_t kernel_geglu_quick<float>;
 template [[host_name("kernel_geglu_quick_f16")]] kernel kernel_geglu_quick_t kernel_geglu_quick<half>;
+
+// GGML_OP_SITU: Inkling's SITU activation of the routed experts and the down rotation's sign flip, one thread per
+// element. Bit for bit with the chain it replaces as Metal runs it, each line the expression of that node's kernel on
+// the same float values (kernel_unary_impl, kernel_bin_fuse_impl):
+//   SCALE (1/beta)       scale*x + bias, bias a runtime 0 (the op_params reciprocal, rounded on the host)
+//   TANH                 precise::tanh(x)
+//   SCALE (beta)         scale*x + bias
+//   SIGMOID              1 / (1 + exp(-x))
+//   MUL                  act*sigmoid
+//   SCALE, TANH, SCALE   the same on the up (lb > 0 only)
+//   MUL, MUL (signs)     act*up, then times the sign
+// contraction is off in this function: no product may be fused into an add of another node
+// ref: ggml_compute_forward_situ (ggml-cpu/ops.cpp), situ_f32 (ggml-cuda/situ.cu)
+kernel void kernel_situ_f32(
+        constant ggml_metal_kargs_situ & args,
+        device const char * src0,
+        device const char * signs,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+#pragma METAL fp contract(off)
+    const int i0 = tgpig.x*ntg.x + tpitg.x;
+
+    if (i0 >= args.n_ff) {
+        return;
+    }
+
+    const int i1 = tgpig.y;
+    const int i2 = tgpig.z;
+
+    device const float * row = (device const float *) (src0 + i1*args.nb1 + i2*args.nb2);
+
+    const float g = row[i0];
+    const float u = row[args.n_ff + i0];
+
+    float a = args.inv_beta * g + args.bias;
+    a = precise::tanh(a);
+    a = args.beta * a + args.bias;
+
+    // the sigmoid as its own node: its bits pass through an XOR with a runtime zero, so the compiler cannot fold the
+    // reciprocal into the product below (fast math would turn a*(1/y) into a/y, which rounds differently)
+    const float sg = as_type<float>(as_type<uint>(1 / (1 + exp(-g))) ^ as_type<uint>(args.bias));
+
+    a = a * sg;
+
+    float b = u;
+    if (args.lb > 0.0f) {
+        b = args.inv_lb * b + args.bias;
+        b = precise::tanh(b);
+        b = args.lb * b + args.bias;
+    }
+
+    float y = a * b;
+    if (args.has_signs) {
+        y = y * ((device const float *) signs)[i0];
+    }
+
+    ((device float *) dst)[((int64_t) i2*args.ne1 + i1)*args.n_ff + i0] = y;
+}
+
+// GGML_OP_GATED_UPDATE: c - tanh(f)*c + tanh(g)*m, one thread per element. Bit for bit with the chain as Metal runs
+// it: TANH, TANH (precise::tanh), MUL, SUB, MUL, ADD, each rounded on its own: contraction is off in this function,
+// so neither c - tf*c nor (.) + tg*m becomes a fused multiply-add
+// ref: ggml_compute_forward_gated_update (ggml-cpu/ops.cpp), gated_update_f32 (ggml-cuda/gated-update.cu)
+kernel void kernel_gated_update_f32(
+        constant ggml_metal_kargs_gated_update & args,
+        device const char * c,
+        device const char * m,
+        device const char * f,
+        device const char * g,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+#pragma METAL fp contract(off)
+    const int i0 = tgpig.x*ntg.x + tpitg.x;
+
+    if (i0 >= args.n) {
+        return;
+    }
+
+    const int r = tgpig.y;
+
+    const float cv = ((device const float *) (c + r*args.nbc1))[i0];
+    const float mv = ((device const float *) (m + r*args.nbm1))[i0];
+    const float fv = ((device const float *) (f + r*args.nbf1))[i0];
+    const float gv = ((device const float *) (g + r*args.nbg1))[i0];
+
+    const float tf = precise::tanh(fv);
+    const float tg = precise::tanh(gv);
+
+    const float p0 = tf * cv;
+    const float d0 = cv - p0;
+    const float p1 = tg * mv;
+
+    ((device float *) dst)[(int64_t) r*args.n + i0] = d0 + p1;
+}

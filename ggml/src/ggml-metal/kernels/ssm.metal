@@ -474,3 +474,93 @@ kernel void kernel_ssm_scan_ssd_mma_f32(
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     }
 }
+
+// GGML_OP_SHORT_CONV: Inkling's short causal convolution (n_conv = 4), one thread per (channel, token). Bit for bit with
+// the chain it replaces as Metal runs it (CONCAT, SSM_CONV, per lag CONT, MUL, ADD, then ADD, SCALE, ADD and the CONT of
+// the new state): the convolution is kernel_ssm_conv_f32_f32_4's expression (sumf = 0; sumf += dot(window, w) on the
+// same float4 values), the rest is the expression of each node's kernel on the same values, with contraction off in
+// that part: window*tap and the add of it, x + y, scale*v + bias (a runtime zero bias), residual + v. The threads of
+// the first token of a sequence also copy the new state (the last n_conv - 1 columns of [past, x^T])
+// ref: ggml_compute_forward_short_conv (ggml-cpu/ops.cpp), short_conv_f32 (ggml-cuda/short-conv.cu)
+kernel void kernel_short_conv_f32(
+        constant ggml_metal_kargs_short_conv & args,
+        device const char * past,
+        device const char * x,
+        device const char * w,
+        device const char * taps,
+        device const char * res,
+        device       char * dst,
+        device       char * state,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int c = tgpig.x*ntg.x + tpitg.x;
+
+    if (c >= args.C) {
+        return;
+    }
+
+    const int j = tgpig.y; // the token within its sequence
+    const int s = tgpig.z; // the sequence
+
+    const int64_t t = (int64_t) s*args.n_t + j;
+
+    device const float * p_row = (device const float *) (past + c*args.nbp1 + s*args.nbp2);
+    device const char  * x_seq = x + (int64_t) s*args.n_t*args.nbx1 + c*sizeof(float);
+
+    // column i of [past, x^T] for this channel and sequence
+#define SC_XX(i) ((i) < 3 ? p_row[(i)] : *((device const float *) (x_seq + (int64_t) ((i) - 3)*args.nbx1)))
+
+    const float4 win = float4(SC_XX(j), SC_XX(j + 1), SC_XX(j + 2), SC_XX(j + 3));
+    const float4 wv  = float4(*((device const packed_float4 *) (w + c*args.nbw1)));
+
+    float sumf = 0.0f;
+    sumf += dot(win, wv);
+
+    const float xv = *((device const float *) (x_seq + (int64_t) j*args.nbx1));
+    const float rv = args.has_res ? ((device const float *) (res + t*args.nbr1))[c] : 0.0f;
+
+    float out;
+    {
+#pragma METAL fp contract(off)
+        float y = sumf;
+
+        if (args.has_taps) {
+            device const float * tap = (device const float *) (taps + t*args.nbt1) + (c/args.ch_per_head)*4;
+            FOR_UNROLL (short l = 0; l < 4; ++l) {
+                const float p = win[3 - l] * tap[l];
+                y = y + p;
+            }
+        }
+
+        float v = xv + y;
+        v = args.scale * v + args.bias;
+        if (args.has_res) {
+            v = rv + v;
+        }
+        out = v;
+    }
+
+    ((device float *) dst)[t*args.C + c] = out;
+
+    if (j == 0) {
+        // the new state [3, C, n_seqs], time fastest, after the C*n_tokens outputs
+        device float * st = (device float *) dst + (int64_t) args.C*args.n_t*args.n_seqs + ((int64_t) s*args.C + c)*3;
+        float sv[3];
+        FOR_UNROLL (short i = 0; i < 3; ++i) {
+            sv[i] = SC_XX(args.n_t + i);
+        }
+        FOR_UNROLL (short i = 0; i < 3; ++i) {
+            st[i] = sv[i];
+        }
+        // the fused state store (GGML_METAL_SHORT_CONV_STATE_FUSE_DISABLE=1: the CPY node does it): the same values
+        // into the cache row of sequence s, in the CPY's order [3, C] (read above, before any write)
+        if (args.has_state) {
+            device float * sc = (device float *) (state + (int64_t) s*args.nbs1) + (int64_t) c*3;
+            FOR_UNROLL (short i = 0; i < 3; ++i) {
+                sc[i] = sv[i];
+            }
+        }
+    }
+#undef SC_XX
+}

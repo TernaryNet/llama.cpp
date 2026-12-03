@@ -8,6 +8,7 @@
 #include "ggml-metal-context.h"
 #include "ggml-metal-ops.h"
 #include "ggml-metal-tuning.h"
+#include "ggml-metal-prof.h"
 
 #include <mutex>
 #include <string>
@@ -644,13 +645,19 @@ static void ggml_backend_metal_event_wait(ggml_backend_t backend, ggml_backend_e
 static void ggml_backend_metal_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     GGML_ASSERT(params && params->add_alloc_dep);
 
+    ggml_metal_t ctx = (ggml_metal_t)backend->context;
+
+    const uint64_t t_prof = ggml_metal_get_prof(ctx) ? ggml_metal_prof_now() : 0;
+
     // keep the MoE weighted-reduction inputs alive until the fused output so the
     // allocator cannot reuse them while the fused kernel is still reading them
     ggml_metal_fusion_add_alloc_deps(params->user_data, params->add_alloc_dep, cgraph);
 
-    ggml_metal_t ctx = (ggml_metal_t)backend->context;
-
     ggml_metal_graph_optimize(ctx, cgraph);
+
+    if (t_prof) {
+        ggml_metal_prof_host(ggml_metal_get_prof(ctx), 2, t_prof);
+    }
 }
 
 static void ggml_backend_metal_set_n_cb(ggml_backend_t backend, int n_cb) {

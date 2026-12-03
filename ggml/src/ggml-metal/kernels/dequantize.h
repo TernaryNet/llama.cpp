@@ -1,5 +1,9 @@
 #pragma once
 
+// GGML_METAL_DEQUANTIZE_INK_ONLY: tests/test-ink-metal-decode compiles only the T3_1 / P5_1 / U9_1 section at the end
+// of this file, as C++ against a shim of the Metal types (tests/ink-metal-shim). Everything up to it is Metal-only.
+#ifndef GGML_METAL_DEQUANTIZE_INK_ONLY
+
 #include "common.h"
 
 #define GGML_COMMON_DECL_METAL
@@ -733,6 +737,131 @@ void dequantize_tq2_0(device const block_tq2_0 * xb, short il, thread type4x4 & 
         const int byte = ((i >> 7) & 1) * 32 + (i & 31);
         const int l = (i >> 5) & 3;
         reg_f[k/4][k%4] = d * (float)(((qs[byte] >> (2*l)) & 3) - 1);
+    }
+
+    reg = (type4x4) reg_f;
+}
+
+#endif // GGML_METAL_DEQUANTIZE_INK_ONLY
+
+// T3_1 (63), P5_1 (64), U9_1 (65): fork types of 128 weights a block, byte layouts in ggml-common.h, reference decode
+// dequantize_row_* in ggml-quants.c. As for Q1_0, a block is 8 calls of 16 weights (nl = 8 wherever a template takes
+// nl): call il (0..7) gives weights 16 il .. 16 il + 15 as reg[r][k] = weight 16 il + 4 r + k, i.e. one half
+// (il & 1) of the 32-weight chunk il >> 1, the unit each layout decodes on its own. Every value is float(code) * d with
+// d the block's half scale, as on the CPU. This section is also compiled as C++ by tests/test-ink-metal-decode.cpp and
+// checked bit for bit against the CPU decode, so it keeps to integer arithmetic, no tables and no Metal built-ins.
+
+// digit n (0..2) of a trit byte b, m = 3^n: TQ1_0's multiply-shift, the CPU's t3_1_digit / u9_1_digit
+static inline uint t3_1_digit(uint b, uint m) {
+    return (((b*m) & 0xFFu)*3u) >> 8;
+}
+
+// The 16 trits (0..2) of call il of one plane in block_t3_1's qs / qh layout (T3_1 itself and each U9_1 plane):
+// t[4 r + k] is weight 16 il + 4 r + k. With c = il >> 1, weight 32 c + 4 i + k is stored as
+//   i <= 4:  digit i of qs[4c + k]
+//   i = 5,6: digit k of qs[16 + 2c] (i = 5), qs[17 + 2c] (i = 6)
+//   i = 7:   k = 0, 1: digit 4 of qs[16 + 2c + k]; k = 2, 3: digit 2 (c & 1) + k - 2 of qh[c >> 1]
+// The low half (i = 0..3) and the high half (i = 4..7) pick their byte and power by select, not by branch, so the
+// threads of mul_mm that hold even and odd il run the same instructions.
+static inline void t3_1_plane_trits(device const uint8_t * qs, device const uint8_t * qh, short il, thread uint * t) {
+    const short c  = il >> 1;
+    const bool  hi = (il & 1) != 0;
+
+    const uint w[4] = { qs[4*c + 0], qs[4*c + 1], qs[4*c + 2], qs[4*c + 3] };
+    const uint x0 = qs[16 + 2*c];
+    const uint x1 = qs[17 + 2*c];
+    const uint s  = qh[c >> 1];
+    const uint ms = (c & 1) ? 9u : 1u; // 3^(2 (c & 1))
+
+    for (short k = 0; k < 4; ++k) {
+        const uint mk = k == 0 ? 1u : (k == 1 ? 3u : (k == 2 ? 9u : 27u)); // 3^k
+        // i = 0 | 4: digit 0 | 4 of w[k]
+        t[0 + k] = t3_1_digit(w[k],           hi ? 81u : 1u);
+        // i = 1 | 5: digit 1 of w[k] | digit k of x0
+        t[4 + k] = t3_1_digit(hi ? x0 : w[k], hi ? mk  : 3u);
+        // i = 2 | 6: digit 2 of w[k] | digit k of x1
+        t[8 + k] = t3_1_digit(hi ? x1 : w[k], hi ? mk  : 9u);
+    }
+    // i = 3 | 7: digit 3 of w[k] | digit 4 of x0, digit 4 of x1, digits 2 (c & 1) and 2 (c & 1) + 1 of s
+    t[12] = t3_1_digit(hi ? x0 : w[0], hi ? 81u   : 27u);
+    t[13] = t3_1_digit(hi ? x1 : w[1], hi ? 81u   : 27u);
+    t[14] = t3_1_digit(hi ? s  : w[2], hi ? ms    : 27u);
+    t[15] = t3_1_digit(hi ? s  : w[3], hi ? 3u*ms : 27u);
+}
+
+template <typename type4x4>
+void dequantize_t3_1(device const block_t3_1 * xb, short il, thread type4x4 & reg) {
+    uint t[16];
+    t3_1_plane_trits(xb->qs, xb->qh, il, t);
+
+    const float d = xb->d;
+
+    float4x4 reg_f;
+
+    for (short i = 0; i < 16; ++i) {
+        reg_f[i/4][i%4] = float(int(t[i]) - 1) * d;
+    }
+
+    reg = (type4x4) reg_f;
+}
+
+// U9_1: two T3_1 trit planes sharing d; code = 3 a + b = 3 ta + tb - 4 with t = trit + 1
+template <typename type4x4>
+void dequantize_u9_1(device const block_u9_1 * xb, short il, thread type4x4 & reg) {
+    uint ta[16];
+    uint tb[16];
+    t3_1_plane_trits(xb->qsa, xb->qha, il, ta);
+    t3_1_plane_trits(xb->qsb, xb->qhb, il, tb);
+
+    const float d = xb->d;
+
+    float4x4 reg_f;
+
+    for (short i = 0; i < 16; ++i) {
+        reg_f[i/4][i%4] = float(int(3u*ta[i] + tb[i]) - 4) * d;
+    }
+
+    reg = (type4x4) reg_f;
+}
+
+// digit n (0..4) of an 8-bit base-5 fraction f, m = 5^n: the CPU's per-digit t = 5 f, digit = t >> 8, f = t & 0xFF
+// taken n steps at once (f after n steps is f * 5^n mod 256)
+static inline uint p5_1_digit(uint f, uint m) {
+    return (((f*m) & 0xFFu)*5u) >> 8;
+}
+
+// P5_1, chunk c = il >> 1 (u_r = code_{32c + r} + 2): A = qs[8c .. 8c+3], B = qs[8c+4 .. 8c+7], and bits 12c .. 12c+11
+// of the 48-bit field H = qs[32..37]. Byte j of A holds u_j, u_{4+j}, u_{8+j} as the fraction A_j & 0xFE, byte j of B
+// u_{12+j}, u_{16+j}, u_{20+j}; the pair u_{24+j}, u_{28+j} is the fraction P_j << 3, P_j = (A_j & 1) | (B_j & 1) << 1
+// | (H bits 12c+3j .. 12c+3j+2) << 2. Rows of the low half: A digits 0, 1, 2 and B digit 0; of the high half: B digits
+// 1, 2 and pair digits 0, 1 (selected, not branched, as for T3_1).
+template <typename type4x4>
+void dequantize_p5_1(device const block_p5_1 * xb, short il, thread type4x4 & reg) {
+    const short c  = il >> 1;
+    const bool  hi = (il & 1) != 0;
+
+    device const uint8_t * qa = xb->qs + 8*c;
+    device const uint8_t * qb = xb->qs + 8*c + 4;
+
+    // H bit 12c is bit 4 (c & 1) of byte 32 + 3c/2; the 12 bits from there are this chunk's
+    const short hb = 32 + ((3*c) >> 1);
+    const uint  h  = (uint(xb->qs[hb]) | (uint(xb->qs[hb + 1]) << 8)) >> (4*(c & 1));
+
+    const float d = xb->d;
+
+    float4x4 reg_f;
+
+    for (short k = 0; k < 4; ++k) {
+        const uint a  = qa[k];
+        const uint b  = qb[k];
+        const uint fa = a & 0xFEu;
+        const uint fb = b & 0xFEu;
+        const uint fp = ((a & 1u) | ((b & 1u) << 1) | (((h >> (3*k)) & 7u) << 2)) << 3;
+
+        reg_f[0][k] = float(int(p5_1_digit(hi ? fb : fa, hi ? 5u  : 1u )) - 2) * d;
+        reg_f[1][k] = float(int(p5_1_digit(hi ? fb : fa, hi ? 25u : 5u )) - 2) * d;
+        reg_f[2][k] = float(int(p5_1_digit(hi ? fp : fa, hi ? 1u  : 25u)) - 2) * d;
+        reg_f[3][k] = float(int(p5_1_digit(hi ? fp : fb, hi ? 5u  : 1u )) - 2) * d;
     }
 
     reg = (type4x4) reg_f;

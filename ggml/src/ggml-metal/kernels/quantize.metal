@@ -356,6 +356,9 @@ template [[host_name("kernel_get_rows_iq1_m")]]   kernel get_rows_q_t kernel_get
 template [[host_name("kernel_get_rows_iq4_nl")]]  kernel get_rows_q_t kernel_get_rows_q<block_iq4_nl,  2,     dequantize_iq4_nl>;
 template [[host_name("kernel_get_rows_iq4_xs")]]  kernel get_rows_q_t kernel_get_rows_q<block_iq4_xs,  QK_NL, dequantize_iq4_xs>;
 template [[host_name("kernel_get_rows_tq2_0")]]   kernel get_rows_q_t kernel_get_rows_q<block_tq2_0,   QK_NL, dequantize_tq2_0>;
+template [[host_name("kernel_get_rows_t3_1")]]    kernel get_rows_q_t kernel_get_rows_q<block_t3_1,    8,     dequantize_t3_1>;
+template [[host_name("kernel_get_rows_p5_1")]]    kernel get_rows_q_t kernel_get_rows_q<block_p5_1,    8,     dequantize_p5_1>;
+template [[host_name("kernel_get_rows_u9_1")]]    kernel get_rows_q_t kernel_get_rows_q<block_u9_1,    8,     dequantize_u9_1>;
 
 template<typename TS, typename TI, short QK, typename block_q, void (*quantize_func)(device const float *, device block_q &)>
 kernel void kernel_set_rows_q(

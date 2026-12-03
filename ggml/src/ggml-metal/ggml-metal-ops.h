@@ -25,6 +25,15 @@ void ggml_metal_op_free(ggml_metal_op_t ctx);
 
 int ggml_metal_op_n_nodes(ggml_metal_op_t ctx);
 
+// the op of node idx (GGML_METAL_PROFILE)
+int ggml_metal_op_node_op(ggml_metal_op_t ctx, int idx);
+
+// GGML_METAL_PROFILE=3: a short description of node idx (op, types, shapes) and of the n_fuse - 1 nodes fused into it
+void ggml_metal_op_node_desc(ggml_metal_op_t ctx, int idx, int n_fuse, char * buf, size_t size);
+
+// GGML_METAL_PROFILE=3: end the current compute encoder and continue in a new one on cmd_buf
+void ggml_metal_op_set_cmd_buf(ggml_metal_op_t ctx, ggml_metal_cmd_buf_t cmd_buf);
+
 int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
 
 //
@@ -106,6 +115,13 @@ int ggml_metal_op_top_k             (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_topk_moe          (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_moe_reduce        (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_tri               (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_rel_bias_mask     (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_situ              (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_gated_update      (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_rms_norm_cat      (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_depth_mix         (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_clip_rows         (ggml_metal_op_t ctx, int idx);
+int ggml_metal_op_short_conv        (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_opt_step_adamw    (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_opt_step_sgd      (ggml_metal_op_t ctx, int idx);
 int ggml_metal_op_count_equal       (ggml_metal_op_t ctx, int idx);

@@ -226,3 +226,108 @@ kernel void kernel_cumsum_add(
 typedef decltype(kernel_cumsum_add<float>) kernel_cumsum_add_t;
 
 template [[host_name("kernel_cumsum_add_f32")]] kernel kernel_cumsum_add_t kernel_cumsum_add<float>;
+
+// GGML_OP_CLIP_ROWS: scale every row down to an L2 norm of at most threshold, one threadgroup per row. Bit for bit
+// with the chain it replaces as Metal runs it (MUL, SQR, SUM_ROWS, SQRT, SCALE, FILL, DIV, CLAMP, MUL, MUL): the
+// sum of squares is kernel_sum_rows_impl's (the same vector type T, the same partition of the row over the threads,
+// the same simd_sum tree, the same final sum of the four lanes), the encoder takes ggml_metal_op_sum_rows's thread
+// count, and every other step is the expression of its node's kernel on the same values: y = x*scale, y*y,
+// sqrt(s), one*n + eps, threshold / d, clamp(f, 0, 1), y*f, (y*f)*post. Contraction is off in this function (the
+// square must be rounded before it is summed), and the clip factor passes through an XOR with a runtime zero so fast
+// math cannot reassociate y*f*post
+// ref: ggml_compute_forward_clip_rows (ggml-cpu/ops.cpp), clip_rows_f32 (ggml-cuda/clip-rows.cu)
+// element (or four) i of a row of a, the scale or the post factor; ne is that tensor's ne[0]: 1 (a broadcast scalar)
+// or the row length
+template <typename T>
+T clip_rows_load(device const char * p, int i, int ne);
+
+template <>
+inline float4 clip_rows_load<float4>(device const char * p, int i, int ne) {
+    // rows need not start on 16 bytes: packed loads
+    return ne == 1 ? float4(((device const float *) p)[0]) : float4(((device const packed_float4 *) p)[i]);
+}
+
+template <>
+inline float clip_rows_load<float>(device const char * p, int i, int ne) {
+    return ((device const float *) p)[ne == 1 ? 0 : i];
+}
+
+template <typename T>
+kernel void kernel_clip_rows_impl(
+        constant ggml_metal_kargs_clip_rows & args,
+        device const char * src0,
+        device const char * scale,
+        device const char * post,
+        device       char * dst,
+        threadgroup  char * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+#pragma METAL fp contract(off)
+    const int i3 = tgpig.z;
+    const int i2 = tgpig.y;
+    const int i1 = tgpig.x;
+
+    threadgroup T * shmem_t = (threadgroup T *) shmem;
+
+    if (sgitg == 0) {
+        shmem_t[tiisg] = 0.0f;
+    }
+
+    device const char * x_row = src0 + i1*args.nb01 + i2*args.nb02 + i3*args.nb03;
+    device const char * s_row = scale + (i1 % args.nes1)*args.nbs1 + (i2 % args.nes2)*args.nbs2 + (i3 % args.nes3)*args.nbs3;
+    device const char * p_row = post  + (i1 % args.nep1)*args.nbp1 + (i2 % args.nep2)*args.nbp2 + (i3 % args.nep3)*args.nbp3;
+    device       T    * d_row = (device T *) (dst + i1*args.nb1 + i2*args.nb2 + i3*args.nb3);
+
+    T sumf = T(0.0f);
+
+    for (int i0 = tpitg.x; i0 < args.ne00; i0 += ntg.x) {
+        T y = clip_rows_load<T>(x_row, i0, 0);
+        if (args.has_scale) {
+            y = y * clip_rows_load<T>(s_row, i0, args.nes0);
+        }
+        const T sq = y * y;
+        sumf += sq;
+    }
+
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        shmem_t[sgitg] = sumf;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = shmem_t[tiisg];
+    sumf = simd_sum(sumf);
+
+    const float s = sum(sumf);
+    const float n = sqrt(s);
+    const float d = args.one * n + args.eps;
+
+    float f = args.threshold;
+    f /= d;
+    f = clamp(f, args.cmin, args.cmax);
+    f = as_type<float>(as_type<uint>(f) ^ as_type<uint>(args.cmin));
+
+    for (int i0 = tpitg.x; i0 < args.ne00; i0 += ntg.x) {
+        T y = clip_rows_load<T>(x_row, i0, 0);
+        if (args.has_scale) {
+            y = y * clip_rows_load<T>(s_row, i0, args.nes0);
+        }
+        T o = y * f;
+        if (args.has_post) {
+            o = o * clip_rows_load<T>(p_row, i0, args.nep0);
+        }
+        d_row[i0] = o;
+    }
+}
+
+typedef decltype(kernel_clip_rows_impl<float>) kernel_clip_rows_t;
+
+template [[host_name("kernel_clip_rows_f32")]]   kernel kernel_clip_rows_t kernel_clip_rows_impl<float>;
+template [[host_name("kernel_clip_rows_f32_4")]] kernel kernel_clip_rows_t kernel_clip_rows_impl<float4>;

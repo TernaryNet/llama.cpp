@@ -1,4 +1,6 @@
 #include "ggml-metal-common.h"
+
+#include <cstdlib>
 #include "ggml-metal-fusion.h"
 
 #include "ggml.h"
@@ -97,6 +99,9 @@ static bool ggml_metal_mul_mv_mma_type_supported(enum ggml_type type) {
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_TQ2_0:
+        case GGML_TYPE_T3_1:
+        case GGML_TYPE_P5_1:
+        case GGML_TYPE_U9_1:
             return true;
         default:
             return false;
@@ -118,7 +123,15 @@ static bool ggml_metal_mul_mat_mma_type_ok(const struct ggml_tensor * op) {
 }
 
 // the fewest src1 rows at which the few-row MMA kernels beat the mat-vec kernels (measured on an M3 Ultra)
+// GGML_METAL_MMA_ROWS_MIN=N: N for every type (experiments)
 static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
+    static const int64_t ovr = [] {
+        const char * e = getenv("GGML_METAL_MMA_ROWS_MIN");
+        return e ? (int64_t) atoi(e) : (int64_t) 0;
+    }();
+    if (ovr > 0) {
+        return ovr;
+    }
     switch (type) {
         case GGML_TYPE_F32:
             return 6;
@@ -143,6 +156,12 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
 bool ggml_metal_op_mul_mat_use_mma(const struct ggml_tensor * op) {
     const ggml_tensor * src0 = op->src[0];
     const ggml_tensor * src1 = op->src[1];
+
+    // GGML_METAL_MMA_MAX_ROWS=N (experiments): no few-row MMA for src0 with more than N rows (e.g. a vocabulary head)
+    static const int64_t mma_max_rows = getenv("GGML_METAL_MMA_MAX_ROWS") ? atoll(getenv("GGML_METAL_MMA_MAX_ROWS")) : 0;
+    if (mma_max_rows > 0 && src0->ne[1] > mma_max_rows) {
+        return false;
+    }
 
     // the batch shape goes into int16 function constants
     const bool batch_ok = src1->ne[2] <= INT16_MAX && src1->ne[2]/src0->ne[2] <= INT16_MAX && src1->ne[3]/src0->ne[3] <= INT16_MAX;
