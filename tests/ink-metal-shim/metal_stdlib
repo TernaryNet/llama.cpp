@@ -1,0 +1,79 @@
+// C++ stand-in for <metal_stdlib>, just enough of it for ggml-common.h (GGML_COMMON_DECL_METAL) and for the T3_1 /
+// P5_1 / U9_1 section of ggml/src/ggml-metal/kernels/dequantize.h, so that test-ink-metal-decode can compile that
+// Metal source text as C++ on a host without Metal. Include it only after every standard header: it defines the
+// address-space qualifiers as empty macros.
+#pragma once
+
+#include <cstdint>
+#include <cstring>
+
+// address spaces: one flat address space on the host
+#define device
+#define thread
+#define threadgroup
+
+typedef unsigned char  uchar;
+typedef unsigned short ushort;
+typedef unsigned int   uint;
+
+// Metal's half (IEEE 754 binary16). Reading a half into a float widens it exactly (every binary16 value, subnormals
+// included, is a binary32 value). Modelled here as that exact widening done in integer arithmetic; a NaN keeps its sign
+// and payload (shifted up 13 bits) and is returned quiet, as x86 F16C's vcvtph2ps does and as ggml's CPU
+// ggml_compute_fp16_to_fp32 does (the test checks all 65536 patterns against the latter). What Metal itself does to a
+// NaN half is not modelled: under Metal's default fast math, NaN and infinity handling is not guaranteed anyway.
+static inline float ink_shim_half_bits_to_float(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+    const uint32_t e    = (h >> 10) & 0x1Fu;
+    uint32_t       m    = h & 0x3FFu;
+    uint32_t       bits;
+    if (e == 0x1Fu) {
+        // infinity, or NaN made quiet
+        bits = sign | 0x7F800000u | (m << 13) | (m ? 0x00400000u : 0u);
+    } else if (e != 0) {
+        // normal: rebias 15 -> 127
+        bits = sign | ((e + 112u) << 23) | (m << 13);
+    } else if (m == 0) {
+        // signed zero
+        bits = sign;
+    } else {
+        // subnormal m * 2^-24: normalise to 1.f * 2^(ee - 127)
+        uint32_t ee = 113u;
+        while (!(m & 0x400u)) {
+            m <<= 1;
+            ee--;
+        }
+        bits = sign | (ee << 23) | ((m & 0x3FFu) << 13);
+    }
+    float f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+struct half {
+    uint16_t bits;
+
+    operator float() const { return ink_shim_half_bits_to_float(bits); }
+};
+
+struct alignas(4) half2 {
+    half x;
+    half y;
+};
+
+struct float4 {
+    float v[4];
+
+    float &       operator[](int i)       { return v[i]; }
+    const float & operator[](int i) const { return v[i]; }
+};
+
+// column-major, as in Metal: m[i] is column i, m[i][j] its row j
+struct float4x4 {
+    float4 c[4];
+
+    float4 &       operator[](int i)       { return c[i]; }
+    const float4 & operator[](int i) const { return c[i]; }
+};
+
+static_assert(sizeof(half) == 2 && alignof(half) == 2, "half must be 2 bytes, 2-aligned as in Metal");
+static_assert(sizeof(half2) == 4 && alignof(half2) == 4, "half2 must be 4 bytes, 4-aligned as in Metal");

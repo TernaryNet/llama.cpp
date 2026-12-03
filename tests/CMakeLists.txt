@@ -365,6 +365,10 @@ if (GGML_METAL AND NOT GGML_BACKEND_DL)
 endif()
 
 llama_build(test-backend-ops.cpp LINK ggml Threads::Threads)
+# Inkling's fused ops against the node chains they replace, bit for bit, on one backend (FUSE_SPEC.md)
+llama_build(test-inkling-fuse.cpp LINK ggml Threads::Threads)
+llama_build(test-fwht-backends.cpp LINK ggml)
+llama_build(inkling-logits-dump.cpp LINK llama)
 
 llama_build_and_test(test-backend-tensor.cpp LINK ggml)
 llama_build_and_test(test-sleep.cpp LINK ggml)
@@ -428,6 +432,16 @@ endif()
 get_filename_component(TEST_TARGET test-c.c NAME_WE)
 add_executable(${TEST_TARGET} test-c.c)
 target_link_libraries(${TEST_TARGET} PRIVATE llama)
+
+if (NOT LLAMA_USE_SYSTEM_GGML AND NOT MSVC)
+    # the Metal decode of T3_1 / P5_1 / U9_1 (ggml-metal/kernels/dequantize.h) compiled as C++ against a shim of the
+    # Metal types and checked bit for bit against the CPU decode; needs no Metal device
+    llama_build_and_test(test-ink-metal-decode.cpp test-ink-metal-decode-metal.cpp  LABEL "main"  LINK ggml-base)
+    target_include_directories(test-ink-metal-decode PRIVATE
+        ${PROJECT_SOURCE_DIR}/ggml/src
+        ${PROJECT_SOURCE_DIR}/ggml/src/ggml-metal/kernels
+        ${CMAKE_CURRENT_SOURCE_DIR}/ink-metal-shim)
+endif()
 
 if (NOT LLAMA_USE_SYSTEM_GGML)
     # Needs non-public ggml-impl.h
