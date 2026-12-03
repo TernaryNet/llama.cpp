@@ -65,6 +65,18 @@
 #define GGML_CUDA_CC_OFFSET_MTHREADS 0x0100000
 #define GGML_CUDA_CC_IS_NVIDIA(cc)   (cc < GGML_CUDA_CC_OFFSET_MTHREADS)
 
+// fork: the mat-vec kernel layouts picked per architecture for Inkling 2 Mini decode (rows per block or per warp, the
+// one-warp expert layout, the unrolled K loop; each also has its own switch). They were tuned on the Jetson Thor
+// (sm_110) only; a sweep of the same switches on an H100 (sm_90) and an RTX PRO 6000 Blackwell (sm_120) gave those two
+// their own values. GGML_CUDA_ARCH_LAYOUT=0: sm_90 and sm_120 as before (the table's layouts).
+static inline bool ggml_cuda_arch_layout(const int cc, const int cc_arch) {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_ARCH_LAYOUT");
+        return !(e && atoi(e) == 0);
+    }();
+    return enabled && GGML_CUDA_CC_IS_NVIDIA(cc) && cc == cc_arch;
+}
+
 // AMD
 // GCN/CDNA, wave size is 64
 #define GGML_CUDA_CC_GCN4       (GGML_CUDA_CC_OFFSET_AMD + 0x803)  // Tonga, Fiji, Polaris, minimum for fast fp16
@@ -1117,12 +1129,211 @@ struct ggml_cuda_type_traits<GGML_TYPE_Q1_0> {
 };
 
 template<>
+struct ggml_cuda_type_traits<GGML_TYPE_T3_1> {
+    static constexpr int qk = QK_T3_1;
+    static constexpr int qr = QR_T3_1;
+    static constexpr int qi = QI_T3_1;
+    static constexpr int bs = sizeof(block_t3_1);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_U9_1> {
+    static constexpr int qk = QK_U9_1;
+    static constexpr int qr = QR_U9_1;
+    static constexpr int qi = QI_U9_1;
+    static constexpr int bs = sizeof(block_u9_1);
+};
+
+template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q2_0> {
     static constexpr int qk = QK2_0;
     static constexpr int qr = QR2_0;
     static constexpr int qi = QI2_0;
     static constexpr int bs = sizeof(block_q2_0);
 };
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_P5_0> {
+    static constexpr int qk = QK_P5_0;
+    static constexpr int qr = QR_P5_0;
+    static constexpr int qi = QI_P5_0;
+    static constexpr int bs = sizeof(block_p5_0);
+};
+
+// P5_0 (fork): digit n of a packed byte b (see ggml-common.h), as a signed weight code -2..2.
+static __device__ __forceinline__ int p5_0_code(const int b, const int n) {
+    const int m = n == 0 ? 1 : (n == 1 ? 5 : 25);
+    return ((((b * m) & 0xFF) * 5) >> 8) - 2;
+}
+
+// The 32 codes of one half (11 bytes) as 8 ints of 4 signed bytes each (code j in byte j%4 of int j/4).
+static __device__ __forceinline__ void p5_0_unpack_half(const uint8_t * __restrict__ qs, int * __restrict__ out) {
+    int c[33];
+#pragma unroll
+    for (int b = 0; b < P5_0_HALF_BYTES; ++b) {
+        const int v = qs[b];
+        c[3*b + 0] = p5_0_code(v, 0);
+        c[3*b + 1] = p5_0_code(v, 1);
+        c[3*b + 2] = p5_0_code(v, 2);
+    }
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        out[k] = (c[4*k] & 0xFF) | ((c[4*k + 1] & 0xFF) << 8) | ((c[4*k + 2] & 0xFF) << 16) | ((c[4*k + 3] & 0xFF) << 24);
+    }
+}
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_U9_0> {
+    static constexpr int qk = QK_U9_0;
+    static constexpr int qr = QR_U9_0;
+    static constexpr int qi = QI_U9_0;
+    static constexpr int bs = sizeof(block_u9_0);
+};
+
+// U9_0 (fork): digit n of a packed 16-bit word b (see ggml-common.h), as a signed weight code -4..4.
+static __device__ __forceinline__ int u9_0_code(const uint32_t b, const int n) {
+    const uint32_t m = n == 0 ? 1u : (n == 1 ? 9u : (n == 2 ? 81u : (n == 3 ? 729u : 6561u)));
+    return (int) ((((b * m) & 0xFFFFu) * 9u) >> 16) - 4;
+}
+
+static __device__ __forceinline__ uint32_t u9_0_word(const uint8_t * __restrict__ qs, const int w) {
+    return (uint32_t) qs[2*w] | ((uint32_t) qs[2*w + 1] << 8);
+}
+
+// The 32 codes of one half (14 bytes) as 8 ints of 4 signed bytes each (code j in byte j%4 of int j/4).
+static __device__ __forceinline__ void u9_0_unpack_half(const uint8_t * __restrict__ qs, int * __restrict__ out) {
+    int c[35];
+#pragma unroll
+    for (int w = 0; w < 7; ++w) {
+        const uint32_t b = u9_0_word(qs, w);
+#pragma unroll
+        for (int n = 0; n < 5; ++n) {
+            c[5*w + n] = u9_0_code(b, n);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        out[k] = (c[4*k] & 0xFF) | ((c[4*k + 1] & 0xFF) << 8) | ((c[4*k + 2] & 0xFF) << 16) | ((c[4*k + 3] & 0xFF) << 24);
+    }
+}
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_T3_0> {
+    static constexpr int qk = QK_T3_0;
+    static constexpr int qr = QR_T3_0;
+    static constexpr int qi = QI_T3_0;
+    static constexpr int bs = sizeof(block_t3_0);
+};
+
+// T3_0 (fork): digit n of a packed byte b (see ggml-common.h), as a signed weight code -1..1.
+static __device__ __forceinline__ int t3_0_code(const int b, const int n) {
+    const int m = n == 0 ? 1 : (n == 1 ? 3 : (n == 2 ? 9 : (n == 3 ? 27 : 81)));
+    return ((((b * m) & 0xFF) * 3) >> 8) - 1;
+}
+
+// The 32 codes of one chunk (7 bytes) as 8 ints of 4 signed bytes each (code j in byte j%4 of int j/4).
+static __device__ __forceinline__ void t3_0_unpack_half(const uint8_t * __restrict__ qs, int * __restrict__ out) {
+    int c[35];
+#pragma unroll
+    for (int b = 0; b < T3_0_CHUNK_BYTES; ++b) {
+        const int v = qs[b];
+#pragma unroll
+        for (int n = 0; n < 5; ++n) {
+            c[5*b + n] = t3_0_code(v, n);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        out[k] = (c[4*k] & 0xFF) | ((c[4*k + 1] & 0xFF) << 8) | ((c[4*k + 2] & 0xFF) << 16) | ((c[4*k + 3] & 0xFF) << 24);
+    }
+}
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_P5_1> {
+    static constexpr int qk = QK_P5_1;
+    static constexpr int qr = QR_P5_1;
+    static constexpr int qi = QI_P5_1;
+    static constexpr int bs = sizeof(block_p5_1);
+};
+
+// P5_1 (fork): the high bytes of the four 16-bit lanes of te, to as [te.b1, to.b1, te.b3, to.b3] (one PRMT on CUDA;
+// HIP / MUSA, untested, get the equivalent shift-and-mask, as stock code keeps __byte_perm off those builds).
+static __device__ __forceinline__ uint32_t p5_1_hi_bytes(const uint32_t te, const uint32_t to) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    return ((te >> 8) & 0x00FF00FFu) | (to & 0xFF00FF00u);
+#else
+    return __byte_perm(te, to, 0x7351);
+#endif // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+}
+
+// P5_1 (fork): the 32 codes of chunk c (0..3) as 8 ints of 4 unsigned digits u = code + 2 (0..4); int k holds chunk
+// weights 4k..4k+3 (byte j = weight 4k+j), so it pairs with get_int_b4(q8_1.qs, k). SWAR: two 16-bit lanes a register,
+// t = 5*f never carries across a lane, the digit is a lane's high byte. Needs the block 4-byte aligned (40-byte blocks).
+static __device__ __forceinline__ void p5_1_unpack_chunk(const block_p5_1 * __restrict__ bp, const int c, int * __restrict__ out) {
+    const uint32_t * w = (const uint32_t *) bp;
+    const uint32_t ga = w[2*c + 0];
+    const uint32_t gb = w[2*c + 1];
+    const uint32_t h0 = w[8];
+    const uint32_t h1 = w[9]; // bits 16..31 are d
+
+    uint32_t e = ga & 0x00FE00FEu;
+    uint32_t o = (ga >> 8) & 0x00FE00FEu;
+#pragma unroll
+    for (int n = 0; n < 3; ++n) {
+        const uint32_t te = 5u*e;
+        const uint32_t to = 5u*o;
+        out[n] = (int) p5_1_hi_bytes(te, to);
+        e = te & 0x00FF00FFu;
+        o = to & 0x00FF00FFu;
+    }
+    e = gb & 0x00FE00FEu;
+    o = (gb >> 8) & 0x00FE00FEu;
+#pragma unroll
+    for (int n = 0; n < 3; ++n) {
+        const uint32_t te = 5u*e;
+        const uint32_t to = 5u*o;
+        out[3 + n] = (int) p5_1_hi_bytes(te, to);
+        e = te & 0x00FF00FFu;
+        o = to & 0x00FF00FFu;
+    }
+    // pairs: lane j = P_j << 3, P_j = bit 0 of byte j of A | bit 0 of byte j of B << 1 | 3 bits of H << 2
+    const uint32_t hc = (uint32_t) ((((uint64_t) h1 << 32) | h0) >> (12*c));
+    e = (((hc & 0x1C7u)*0x8020u) & 0x00E000E0u) | ((ga & 0x00010001u) << 3) | ((gb & 0x00010001u) << 4);
+    o = (((hc & 0xE38u)*0x1004u) & 0x00E000E0u) | (((ga >> 8) & 0x00010001u) << 3) | (((gb >> 8) & 0x00010001u) << 4);
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        const uint32_t te = 5u*e;
+        const uint32_t to = 5u*o;
+        out[6 + n] = (int) p5_1_hi_bytes(te, to);
+        e = te & 0x00FF00FFu;
+        o = to & 0x00FF00FFu;
+    }
+}
+
+// P5_1 (fork): the signed code of weight i (0..127) of a block, scalar (dequantize / get_rows).
+static __device__ __forceinline__ int p5_1_code(const block_p5_1 * __restrict__ bp, const int i) {
+    const uint8_t * b = (const uint8_t *) bp;
+    const int c = i / 32;
+    const int r = i % 32;
+    int f;
+    int n;
+    if (r < 24) {
+        const int g  = r / 12;
+        const int rr = r % 12;
+        n = rr / 4;
+        f = b[8*c + 4*g + rr % 4] & 0xFE;
+    } else {
+        const int j   = (r - 24) % 4;
+        const int bit = 12*c + 3*j;
+        const int hb  = (b[32 + bit/8] | (b[32 + bit/8 + 1] << 8)) >> (bit % 8);
+        n = (r - 24) / 4;
+        f = ((b[8*c + j] & 1) | ((b[8*c + 4 + j] & 1) << 1) | ((hb & 7) << 2)) << 3;
+    }
+    for (int k = 0; k < n; ++k) {
+        f = (5*f) & 0xFF;
+    }
+    return ((5*f) >> 8) - 2;
+}
 
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q4_0> {
@@ -1327,6 +1538,10 @@ int ggml_cuda_get_device();
 
 bool ggml_cuda_pool_debug_enabled();
 
+// a scratch buffer (pool memory, a cuBLAS workspace) taken by the op being captured into a CUDA graph: the dependency
+// tracker of the captured graph (GGML_CUDA_GRAPH_DEPS in ggml-cuda.cu) counts it as read and written by that op
+void ggml_cuda_dep_note_scratch(const void * ptr, size_t size);
+
 struct ggml_cuda_pool {
     virtual ~ggml_cuda_pool() = default;
 
@@ -1360,6 +1575,7 @@ struct ggml_cuda_pool_alloc {
         GGML_ASSERT(pool != nullptr);
         GGML_ASSERT(ptr == nullptr);
         ptr = (T *) pool->alloc(size * sizeof(T), &this->actual_size);
+        ggml_cuda_dep_note_scratch(ptr, this->actual_size);
         return ptr;
     }
 
@@ -1466,6 +1682,10 @@ struct ggml_backend_cuda_context {
             CUBLAS_CHECK(cublasSetWorkspace(cublas_handles[device][curr_stream_no], cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
 #endif
         }
+        // every cuBLAS call of this handle may use its workspace (and cuBLAS keeps no other state between calls)
+        ggml_cuda_dep_note_scratch(cublas_workspaces[device][curr_stream_no] ? cublas_workspaces[device][curr_stream_no] :
+                (const void *) &cublas_handles[device][curr_stream_no], cublas_workspaces[device][curr_stream_no] ?
+                cublas_workspace_sizes[device] : 1);
         return cublas_handles[device][curr_stream_no];
     }
 
@@ -1475,6 +1695,8 @@ struct ggml_backend_cuda_context {
             ggml_cuda_set_device(device);
             CUBLAS_CHECK(cublasLtCreate(&cublaslt_handles[device]));
         }
+        // a pseudo range: every cuBLASLt call conflicts with every other one
+        ggml_cuda_dep_note_scratch(&cublaslt_handles[device], 1);
         return cublaslt_handles[device];
     }
 #endif

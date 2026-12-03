@@ -109,8 +109,26 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
 #define VDR_Q1_0_Q8_1_MMVQ 1  // Process one 32-element chunk at a time for parallelism
 #define VDR_Q1_0_Q8_1_MMQ  4  // Q1_0 has 128 bits (4 ints) per block
 
+#define VDR_U9_1_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
+#define VDR_U9_1_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
+
+#define VDR_T3_1_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
+#define VDR_T3_1_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
+
 #define VDR_Q2_0_Q8_1_MMVQ 1  // Process one 32-element chunk at a time for parallelism
 #define VDR_Q2_0_Q8_1_MMQ  2  // Q2_0 group 64: 128 bits (4 ints) per block, 2 32-element chunks
+
+#define VDR_P5_0_Q8_1_MMVQ 1  // fork: one 32-weight half at a time
+#define VDR_P5_0_Q8_1_MMQ  2  // fork: two halves a block
+
+#define VDR_U9_0_Q8_1_MMVQ 1  // fork: one 32-weight half at a time
+#define VDR_U9_0_Q8_1_MMQ  2  // fork: two halves a block
+
+#define VDR_T3_0_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
+#define VDR_T3_0_Q8_1_MMQ  4  // fork: four chunks a block
+
+#define VDR_P5_1_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
+#define VDR_P5_1_Q8_1_MMQ  4  // fork: four chunks a block
 
 #define VDR_Q4_0_Q8_1_MMVQ 2
 #define VDR_Q4_0_Q8_1_MMQ  4
@@ -751,6 +769,147 @@ static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
     return d1 * d8 * sumi;
 }
 
+// T3_1 (fork): the 8 dp4a operands of chunk c (0..3) of a block (layout in ggml-common.h), each 4 byte lanes of
+// digits t = code + 1 (signed_codes = false) or of codes -1..1 as int8 (signed_codes = true). Byte lanes stay
+// independent: every 16-bit slot product is below 2^16 and every digit word is exact per lane (0..2).
+template <bool signed_codes>
+static __device__ __forceinline__ void t3_1_decode_chunk(const block_t3_1 * __restrict__ bx, const int c, int * __restrict__ v) {
+    const uint32_t * b32 = (const uint32_t *) bx;            // 28-byte blocks: 4-byte aligned
+    const uint32_t w0 = b32[0];                             // d | qh[0] << 16 | qh[1] << 24
+    const uint32_t W  = b32[1 + c];                         // qs[4c .. 4c+3]
+    const uint32_t V  = b32[5 + (c >> 1)] >> (16*(c & 1));  // qs[16+2c] | qs[17+2c] << 8
+    uint32_t dw[8];
+    // ints 0..4: digit i of the four bytes of W: P_i = floor(b * 3^(i+1) / 256) per byte, digit = P_i - 3 P_(i-1)
+    const uint32_t e = W & 0x00FF00FFu;
+    const uint32_t o = (W >> 8) & 0x00FF00FFu;
+    uint32_t prev = 0;
+#pragma unroll
+    for (int i = 0; i < 5; ++i) {
+        const uint32_t m = i == 0 ? 3u : (i == 1 ? 9u : (i == 2 ? 27u : (i == 3 ? 81u : 243u)));
+        const uint32_t p = __byte_perm(e*m, o*m, 0x7351);
+        dw[i] = p - 3u*prev;
+        prev = p;
+    }
+    // ints 5, 6: digits 0..3 of one byte: [P0, P1, P2, P3] * (1 - 3*256) gives P_j - 3 P_(j-1) in lane j
+    const uint32_t x0 = V & 0xFFu;
+    const uint32_t x1 = (V >> 8) & 0xFFu;
+    dw[5] = __byte_perm(x0*(3u | (9u << 16)), x0*(27u | (81u << 16)), 0x7531) * 0xFFFFFD01u;
+    dw[6] = __byte_perm(x1*(3u | (9u << 16)), x1*(27u | (81u << 16)), 0x7531) * 0xFFFFFD01u;
+    // int 7: digit 4 of x0 and x1, digits 2p and 2p+1 of s = qh[c/2] (p = c & 1)
+    const uint32_t xx = x0 | (x1 << 16);
+    const uint32_t s  = (w0 >> (16 + 8*(c >> 1))) & 0xFFu;
+    const uint32_t m1 = (c & 1) ? (27u | (81u << 16)) : (3u | (9u << 16));
+    const uint32_t m0 = (c & 1) ? ( 9u | (27u << 16)) : (1u | (3u << 16));
+    dw[7] = __byte_perm(xx*243u, s*m1, 0x7531) - 3u*__byte_perm(xx*81u, s*m0, 0x7531);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        // lanes 0..2 -> int8 -1..1
+        v[i] = signed_codes ? (int) ((dw[i] + 0x7F7F7F7Fu) ^ 0x80808080u) : (int) dw[i];
+    }
+}
+
+static __device__ __forceinline__ float vec_dot_t3_1_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    // T3_1 (fork, group 128): iqs selects the 32-weight chunk (0..3), against one q8_1 block. The dot product runs on
+    // the digits t = code + 1 and takes off sum(q8) through the q8_1 block's own d8 * sum(q8) (ds.y), as Q4_0 takes
+    // off its offset 8: the only extra rounding is ds.y's fp16.
+    const block_t3_1 * bx = (const block_t3_1 *) vbq + kbx;
+    const block_q8_1 * by = bq8_1 + iqs;
+
+    int v[8];
+    t3_1_decode_chunk<false>(bx, iqs, v);
+
+    int sumi = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        sumi = ggml_cuda_dp4a(v[i], get_int_b4(by->qs, i), sumi);
+    }
+    const float d = bx->d;
+    const float2 ds8f = __half22float2(by->ds);
+    return d * (sumi * ds8f.x - ds8f.y);
+}
+
+// U9_1 (fork): the P words of chunk c of one ternary plane (as the id-63 type decodes it), from W = qs[4c..4c+3], V = qs[16+2c] | qs[17+2c] << 8 and
+// s = qh[c >> 1]: P[0..4] (ints 0..4: P_i = floor(b 3^(i+1) / 256) per byte lane), P[5], P[6] (ints 5, 6: [P0..P3] of
+// one byte), P[7], P[8] (int 7: Pcur, Pprev). The plane's digit word is P - 3 P' (ints 0..4, 7) or Pw * (1 - 3*256)
+// (ints 5, 6). Every 16-bit slot product is below 2^16, so byte lanes stay independent.
+static __device__ __forceinline__ void u9_1_plane_p(const uint32_t W, const uint32_t V, const uint32_t s, const int c, uint32_t * __restrict__ P) {
+    const uint32_t e = W & 0x00FF00FFu;
+    const uint32_t o = (W >> 8) & 0x00FF00FFu;
+#pragma unroll
+    for (int i = 0; i < 5; ++i) {
+        const uint32_t m = i == 0 ? 3u : (i == 1 ? 9u : (i == 2 ? 27u : (i == 3 ? 81u : 243u)));
+        P[i] = __byte_perm(e*m, o*m, 0x7351);
+    }
+    const uint32_t x0 = V & 0xFFu;
+    const uint32_t x1 = (V >> 8) & 0xFFu;
+    P[5] = __byte_perm(x0*(3u | (9u << 16)), x0*(27u | (81u << 16)), 0x7531);
+    P[6] = __byte_perm(x1*(3u | (9u << 16)), x1*(27u | (81u << 16)), 0x7531);
+    const uint32_t xx = x0 | (x1 << 16);
+    const uint32_t m1 = (c & 1) ? (27u | (81u << 16)) : (3u | (9u << 16));
+    const uint32_t m0 = (c & 1) ? ( 9u | (27u << 16)) : (1u | (3u << 16));
+    P[7] = __byte_perm(xx*243u, s*m1, 0x7531);
+    P[8] = __byte_perm(xx*81u, s*m0, 0x7531);
+}
+
+// U9_1: the 8 dp4a operands of chunk c (0..3) of a block, 4 byte lanes each: code + 4 (0..8; signed_codes = false) or
+// the codes -4..4 as int8 (signed_codes = true). The block is 54 bytes (2-byte aligned): every 32-bit word is two 16-bit
+// loads. The digit words are linear in the P words, so v = 3 Da + Db is formed on S = 3 Pa + Pb: lanes of S may exceed
+// a byte, but the result is sum_k 256^k (code_k + 4) with every term 0..8, exact mod 2^32.
+template <bool signed_codes>
+static __device__ __forceinline__ void u9_1_decode_chunk(const block_u9_1 * __restrict__ bx, const int c, int * __restrict__ v) {
+    const uint16_t * b16 = (const uint16_t *) bx;
+    const uint32_t w0 = b16[0] | ((uint32_t) b16[1] << 16);                 // d | qha[0] << 16 | qha[1] << 24
+    const uint32_t Wa = b16[2 + 2*c] | ((uint32_t) b16[3 + 2*c] << 16);     // qsa[4c .. 4c+3]
+    const uint32_t Va = b16[10 + c];                                        // qsa[16+2c] | qsa[17+2c] << 8
+    const uint32_t Wb = b16[14 + 2*c] | ((uint32_t) b16[15 + 2*c] << 16);   // qsb[4c .. 4c+3]
+    const uint32_t Vb = b16[22 + c];                                        // qsb[16+2c] | qsb[17+2c] << 8
+    const uint32_t hb = b16[26];                                            // qhb[0] | qhb[1] << 8
+    uint32_t pa[9];
+    uint32_t pb[9];
+    u9_1_plane_p(Wa, Va, (w0 >> (16 + 8*(c >> 1))) & 0xFFu, c, pa);
+    u9_1_plane_p(Wb, Vb, (hb >> (8*(c >> 1))) & 0xFFu, c, pb);
+    uint32_t dw[8];
+    uint32_t sp = 0;
+#pragma unroll
+    for (int i = 0; i < 5; ++i) {
+        const uint32_t S = 3u*pa[i] + pb[i];
+        dw[i] = S - 3u*sp;
+        sp = S;
+    }
+    dw[5] = (3u*pa[5] + pb[5]) * 0xFFFFFD01u;
+    dw[6] = (3u*pa[6] + pb[6]) * 0xFFFFFD01u;
+    dw[7] = (3u*pa[7] + pb[7]) - 3u*(3u*pa[8] + pb[8]);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        // lanes 0..8 -> int8 -4..4 (v + 124 <= 132: no carry between lanes)
+        v[i] = signed_codes ? (int) ((dw[i] + 0x7C7C7C7Cu) ^ 0x80808080u) : (int) dw[i];
+    }
+}
+
+static __device__ __forceinline__ float vec_dot_u9_1_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    // U9_1 (fork, group 128): iqs selects the 32-weight chunk (0..3), against one q8_1 block. The dot product runs on
+    // code + 4 and takes off 4 sum(q8) through the q8_1 block's own d8 * sum(q8) (ds.y), as Q4_0 takes off its offset
+    // 8: the only extra rounding is ds.y's fp16.
+    const block_u9_1 * bx = (const block_u9_1 *) vbq + kbx;
+    const block_q8_1 * by = bq8_1 + iqs;
+
+    int v[8];
+    u9_1_decode_chunk<false>(bx, iqs, v);
+
+    int sumi = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        sumi = ggml_cuda_dp4a(v[i], get_int_b4(by->qs, i), sumi);
+    }
+    const float d = bx->d;
+    const float2 ds8f = __half22float2(by->ds);
+    return d * (sumi * ds8f.x - 4.0f * ds8f.y);
+}
+
 static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -795,6 +954,86 @@ static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
     // Apply Q2_0's single scale and this chunk's Q8_1 scale
     const float d8 = __low2float(bq8_1_chunk->ds);
     return d2 * d8 * sumi;
+}
+
+static __device__ __forceinline__ float vec_dot_p5_0_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    // P5_0 (fork, group 64): iqs selects the 32-weight half (0 or 1), against one Q8_1 block
+    const block_p5_0 * bp = (const block_p5_0 *) vbq + kbx;
+    const block_q8_1 * bq8_1_chunk = bq8_1 + iqs;
+
+    int x[8];
+    p5_0_unpack_half(bp->qs + iqs*P5_0_HALF_BYTES, x);
+
+    int sumi = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        sumi = ggml_cuda_dp4a(get_int_b4(bq8_1_chunk->qs, k), x[k], sumi);
+    }
+    const float d = bp->d;
+    return d * __low2float(bq8_1_chunk->ds) * sumi;
+}
+
+static __device__ __forceinline__ float vec_dot_u9_0_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    // U9_0 (fork, group 64): iqs selects the 32-weight half (0 or 1), against one Q8_1 block
+    const block_u9_0 * bp = (const block_u9_0 *) vbq + kbx;
+    const block_q8_1 * bq8_1_chunk = bq8_1 + iqs;
+
+    int x[8];
+    u9_0_unpack_half(bp->qs + iqs*U9_0_HALF_BYTES, x);
+
+    int sumi = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        sumi = ggml_cuda_dp4a(get_int_b4(bq8_1_chunk->qs, k), x[k], sumi);
+    }
+    const float d = bp->d;
+    return d * __low2float(bq8_1_chunk->ds) * sumi;
+}
+
+static __device__ __forceinline__ float vec_dot_t3_0_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    // T3_0 (fork, group 128): iqs selects the 32-weight chunk (0..3), against one Q8_1 block
+    const block_t3_0 * bp = (const block_t3_0 *) vbq + kbx;
+    const block_q8_1 * bq8_1_chunk = bq8_1 + iqs;
+
+    int x[8];
+    t3_0_unpack_half(bp->qs + iqs*T3_0_CHUNK_BYTES, x);
+
+    int sumi = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        sumi = ggml_cuda_dp4a(get_int_b4(bq8_1_chunk->qs, k), x[k], sumi);
+    }
+    const float d = bp->d;
+    return d * __low2float(bq8_1_chunk->ds) * sumi;
+}
+
+static __device__ __forceinline__ float vec_dot_p5_1_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    // P5_1 (fork, group 128): iqs selects the 32-weight chunk (0..3), against one Q8_1 block. The digits are code + 2,
+    // so the exact signed dot is sum(u*a) - 2*sum(a).
+    const block_p5_1 * bp = (const block_p5_1 *) vbq + kbx;
+    const block_q8_1 * bq8_1_chunk = bq8_1 + iqs;
+
+    int v[8];
+    p5_1_unpack_chunk(bp, iqs, v);
+
+    int sumi = 0;
+    int suma = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int u = get_int_b4(bq8_1_chunk->qs, k);
+        sumi = ggml_cuda_dp4a(v[k], u, sumi);
+        suma = ggml_cuda_dp4a(0x01010101, u, suma);
+    }
+    const float d = bp->d;
+    return d * __low2float(bq8_1_chunk->ds) * (sumi - 2*suma);
 }
 
 static __device__ __forceinline__ float vec_dot_q4_0_q8_1(

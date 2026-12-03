@@ -694,6 +694,18 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // If Turing tensor cores are available, use them:
     if (turing_mma_available(cc)) {
+        // fork: a few queries whose mask has a head dimension (no GQA packing: Inkling's relative-bias attention in a
+        // verify batch of 2-8 tokens) take the vector kernel, as one query does: the MMA kernel costs 19 us a call
+        // there against 4-9 us, 48 calls a step. GGML_CUDA_FATTN_VEC_SMALL_NQ=N: up to N queries (default 8; 1: the
+        // MMA kernel from 2 queries, as before).
+        static const int vec_small_nq = [] {
+            const char * e = getenv("GGML_CUDA_FATTN_VEC_SMALL_NQ");
+            return e ? std::max(1, atoi(e)) : 8;
+        }();
+        if (can_use_vector_kernel && !gqa_opt_applies && cc >= GGML_CUDA_CC_ADA_LOVELACE && Q->ne[1] >= 2 &&
+                Q->ne[1] <= vec_small_nq && Q->ne[3] == 1 && !ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
+            return BEST_FATTN_KERNEL_VEC;
+        }
         if (can_use_vector_kernel) {
             if (!ggml_is_quantized(K->type) && !ggml_is_quantized(V->type)) {
                 // the sparse gather exists only in the MMA kernel: (DKQ, DV, 1, 8) with GQA > 4

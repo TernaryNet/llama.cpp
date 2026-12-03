@@ -87,7 +87,8 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
 
         ggml_cuda_launch_mm_ids_helper(ids_d, ids_src_compact_dev.get(), ids_dst_compact_dev.get(), tile_spec_dev.get(),
             static_cast<int>(n_experts), static_cast<int>(n_tokens), static_cast<int>(n_expert_used), static_cast<int>(ne11), 16,
-            si1, sis1, /*write_inverse =*/ false, ctx.stream());
+            si1, sis1, /*write_inverse =*/ false, ctx.stream(),
+            /*mmid negid: zero rows of skipped slots =*/ dst_d, ne0, s1, s2);
         CUDA_CHECK(cudaGetLastError());
 
         ids_info.ids_src_compact = ids_src_compact_dev.get();
@@ -97,6 +98,12 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
         ids_info.max_tiles       = static_cast<int>(max_tiles);
         ids_info.sis1            = sis1;
         ids_info_ptr = &ids_info;
+    }
+
+    // mmid negid: without the compact ids (the direct path of older trees) the kernel only visits slots with an expert:
+    // zero the rows of the skipped ones (none when mm_ids_helper ran above, which zeroes them itself)
+    if (ids && !ids_info_ptr) {
+        ggml_cuda_mm_ids_zero_skipped(ids_d, dst_d, (int) ne0, s1, s2, (int) ne12, (int) ids->ne[0], (int) ids_s1, ctx.stream());
     }
 
     const int device    = ggml_cuda_get_device();

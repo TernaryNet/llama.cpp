@@ -23,6 +23,64 @@ static __device__ __forceinline__ void dequantize_q1_0(const void * vx, const in
     v.y = (2*bit_1 - 1) * d;
 }
 
+// T3_1 (fork): code (-1..1) of weight j (0..127) of a block; its byte among qh[0..1] (0..1) / qs[0..23] (2..25) and
+// digit as in ggml-common.h.
+static __device__ __forceinline__ int t3_1_code(const block_t3_1 * x, const int j) {
+    const int c = j >> 5;
+    const int i = (j >> 2) & 7;
+    const int k = j & 3;
+    int b;
+    int n;
+    if (i <= 4) {
+        b = 2 + 4*c + k;  n = i;
+    } else if (i <= 6) {
+        b = 2 + 16 + 2*c + (i - 5);  n = k;
+    } else if (k < 2) {
+        b = 2 + 16 + 2*c + k;  n = 4;
+    } else {
+        b = c >> 1;  n = 2*(c & 1) + (k - 2);
+    }
+    const int m = n == 0 ? 1 : (n == 1 ? 3 : (n == 2 ? 9 : (n == 3 ? 27 : 81)));
+    const int v = ((const uint8_t *) x)[2 + b];
+    return ((((v * m) & 0xFF) * 3) >> 8) - 1;
+}
+
+static __device__ __forceinline__ void dequantize_t3_1(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_t3_1 * x = (const block_t3_1 *) vx + ib;
+    const float d = x->d;
+    // weights iqs and iqs + 1 of the block (iqs even)
+    v.x = (float) t3_1_code(x, iqs + 0) * d;
+    v.y = (float) t3_1_code(x, iqs + 1) * d;
+}
+
+// U9_1 (fork): trit (0..2) of weight j (0..127) in one plane (qs: its 24 five-trit bytes, qh: its 2 four-trit bytes)
+static __device__ __forceinline__ int u9_1_trit(const uint8_t * qs, const uint8_t * qh, const int j) {
+    const int c = j >> 5;
+    const int i = (j >> 2) & 7;
+    const int k = j & 3;
+    int v;
+    int n;
+    if (i <= 4) {
+        v = qs[4*c + k];  n = i;
+    } else if (i <= 6) {
+        v = qs[16 + 2*c + (i - 5)];  n = k;
+    } else if (k < 2) {
+        v = qs[16 + 2*c + k];  n = 4;
+    } else {
+        v = qh[c >> 1];  n = 2*(c & 1) + (k - 2);
+    }
+    const int m = n == 0 ? 1 : (n == 1 ? 3 : (n == 2 ? 9 : (n == 3 ? 27 : 81)));
+    return (((v * m) & 0xFF) * 3) >> 8;
+}
+
+static __device__ __forceinline__ void dequantize_u9_1(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_u9_1 * x = (const block_u9_1 *) vx + ib;
+    const float d = x->d;
+    // weights iqs and iqs + 1 of the block (iqs even): code = 3 t_a + t_b - 4
+    v.x = (float) (3*u9_1_trit(x->qsa, x->qha, iqs + 0) + u9_1_trit(x->qsb, x->qhb, iqs + 0) - 4) * d;
+    v.y = (float) (3*u9_1_trit(x->qsa, x->qha, iqs + 1) + u9_1_trit(x->qsb, x->qhb, iqs + 1) - 4) * d;
+}
+
 static __device__ __forceinline__ void dequantize_q2_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
     const block_q2_0 * x = (const block_q2_0 *) vx;
 
@@ -41,6 +99,47 @@ static __device__ __forceinline__ void dequantize_q2_0(const void * vx, const in
 
     v.x = (c0 - 1) * d;
     v.y = (c1 - 1) * d;
+}
+
+static __device__ __forceinline__ void dequantize_p5_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_p5_0 * x = (const block_p5_0 *) vx;
+    const float d = x[ib].d;
+    // weights iqs and iqs + 1 of the block (iqs even, so both in the same half)
+    const int h  = iqs / 32;
+    const int j0 = iqs % 32;
+    const int j1 = j0 + 1;
+    v.x = p5_0_code(x[ib].qs[h*P5_0_HALF_BYTES + j0/3], j0 % 3) * d;
+    v.y = p5_0_code(x[ib].qs[h*P5_0_HALF_BYTES + j1/3], j1 % 3) * d;
+}
+
+static __device__ __forceinline__ void dequantize_u9_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_u9_0 * x = (const block_u9_0 *) vx;
+    const float d = x[ib].d;
+    // weights iqs and iqs + 1 of the block (iqs even, so both in the same half)
+    const int h  = iqs / 32;
+    const int j0 = iqs % 32;
+    const int j1 = j0 + 1;
+    v.x = u9_0_code(u9_0_word(x[ib].qs + h*U9_0_HALF_BYTES, j0/5), j0 % 5) * d;
+    v.y = u9_0_code(u9_0_word(x[ib].qs + h*U9_0_HALF_BYTES, j1/5), j1 % 5) * d;
+}
+
+static __device__ __forceinline__ void dequantize_t3_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_t3_0 * x = (const block_t3_0 *) vx;
+    const float d = x[ib].d;
+    // weights iqs and iqs + 1 of the block (iqs even, so both in the same 32-weight chunk)
+    const int h  = iqs / 32;
+    const int j0 = iqs % 32;
+    const int j1 = j0 + 1;
+    v.x = t3_0_code(x[ib].qs[h*T3_0_CHUNK_BYTES + j0/5], j0 % 5) * d;
+    v.y = t3_0_code(x[ib].qs[h*T3_0_CHUNK_BYTES + j1/5], j1 % 5) * d;
+}
+
+static __device__ __forceinline__ void dequantize_p5_1(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_p5_1 * x = (const block_p5_1 *) vx + ib;
+    const float d = x->d;
+    // weights iqs and iqs + 1 of the block
+    v.x = p5_1_code(x, iqs + 0) * d;
+    v.y = p5_1_code(x, iqs + 1) * d;
 }
 
 static __device__ __forceinline__ void dequantize_q4_0(const void * vx, const int64_t ib, const int iqs, float2 & v){

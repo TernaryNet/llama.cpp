@@ -13,7 +13,7 @@ static __device__ __forceinline__ float2 mmvf_load_fp8x2(const ggml_fp8_e4m3_t *
 #endif
 }
 
-template <typename T, typename type_acc, int ncols_dst, int block_size, bool has_fusion = false, bool is_multi_token_id = false>
+template <typename T, typename type_acc, int ncols_dst, int block_size, bool has_fusion = false, bool is_multi_token_id = false, int unroll_k = 1>
 static __global__ void mul_mat_vec_f(
         const T * x_ptr, const float * y_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
         const int ncols2, const uint3 nchannels_y, const int stride_row, const int stride_col_y2, const int stride_col_dst,
@@ -24,7 +24,8 @@ static __global__ void mul_mat_vec_f(
     const float   * GGML_CUDA_RESTRICT y   = y_ptr;
     const int32_t * GGML_CUDA_RESTRICT ids = ids_ptr;
     float         * GGML_CUDA_RESTRICT dst = dst_ptr;
-    const int row         = blockIdx.x;
+    // blockDim.y > 1 only with block_size == warp_size: each warp is a row of its own (launch_mul_mat_vec_f_cuda)
+    const int row         = blockIdx.x*blockDim.y + threadIdx.y;
     // for MUL_MAT_ID - blockIdx.y = n_expert_used, blockIdx.z = ncols_dst (tokens)
     const int channel_dst = blockIdx.y;
     const int tid         = threadIdx.x;
@@ -59,6 +60,14 @@ static __global__ void mul_mat_vec_f(
     if constexpr (is_multi_token_id) {
         y   += token_idx*stride_col_y2*2;
         dst += token_idx*stride_col_dst;
+    }
+
+    // mmid negid: a skipped slot (id < 0) has a zero row in the result (ids: one column per block)
+    if (ids && channel_x < 0) {
+        if (tid == 0) {
+            dst[row] = 0.0f;
+        }
+        return;
     }
 
     bool use_gate = false;
@@ -157,7 +166,7 @@ static __global__ void mul_mat_vec_f(
             }
         }
 
-        for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+        const auto k_step = [&](const int col2) {
             const float2 tmpx = x2[col2];
             float2 tmpx_gate = make_float2(0.0f, 0.0f);
             if constexpr (has_fusion) {
@@ -178,6 +187,16 @@ static __global__ void mul_mat_vec_f(
                         ggml_cuda_mad(sumf_gate[j], tmpx_gate.y, tmpy.y);
                     }
                 }
+            }
+        };
+        if constexpr (unroll_k > 1) {
+#pragma unroll 4
+            for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+                k_step(col2);
+            }
+        } else {
+            for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+                k_step(col2);
             }
         }
     } else if constexpr (std::is_same_v<T, half>) {
@@ -301,7 +320,7 @@ static __global__ void mul_mat_vec_f(
                 gate_x2 = (const nv_bfloat162 *) gate_x;
             }
         }
-        for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+        const auto k_step = [&](const int col2) {
             const nv_bfloat162 tmpx = x2[col2];
             [[maybe_unused]] nv_bfloat162 tmpx_gate;
             if constexpr (has_fusion) {
@@ -321,6 +340,16 @@ static __global__ void mul_mat_vec_f(
                         ggml_cuda_mad(sumf_gate[j], tmpx_gate.y, tmpy.y);
                     }
                 }
+            }
+        };
+        if constexpr (unroll_k > 1) {
+#pragma unroll 4
+            for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+                k_step(col2);
+            }
+        } else {
+            for (int col2 = tid; col2 < ncols2; col2 += block_size) {
+                k_step(col2);
             }
         }
 #endif
@@ -439,6 +468,69 @@ static __global__ void mul_mat_vec_f(
     }
 }
 
+// fork: the F32 mat-vec at K = 64, one column, no ids or fusion (Inkling's loop-control gain / forget logits, [64] ->
+// 4608 rows x 3 channels and 4608): each warp takes RPW consecutive rows instead of one, all their loads issued first.
+// Per row the same arithmetic as mul_mat_vec_f with one warp a row: lane l's float2 of x and y, sumf = 0, the two
+// multiply-adds (ggml_cuda_mad), the warp reduction, lane 0 writes; so the same values bit for bit.
+// GGML_CUDA_MMVF_K64_RPW = 1 (off), 2, 4 or 8 rows per warp; default 8 on sm_110, off elsewhere
+template <int rpw, int wpb>
+__launch_bounds__(wpb*WARP_SIZE, 1)
+static __global__ void mul_mat_vec_f_k64(
+        const float * x_ptr, const float * y_ptr, float * dst_ptr, const int nrows,
+        const int stride_row, const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y,
+        const int stride_channel_dst, const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y,
+        const int stride_sample_dst) {
+    const float * GGML_CUDA_RESTRICT x   = x_ptr;
+    const float * GGML_CUDA_RESTRICT y   = y_ptr;
+    float       * GGML_CUDA_RESTRICT dst = dst_ptr;
+
+    const int row0        = rpw*(blockIdx.x*wpb + threadIdx.y);
+    const int channel_dst = blockIdx.y;
+    const int sample_dst  = blockIdx.z;
+    const int tid         = threadIdx.x;
+
+    ggml_cuda_pdl_sync();
+    const int channel_x = fastdiv((uint32_t) channel_dst, channel_ratio);
+    const int channel_y = channel_dst;
+    const int sample_x  = fastdiv((uint32_t) sample_dst, sample_ratio);
+    const int sample_y  = sample_dst;
+
+    x   += int64_t(sample_x)  *stride_sample_x   + channel_x  *stride_channel_x   + int64_t(row0)*stride_row;
+    y   += int64_t(sample_y)  *stride_sample_y   + channel_y  *stride_channel_y;
+    dst += int64_t(sample_dst)*stride_sample_dst + channel_dst*stride_channel_dst;
+
+    const float2 tmpy = ((const float2 *) y)[tid];
+    float2 tmpx[rpw];
+#pragma unroll
+    for (int r = 0; r < rpw; ++r) {
+        tmpx[r] = row0 + r < nrows ? ((const float2 *) (x + int64_t(r)*stride_row))[tid] : make_float2(0.0f, 0.0f);
+    }
+
+    ggml_cuda_pdl_lc();
+#pragma unroll
+    for (int r = 0; r < rpw; ++r) {
+        float sumf = 0.0f;
+        ggml_cuda_mad(sumf, tmpx[r].x, tmpy.x);
+        ggml_cuda_mad(sumf, tmpx[r].y, tmpy.y);
+        sumf = warp_reduce_sum<WARP_SIZE>(sumf);
+        if (tid == 0 && row0 + r < nrows) {
+            dst[row0 + r] = sumf;
+        }
+    }
+}
+
+static int ggml_cuda_mmvf_k64_rpw(const int cc) {
+    static const int env = [] {
+        const char * e = getenv("GGML_CUDA_MMVF_K64_RPW");
+        return e ? atoi(e) : -1;
+    }();
+    // sm_90 (H100): 8, ao27 tg128 208.2 / 208.0 tok/s against 206.9 / 206.5; sm_120 (RTX PRO 6000 Blackwell): 4,
+    // 224.8 / 223.6 against 223.0 / 223.1
+    const int arch = ggml_cuda_arch_layout(cc, GGML_CUDA_CC_HOPPER) ? 8 : ggml_cuda_arch_layout(cc, GGML_CUDA_CC_BLACKWELL) ? 4 : 1;
+    const int v = env >= 0 ? env : (GGML_CUDA_CC_IS_NVIDIA(cc) && cc == 1100 ? 8 : arch);
+    return v == 2 || v == 4 || v == 8 ? v : 1;
+}
+
 template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false>
 static void mul_mat_vec_f_switch_fusion(
         const T * x, const float * y, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
@@ -446,7 +538,8 @@ static void mul_mat_vec_f_switch_fusion(
         const int64_t stride_row, const int64_t stride_col_y, const int64_t stride_col_dst,
         const uint3 channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const dim3 & block_dims, const dim3 & block_nums, const int nbytes_shared, const int ids_stride, const cudaStream_t stream) {
+        const dim3 & block_dims, const dim3 & block_nums, const int nbytes_shared, const int ids_stride, const cudaStream_t stream,
+        const bool unroll4 = false) {
 
     const ggml_cuda_kernel_launch_params launch_params = {block_nums, block_dims, nbytes_shared, stream};
 
@@ -463,6 +556,17 @@ static void mul_mat_vec_f_switch_fusion(
     }
 
     GGML_ASSERT(!has_fusion && "fusion only supported for ncols_dst=1");
+
+    // fork: the K loop unrolled 4 times at one column (ggml_cuda_mmvf_unroll), the same sums in the same order
+    if constexpr (ncols_dst == 1 && !is_multi_token_id && !std::is_same_v<T, ggml_fp8_e4m3_t>) {
+        if (unroll4) {
+            ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, false, is_multi_token_id, 4>, launch_params,
+                x, y, ids, fusion, dst, ncols, nchannels_y, stride_row, stride_col_y, stride_col_dst,
+                channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+                sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride);
+            return;
+        }
+    }
 
     ggml_cuda_kernel_launch(mul_mat_vec_f<T, type_acc, ncols_dst, block_size, false, is_multi_token_id>, launch_params,
         x, y, ids, fusion, dst, ncols, nchannels_y, stride_row, stride_col_y, stride_col_dst,
@@ -508,57 +612,109 @@ void launch_mul_mat_vec_f_cuda(
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
 
+    // a row that takes one warp (K <= 2*warp_size): up to 8 rows per block, one warp each, the same arithmetic per row
+    // (one block of one warp per row leaves the SMs waiting on block launches: Inkling's K = 64 loop-control matmuls);
+    // the row count must divide evenly. GGML_CUDA_MMVF_ROWS_PER_BLOCK_DISABLE=1: one row per block
+    static const bool multi_row = [] {
+        const char * env = getenv("GGML_CUDA_MMVF_ROWS_PER_BLOCK_DISABLE");
+        return !(env && atoi(env) != 0);
+    }();
+    // fork: GGML_CUDA_MMVF_ROWS_MAX caps those rows per block (1-32, default 8); GGML_CUDA_MMVF_UNROLL=4 unrolls the K loop
+    // of the one-column kernel 4 times (the same multiply-adds in the same order: more loads in flight)
+    static const int64_t rows_max = [] {
+        const char * env = getenv("GGML_CUDA_MMVF_ROWS_MAX");
+        const int v = env ? atoi(env) : 8;
+        return (int64_t) (v >= 1 && v <= 32 ? v : 8);
+    }();
+    // default 4 on sm_110 (Jetson Thor, Inkling-2-Mini tg128 54.72-55.24 against 53.14-53.85 tok/s), elsewhere off
+    static const int unroll_env = [] {
+        const char * env = getenv("GGML_CUDA_MMVF_UNROLL");
+        return env ? atoi(env) : -1;
+    }();
+    const int  cc_dev  = ggml_cuda_info().devices[device].cc;
+    // also sm_120 (RTX PRO 6000 Blackwell): ao27 tg128 224.5 / 224.5 tok/s against 223.0 / 223.1; no change on sm_90
+    const bool unroll4 = (unroll_env >= 0 ? unroll_env == 4 : ((GGML_CUDA_CC_IS_NVIDIA(cc_dev) && cc_dev == 1100) ||
+                ggml_cuda_arch_layout(cc_dev, GGML_CUDA_CC_BLACKWELL))) &&
+        ncols_dst == 1 && !is_multi_token_id && !has_fusion;
+    int64_t rows_per_block = 1;
+    if (multi_row && block_size_best == warp_size) {
+        while (2*rows_per_block <= rows_max && nrows % (2*rows_per_block) == 0) {
+            rows_per_block *= 2;
+        }
+    }
+
+    // fork: F32 at K = 64 with several rows per warp (mul_mat_vec_f_k64)
+    if constexpr (std::is_same_v<T, float> && ncols_dst == 1 && !is_multi_token_id) {
+        const int rpw = ggml_cuda_mmvf_k64_rpw(ggml_cuda_info().devices[device].cc);
+        if (rpw > 1 && !ids && !has_fusion && ncols == 2*warp_size && warp_size == WARP_SIZE && nsamples_or_ntokens == nsamples_dst) {
+            constexpr int wpb = 4;
+            const dim3 bn((nrows + rpw*wpb - 1) / (rpw*wpb), nchannels_dst, nsamples_dst);
+            const dim3 bd(warp_size, wpb, 1);
+            const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(bn, bd, 0, stream);
+#define K64_LAUNCH(R) ggml_cuda_kernel_launch(mul_mat_vec_f_k64<R, wpb>, lp, x, y, dst, (int) nrows, (int) stride_row, \
+                channel_ratio_fd, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst, sample_ratio_fd, \
+                (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst)
+            switch (rpw) {
+                case 2:  K64_LAUNCH(2); break;
+                case 4:  K64_LAUNCH(4); break;
+                default: K64_LAUNCH(8); break;
+            }
+#undef K64_LAUNCH
+            return;
+        }
+    }
+
     const int nbytes_shared = warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0);
-    const dim3 block_nums(nrows, nchannels_dst, nsamples_or_ntokens);
-    const dim3 block_dims(block_size_best, 1, 1);
+    const dim3 block_nums(nrows/rows_per_block, nchannels_dst, nsamples_or_ntokens);
+    const dim3 block_dims(block_size_best, rows_per_block, 1);
     switch (block_size_best) {
         case   32: {
             mul_mat_vec_f_switch_fusion<T, type_acc, ncols_dst, 32, is_multi_token_id>
                 (x, y, ids, fusion, dst, ncols/2, nchannels_y_fd, stride_row, stride_col_y/2, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, block_dims, block_nums, nbytes_shared, ids_stride, stream);
+                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, block_dims, block_nums, nbytes_shared, ids_stride, stream, unroll4);
         } break;
         case   64: {
             mul_mat_vec_f_switch_fusion<T, type_acc, ncols_dst, 64, is_multi_token_id>
                 (x, y, ids, fusion, dst, ncols/2, nchannels_y_fd, stride_row, stride_col_y/2, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, block_dims, block_nums, nbytes_shared, ids_stride, stream);
+                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, block_dims, block_nums, nbytes_shared, ids_stride, stream, unroll4);
         } break;
         case   96: {
             mul_mat_vec_f_switch_fusion<T, type_acc, ncols_dst, 96, is_multi_token_id>
                 (x, y, ids, fusion, dst, ncols/2, nchannels_y_fd, stride_row, stride_col_y/2, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, block_dims, block_nums, nbytes_shared, ids_stride, stream);
+                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, block_dims, block_nums, nbytes_shared, ids_stride, stream, unroll4);
         } break;
         case  128: {
             mul_mat_vec_f_switch_fusion<T, type_acc, ncols_dst, 128, is_multi_token_id>
                 (x, y, ids, fusion, dst, ncols/2, nchannels_y_fd, stride_row, stride_col_y/2, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, block_dims, block_nums, nbytes_shared, ids_stride, stream);
+                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, block_dims, block_nums, nbytes_shared, ids_stride, stream, unroll4);
         } break;
         case  160: {
             mul_mat_vec_f_switch_fusion<T, type_acc, ncols_dst, 160, is_multi_token_id>
                 (x, y, ids, fusion, dst, ncols/2, nchannels_y_fd, stride_row, stride_col_y/2, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, block_dims, block_nums, nbytes_shared, ids_stride, stream);
+                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, block_dims, block_nums, nbytes_shared, ids_stride, stream, unroll4);
         } break;
         case  192: {
             mul_mat_vec_f_switch_fusion<T, type_acc, ncols_dst, 192, is_multi_token_id>
                 (x, y, ids, fusion, dst, ncols/2, nchannels_y_fd, stride_row, stride_col_y/2, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, block_dims, block_nums, nbytes_shared, ids_stride, stream);
+                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, block_dims, block_nums, nbytes_shared, ids_stride, stream, unroll4);
         } break;
         case  224: {
             mul_mat_vec_f_switch_fusion<T, type_acc, ncols_dst, 224, is_multi_token_id>
                 (x, y, ids, fusion, dst, ncols/2, nchannels_y_fd, stride_row, stride_col_y/2, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, block_dims, block_nums, nbytes_shared, ids_stride, stream);
+                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, block_dims, block_nums, nbytes_shared, ids_stride, stream, unroll4);
         } break;
         case  256: {
             mul_mat_vec_f_switch_fusion<T, type_acc, ncols_dst, 256, is_multi_token_id>
                 (x, y, ids, fusion, dst, ncols/2, nchannels_y_fd, stride_row, stride_col_y/2, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
-                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, block_dims, block_nums, nbytes_shared, ids_stride, stream);
+                 sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst, block_dims, block_nums, nbytes_shared, ids_stride, stream, unroll4);
         } break;
         default:
             GGML_ABORT("fatal error");
@@ -866,6 +1022,19 @@ void ggml_cuda_op_mul_mat_vec_f(
     GGML_UNUSED_VARS(ctx, src1, dst, src1_ddq_i, src1_ncols, src1_padded_row_size);
 }
 
+// fork: a thin or short F16 / BF16 matrix (one side <= 512: Inkling's relative projection, 384 x 2304 in BF16) keeps the
+// mat-vec up to MMVF_MAX_BATCH_SIZE columns on Ampere and newer, as the thin F32 matrices do: at 2-8 columns MMF costs
+// 10 us a call there against 5-7 us, once per layer visit of a verify batch.
+// GGML_CUDA_MMVF_F16_THIN_NCOLS=1: MMF from 2 columns, as before.
+static int ggml_cuda_mmvf_f16_thin_ncols() {
+    static const int thin_ncols = [] {
+        const char * e = getenv("GGML_CUDA_MMVF_F16_THIN_NCOLS");
+        const int    v = e ? atoi(e) : MMVF_MAX_BATCH_SIZE;
+        return std::max(1, std::min(v, MMVF_MAX_BATCH_SIZE));
+    }();
+    return thin_ncols;
+}
+
 bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, int cc, int warp_size, int64_t ne11) {
     const ggml_type type = src0->type;
     const int64_t * src0_ne = src0->ne;
@@ -888,6 +1057,20 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, int cc, int warp_size, 
         case GGML_TYPE_F32:
             if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
                 if (ampere_mma_available(cc)) {
+                    // fork: a thin or short F32 matrix (one side <= 256: Inkling's loop controls 64 x 4608 and
+                    // 2304 x 64, the expert router 128 x 2304) keeps the mat-vec up to MMVF_MAX_BATCH_SIZE columns.
+                    // At 4-8 columns MMF costs 14.6 us a call for these against about 5 us, and a verify batch of
+                    // 4-8 tokens has 240 of them. Every column is computed as at one column (the same sums in the
+                    // same order), so the results at 4-8 columns differ in rounding from MMF's.
+                    // GGML_CUDA_MMVF_F32_THIN_NCOLS=3: MMF from 4 columns, as before.
+                    if (ne11 > 3 && std::min(src0_ne[0], src0_ne[1]) <= 256) {
+                        static const int thin_ncols = [] {
+                            const char * e = getenv("GGML_CUDA_MMVF_F32_THIN_NCOLS");
+                            const int    v = e ? atoi(e) : MMVF_MAX_BATCH_SIZE;
+                            return std::max(3, std::min(v, MMVF_MAX_BATCH_SIZE));
+                        }();
+                        return ne11 <= thin_ncols;
+                    }
                     return ne11 <= 3;
                 }
                 if (cc >= GGML_CUDA_CC_TURING) {
@@ -909,6 +1092,9 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, int cc, int warp_size, 
                     return ne11 <= MMVF_MAX_BATCH_SIZE;
                 }
                 if (ampere_mma_available(cc)) {
+                    if (src0_small && ne11 > 1 && std::min(src0_ne[0], src0_ne[1]) <= 512) {
+                        return ne11 <= ggml_cuda_mmvf_f16_thin_ncols();
+                    }
                     return src0_small && ne11 == 1;
                 }
                 if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
@@ -954,6 +1140,9 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, int cc, int warp_size, 
                     }
                 }
                 if (ampere_mma_available(cc)) {
+                    if (src0_small && ne11 > 1 && std::min(src0_ne[0], src0_ne[1]) <= 512) {
+                        return ne11 <= ggml_cuda_mmvf_f16_thin_ncols();
+                    }
                     return src0_small && ne11 == 1;
                 }
                 if (cc >= GGML_CUDA_CC_ADA_LOVELACE) {
