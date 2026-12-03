@@ -7,6 +7,7 @@
 #import "ggml-metal-common.h"
 #import "ggml-metal-ops.h"
 #import "ggml-metal-fusion.h"
+#import "ggml-metal-prof.h"
 
 #import <Foundation/Foundation.h>
 
@@ -23,6 +24,20 @@
 struct ggml_metal_command_buffer {
     id<MTLCommandBuffer> obj;
 };
+
+// GGML_METAL_CB_SEQ=N (2..8): a graph goes into 1 + N command buffers that the calling thread encodes in order and
+// commits one by one: the first 64 nodes, then parts of 128, 256, 512, ... nodes, the last one up to the end. The GPU
+// starts after 64 nodes and runs a part while the next is encoded (before: the first max(64, n_nodes/10) nodes, then
+// the rest in one command buffer committed when all of it is encoded). Unset or 0: as before
+static int ggml_metal_cb_seq(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char * e = getenv("GGML_METAL_CB_SEQ");
+        const int    n = e ? atoi(e) : 0;
+        v = n >= 2 ? MIN(n, GGML_METAL_MAX_COMMAND_BUFFERS) : 0;
+    }
+    return v;
+}
 
 struct ggml_metal {
     char name[128];
@@ -82,7 +97,38 @@ struct ggml_metal {
     // error state - set when a command buffer fails during synchronize
     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
     bool has_error;
+
+    // GGML_METAL_PROFILE: NULL when off; the command buffers of the last graph, until their GPU times are read
+    ggml_metal_prof_t prof;
+    id<MTLCommandBuffer> prof_cbs[GGML_METAL_MAX_COMMAND_BUFFERS + 1];
+    NSMutableArray * prof_node_cbs; // GGML_METAL_PROFILE=3: one command buffer per node, in commit order
 };
+
+// GGML_METAL_PROFILE: read the GPU times of the last graph's command buffers that have completed
+static void ggml_metal_prof_harvest(ggml_metal_t ctx) {
+    for (int i = 0; i <= GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
+        id<MTLCommandBuffer> cb = ctx->prof_cbs[i];
+        if (!cb) {
+            continue;
+        }
+        if ([cb status] == MTLCommandBufferStatusCompleted) {
+            ggml_metal_prof_cb_gpu(ctx->prof, i, [cb GPUStartTime], [cb GPUEndTime], [cb kernelStartTime], [cb kernelEndTime]);
+        }
+        [cb release];
+        ctx->prof_cbs[i] = nil;
+    }
+    if (ctx->prof_node_cbs.count > 0) {
+        for (NSUInteger i = 0; i < ctx->prof_node_cbs.count; ++i) {
+            id<MTLCommandBuffer> cb = ctx->prof_node_cbs[i];
+            [cb waitUntilCompleted];
+            if ([cb status] == MTLCommandBufferStatusCompleted) {
+                ggml_metal_prof_node_gpu(ctx->prof, (int) i, [cb GPUStartTime], [cb GPUEndTime]);
+            }
+        }
+        [ctx->prof_node_cbs removeAllObjects];
+        ggml_metal_prof_node_done(ctx->prof);
+    }
+}
 
 ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
     GGML_LOG_INFO("%s: allocating\n", __func__);
@@ -188,12 +234,26 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         res->pipelines_ext = ggml_metal_pipelines_init();
 
+        res->prof = ggml_metal_prof_init(res->name);
+        for (int i = 0; i <= GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
+            res->prof_cbs[i] = nil;
+        }
+        res->prof_node_cbs = res->prof ? [[NSMutableArray alloc] init] : nil;
+
         return res;
     }
 }
 
 void ggml_metal_free(ggml_metal_t ctx) {
     GGML_LOG_INFO("%s: deallocating\n", __func__);
+
+    if (ctx->prof) {
+        ggml_metal_prof_harvest(ctx);
+        ggml_metal_prof_free(ctx->prof);
+        ctx->prof = NULL;
+        [ctx->prof_node_cbs release];
+        ctx->prof_node_cbs = nil;
+    }
 
     for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
         if (ctx->cmd_bufs[i].obj) {
@@ -252,10 +312,17 @@ const char * ggml_metal_get_name(ggml_metal_t ctx) {
 }
 
 void ggml_metal_synchronize(ggml_metal_t ctx) {
+    const uint64_t t_prof = ctx->prof ? ggml_metal_prof_now() : 0;
+
     // wait for any backend operations to finish
     if (ctx->cmd_buf_last) {
         [ctx->cmd_buf_last waitUntilCompleted];
         ctx->cmd_buf_last = nil;
+    }
+
+    if (ctx->prof) {
+        ggml_metal_prof_sync(ctx->prof, t_prof, ggml_metal_prof_now());
+        ggml_metal_prof_harvest(ctx);
     }
 
     // check status of all command buffers
@@ -274,6 +341,9 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
                 if (status == MTLCommandBufferStatusError) {
                     GGML_LOG_ERROR("error: %s\n", [[cmd_buf error].localizedDescription UTF8String]);
                 }
+                if (!ctx->has_error) {
+                    ggml_metal_device_log_memory(ctx->dev, "at the first failed command buffer");
+                }
                 ctx->has_error = true;
                 return;
             }
@@ -290,6 +360,10 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
                 GGML_LOG_ERROR("%s: error: command buffer %d failed with status %d\n", __func__, (int) i, (int) status);
                 if (status == MTLCommandBufferStatusError) {
                     GGML_LOG_ERROR("error: %s\n", [[cmd_buf error].localizedDescription UTF8String]);
+                }
+
+                if (!ctx->has_error) {
+                    ggml_metal_device_log_memory(ctx->dev, "at the first failed command buffer");
                 }
 
                 // release this and all remaining command buffers before returning
@@ -324,6 +398,7 @@ static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_te
 }
 
 void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    const uint64_t t_prof = ctx->prof ? ggml_metal_prof_now() : 0;
     @autoreleasepool {
         // wrap the source data into a Metal buffer
         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
@@ -367,9 +442,13 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, 
 
         [cmd_buf retain];
     }
+    if (t_prof) {
+        ggml_metal_prof_host(ctx->prof, 0, t_prof);
+    }
 }
 
 void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    const uint64_t t_prof = ctx->prof ? ggml_metal_prof_now() : 0;
     @autoreleasepool {
         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
         id<MTLBuffer> buf_dst = [device newBufferWithBytesNoCopy:data
@@ -412,6 +491,9 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
         ctx->cmd_buf_last = cmd_buf;
 
         [cmd_buf retain];
+    }
+    if (t_prof) {
+        ggml_metal_prof_host(ctx->prof, 1, t_prof);
     }
 }
 
@@ -481,11 +563,19 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         return GGML_STATUS_SUCCESS;
     }
 
-    // number of nodes encoded by the main thread (empirically determined)
-    const int n_main = MAX(64, 0.1*gf->n_nodes);
-
     // number of threads in addition to the main thread
     const int n_cb = ctx->n_cb;
+
+    // GGML_METAL_CB_SEQ: n_cb command buffers after the first, encoded in order by this thread
+    const bool cb_seq = n_cb >= 2 && n_cb == ggml_metal_cb_seq() && ctx->abort_callback == NULL;
+
+    // number of nodes encoded by the main thread (empirically determined)
+    const int n_main = cb_seq ? MIN(64, gf->n_nodes) : MAX(64, 0.1*gf->n_nodes);
+
+    if (ctx->prof) {
+        ggml_metal_prof_harvest(ctx);
+        ggml_metal_prof_graph_begin(ctx->prof, gf->n_nodes, n_cb);
+    }
 
     // keep the memory wired
     ggml_metal_device_rsets_keep_alive(ctx->dev);
@@ -509,7 +599,9 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
             int i = 0;
             for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
-                const int target = MIN(n_main + cb_idx*n_per_cb, gf->n_nodes);
+                // GGML_METAL_CB_SEQ: part cb_idx starts at n_main + 128 (2^cb_idx - 1)
+                const int target = cb_seq ? MIN(n_main + 128*((1 << cb_idx) - 1), gf->n_nodes)
+                                          : MIN(n_main + cb_idx*n_per_cb, gf->n_nodes);
                 while (i < target) {
                     i += ggml_metal_fusion_max(gf, i);
                 }
@@ -604,7 +696,20 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             }
         }
 
-        dispatch_apply(n_cb, ctx->d_queue, ctx->encode_async);
+        if (cb_seq) {
+            for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
+                ctx->encode_async(cb_idx);
+            }
+        } else {
+            dispatch_apply(n_cb, ctx->d_queue, ctx->encode_async);
+        }
+
+        if (ctx->prof) {
+            for (int i = 0; i <= n_cb; ++i) {
+                ctx->prof_cbs[i] = [ctx->cmd_bufs[i].obj retain];
+            }
+            ggml_metal_prof_graph_end(ctx->prof);
+        }
 
         // for debugging: block until graph is computed
         //[ctx->cmd_buf_last waitUntilCompleted];
@@ -732,12 +837,14 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
     // counters are race-free; override whatever the caller requested
     if (ggml_metal_fusion_info_stats(ctx->finfo)) {
         n_cb = 0;
+    } else if (ggml_metal_cb_seq() > 0) {
+        n_cb = ggml_metal_cb_seq();
     }
 
     if (ctx->n_cb != n_cb) {
         ctx->n_cb = MIN(n_cb, GGML_METAL_MAX_COMMAND_BUFFERS);
 
-        if (ctx->n_cb > 2) {
+        if (ctx->n_cb > 2 && ggml_metal_cb_seq() == 0) {
             GGML_LOG_WARN("%s: n_cb = %d, using n_cb > 2 is not recommended and can degrade the performance in some cases\n", __func__, n_cb);
         }
     }
@@ -760,6 +867,10 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
 
         id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs[cb_idx].obj;
 
+        if (ctx->prof) {
+            ggml_metal_prof_cb_begin(ctx->prof, cb_idx, idx_end - idx_start);
+        }
+
         ggml_metal_op_t ctx_op = ggml_metal_op_init(
             ctx->dev,
             cmd_buf,
@@ -771,8 +882,39 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
             ctx->capture_compute == 0,
             ctx->debug_graph);
 
+        // GGML_METAL_PROFILE=3: every node in a command buffer of its own, to read each node's GPU time; the slot's
+        // own command buffer is committed empty first (a queue holds at most 64 uncompleted command buffers, and the
+        // ones behind an uncommitted one cannot complete)
+        const bool per_node_cb = ctx->prof && ggml_metal_prof_level >= 3;
+        id<MTLCommandBuffer> node_cb = nil;
+
         for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
+            if (per_node_cb) {
+                id<MTLCommandBuffer> next = [ggml_metal_device_get_queue(ctx->dev) commandBufferWithUnretainedReferences];
+                ggml_metal_op_set_cmd_buf(ctx_op, next);
+                if (node_cb) {
+                    [node_cb commit];
+                } else {
+                    [cmd_buf commit];
+                }
+                node_cb = next;
+                [ctx->prof_node_cbs addObject:node_cb];
+            }
+
+            const uint64_t t_prof = ggml_metal_prof_level >= 2 ? ggml_metal_prof_now() : 0;
+
             const int res = ggml_metal_op_encode(ctx_op, idx);
+
+            if (t_prof) {
+                ggml_metal_prof_op(ggml_metal_op_node_op(ctx_op, idx), t_prof, res);
+            }
+
+            if (per_node_cb) {
+                char desc[256];
+                ggml_metal_op_node_desc(ctx_op, idx, res, desc, sizeof(desc));
+                ggml_metal_prof_node_add(ctx->prof, desc);
+            }
+
             if (res == 0) {
                 break;
             }
@@ -782,8 +924,18 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
 
         ggml_metal_op_free(ctx_op);
 
-        if (cb_idx < 2 || ctx->abort_callback == NULL) {
+        if (ctx->prof) {
+            ggml_metal_prof_cb_end(ctx->prof, cb_idx);
+        }
+
+        if (node_cb) {
+            [node_cb commit];
+        } else if (cb_idx < 2 || ctx->abort_callback == NULL) {
             [cmd_buf commit];
+
+            if (ctx->prof) {
+                ggml_metal_prof_cb_commit(ctx->prof, cb_idx);
+            }
         }
     });
 }
@@ -803,4 +955,8 @@ bool ggml_metal_supports_family(ggml_metal_t ctx, int family) {
 
 void ggml_metal_capture_next_compute(ggml_metal_t ctx) {
     ctx->capture_compute = 1;
+}
+
+struct ggml_metal_prof * ggml_metal_get_prof(ggml_metal_t ctx) {
+    return ctx->prof;
 }

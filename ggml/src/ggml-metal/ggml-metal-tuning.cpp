@@ -1,5 +1,7 @@
 #include "ggml-metal-tuning.h"
 
+#include <cstdlib>
+
 #include <cstddef>
 #include <cstring>
 #include <iterator>
@@ -1143,6 +1145,12 @@ fa_vec_cfg_t fa_vec_pick(int gpu_family, int dtype, int dk, int dv, int64_t ne11
     }
 
     const fa_vec_cfg_t baseline = fa_vec_baseline_cfg(dk, dv);
+
+    // GGML_METAL_FA_VEC_Q=Q (1, 2, 4; experiments): Q queries per threadgroup whenever there are at least Q queries
+    static const int env_q = getenv("GGML_METAL_FA_VEC_Q") ? atoi(getenv("GGML_METAL_FA_VEC_Q")) : 0;
+    if ((env_q == 1 || env_q == 2 || env_q == 4) && ne01 >= env_q) {
+        return { (int8_t) env_q, baseline.NE };
+    }
 
     const int ne11_b = fa_vec_ne11_bucket(ne11);
     if (ne11_b == 0) {

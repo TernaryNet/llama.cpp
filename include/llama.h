@@ -691,6 +691,22 @@ extern "C" {
     // the DFlash variant the model loader picked from the head of the draft
     LLAMA_API enum llama_dflash_variant llama_model_dflash_variant(const struct llama_model * model);
 
+    // DSpark drafts with a recurrent Markov head that samples in-graph (Inkling2) draw each draft token from the
+    // LLAMA_DSPARK_DRAFT_TOP_K largest logits of its slot, as the speculative draft samplers do (top-k, then temperature)
+    #define LLAMA_DSPARK_DRAFT_TOP_K 10
+
+    // The greedy chain of such a draft also reports, per drafted slot, the sum over the vocabulary of exp(logit - the
+    // largest logit), i.e. 1 / the probability of the drafted token, in element 1 of the slot's row (element 0 is the
+    // token). The speculative driver ends a greedy draft before the first slot whose probability is below a cut-off:
+    // --spec-draft-p-min when given, else this default. LLAMA_DSPARK_CONF_MIN=P at load sets another; 0: no cut-off
+    // and the sums are not computed.
+    // With a CUDA device the default is LLAMA_DSPARK_DRAFT_CONF_MIN_CUDA, applied to the product of the probabilities
+    // of the slots so far (llama_dspark_draft_conf_cum; LLAMA_DSPARK_CONF_CUM=0 / 1: per slot / on the product).
+    #define LLAMA_DSPARK_DRAFT_CONF_MIN      0.0f
+    #define LLAMA_DSPARK_DRAFT_CONF_MIN_CUDA 0.3f
+    LLAMA_API float llama_dspark_draft_conf_min(void);
+    LLAMA_API bool  llama_dspark_draft_conf_cum(void);
+
     // DFlash2 selector: number of candidate tokens the draft keeps per block position from its logits
     // (the packed lattice also holds the top_k x top_k pairwise transition scores); 0 if the model has no selector head
     LLAMA_API int32_t llama_model_dflash_selector_top_k(const struct llama_model * model);

@@ -13,6 +13,7 @@ kernel void kernel_bin_fuse_impl(
         device const char * src1,
         device       char * dst,
         uint3   tgpig[[threadgroup_position_in_grid]],
+        uint3   tgpg [[threadgroups_per_grid]],
         ushort3 tpitg[[thread_position_in_threadgroup]],
         ushort3   ntg[[threads_per_threadgroup]]) {
 #define FC_OP FC_bin_op
@@ -83,9 +84,13 @@ kernel void kernel_bin_fuse_impl(
     } else {
         const int i03 = tgpig.z;
         const int i02 = tgpig.y;
-        const int i01 = tgpig.x;
+        // a long row may be split over nseg threadgroups along x (grid x = ne01*nseg): segment seg starts at element
+        // seg*ntg.x and strides ntg.x*nseg
+        const int nseg = max(1, (int) tgpg.x/args.ne01);
+        const int i01  = tgpig.x%args.ne01;
+        const int seg  = tgpig.x/args.ne01;
 
-        if (i01 >= args.ne01) {
+        if (seg >= nseg) {
             return;
         }
 
@@ -99,7 +104,7 @@ kernel void kernel_bin_fuse_impl(
         if (FC_F == 1) {
             device const T1 * src1_ptr = (device const T1 *) (src1 + args.o1[0] + i13*args.nb13 + i12*args.nb12 + i11*args.nb11);
 
-            for (int i0 = tpitg.x; i0 < args.ne0; i0 += ntg.x) {
+            for (int i0 = seg*ntg.x + tpitg.x; i0 < args.ne0; i0 += ntg.x*nseg) {
                 const int i10 = FC_CB ? i0%args.ne10 : i0;
 
                 if (FC_OP == 0) {
@@ -124,7 +129,7 @@ kernel void kernel_bin_fuse_impl(
                 src1_ptr[j] = (device const T1 *) (src1 + args.o1[j] + i13*args.nb13 + i12*args.nb12 + i11*args.nb11);
             }
 
-            for (int i0 = tpitg.x; i0 < args.ne0; i0 += ntg.x) {
+            for (int i0 = seg*ntg.x + tpitg.x; i0 < args.ne0; i0 += ntg.x*nseg) {
                 const int i10 = FC_CB ? i0%args.ne10 : i0;
 
                 T res = src0_ptr[i0];
@@ -191,7 +196,8 @@ kernel void kernel_add_id(
     device       float * dst_row  = (device       float *)((device char *)dst  +  i1*nb1       + i2*nb2);
     device const float * src0_row = (device const float *)((device char *)src0 +  i1*args.nb01 + i2*args.nb02);
 
-    if (i11 == -1) {
+    // every id < 0 skips the slot, as -1 does (the CPU's rule)
+    if (i11 < 0) {
         for (int i0 = tpitg.x; i0 < args.ne0; i0 += ntg.x) {
             dst_row[i0] = src0_row[i0];
         }

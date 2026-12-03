@@ -162,6 +162,8 @@ json server_slot_stats::to_json() const {
     if (n_draft_tokens > 0) {
         base["draft_n"]          = n_draft_tokens;
         base["draft_n_accepted"] = n_draft_accepted;
+        // the target's verify steps of the drafts: accepted drafts per step = draft_n_accepted / draft_n_steps
+        base["draft_n_steps"]    = n_draft_verif_steps;
     }
 
     return base;

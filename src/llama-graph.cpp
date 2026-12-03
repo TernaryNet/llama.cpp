@@ -540,6 +540,20 @@ void llm_graph_input_rs::set_input(const llama_ubatch * ubatch) {
             data[i] = mctx->s_copy(i);
         }
     }
+
+    set_slot_order();
+}
+
+void llm_graph_input_rs::set_slot_order() {
+    if (!s_slot_rev) {
+        return;
+    }
+    const int64_t K = s_slot_rev->ne[0];
+    std::vector<int32_t> order(K);
+    for (int64_t i = 0; i < K; ++i) {
+        order[i] = (int32_t) (K - 1 - i);
+    }
+    ggml_backend_tensor_set(s_slot_rev, order.data(), 0, K*sizeof(int32_t));
 }
 
 bool llm_graph_input_rs::can_reuse(const llm_graph_params & params) {
@@ -1261,6 +1275,7 @@ void llm_graph_input_mem_hybrid::set_input(const llama_ubatch * ubatch) {
             data[i] = mctx->get_recr()->s_copy(i);
         }
     }
+    inp_rs->set_slot_order();
 }
 
 bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
@@ -1307,6 +1322,7 @@ void llm_graph_input_mem_hybrid_k::set_input(const llama_ubatch * ubatch) {
             data[i] = mctx->get_recr()->s_copy(i);
         }
     }
+    inp_rs->set_slot_order();
 }
 
 bool llm_graph_input_mem_hybrid_k::can_reuse(const llm_graph_params & params) {
@@ -1364,6 +1380,7 @@ void llm_graph_input_mem_hybrid_iswa::set_input(const llama_ubatch * ubatch) {
             data[i] = mctx->get_recr()->s_copy(i);
         }
     }
+    inp_rs->set_slot_order();
 }
 
 bool llm_graph_input_mem_hybrid_iswa::can_reuse(const llm_graph_params & params) {
@@ -1443,6 +1460,7 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
             data[i] = mctx->get_recr()->s_copy(i);
         }
     }
+    inp_rs->set_slot_order();
 }
 
 bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & params) {
@@ -2515,6 +2533,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
 
+    if (moe_in_rot_signs) {
+        // the router has read the primal input; the experts read the rotated one
+        cur = build_rot(cur, moe_in_rot_signs, moe_in_rot_had);
+        cb(cur, "ffn_moe_in_rot", il);
+    }
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
     if (weight_before_ffn) {
@@ -2529,6 +2552,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
         ggml_tensor * up = nullptr;
 
+        // the merged gate_up matmul output (the fused SITU reads it whole), and whether the down rotation's sign flip
+        // was done inside that op
+        ggml_tensor * gate_up_all  = nullptr;
+        bool          signs_folded = false;
+
         if (gate_up_exps) {
             // merged gate_up path: one mul_mat_id, then split into gate and up views
             ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached); // [n_ff*2, n_expert_used, n_tokens]
@@ -2538,6 +2566,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, ids);
                 cb(gate_up, "ffn_moe_gate_up_biased", il);
             }
+
+            gate_up_all = gate_up;
 
             const int64_t n_ff = gate_up->ne[0] / 2;
             cur = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
@@ -2607,6 +2637,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     const float beta = hparams.situ_beta;
                     const float lb   = hparams.situ_linear_beta;
 
+                    // one op from the merged gate_up output, with the down rotation's sign flip (Inkling); bit for bit
+                    if (cparams.fused_situ && gate_up_all) {
+                        cur = ggml_situ(ctx0, gate_up_all, beta, lb, moe_down_rot_signs);
+                        signs_folded = moe_down_rot_signs != nullptr;
+                        if (il >= 0) {
+                            res->add_fused_node({LLM_FUSED_OP_SITU, cur, il});
+                        }
+                        cb(cur, "ffn_moe_situ", il);
+                        break;
+                    }
+
                     ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
                     act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
                     if (lb > 0.0f) {
@@ -2663,6 +2704,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cur = amax_src1.res;
         }
 
+        if (moe_down_rot_signs) {
+            GGML_ASSERT(!signs_folded || amax_src1.res == nullptr);
+            cur = build_rot(cur, signs_folded ? nullptr : moe_down_rot_signs, moe_down_rot_had);
+            cb(cur, "ffn_moe_down_rot", il);
+        }
         ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached); // [n_embd, n_expert_used, n_tokens]
         //ggml_prec_set_src(experts, GGML_PREC_BF16, 1); // (see TODO above)
         cb(experts, "ffn_moe_down", il);
@@ -4217,14 +4263,33 @@ void llm_graph_context::build_conv_state_store(
     const int64_t K  = (int64_t) cparams.n_rs_seq + 1;
     const int64_t Kw = std::min(n, K);
 
-    // each conv layer builds its own slot order {K-1, ..., 0}, on the device of the layer, and takes its tail
-    // {Kw-1, ..., 0}; the size K never depends on the ubatch, so the reserved graph covers them all
-    ggml_tensor * s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
-    s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
-    s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
-    cb(s_slot_rev, "s_slot_rev", -1);
+    // the slot order of this ubatch, {Kw-1, ..., 0}: the tail of {K-1, ..., 0}. It is one graph input of Kw integers
+    // shared by the conv layers, read by each directly (a view per layer of an input that lives on another backend
+    // would be a scheduler copy per layer); the scheduler copies it to the device of the layers that read it. Built
+    // per layer it was an arange, a scale and a cast for every conv state: 576 kernels in a decode step of Inkling 2
+    // Mini with a draft model. LLAMA_RS_SLOT_ORDER_PER_LAYER=1: built in the graph by each layer, as before.
+    static const bool slot_order_per_layer = [] {
+        const char * e = getenv("LLAMA_RS_SLOT_ORDER_PER_LAYER");
+        return e != nullptr && atoi(e) != 0;
+    }();
+    if (!slot_order_per_layer && !inp->s_slot_rev) {
+        inp->s_slot_rev = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, Kw);
+        ggml_set_input(inp->s_slot_rev);
+        cb(inp->s_slot_rev, "s_slot_rev", -1);
+    }
+    ggml_tensor * slot_order;
+    if (!slot_order_per_layer && inp->s_slot_rev->ne[0] == Kw) {
+        slot_order = inp->s_slot_rev;
+    } else {
+        // each conv layer builds its own slot order {K-1, ..., 0}, on the device of the layer, and takes its tail
+        // {Kw-1, ..., 0}; the size K never depends on the ubatch, so the reserved graph covers them all
+        ggml_tensor * s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
+        s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
+        s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
+        cb(s_slot_rev, "s_slot_rev", -1);
 
-    ggml_tensor * slot_order = ggml_view_1d(ctx0, s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
+        slot_order = ggml_view_1d(ctx0, s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
+    }
 
     // window w starts at column n - (Kw - 1) + w (ascending time) and is rollback slot Kw - 1 - w,
     // consecutive windows start one element apart, so they overlap
@@ -4393,7 +4458,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * q_cur,
         ggml_tensor * k_cur,
         ggml_tensor * v_cur,
-        ggml_tensor * kq_b,
+        ggml_tensor * rel_table,
+        ggml_tensor * rel_sinks,
         ggml_tensor * sinks,
             float     kq_scale,
             int       il) const {
@@ -4407,14 +4473,41 @@ ggml_tensor * llm_graph_context::build_attn(
     //       needs a kv_rows flash attention with a per-head mask (CUDA has none)
     GGML_ASSERT(attn_mask.rows == nullptr);
 
+    ggml_tensor * rel_pos = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
+
     // a mask per head, in the dense layout of the input mask, which flash attention takes in F16
-    ggml_tensor * kq_mask = attn_mask.raw;
-    if (kq_mask->type != GGML_TYPE_F32) {
-        kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
-    }
-    kq_mask = ggml_add(ctx0, kq_b, kq_mask);
-    if (cparams.flash_attn) {
-        kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F16);
+    ggml_tensor * kq_mask = nullptr;
+    if (cparams.fused_rel_bias_mask) {
+        kq_mask = ggml_rel_bias_mask_ext(ctx0, rel_table, rel_pos, attn_mask.raw, rel_sinks, cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32);
+        res->add_fused_node({LLM_FUSED_OP_REL_BIAS_MASK, kq_mask, il});
+        if (rel_sinks) {
+            // a backend whose kernel has no sinks input rejects this variant: the probe then disables the sink fusion only
+            res->add_fused_node({LLM_FUSED_OP_REL_BIAS_SINK, kq_mask, il});
+        }
+    } else {
+        GGML_ASSERT(rel_sinks == nullptr && "the sinks input needs the fused relative-bias mask");
+
+        const int64_t n_head   = rel_table->ne[1];
+        const int64_t n_tokens = rel_table->ne[2];
+        const int64_t n_kv     = rel_pos->ne[0];
+        const int64_t n_stream = attn_mask.raw->ne[3];
+
+        // gather by distance: only the gathered bias is n_kv x n_tokens x n_head
+        ggml_tensor * table = ggml_cont(ctx0, ggml_permute(ctx0, rel_table, 1, 0, 2, 3));
+
+        ggml_tensor * kq_b = ggml_get_rows(ctx0, table, rel_pos);
+        kq_b = ggml_reshape_4d(ctx0, kq_b, n_head, n_kv, n_tokens/n_stream, n_stream);
+        kq_b = ggml_cont(ctx0, ggml_permute(ctx0, kq_b, 2, 0, 1, 3));
+        cb(kq_b, "kq_b", il);
+
+        kq_mask = attn_mask.raw;
+        if (kq_mask->type != GGML_TYPE_F32) {
+            kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F32);
+        }
+        kq_mask = ggml_add(ctx0, kq_b, kq_mask);
+        if (cparams.flash_attn) {
+            kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F16);
+        }
     }
     cb(kq_mask, "kq_mask_rel_pos", il);
 
@@ -4753,4 +4846,21 @@ int32_t llama_relative_position_bucket(llama_pos x, llama_pos y, uint64_t n_buck
     relative_bucket += (relative_position < max_exact ? relative_position : relative_position_if_large);
 
     return relative_bucket;
+}
+
+ggml_tensor * llm_graph_context::build_rot(ggml_tensor * x, ggml_tensor * signs, ggml_tensor * had) const {
+    const int64_t b = had->ne[0];
+    GGML_ASSERT(had->ne[1] == b);
+    GGML_ASSERT(x->ne[0] % b == 0);
+    // y = D x; ggml_mul writes a new contiguous tensor, so the reshape below is valid
+    // signs == NULL: x already holds D x (Inkling's fused SITU flips the signs), contiguous
+    GGML_ASSERT(signs ? signs->ne[0] == x->ne[0] : ggml_is_contiguous(x));
+    ggml_tensor * y = signs ? ggml_mul(ctx0, x, signs) : x;
+    y = ggml_reshape_2d(ctx0, y, b, ggml_nelements(y) / b);
+    // mul_mat(had, y)[m, n] = sum_k had[k][m] y[k, n] = (H y)[m] (H symmetric)
+    y = ggml_mul_mat(ctx0, had, y);
+    if ((had == moe_in_rot_had && moe_in_rot_fwht) || (had == moe_down_rot_had && moe_down_rot_fwht)) {
+        ggml_mul_mat_set_hint(y, GGML_HINT_SRC0_IS_HADAMARD);
+    }
+    return ggml_reshape_4d(ctx0, y, x->ne[0], x->ne[1], x->ne[2], x->ne[3]);
 }

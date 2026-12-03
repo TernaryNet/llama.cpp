@@ -37,6 +37,9 @@ void ggml_metal_set_abort_callback  (ggml_metal_t ctx, ggml_abort_callback abort
 bool ggml_metal_supports_family     (ggml_metal_t ctx, int family);
 void ggml_metal_capture_next_compute(ggml_metal_t ctx);
 
+// GGML_METAL_PROFILE (ggml-metal-prof.h): NULL when off
+struct ggml_metal_prof * ggml_metal_get_prof(ggml_metal_t ctx);
+
 #ifdef __cplusplus
 }
 #endif

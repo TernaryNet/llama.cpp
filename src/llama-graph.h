@@ -53,6 +53,14 @@ enum llm_fused_op {
     LLM_FUSED_OP_DSV4_HC_COMB,
     LLM_FUSED_OP_DSV4_HC_POST,
     LLM_FUSED_OP_TOP_K_MASK,
+    LLM_FUSED_OP_REL_BIAS_MASK,
+    LLM_FUSED_OP_REL_BIAS_SINK,
+    LLM_FUSED_OP_CLIP_ROWS,
+    LLM_FUSED_OP_SHORT_CONV,
+    LLM_FUSED_OP_DEPTH_MIX,
+    LLM_FUSED_OP_SITU,
+    LLM_FUSED_OP_RMS_NORM_CAT,
+    LLM_FUSED_OP_GATED_UPDATE,
 };
 
 enum llm_ffn_op_type : int {
@@ -322,6 +330,13 @@ public:
     // and shared across layers which use build_rs
     ggml_tensor * s_copy_main; // I32 [n_seqs]
     ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
+
+    // the rollback slot order {Kw - 1, ..., 0} of the conv-state snapshots of this ubatch (build_conv_state_store), one
+    // input shared by every conv layer of the graph; nullptr when the graph keeps no snapshots
+    ggml_tensor * s_slot_rev = nullptr; // I32 [min(n_seq_tokens, n_rs_seq + 1)]
+
+    // writes s_slot_rev (the inputs that wrap this one call it from their set_input)
+    void set_slot_order();
 
     const llama_memory_recurrent_context * mctx;
 
@@ -1247,6 +1262,21 @@ struct llm_graph_context {
                      int   il) const;
 
     // build MoE FFN without bias tensors
+    // x -> H (D x) along dim 0: D = diag(signs), H = a symmetric b x b block applied to each run of b values
+    // (the activation side of tq's rotated weights W D H).
+    ggml_tensor * build_rot(ggml_tensor * x, ggml_tensor * signs, ggml_tensor * had) const;
+
+    // When set (per layer, by the model graph), build_moe_ffn rotates the experts' input after routing and the down
+    // projection's input.
+    mutable ggml_tensor * moe_in_rot_signs   = nullptr;
+    mutable ggml_tensor * moe_in_rot_had     = nullptr;
+    mutable ggml_tensor * moe_down_rot_signs = nullptr;
+    mutable ggml_tensor * moe_down_rot_had   = nullptr;
+    // set by the model graph when the rotation blocks are known to be the normalized Sylvester Hadamard matrix: that
+    // rotation's matmul then carries GGML_HINT_SRC0_IS_HADAMARD (backends run it as a fast Walsh-Hadamard transform)
+    mutable bool          moe_in_rot_fwht    = false;
+    mutable bool          moe_down_rot_fwht  = false;
+
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
              ggml_tensor * gate_inp,
@@ -1534,17 +1564,18 @@ struct llm_graph_context {
             uint32_t extent,
             uint32_t extent_swa) const;
 
-    // kq_b is added to the KQ mask, after the KQ scale
+    // the bias of each cell's distance bin (the distances of inp) is added to the KQ mask, after the KQ scale
     ggml_tensor * build_attn(
             llm_graph_input_mem_hybrid_iswa_rel * inp,
             ggml_tensor * wo,
             ggml_tensor * wo_b,
             ggml_tensor * wo_s,
-            ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
-            ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
-            ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
-            ggml_tensor * kq_b,  // [n_kv, n_tokens/n_stream, n_head_q, n_stream]
-            ggml_tensor * sinks, // [n_head_q]
+            ggml_tensor * q_cur,     // [n_embd_head_q, n_head_q, n_tokens]
+            ggml_tensor * k_cur,     // [n_embd_head_k, n_head_k, n_tokens]
+            ggml_tensor * v_cur,     // [n_embd_head_v, n_head_v, n_tokens]
+            ggml_tensor * rel_table, // [n_bins, n_head_q, n_tokens] f32, the bias of every distance bin
+            ggml_tensor * rel_sinks, // [n_head_q, n_tokens] f32 or nullptr: sink logits subtracted from the bias (fused op only)
+            ggml_tensor * sinks,     // [n_head_q]
                   float   kq_scale,
                     int   il) const;
 

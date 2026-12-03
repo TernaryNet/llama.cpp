@@ -663,7 +663,8 @@ static __global__ void quantize_mmq_few_q8_1(
 template <mmq_q8_1_ds_layout ds_layout>
 static __global__ void quantize_mmq_few_id_q8_1(
         const float * x_ptr, const int32_t * ids, void * vy_ptr, int * pairs, const int64_t ne00, const int64_t s11, const int64_t s12,
-        const int ne11, const int n_experts, const int n_expert_used, const int64_t si1, const int npairs_max) {
+        const int ne11, const int n_experts, const int n_expert_used, const int64_t si1, const int npairs_max,
+        float * dst_zero, const int64_t ne0_zero, const int64_t s1_zero, const int64_t s2_zero) {
     // per expert: bit t set if token t uses it and the index of its first pair; then the total number of pairs
     extern __shared__ unsigned int data_mmq_few_id[];
     unsigned int * tokens = data_mmq_few_id;
@@ -681,29 +682,53 @@ static __global__ void quantize_mmq_few_id_q8_1(
         return e >= 0 && e < n_experts ? e : -1; // other ids skip the slot
     };
 
+    // mmid negid: has_dup = some token uses an expert in two slots; tokens[e] then holds the entry count, not the bitmask
+    __shared__ int has_dup;
     for (int e = threadIdx.x; e < n_experts; e += blockDim.x) {
         tokens[e] = 0;
+    }
+    if (threadIdx.x == 0) {
+        has_dup = 0;
     }
     __syncthreads();
     for (int i = threadIdx.x; i < nentries; i += blockDim.x) {
         const int e = expert_of(i);
         if (e >= 0) {
-            atomicOr(&tokens[e], 1u << (i / n_expert_used));
+            const unsigned int bit = 1u << (i / n_expert_used);
+            if (atomicOr(&tokens[e], bit) & bit) {
+                has_dup = 1;
+            }
         }
     }
     __syncthreads();
+    if (has_dup) {
+        for (int e = threadIdx.x; e < n_experts; e += blockDim.x) {
+            tokens[e] = 0;
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < nentries; i += blockDim.x) {
+            const int e = expert_of(i);
+            if (e >= 0) {
+                atomicAdd(&tokens[e], 1u);
+            }
+        }
+        __syncthreads();
+    }
+    auto count = [&](const int e) {
+        return has_dup ? int(tokens[e]) : __popc(tokens[e]);
+    };
     if (threadIdx.x < WARP_SIZE) {
         const int per_lane = (n_experts + WARP_SIZE - 1) / WARP_SIZE;
         const int e0       = min(int(threadIdx.x)*per_lane, n_experts);
         const int e1       = min(e0 + per_lane, n_experts);
         int n = 0;
         for (int e = e0; e < e1; ++e) {
-            n += (__popc(tokens[e]) + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
+            n += (count(e) + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
         }
         int p = warp_prefix_inclusive_sum<int>(n) - n;
         for (int e = e0; e < e1; ++e) {
             pair0[e] = p;
-            p += (__popc(tokens[e]) + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
+            p += (count(e) + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
         }
         if (threadIdx.x == WARP_SIZE - 1) {
             npairs = p;
@@ -712,7 +737,14 @@ static __global__ void quantize_mmq_few_id_q8_1(
     __syncthreads();
 
     auto rank = [&](const int i, const int e) {
-        return __popc(tokens[e] & ((1u << (i / n_expert_used)) - 1u));
+        if (!has_dup) {
+            return __popc(tokens[e] & ((1u << (i / n_expert_used)) - 1u));
+        }
+        int r = 0; // mmid negid: the number of earlier entries with the same expert
+        for (int i1 = 0; i1 < i; ++i1) {
+            r += expert_of(i1) == e;
+        }
+        return r;
     };
 
     if (blockIdx.x == 0 && blockIdx.y == 0) {
@@ -726,7 +758,7 @@ static __global__ void quantize_mmq_few_id_q8_1(
             pair[2 + r % MMQ_FEW_NCOLS] = i;
             if (r % MMQ_FEW_NCOLS == 0) {
                 pair[0] = e;
-                pair[1] = min(__popc(tokens[e]) - r, MMQ_FEW_NCOLS);
+                pair[1] = min(count(e) - r, MMQ_FEW_NCOLS);
             }
         }
         for (int p = npairs + threadIdx.x; p < npairs_max; p += blockDim.x) {
@@ -736,6 +768,15 @@ static __global__ void quantize_mmq_few_id_q8_1(
 
     const int     e  = expert_of(blockIdx.x);
     const int64_t i0 = ((int64_t)blockDim.x*blockIdx.y + threadIdx.x)*4;
+    // mmid negid: the blocks of a skipped entry (id < 0) write its zero row of the result, one slice each
+    if (e < 0 && dst_zero) {
+        const int64_t slice = (ne0_zero + gridDim.y - 1) / gridDim.y;
+        float * row = dst_zero + (blockIdx.x / n_expert_used)*s2_zero + (blockIdx.x % n_expert_used)*s1_zero;
+        for (int64_t i = blockIdx.y*slice + threadIdx.x; i < min((blockIdx.y + 1)*slice, ne0_zero); i += blockDim.x) {
+            row[i] = 0.0f;
+        }
+        return;
+    }
     if (e < 0 || i0 >= ne00) {
         return;
     }
@@ -773,7 +814,8 @@ void quantize_mmq_few_q8_1_cuda(
 
 void quantize_mmq_few_id_q8_1_cuda(
         const float * x, const int32_t * ids, void * vy, int * pairs, const mmq_q8_1_ds_layout ds_layout, const int64_t ne00, const int64_t s11, const int64_t s12,
-        const int64_t ne11, const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens, const int64_t si1, const int64_t npairs_max, cudaStream_t stream) {
+        const int64_t ne11, const int64_t n_experts, const int64_t n_expert_used, const int64_t n_tokens, const int64_t si1, const int64_t npairs_max, cudaStream_t stream,
+        float * dst_zero, const int64_t ne0_zero, const int64_t s1_zero, const int64_t s2_zero) {
     GGML_ASSERT(ne00 % QK_K == 0);
     GGML_ASSERT(n_tokens <= 32); // one bit per token
 
@@ -786,11 +828,13 @@ void quantize_mmq_few_id_q8_1_cuda(
     switch (ds_layout) {
         case MMQ_Q8_1_DS_LAYOUT_D4:
             ggml_cuda_kernel_launch(quantize_mmq_few_id_q8_1<MMQ_Q8_1_DS_LAYOUT_D4>, launch_params,
-                x, ids, vy, pairs, ne00, s11, s12, (int) ne11, (int) n_experts, (int) n_expert_used, si1, (int) npairs_max);
+                x, ids, vy, pairs, ne00, s11, s12, (int) ne11, (int) n_experts, (int) n_expert_used, si1, (int) npairs_max,
+                dst_zero, ne0_zero, s1_zero, s2_zero);
             break;
         case MMQ_Q8_1_DS_LAYOUT_DS4:
             ggml_cuda_kernel_launch(quantize_mmq_few_id_q8_1<MMQ_Q8_1_DS_LAYOUT_DS4>, launch_params,
-                x, ids, vy, pairs, ne00, s11, s12, (int) ne11, (int) n_experts, (int) n_expert_used, si1, (int) npairs_max);
+                x, ids, vy, pairs, ne00, s11, s12, (int) ne11, (int) n_experts, (int) n_expert_used, si1, (int) npairs_max,
+                dst_zero, ne0_zero, s1_zero, s2_zero);
             break;
         default:
             GGML_ABORT("fatal error");

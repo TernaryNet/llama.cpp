@@ -1219,6 +1219,10 @@ size_t llama_batch_ext_select_n_embd_state(llama_context_type ctx_type, const ll
     if (hparams.lilicorr_candidate_topk > 0) {
         return hparams.n_embd_inp();
     }
+    // Inkling2 DSpark: the Markov head's context (f_rnn) of the block tokens
+    if (hparams.dspark_rnn_ctx) {
+        return hparams.n_embd;
+    }
     return 0;
 }
 

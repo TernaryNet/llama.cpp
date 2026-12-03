@@ -124,6 +124,14 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sum_rows 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cumsum_blk        (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_cumsum_add        (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_tri               (ggml_metal_library_t lib, const struct ggml_tensor * op);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rel_bias_mask     (ggml_metal_library_t lib, const struct ggml_tensor * op, bool hz);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ              (ggml_metal_library_t lib, const struct ggml_tensor * op);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_update      (ggml_metal_library_t lib, const struct ggml_tensor * op);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rms_norm_cat      (ggml_metal_library_t lib, const struct ggml_tensor * op);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix         (ggml_metal_library_t lib, const struct ggml_tensor * op, bool c4);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix_1p      (ggml_metal_library_t lib, int k, int q);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_clip_rows         (ggml_metal_library_t lib, const struct ggml_tensor * op);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_short_conv        (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_soft_max          (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask        (ggml_metal_library_t lib, const struct ggml_tensor * op, bool fill, bool has_score, bool has_blocks, bool has_extra, bool vec);
@@ -140,6 +148,11 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mm
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_auto   (ggml_metal_library_t lib, const struct ggml_tensor * op, bool add);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm            (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv            (ggml_metal_library_t lib, const struct ggml_tensor * op);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_smallk     (ggml_metal_library_t lib, int nl);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_smallk_nc  (ggml_metal_library_t lib, int nl);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_rows_nc    (ggml_metal_library_t lib);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q8_0_shortk(ggml_metal_library_t lib, int nb);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_q5_0_wb   (ggml_metal_library_t lib, int g, int nr);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_map0    (ggml_metal_library_t lib, int ne02, int ne20);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id_zero    (ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_id         (ggml_metal_library_t lib, const struct ggml_tensor * op);
@@ -317,6 +330,14 @@ struct ggml_metal_device_props {
     int gpu_family;
 
     int op_offload_min_batch_size;
+
+    // the most memory (bytes) the Metal buffers bound in one compute encoder may add up to, and the Metal allocation
+    // above which the residency sets stop holding every buffer resident: 15/16 of max_working_set_size, or
+    // GGML_METAL_ENCODER_BUDGET_MIB (0 = no limit, the previous behaviour)
+    size_t encoder_budget;
+
+    // the largest view a mapped (mmap) buffer is split into; max_buffer_size unless GGML_METAL_MAP_VIEW_MIB is set
+    size_t map_view_size;
 };
 
 typedef struct ggml_metal_event * ggml_metal_event_t;
@@ -380,6 +401,16 @@ void   ggml_metal_buffer_clear        (ggml_metal_buffer_t buf, uint8_t value);
 // Metal buffer based on the host memory pointer
 //
 struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, const struct ggml_tensor * t);
+
+// the device's current Metal allocation (currentAllocatedSize), bytes
+size_t ggml_metal_device_get_allocated_size(ggml_metal_device_t dev);
+
+// the length in bytes of the Metal buffer of a buffer id
+size_t ggml_metal_buffer_id_length(struct ggml_metal_buffer_id bid);
+
+// logs the device's Metal allocation, the working-set size and, where the OS reports them, the app's remaining
+// memory and the system's free memory (used when a command buffer fails)
+void ggml_metal_device_log_memory(ggml_metal_device_t dev, const char * when);
 
 #ifdef __cplusplus
 }

@@ -212,6 +212,153 @@ static bool ggml_cuda_op_fwht_impl(ggml_backend_cuda_context & ctx, const ggml_t
     }
 }
 
+// The Walsh-Hadamard transform of fwht_cuda<N, float> fused into the q8_1 quantization of quantize_q8_1 (the src1 of an
+// MMVQ matmul), optionally after the sign multiply of a ggml_mul (x * signs, signs broadcast over the rows).
+// x: rows of ne10 values (ne10 a multiple of N), contiguous; y: the q8_1 blocks of rows of ne10_padded values, the
+// layout quantize_row_q8_1_cuda writes for a contiguous src1. One warp per transform row of N values: lane l holds
+// values i*32 + l of the row, so register i of the 32 lanes is one q8_1 block. Every value goes through the same
+// expressions as in the separate kernels (the product x*s rounded, times the scale rounded, the butterflies in the
+// same order, then amax / 127, roundf(x / d) and the integer sum), so the blocks are the same bit for bit; the
+// transformed floats are not written. Warps past the transform rows write the zero blocks of the row padding.
+template <int N, bool has_signs>
+__launch_bounds__(4*ggml_cuda_get_physical_warp_size(), 1)
+__global__ void fwht_quantize_q8_1(const float * x, const float * signs, block_q8_1 * y, const int64_t n_rows,
+        const int64_t rows_per_row, const int64_t ne10, const int64_t ne10_padded, const int64_t n_pad_blocks,
+        const float scale) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    static_assert(warp_size == QK8_1, "one q8_1 block per register of a warp");
+
+    ggml_cuda_pdl_lc();
+
+    const int64_t r    = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    const int     lane = threadIdx.x;
+
+    if (r >= n_rows) {
+        // the zero blocks of the padding [ne10, ne10_padded) of every row, as quantize_q8_1 writes them for x = 0
+        const int64_t p = r - n_rows;
+        if (p >= n_pad_blocks) {
+            return;
+        }
+        const int64_t n_pad_row = (ne10_padded - ne10) / QK8_1;
+        const int64_t row       = p / n_pad_row;
+        const int64_t ib        = (row * ne10_padded + ne10) / QK8_1 + p % n_pad_row;
+        ggml_cuda_pdl_sync();
+        y[ib].qs[lane] = 0;
+        if (lane == 0) {
+            y[ib].ds = make_half2(0.0f, 0.0f);
+        }
+        return;
+    }
+
+    // transform row r: row r / rows_per_row of x, values [c0, c0 + N)
+    const int64_t row = r / rows_per_row;
+    const int64_t c0  = (r % rows_per_row) * N;
+
+    static constexpr int el_w = N / warp_size;
+    float reg[el_w];
+
+    ggml_cuda_pdl_sync();
+#pragma unroll
+    for (int i = 0; i < el_w; ++i) {
+        const int64_t c = c0 + i * warp_size + lane;
+        float v = x[row * ne10 + c];
+        if constexpr (has_signs) {
+            v = v * signs[c];
+        }
+        reg[i] = v * scale;
+    }
+
+#pragma unroll
+    for (int h = 1; h < warp_size; h *= 2) {
+#pragma unroll
+        for (int j = 0; j < el_w; j++) {
+            const float val  = reg[j];
+            const float val2 = ggml_cuda_shfl_xor(val, h, warp_size);
+
+            reg[j] = (lane & h) == 0 ? val + val2 : val2 - val;
+        }
+    }
+
+#pragma unroll
+    for (int h = warp_size; h < N; h *= 2) {
+        const int step = h / warp_size;
+#pragma unroll
+        for (int j = 0; j < el_w; j += 2 * step) {
+#pragma unroll
+            for (int k = 0; k < step; k++) {
+                const float a = reg[j + k];
+                const float b = reg[j + k + step];
+
+                reg[j + k]        = a + b;
+                reg[j + k + step] = a - b;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < el_w; ++i) {
+        const float xi = reg[i];
+        float amax = fabsf(xi);
+
+        amax = warp_reduce_max<QK8_1>(amax);
+
+        const float  d = amax / 127.0f;
+        const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+
+        const int sum = warp_reduce_sum<QK8_1>((int) q);
+
+        const int64_t ib = (row * ne10_padded + c0 + i * warp_size) / QK8_1;
+        y[ib].qs[lane] = q;
+        if (lane == 0) {
+            y[ib].ds = make_half2(d, d * sum);
+        }
+    }
+}
+
+bool ggml_cuda_fwht_quantize_q8_1_supported(int n, int warp_size) {
+    return warp_size == QK8_1 && (n == 64 || n == 128 || n == 256 || n == 512);
+}
+
+void ggml_cuda_fwht_quantize_q8_1(const float * x, const float * signs, int n, void * vy, int64_t ne10,
+        int64_t ne10_padded, int64_t n_rows_x, cudaStream_t stream) {
+    GGML_ASSERT(ne10 % n == 0 && ne10_padded % QK8_1 == 0 && ne10_padded >= ne10);
+
+    const int64_t rows_per_row = ne10 / n;
+    const int64_t n_rows       = n_rows_x * rows_per_row;
+    const int64_t n_pad_blocks = n_rows_x * ((ne10_padded - ne10) / QK8_1);
+
+    const int     rows_per_block = 4;
+    const int64_t num_blocks     = (n_rows + n_pad_blocks + rows_per_block - 1) / rows_per_block;
+
+    const dim3 grid_dims(num_blocks, 1, 1);
+    const dim3 block_dims(QK8_1, rows_per_block, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
+
+    const float scale = 1 / sqrtf(n);
+    block_q8_1 * y = (block_q8_1 *) vy;
+
+#define FWHT_QUANTIZE_CASE(N_)                                                                                         \
+    case N_:                                                                                                           \
+        if (signs) {                                                                                                   \
+            ggml_cuda_kernel_launch(fwht_quantize_q8_1<N_, true>, launch_params, x, signs, y, n_rows, rows_per_row,    \
+                ne10, ne10_padded, n_pad_blocks, scale);                                                               \
+        } else {                                                                                                       \
+            ggml_cuda_kernel_launch(fwht_quantize_q8_1<N_, false>, launch_params, x, signs, y, n_rows, rows_per_row,   \
+                ne10, ne10_padded, n_pad_blocks, scale);                                                               \
+        }                                                                                                              \
+        break;
+
+    switch (n) {
+        FWHT_QUANTIZE_CASE(64)
+        FWHT_QUANTIZE_CASE(128)
+        FWHT_QUANTIZE_CASE(256)
+        FWHT_QUANTIZE_CASE(512)
+        default:
+            GGML_ABORT("fwht_quantize_q8_1: unsupported block size %d", n);
+    }
+#undef FWHT_QUANTIZE_CASE
+}
+
 bool ggml_cuda_op_mul_mat_use_fwht(const struct ggml_tensor * op) {
     const struct ggml_tensor * a = op->src[0];
     const struct ggml_tensor * b = op->src[1];

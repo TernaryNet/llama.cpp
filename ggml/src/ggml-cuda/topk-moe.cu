@@ -13,6 +13,12 @@ struct topk_moe_config {
     bool delayed_softmax;
     int  n_groups;
     int  n_group_used;
+    // with_norm, the chain RESHAPE -> SUM_ROWS -> SCALE -> DIV -> RESHAPE bit for bit: weight k summed in lane k (as
+    // sum_rows lays the row out, then the same warp_reduce_sum), sum*norm_s + norm_b (scale_f32), then a division
+    // (op_div); needs n_expert_used <= the warp size
+    bool  norm_div;
+    float norm_s;
+    float norm_b;
 };
 
 // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
@@ -322,17 +328,27 @@ __global__ void topk_moe_cuda(const float *         logits,
 
         if ((k & (warp_size - 1)) == threadIdx.x) {
             output_weights[k / warp_size] = max_val;
+            if (config.norm_div) {
+                wt_sum += max_val;
+            }
         }
 
         if ((max_expert & (warp_size - 1)) == threadIdx.x) {
             ids[k] = max_expert;
-            if (config.with_norm) {
+            if (config.with_norm && !config.norm_div) {
                 wt_sum += max_val;
             }
         }
     }
 
-    if (config.with_norm) {
+    if (config.with_norm && config.norm_div) {
+        wt_sum = warp_reduce_sum<warp_size>(wt_sum);
+        wt_sum = config.norm_s * wt_sum + config.norm_b;
+
+        for (int i = 0; i < experts_per_thread; i++) {
+            output_weights[i] = output_weights[i] / wt_sum;
+        }
+    } else if (config.with_norm) {
         wt_sum              = warp_reduce_sum<warp_size>(wt_sum);
         wt_sum              = max(wt_sum, clamp_val);
         const float inv_sum = 1.0f / wt_sum;
@@ -462,11 +478,6 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
 
     const bool with_norm = clamp != nullptr;
 
-    float clamp_val = -INFINITY;
-    if (clamp) {
-        clamp_val = ggml_get_op_params_f32(clamp, 0);
-    }
-
     topk_moe_config config;
     config.use_sigmoid       = args.sigmoid;
     config.use_sqrt_softplus = args.sqrt_softplus;
@@ -474,6 +485,20 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     config.delayed_softmax   = args.delayed_softmax;
     config.n_groups          = args.n_groups;
     config.n_group_used      = args.n_group_used;
+    config.norm_div          = false;
+    config.norm_s            = 1.0f;
+    config.norm_b            = 0.0f;
+
+    // the norm's guard: a CLAMP (min), or a SCALE (sum*s + b) with the chain's arithmetic
+    float clamp_val = -INFINITY;
+    if (clamp && clamp->op == GGML_OP_SCALE) {
+        GGML_ASSERT(n_expert_used <= ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size);
+        config.norm_div = true;
+        config.norm_s   = ggml_get_op_params_f32(clamp, 0);
+        config.norm_b   = ggml_get_op_params_f32(clamp, 1);
+    } else if (clamp) {
+        clamp_val = ggml_get_op_params_f32(clamp, 0);
+    }
 
     if (bias) {
         launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,

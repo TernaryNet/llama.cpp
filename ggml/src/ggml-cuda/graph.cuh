@@ -57,6 +57,10 @@ struct ggml_cuda_graph {
     struct node_properties {
         ggml_tensor node;
         void *   node_src_data_ptrs[GGML_MAX_SRC];
+        // fork: the sources' types too. Two graphs whose nodes are the same bytes at the same addresses can still
+        // differ in a source's type when the types have one element size (F16 and BF16 weights): the kernel the
+        // captured graph holds is then the other type's.
+        int32_t  node_src_type[GGML_MAX_SRC];
         int64_t  node_src_ne[GGML_MAX_SRC][GGML_MAX_DIMS];
         size_t   node_src_nb[GGML_MAX_SRC][GGML_MAX_DIMS];
     };

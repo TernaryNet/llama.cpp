@@ -7,3 +7,5 @@
 ggml-common.h
 **/*.swp
 !peg-parser
+!ink-metal-shim/
+!ink-metal-shim/metal_stdlib

@@ -234,9 +234,57 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_0,
         .nrows                    = 1,
     },
+    [GGML_TYPE_U9_1] = {
+        .from_float               = quantize_row_u9_1,
+        .vec_dot                  = ggml_vec_dot_u9_1_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+#if defined(__ARM_NEON) && defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+        .nrows                    = 2,
+#else
+        .nrows                    = 1,
+#endif
+    },
+    [GGML_TYPE_T3_1] = {
+        .from_float               = quantize_row_t3_1,
+        .vec_dot                  = ggml_vec_dot_t3_1_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+#if defined(__ARM_NEON) && defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+        .nrows                    = 2,
+#else
+        .nrows                    = 1,
+#endif
+    },
     [GGML_TYPE_Q2_0] = {
         .from_float               = quantize_row_q2_0,
         .vec_dot                  = ggml_vec_dot_q2_0_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_P5_1] = {
+        .from_float               = quantize_row_p5_1,
+        .vec_dot                  = ggml_vec_dot_p5_1_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+#if defined(__ARM_NEON) && defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
+        .nrows                    = 2,
+#else
+        .nrows                    = 1,
+#endif
+    },
+    [GGML_TYPE_T3_0] = {
+        .from_float               = quantize_row_t3_0,
+        .vec_dot                  = ggml_vec_dot_t3_0_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_U9_0] = {
+        .from_float               = quantize_row_u9_0,
+        .vec_dot                  = ggml_vec_dot_u9_0_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_P5_0] = {
+        .from_float               = quantize_row_p5_0,
+        .vec_dot                  = ggml_vec_dot_p5_0_q8_0,
         .vec_dot_type             = GGML_TYPE_Q8_0,
         .nrows                    = 1,
     },
@@ -1693,9 +1741,9 @@ static void ggml_compute_forward_mul_mat_id(
             for (int id = 0; id < n_ids; ++id) {
                 const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
 
-                assert(i02 == -1 || (i02 >= 0 && i02 < n_as));
+                assert(i02 < n_as); // mmid negid: every id < 0 skips the slot, as -1 does
 
-                if (i02 == -1) {
+                if (i02 < 0) {
                     memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
                     continue;
                 }
@@ -2151,6 +2199,34 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_top_k_mask(params, tensor);
             } break;
+        case GGML_OP_REL_BIAS_MASK:
+            {
+                ggml_compute_forward_rel_bias_mask(params, tensor);
+            } break;
+        case GGML_OP_CLIP_ROWS:
+            {
+                ggml_compute_forward_clip_rows(params, tensor);
+            } break;
+        case GGML_OP_SHORT_CONV:
+            {
+                ggml_compute_forward_short_conv(params, tensor);
+            } break;
+        case GGML_OP_DEPTH_MIX:
+            {
+                ggml_compute_forward_depth_mix(params, tensor);
+            } break;
+        case GGML_OP_SITU:
+            {
+                ggml_compute_forward_situ(params, tensor);
+            } break;
+        case GGML_OP_RMS_NORM_CAT:
+            {
+                ggml_compute_forward_rms_norm_cat(params, tensor);
+            } break;
+        case GGML_OP_GATED_UPDATE:
+            {
+                ggml_compute_forward_gated_update(params, tensor);
+            } break;
         case GGML_OP_MAP_CUSTOM1:
             {
                 ggml_compute_forward_map_custom1(params, tensor);
@@ -2334,6 +2410,13 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
         case GGML_OP_TOP_K_MASK:
+        case GGML_OP_REL_BIAS_MASK:
+        case GGML_OP_CLIP_ROWS:
+        case GGML_OP_SHORT_CONV:
+        case GGML_OP_DEPTH_MIX:
+        case GGML_OP_SITU:
+        case GGML_OP_RMS_NORM_CAT:
+        case GGML_OP_GATED_UPDATE:
             {
                 n_tasks = n_threads;
             } break;
@@ -2968,6 +3051,15 @@ struct ggml_cplan ggml_graph_plan(
                             (node->src[0]->type == GGML_TYPE_BF16 && node->type != GGML_TYPE_BF16)) {
                             cur = ggml_type_size(GGML_TYPE_F32) * node->src[0]->ne[0] * n_tasks;
                         }
+                    } break;
+                case GGML_OP_DEPTH_MIX:
+                    {
+                        // the normalized states and their transpose, the scores, a softmax row per thread
+                        const int64_t d = node->ne[0];
+                        const int64_t Q = node->ne[1];
+                        const int64_t T = node->ne[2];
+                        const int64_t k = ggml_get_op_params_i32(node, 2);
+                        cur = sizeof(float)*(2*d*k*T + k*Q*T + (k + CACHE_LINE_SIZE_F32)*n_tasks) + 3*CACHE_LINE_SIZE;
                     } break;
                 case GGML_OP_SOFT_MAX:
                 case GGML_OP_ROPE:

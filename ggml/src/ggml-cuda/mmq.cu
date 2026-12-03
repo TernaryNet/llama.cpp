@@ -10,8 +10,26 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
         case GGML_TYPE_Q1_0:
             mul_mat_q_case<GGML_TYPE_Q1_0, GGML_PREC_Q8>(ctx, args, stream);
             break;
+        case GGML_TYPE_U9_1:
+            mul_mat_q_case<GGML_TYPE_U9_1, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_T3_1:
+            mul_mat_q_case<GGML_TYPE_T3_1, GGML_PREC_Q8>(ctx, args, stream);
+            break;
         case GGML_TYPE_Q2_0:
             mul_mat_q_case<GGML_TYPE_Q2_0, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_P5_1:
+            mul_mat_q_case<GGML_TYPE_P5_1, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_T3_0:
+            mul_mat_q_case<GGML_TYPE_T3_0, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_U9_0:
+            mul_mat_q_case<GGML_TYPE_U9_0, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_P5_0:
+            mul_mat_q_case<GGML_TYPE_P5_0, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_Q4_0:
             mul_mat_q_case<GGML_TYPE_Q4_0, GGML_PREC_Q8>(ctx, args, stream);
@@ -335,7 +353,8 @@ void ggml_cuda_mul_mat_q(
         const int sis1 = nb12 / nb11;
 
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
-            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, stream);
+            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, stream,
+            /*mmid negid: zero rows of skipped slots =*/ dst_d, ne0, s1, s2);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -401,7 +420,13 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
 
     switch (type) {
         case GGML_TYPE_Q1_0:
+        case GGML_TYPE_U9_1:
+        case GGML_TYPE_T3_1:
         case GGML_TYPE_Q2_0:
+        case GGML_TYPE_P5_1:
+        case GGML_TYPE_T3_0:
+        case GGML_TYPE_U9_0:
+        case GGML_TYPE_P5_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:

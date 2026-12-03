@@ -1140,8 +1140,9 @@ protected:
         llama_set_causal_attn(ctx_dft, causal_attn); // DFlash needs non-causal attention unless the model says otherwise
     }
 
-    // only LiliCorr uses this, to keep the context features for its scorer; the other heads only need the KV cache
-    // called after the host copy injection of a chunk, while h_nextn still holds the context features of batch_inject
+    // LiliCorr keeps the context features for its scorer and the Inkling2 DSpark draft the f_rnn of its Markov head;
+    // the other heads only need the KV cache
+    // called after the injection of a chunk, while h_nextn still holds the context features of batch_inject
     virtual void store_context_features(llama_seq_id /*seq_id*/, int32_t /*n_chunk*/) {}
 
 public:
@@ -1245,6 +1246,7 @@ public:
                                 __func__, rc, (int) n_chunk, (int) offset);
                         return false;
                     }
+                    store_context_features(seq_id, n_chunk);
                     continue;
                 }
 
@@ -1490,6 +1492,263 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
 
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
+            }
+        }
+    }
+};
+
+// DSpark with a recurrent Markov head that reads the target's features of the token before the anchor (f_rnn; the
+// Inkling2 draft, whose decoder takes a state embedding): the injection graph outputs every token's f_rnn as h_nextn,
+// kept here per position, and each token of a draft block carries its sequence's f_rnn as the state embedding.
+// The block always has the trained size (anchor + block_size - 1 masks, attention inside the block is
+// bidirectional), the draft is its first n_max mask slots.
+// whether the batches of ctx take a state embedding (llama_batch_ext_set_embd_state() accepts one)
+static bool common_speculative_ctx_takes_state(llama_context * ctx) {
+    llama_batch_ext * batch = llama_batch_ext_init(ctx);
+    const int32_t idx = llama_batch_ext_add_token(batch, 0, 0);
+    std::vector<float> zeros(llama_model_n_embd(llama_get_model(ctx)), 0.0f);
+    const bool res = idx >= 0 && llama_batch_ext_set_embd_state(batch, idx, { zeros.data(), 1, zeros.size() });
+    llama_batch_ext_free(batch);
+    return res;
+}
+
+// q of a probabilistic draft is the draft sampler's distribution (spec_retune: top-k 10, then the temperature); the
+// in-graph sample of the Inkling2 draft must draw from the same top-k
+static_assert(LLAMA_DSPARK_DRAFT_TOP_K == 10, "keep LLAMA_DSPARK_DRAFT_TOP_K equal to spec_retune's top_k");
+
+struct common_speculative_impl_draft_dspark_rnn final : public common_speculative_impl_draft_dflash {
+    // f_rnn of the last block_size + 1 positions of each sequence, indexed by position
+    size_t rnn_rows = 0;
+    std::vector<float>     rnn_embd;
+    std::vector<llama_pos> rnn_pos;
+
+    // the state rows of the mask slots of each sequence's block: the sampling of the slot, [g_0 .. g_{K-1}, inv_t, 0...]
+    // with K = LLAMA_DSPARK_DRAFT_TOP_K (see the Inkling2 graph's build_markov)
+    std::vector<float> samp_rows;
+
+    // probabilistic drafts: the draft sampler of each sequence gives q (top-k, then the target's temperature, as for the
+    // other drafters, see spec_retune), and the Gumbel noise of the in-graph sample comes from noise_rng
+    std::vector<common_params_sampling> smpls_cfg;
+    std::vector<std::mt19937>           noise_rng;
+    std::vector<std::pair<float, uint32_t>> noise_cfg; // the (temp, seed) noise_rng was seeded for
+
+    // greedy drafts: the cut-off of a slot's probability (0: none), and whether it applies to the product so far
+    float conf_min = 0.0f;
+    bool  conf_cum = false;
+
+    common_speculative_impl_draft_dspark_rnn(const common_params_speculative & params, uint32_t n_seq)
+        : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
+    {
+        // no confidence head: p_min, when given, replaces the default cut-off of the chain's own slot probability
+        // (LLAMA_DSPARK_DRAFT_CONF_MIN); it needs the chain's sums, which the graph computes when a cut-off is set
+        conf_min = llama_dspark_draft_conf_min() > 0.0f ? (this->params.p_min > 0.0f ? this->params.p_min : llama_dspark_draft_conf_min()) : 0.0f;
+        if (this->params.p_min > 0.0f && conf_min == 0.0f) {
+            throw std::runtime_error("this DSpark draft's probability cut-off is switched off (LLAMA_DSPARK_CONF_MIN=0): please set --spec-draft-p-min 0");
+        }
+        this->params.p_min = 0.0f;
+        conf_cum = llama_dspark_draft_conf_cum();
+        if (conf_min > 0.0f) {
+            LOG_INF("%s: - greedy drafts end before a slot whose %sprobability is below %.2f\n", __func__, conf_cum ? "cumulative " : "", (double) conf_min);
+        }
+
+        rnn_rows = (size_t) block_size + 1;
+        rnn_embd.resize((size_t) n_seq * rnn_rows * (size_t) n_embd_dec);
+        rnn_pos.assign((size_t) n_seq * rnn_rows, -1);
+
+        GGML_ASSERT(n_embd_dec > LLAMA_DSPARK_DRAFT_TOP_K);
+        samp_rows.assign((size_t) n_seq * (size_t) (block_size - 1) * (size_t) n_embd_dec, 0.0f);
+        noise_rng.resize(n_seq);
+        noise_cfg.assign(n_seq, { NAN, 0u });
+
+        LOG_INF("%s: - recurrent Markov head with the target context (f_rnn), block of %d, %s drafts\n", __func__,
+                block_size, this->params.probabilistic ? "probabilistic" : "greedy");
+
+        // h_nextn carries f_rnn for every injected row, and the chain's tokens for every block row
+        init({
+            /* .n_draft_max      = */ block_size - 1,
+            /* .backend_sampling = */ true,
+            /* .dev_features     = */ true,
+            /* .nextn_masked     = */ false,
+        });
+    }
+
+protected:
+    void store_context_features(llama_seq_id seq_id, int32_t n_chunk) override {
+        const float * f_rnn = llama_get_embeddings_nextn(params.ctx_dft);
+        if (!f_rnn) {
+            return;
+        }
+        const size_t    seq_offset = (size_t) seq_id * rnn_rows;
+        const llama_pos pos_min    = std::max(0, batch_inject.tokens.back().pos[0] - block_size);
+        for (int32_t i = 0; i < n_chunk; ++i) {
+            const llama_pos pos = batch_inject.tokens[i].pos[0];
+            if (pos < pos_min) {
+                continue;
+            }
+            const size_t slot = seq_offset + (size_t) pos % rnn_rows;
+            std::memcpy(rnn_embd.data() + slot * (size_t) n_embd_dec, f_rnn + (size_t) i * n_embd_dec,
+                    (size_t) n_embd_dec * sizeof(float));
+            rnn_pos[slot] = pos;
+        }
+    }
+
+public:
+    void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+
+        // a new request: reseed the draft noise at its first draft, so that a request's seed reproduces its output
+        if (seq_id >= 0 && seq_id < (llama_seq_id) noise_cfg.size()) {
+            noise_cfg[seq_id] = { NAN, 0u };
+        }
+    }
+
+protected:
+    // a Gumbel(0, 1) sample: -log(-log(u)), u uniform in (0, 1)
+    static float gumbel(std::mt19937 & rng) {
+        const double u = ((double) rng() + 0.5) / 4294967296.0;
+        return (float) -std::log(-std::log(u));
+    }
+
+public:
+    void draft(common_speculative_draft_params_vec & dparams) override {
+        auto & ctx_dft = params.ctx_dft;
+
+        const int32_t K = LLAMA_DSPARK_DRAFT_TOP_K;
+
+        batch.clear();
+
+        std::vector<int32_t> i_block_beg(n_seq, -1);
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            auto & dp = dparams[seq_id];
+            if (!dp.drafting || dp.pos0 < 1) {
+                continue;
+            }
+
+            // the f_rnn of the token before the anchor, stored when the target processed it
+            const llama_pos pos  = dp.pos0 - 1;
+            const size_t    slot = (size_t) seq_id * rnn_rows + (size_t) pos % rnn_rows;
+            if (rnn_pos[slot] != pos) {
+                SPC_WRN("seq_id=%d: no draft context at pos %d - skipping the draft\n", (int) seq_id, (int) pos);
+                continue;
+            }
+
+            // probabilistic only when asked for and when the caller verifies by rejection (result_q, temp > 0);
+            // otherwise greedy drafts, and the verifier samples the target and matches
+            const bool prob = params.probabilistic && dp.result_q != nullptr && dp.temp > 0.0f;
+            if (!prob) {
+                dp.result_q = nullptr;
+            } else {
+                spec_retune(smpls, smpls_cfg, llama_get_model(ctx_dft), seq_id, dp.temp, dp.seed);
+                if (noise_cfg[seq_id].first != dp.temp || noise_cfg[seq_id].second != dp.seed) {
+                    noise_cfg[seq_id] = { dp.temp, dp.seed };
+                    // a stream of its own, through a seed_seq with a tag: the verifier draws its acceptance uniforms
+                    // from mt19937(seed ^ 0x9e3779b9) (common_sampler's rng), the target samples from mt19937(seed)
+                    // and q's sampler from seed ^ 0x85ebca6b; noise sharing one of those streams would correlate the
+                    // draft with its own acceptance test and bias the output
+                    const uint32_t s = dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed;
+                    std::seed_seq seq{ s, 0x44537061u, (uint32_t) seq_id };
+                    noise_rng[seq_id].seed(seq);
+                }
+            }
+
+            // the sampling of each mask slot: Gumbel noise and 1/temp, or no noise and 1 (the argmax)
+            float * rows = samp_rows.data() + (size_t) seq_id * (size_t) (block_size - 1) * (size_t) n_embd_dec;
+            for (int32_t i = 1; i < block_size; ++i) {
+                float * r = rows + (size_t) (i - 1) * (size_t) n_embd_dec;
+                for (int32_t k = 0; k < K; ++k) {
+                    r[k] = prob ? gumbel(noise_rng[seq_id]) : 0.0f;
+                }
+                r[K] = prob ? 1.0f/dp.temp : 1.0f;
+            }
+
+            // the whole block is decoded, only the drafted mask slots are outputs (the backend samplers allow
+            // n_max + 1 outputs per sequence)
+            const int32_t n_draft = std::min<int32_t>(params.n_max, block_size - 1);
+            i_block_beg[seq_id] = batch.size();
+            for (int32_t i = 0; i < block_size; ++i) {
+                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, dp.pos0 + i, seq_id, i >= 1 && i <= n_draft);
+                const float * state = i == 0 ? rnn_embd.data() + slot * (size_t) n_embd_dec : rows + (size_t) (i - 1) * (size_t) n_embd_dec;
+                batch.set_embd_state(idx, { state, 1, (size_t) n_embd_dec });
+            }
+        }
+
+        if (batch.size() == 0) {
+            return;
+        }
+
+        const int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        if (ret != 0) {
+            LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
+            return;
+        }
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (i_block_beg[seq_id] < 0) {
+                continue;
+            }
+            auto & dp     = dparams[seq_id];
+            auto * smpl   = smpls[seq_id].get();
+            auto & result = *dp.result;
+
+            // the tokens the in-graph chain drew (and conditioned the next slot on), element 0 of each block row
+            const int32_t n_draft = std::min<int32_t>(params.n_max, block_size - 1);
+            float p_chain = 1.0f;
+            for (int32_t i = 1; i <= n_draft; ++i) {
+                const int32_t idx = i_block_beg[seq_id] + i;
+
+                const float * row = llama_get_embeddings_nextn_ith(ctx_dft, idx);
+                if (row == nullptr) {
+                    break;
+                }
+                const llama_token id = (llama_token) std::lround(row[0]);
+
+                // a greedy chain's slot: element 1 is 1 / the token's probability (0: not computed). A token the
+                // target is unlikely to match is not worth a row of the verify batch, nor are the slots after it.
+                if (conf_min > 0.0f && !dp.result_q && row[1] >= 1.0f) {
+                    const float p = 1.0f/row[1];
+                    p_chain *= p;
+                    if ((conf_cum ? p_chain : p) < conf_min) {
+                        break;
+                    }
+                }
+
+                if (dp.result_q) {
+                    // q: the draft sampler on the slot's logits, i.e. softmax(logit/temp) over the slot's K largest
+                    // logits; the chain drew id from these by Gumbel-max at the same temperature
+                    common_sampler_sample(smpl, ctx_dft, idx, true);
+
+                    const auto * cur_p = common_sampler_get_candidates(smpl, true);
+
+                    bool in_q = false;
+                    for (size_t k = 0; k < cur_p->size; ++k) {
+                        in_q = in_q || (cur_p->data[k].id == id && cur_p->data[k].p > 0.0f);
+                    }
+                    if (!in_q) {
+                        // a tie at the K-th logit put a different token set in the chain: stop the draft here, a
+                        // token whose q is unknown cannot be verified exactly
+                        SPC_WRN("seq_id=%d: draft token %d is not among the draft sampler's candidates - truncating\n", (int) seq_id, id);
+                        break;
+                    }
+
+                    for (int k = 0; k < std::min(3, (int) cur_p->size); ++k) {
+                        LOG_DBG(" - seq_id %d, draft candidate %3d, pos %3d: %6d (%8.3f) '%s'\n",
+                                seq_id, k, i, cur_p->data[k].id, cur_p->data[k].p,
+                                common_token_to_piece(ctx_dft, cur_p->data[k].id).c_str());
+                    }
+
+                    common_sampler_accept(smpl, id, true);
+                    dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                }
+
+                result.push_back(id);
+            }
+
+            if (result.size() < (size_t) params.n_min) {
+                result.clear();
+                if (dp.result_q) {
+                    dp.result_q->clear();
+                }
             }
         }
     }
@@ -3267,9 +3526,14 @@ common_speculative * common_speculative_init(common_params_speculative & params,
                 }
 
                 switch (type_model) {
-                    case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK:
-                        impls.push_back(std::make_unique<common_speculative_impl_draft_dspark>(config.params, n_seq));
-                        break;
+                    case COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK: {
+                        // a Markov head that reads the target context (Inkling2) has its own driver
+                        if (common_speculative_ctx_takes_state(config.params.draft.ctx_dft)) {
+                            impls.push_back(std::make_unique<common_speculative_impl_draft_dspark_rnn>(config.params, n_seq));
+                        } else {
+                            impls.push_back(std::make_unique<common_speculative_impl_draft_dspark>(config.params, n_seq));
+                        }
+                    } break;
                     case COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2:
                         impls.push_back(std::make_unique<common_speculative_impl_draft_dflash2>(config.params, n_seq));
                         break;

@@ -539,7 +539,10 @@ template [[host_name("kernel_snake_f16")]]  kernel void kernel_snake<half>(const
 template [[host_name("kernel_snake_bf16")]] kernel void kernel_snake<bfloat>(constant ggml_metal_kargs_snake &, device const bfloat *, device const float *, device const float *, device bfloat *, uint, uint, uint);
 #endif
 
-template<int N, typename src_t>
+// EXACT: every butterfly is u + v / u - v, the CPU's (ops.cpp) and CUDA's (fwht.cu) arithmetic, so the result is bit for
+// bit theirs; !EXACT: the first form of this kernel, val2 - val + 2*val for the upper half, two roundings (64 and 128
+// differ from the CPU by up to 2048 ulp near zero), kept as the _v0 kernels for GGML_METAL_FWHT_V0=1
+template<int N, typename src_t, bool EXACT>
 kernel void kernel_fwht(
         constant ggml_metal_kargs_fwht & args,
         device const src_t * src,
@@ -573,7 +576,11 @@ kernel void kernel_fwht(
         for (int j = 0; j < NE; j++) {
             const float val = reg[j];
             const float val2 = simd_shuffle_xor(val, i);
-            reg[j] = val2 - val + 2*((lane & i) == 0)*val;
+            if (EXACT) {
+                reg[j] = (lane & i) == 0 ? val + val2 : val2 - val;
+            } else {
+                reg[j] = val2 - val + 2*((lane & i) == 0)*val;
+            }
         }
     }
 
@@ -669,16 +676,24 @@ kernel void kernel_fwht_tg(
     }
 }
 
-typedef decltype(kernel_fwht<64, float>) kernel_fwht_f32_t;
-typedef decltype(kernel_fwht<64, half>)  kernel_fwht_f16_t;
+typedef decltype(kernel_fwht<64, float, true>) kernel_fwht_f32_t;
+typedef decltype(kernel_fwht<64, half,  true>) kernel_fwht_f16_t;
 
-template [[host_name("kernel_fwht_f32_64")]]  kernel kernel_fwht_f32_t kernel_fwht<64,  float>;
-template [[host_name("kernel_fwht_f32_128")]] kernel kernel_fwht_f32_t kernel_fwht<128, float>;
-template [[host_name("kernel_fwht_f32_256")]] kernel kernel_fwht_f32_t kernel_fwht<256, float>;
+template [[host_name("kernel_fwht_f32_64")]]  kernel kernel_fwht_f32_t kernel_fwht<64,  float, true>;
+template [[host_name("kernel_fwht_f32_128")]] kernel kernel_fwht_f32_t kernel_fwht<128, float, true>;
+template [[host_name("kernel_fwht_f32_256")]] kernel kernel_fwht_f32_t kernel_fwht<256, float, true>;
 
-template [[host_name("kernel_fwht_f16_64")]]  kernel kernel_fwht_f16_t kernel_fwht<64,  half>;
-template [[host_name("kernel_fwht_f16_128")]] kernel kernel_fwht_f16_t kernel_fwht<128, half>;
-template [[host_name("kernel_fwht_f16_256")]] kernel kernel_fwht_f16_t kernel_fwht<256, half>;
+template [[host_name("kernel_fwht_f16_64")]]  kernel kernel_fwht_f16_t kernel_fwht<64,  half, true>;
+template [[host_name("kernel_fwht_f16_128")]] kernel kernel_fwht_f16_t kernel_fwht<128, half, true>;
+template [[host_name("kernel_fwht_f16_256")]] kernel kernel_fwht_f16_t kernel_fwht<256, half, true>;
+
+template [[host_name("kernel_fwht_f32_64_v0")]]  kernel kernel_fwht_f32_t kernel_fwht<64,  float, false>;
+template [[host_name("kernel_fwht_f32_128_v0")]] kernel kernel_fwht_f32_t kernel_fwht<128, float, false>;
+template [[host_name("kernel_fwht_f32_256_v0")]] kernel kernel_fwht_f32_t kernel_fwht<256, float, false>;
+
+template [[host_name("kernel_fwht_f16_64_v0")]]  kernel kernel_fwht_f16_t kernel_fwht<64,  half, false>;
+template [[host_name("kernel_fwht_f16_128_v0")]] kernel kernel_fwht_f16_t kernel_fwht<128, half, false>;
+template [[host_name("kernel_fwht_f16_256_v0")]] kernel kernel_fwht_f16_t kernel_fwht<256, half, false>;
 
 template [[host_name("kernel_fwht_f32_512")]]  kernel kernel_fwht_f32_t kernel_fwht_tg<512,  GGML_METAL_FWHT_TG_NT, float>;
 template [[host_name("kernel_fwht_f32_1024")]] kernel kernel_fwht_f32_t kernel_fwht_tg<1024, GGML_METAL_FWHT_TG_NT, float>;
@@ -1002,3 +1017,383 @@ typedef decltype(kernel_top_k_mask<float, float4>) kernel_top_k_mask_f_t;
 
 template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half,  half4>;
 template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float, float4>;
+
+// GGML_OP_REL_BIAS_MASK
+//
+//   bias = b < n_bins ? table[b, h, t] : 0.0f       b = idx[k, t]; b == n_bins: the implicit zero bin of an unpadded table
+//   v    = sinks ? bias - sinks[h, t] : bias         one f32 subtraction
+//   dst[k, j, h, s] = cast(v + mask[k, j, 0, s]),  t = j + s*n_tq
+//
+// one thread per key of one token: the key's bin and mask value are read once, then the bias of every head is added
+// in f32 and rounded once to the type of dst (the cast of an f32 add, as ggml_cast(ggml_add(...)) does it). The sink
+// subtraction and the add are two statements on separate values: no product, nothing to contract, the same two
+// roundings as the chain (ggml_sub of the sinks from the padded table, then this kernel without sinks)
+// ref: ggml_compute_forward_rel_bias_mask (ggml-cpu/ops.cpp), rel_bias_mask_kernel (ggml-cuda/rel-bias-mask.cu)
+// HZ (the _hz kernels, for a small grid as at decode; GGML_METAL_REL_BIAS_HEADS_Z=0: without): one head per thread, the
+// heads on grid z, instead of every head in a loop of one thread (the CUDA kernel's d841cd845): the same expression per
+// element, bit for bit
+template<typename TM, typename TD, bool HZ>
+kernel void kernel_rel_bias_mask(
+        constant ggml_metal_kargs_rel_bias_mask & args,
+        device const char * table,
+        device const char * idx,
+        device const char * mask,
+        device       char * dst,
+        device const char * sinks,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    const int64_t k = (int64_t) tgpig.x*ntg.x + tpitg.x;
+
+    if (k >= args.n_kv) {
+        return;
+    }
+
+    const int64_t t = tgpig.y;
+    const int64_t s = t/args.n_tq;
+    const int64_t j = t - s*args.n_tq;
+
+    const int32_t b = ((device const int32_t *) (idx + k*args.nbi0 + t*args.nbi1))[0];
+    const float   m = (float) ((device const TM *) (mask + k*args.nbm0 + j*args.nbm1 + s*args.nbm3))[0];
+
+    const bool in_table = b < args.n_bins;
+
+    device const char * tab = table + t*args.nbt2 + (in_table ? b : 0)*args.nbt0;
+    device const char * snk = sinks + t*args.nbs1;
+    device       char * d   = dst + k*args.nb0 + j*args.nb1 + s*args.nb3;
+
+    const int h0 = HZ ? (int) tgpig.z : 0;
+    const int h1 = HZ ? (int) tgpig.z + 1 : args.n_head;
+
+    for (int h = h0; h < h1; ++h) {
+        float bias = in_table ? ((device const float *) (tab + h*args.nbt1))[0] : 0.0f;
+        if (args.has_sinks) {
+            bias = bias - ((device const float *) (snk + h*args.nbs0))[0];
+        }
+        const float v = bias + m;
+
+        ((device TD *) (d + h*args.nb2))[0] = (TD) v;
+    }
+}
+
+typedef decltype(kernel_rel_bias_mask<half, half, false>) kernel_rel_bias_mask_t;
+
+template [[host_name("kernel_rel_bias_mask_f16_f16")]]    kernel kernel_rel_bias_mask_t kernel_rel_bias_mask<half,  half,  false>;
+template [[host_name("kernel_rel_bias_mask_f16_f32")]]    kernel kernel_rel_bias_mask_t kernel_rel_bias_mask<half,  float, false>;
+template [[host_name("kernel_rel_bias_mask_f32_f16")]]    kernel kernel_rel_bias_mask_t kernel_rel_bias_mask<float, half,  false>;
+template [[host_name("kernel_rel_bias_mask_f32_f32")]]    kernel kernel_rel_bias_mask_t kernel_rel_bias_mask<float, float, false>;
+template [[host_name("kernel_rel_bias_mask_f16_f16_hz")]] kernel kernel_rel_bias_mask_t kernel_rel_bias_mask<half,  half,  true>;
+template [[host_name("kernel_rel_bias_mask_f16_f32_hz")]] kernel kernel_rel_bias_mask_t kernel_rel_bias_mask<half,  float, true>;
+template [[host_name("kernel_rel_bias_mask_f32_f16_hz")]] kernel kernel_rel_bias_mask_t kernel_rel_bias_mask<float, half,  true>;
+template [[host_name("kernel_rel_bias_mask_f32_f32_hz")]] kernel kernel_rel_bias_mask_t kernel_rel_bias_mask<float, float, true>;
+
+// GGML_OP_DEPTH_MIX: Inkling's attention over the depth, one threadgroup per token:
+//   s_j       = rms_norm(states[j][:, t], eps)          the sum of squares as kernel_rms_norm (simd_sum, threadgroup sum)
+//   z[j, q]   = dot(s_j, query[:, q])
+//   p[:, q]   = softmax_j(z[:, q]*scale)                 max subtracted, exp, times 1/sum
+//   out[:, q, t] = sum_j s_j*p[j, q]                     j in order from 0
+// the queries are taken four at a time. Not bit for bit with the Metal chain (its two matmuls sum in their own order):
+// gated against a float64 mix and the chain within a tolerance (FUSE_SPEC.md 6.3)
+// ref: ggml_compute_forward_depth_mix (ggml-cpu/ops.cpp), depth_mix_f32_generic (ggml-cuda/depth-mix.cu)
+// QB: the queries taken per pass. 1 (the _q1 kernels, the default; GGML_METAL_DEPTH_MIX_QB=4 selects the others) holds
+// 9 scores per thread instead of 36: fewer registers, 27 -> 19 us per one-query node on an M2 Pro. Each query's sums
+// run over the same values in the same order either way, so the output is bit for bit the same
+template <typename T, short QB>
+kernel void kernel_depth_mix_impl(
+        constant ggml_metal_kargs_depth_mix & args,
+        device const char * query,
+        device const char * st0,
+        device const char * st1,
+        device const char * st2,
+        device const char * st3,
+        device const char * st4,
+        device const char * st5,
+        device const char * st6,
+        device const char * st7,
+        device const char * st8,
+        device       char * dst,
+        threadgroup float * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    constexpr short KM = GGML_METAL_DEPTH_MIX_MAX_K;
+
+    const int t = tgpig.x;
+    const int k = args.k;
+
+    threadgroup float * sh_ss = shmem;          // [KM][32]
+    threadgroup float * sh_z  = shmem + KM*32;  // [KM*QB][32]
+
+    device const T * x[KM] = {
+        (device const T *) (st0 + t*args.nbs1[0]), (device const T *) (st1 + t*args.nbs1[1]),
+        (device const T *) (st2 + t*args.nbs1[2]), (device const T *) (st3 + t*args.nbs1[3]),
+        (device const T *) (st4 + t*args.nbs1[4]), (device const T *) (st5 + t*args.nbs1[5]),
+        (device const T *) (st6 + t*args.nbs1[6]), (device const T *) (st7 + t*args.nbs1[7]),
+        (device const T *) (st8 + t*args.nbs1[8]),
+    };
+
+    // the sums of squares of the k rows
+    float r[KM];
+    FOR_UNROLL (short j = 0; j < KM; ++j) {
+        r[j] = 0.0f;
+    }
+
+    for (int i = tpitg.x; i < args.d_t; i += ntg.x) {
+        FOR_UNROLL (short j = 0; j < KM; ++j) {
+            if (j < k) {
+                const T v = x[j][i];
+                r[j] += dot(v, v);
+            }
+        }
+    }
+
+    if (sgitg == 0) {
+        FOR_UNROLL (short j = 0; j < KM; ++j) {
+            sh_ss[j*32 + tiisg] = 0.0f;
+        }
+    }
+
+    FOR_UNROLL (short j = 0; j < KM; ++j) {
+        r[j] = simd_sum(r[j]);
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        FOR_UNROLL (short j = 0; j < KM; ++j) {
+            sh_ss[j*32 + sgitg] = r[j];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    FOR_UNROLL (short j = 0; j < KM; ++j) {
+        const float sum  = simd_sum(sh_ss[j*32 + tiisg]);
+        const float mean = sum/args.d;
+        r[j] = 1.0f/sqrt(mean + args.eps);
+    }
+
+    for (int q0 = 0; q0 < args.Q; q0 += QB) {
+        const int nq = min((int) QB, args.Q - q0);
+
+        // the scores
+        float z[KM][QB];
+        FOR_UNROLL (short j = 0; j < KM; ++j) {
+            FOR_UNROLL (short q = 0; q < QB; ++q) {
+                z[j][q] = 0.0f;
+            }
+        }
+
+        for (int i = tpitg.x; i < args.d_t; i += ntg.x) {
+            T qv[QB];
+            FOR_UNROLL (short q = 0; q < QB; ++q) {
+                qv[q] = q < nq ? ((device const T *) (query + (q0 + q)*args.nbq1))[i] : T(0.0f);
+            }
+            FOR_UNROLL (short j = 0; j < KM; ++j) {
+                if (j < k) {
+                    const T s = x[j][i]*r[j];
+                    FOR_UNROLL (short q = 0; q < QB; ++q) {
+                        z[j][q] += dot(s, qv[q]);
+                    }
+                }
+            }
+        }
+
+        if (sgitg == 0) {
+            FOR_UNROLL (short j = 0; j < KM*QB; ++j) {
+                sh_z[j*32 + tiisg] = 0.0f;
+            }
+        }
+
+        FOR_UNROLL (short j = 0; j < KM; ++j) {
+            FOR_UNROLL (short q = 0; q < QB; ++q) {
+                z[j][q] = simd_sum(z[j][q]);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tiisg == 0) {
+            FOR_UNROLL (short j = 0; j < KM; ++j) {
+                FOR_UNROLL (short q = 0; q < QB; ++q) {
+                    sh_z[(j*QB + q)*32 + sgitg] = z[j][q];
+                }
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // the softmax over the k states, per query
+        FOR_UNROLL (short q = 0; q < QB; ++q) {
+            float zmax = -INFINITY;
+            FOR_UNROLL (short j = 0; j < KM; ++j) {
+                z[j][q] = simd_sum(sh_z[(j*QB + q)*32 + tiisg])*args.scale;
+                if (j < k) {
+                    zmax = max(zmax, z[j][q]);
+                }
+            }
+            float zsum = 0.0f;
+            FOR_UNROLL (short j = 0; j < KM; ++j) {
+                z[j][q] = j < k ? exp(z[j][q] - zmax) : 0.0f;
+                zsum += z[j][q];
+            }
+            const float inv = 1.0f/zsum;
+            FOR_UNROLL (short j = 0; j < KM; ++j) {
+                z[j][q] *= inv;
+            }
+        }
+
+        // the weighted sums
+        for (int i = tpitg.x; i < args.d_t; i += ntg.x) {
+            T o[QB];
+            FOR_UNROLL (short q = 0; q < QB; ++q) {
+                o[q] = T(0.0f);
+            }
+            FOR_UNROLL (short j = 0; j < KM; ++j) {
+                if (j < k) {
+                    const T s = x[j][i]*r[j];
+                    FOR_UNROLL (short q = 0; q < QB; ++q) {
+                        o[q] += s*z[j][q];
+                    }
+                }
+            }
+            FOR_UNROLL (short q = 0; q < QB; ++q) {
+                if (q < nq) {
+                    ((device T *) (dst + (q0 + q)*args.nb1 + t*args.nb2))[i] = o[q];
+                }
+            }
+        }
+
+        // sh_z is reused by the next block of queries
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+typedef decltype(kernel_depth_mix_impl<float4, 4>) kernel_depth_mix_t;
+
+template [[host_name("kernel_depth_mix_f32")]]      kernel kernel_depth_mix_t kernel_depth_mix_impl<float,  4>;
+template [[host_name("kernel_depth_mix_f32_4")]]    kernel kernel_depth_mix_t kernel_depth_mix_impl<float4, 4>;
+template [[host_name("kernel_depth_mix_f32_q1")]]   kernel kernel_depth_mix_t kernel_depth_mix_impl<float,  1>;
+template [[host_name("kernel_depth_mix_f32_4_q1")]] kernel kernel_depth_mix_t kernel_depth_mix_impl<float4, 1>;
+
+// DEPTH_MIX in one pass over the states (K states, Q queries known at compile time, float4 rows): the sums of squares
+// and the raw dots dot(x_j, query_q) come from the same loads, are reduced together (one threadgroup barrier), and the
+// norm is applied to the dots afterwards: z[j, q] = r_j dot(x_j, query_q), out = sum_j x_j (r_j p[j, q]). The kernels
+// above take 2 + 3 Q barriers and Q + 2 passes (decode: 17 us for Q = 1, 27 us for Q = 4 per node on an M2 Pro).
+// Same math, different rounding (the norm multiplies the dot, not each element).
+template <short K, short Q>
+kernel void kernel_depth_mix_1p_impl(
+        constant ggml_metal_kargs_depth_mix & args,
+        device const char * query,
+        device const char * st0,
+        device const char * st1,
+        device const char * st2,
+        device const char * st3,
+        device const char * st4,
+        device const char * st5,
+        device const char * st6,
+        device const char * st7,
+        device const char * st8,
+        device       char * dst,
+        threadgroup float * shmem [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    constexpr short NV = K + K*Q;
+
+    const int   t   = tgpig.x;
+    const short nsg = (ntg.x + 31)/32;
+
+    device const char * sp[9] = { st0, st1, st2, st3, st4, st5, st6, st7, st8 };
+    device const float4 * x[K];
+    FOR_UNROLL (short j = 0; j < K; ++j) {
+        x[j] = (device const float4 *) (sp[j] + t*args.nbs1[j]);
+    }
+
+    // v[j]: sum of squares of state j; v[K + j*Q + q]: dot(x_j, query_q)
+    float v[NV];
+    FOR_UNROLL (short n = 0; n < NV; ++n) {
+        v[n] = 0.0f;
+    }
+
+    for (int i = tpitg.x; i < args.d_t; i += ntg.x) {
+        float4 qv[Q];
+        FOR_UNROLL (short q = 0; q < Q; ++q) {
+            qv[q] = ((device const float4 *) (query + q*args.nbq1))[i];
+        }
+        FOR_UNROLL (short j = 0; j < K; ++j) {
+            const float4 xv = x[j][i];
+            v[j] += dot(xv, xv);
+            FOR_UNROLL (short q = 0; q < Q; ++q) {
+                v[K + j*Q + q] += dot(xv, qv[q]);
+            }
+        }
+    }
+
+    FOR_UNROLL (short n = 0; n < NV; ++n) {
+        v[n] = simd_sum(v[n]);
+    }
+    if (tiisg == 0) {
+        FOR_UNROLL (short n = 0; n < NV; ++n) {
+            shmem[n*32 + sgitg] = v[n];
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    FOR_UNROLL (short n = 0; n < NV; ++n) {
+        v[n] = simd_sum(tiisg < nsg ? shmem[n*32 + tiisg] : 0.0f);
+    }
+
+    // c[j][q] = r_j p[j, q]
+    float r[K];
+    FOR_UNROLL (short j = 0; j < K; ++j) {
+        r[j] = 1.0f/sqrt(v[j]/args.d + args.eps);
+    }
+    float c[K][Q];
+    FOR_UNROLL (short q = 0; q < Q; ++q) {
+        float zmax = -INFINITY;
+        FOR_UNROLL (short j = 0; j < K; ++j) {
+            c[j][q] = v[K + j*Q + q]*r[j]*args.scale;
+            zmax = max(zmax, c[j][q]);
+        }
+        float zsum = 0.0f;
+        FOR_UNROLL (short j = 0; j < K; ++j) {
+            c[j][q] = exp(c[j][q] - zmax);
+            zsum += c[j][q];
+        }
+        const float inv = 1.0f/zsum;
+        FOR_UNROLL (short j = 0; j < K; ++j) {
+            c[j][q] *= inv*r[j];
+        }
+    }
+
+    for (int i = tpitg.x; i < args.d_t; i += ntg.x) {
+        float4 o[Q];
+        FOR_UNROLL (short q = 0; q < Q; ++q) {
+            o[q] = 0.0f;
+        }
+        FOR_UNROLL (short j = 0; j < K; ++j) {
+            const float4 xv = x[j][i];
+            FOR_UNROLL (short q = 0; q < Q; ++q) {
+                o[q] += xv*c[j][q];
+            }
+        }
+        FOR_UNROLL (short q = 0; q < Q; ++q) {
+            ((device float4 *) (dst + q*args.nb1 + t*args.nb2))[i] = o[q];
+        }
+    }
+}
+
+typedef decltype(kernel_depth_mix_1p_impl<1, 1>) kernel_depth_mix_1p_t;
+
+#define DEPTH_MIX_1P(K, Q) template [[host_name("kernel_depth_mix_1p_" #K "_" #Q)]] kernel kernel_depth_mix_1p_t kernel_depth_mix_1p_impl<K, Q>;
+DEPTH_MIX_1P(1, 1) DEPTH_MIX_1P(2, 1) DEPTH_MIX_1P(3, 1) DEPTH_MIX_1P(4, 1) DEPTH_MIX_1P(5, 1)
+DEPTH_MIX_1P(1, 2) DEPTH_MIX_1P(2, 2) DEPTH_MIX_1P(3, 2) DEPTH_MIX_1P(4, 2) DEPTH_MIX_1P(5, 2)
+DEPTH_MIX_1P(1, 3) DEPTH_MIX_1P(2, 3) DEPTH_MIX_1P(3, 3) DEPTH_MIX_1P(4, 3) DEPTH_MIX_1P(5, 3)
+DEPTH_MIX_1P(1, 4) DEPTH_MIX_1P(2, 4) DEPTH_MIX_1P(3, 4) DEPTH_MIX_1P(4, 4) DEPTH_MIX_1P(5, 4)
+#undef DEPTH_MIX_1P

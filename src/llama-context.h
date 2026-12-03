@@ -405,6 +405,32 @@ private:
 
     sched_params sched_params_cur;
 
+    // A graph can only be reused while the scheduler still holds its allocation, and one scheduler holds one graph.
+    // Contexts that alternate between graph kinds rebuilt and reallocated a graph at every change: a draft context at
+    // every draft step (the injection of the target features, embd input, then the draft block, token input), and a
+    // target context after every prompt (the one-token step) and at every verify batch size of a speculative request.
+    // Each kind gets its own scheduler and graph results: sched, gf_res_prev and gf_res_prev_active belong to kind
+    // sched_kind, sched_slots[k] holds those of kind k while another kind is active. Kinds: 0 everything else (the
+    // reserved scheduler); 1 the embd input of a draft context; 1 + n a decoder token batch of n = 1..8 tokens whose
+    // recurrent state continues, 9 + n the same batch when it zero-initialises recurrent state (the first step of a
+    // sequence is another graph than the steps after it); 17 + n the embd input of a draft context of n = 1..8 rows
+    // (kind 1: more rows). LLAMA_SCHED_SLOTS=0: one scheduler, as before; 1: kind 1 only.
+    struct sched_slot {
+        ggml_backend_sched_ptr              sched;
+        std::array<llm_graph_result_ptr, 2> gf_res_prev;
+        llm_graph_result *                  gf_res_prev_active = nullptr;
+    };
+
+    static constexpr int SCHED_KIND_SMALL_MAX = 8;
+    std::array<sched_slot, 2 + 3*SCHED_KIND_SMALL_MAX> sched_slots;
+    int                                                sched_kind = 0;
+
+    // make the scheduler and graph results of graph kind `kind` active, created on first use
+    void sched_select(int kind);
+
+    // make kind 0 active and free the other schedulers, before the scheduler is reserved or reset
+    void sched_slots_free();
+
     bool sched_need_reserve = true;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
