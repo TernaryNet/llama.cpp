@@ -15,13 +15,15 @@ ninja -C build llama-server
 
 hf download TernaryNet/T-Inkling2-Mini-GGUF T-Inkling2-Mini.gguf --local-dir .
 
-./build/bin/llama-server -m T-Inkling2-Mini.gguf -ngl 99 -fa 1 -c 32768 -np 1 \
+./build/bin/llama-server -m T-Inkling2-Mini.gguf -ngl 99 -fa 1 -c 98304 -np 1 \
     --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0
 ```
 
 The server then answers OpenAI-style requests on `http://127.0.0.1:8080/v1/chat/completions`.
 Always pass `-c`: the model's own context length is 1,048,576 tokens, and the server sizes its
 cache for the value it is given (see [Context, slots and memory](#context-slots-and-memory)).
+`-c 98304` leaves room for a long answer, which on hard problems can pass 64,000 tokens; use a
+smaller value on a device with less memory.
 
 ## What the branch adds
 
@@ -84,7 +86,7 @@ projector file.
 ### Server
 
 ```bash
-./build/bin/llama-server -m T-Inkling2-Mini.gguf -ngl 99 -fa 1 -c 32768 -np 1
+./build/bin/llama-server -m T-Inkling2-Mini.gguf -ngl 99 -fa 1 -c 98304 -np 1
 ```
 
 `-ngl 99` puts every layer on the GPU. No chat-template flag is needed: the server takes the
@@ -173,7 +175,7 @@ shortens the model's thinking. There are two modes:
 | `adaptive` | up to the given value (default 0.5), larger the closer the top two tokens are | the LoopCD speed numbers below |
 
 ```bash
-./build/bin/llama-server -m T-Inkling2-Mini.gguf -ngl 99 -fa 1 -c 32768 -np 1 \
+./build/bin/llama-server -m T-Inkling2-Mini.gguf -ngl 99 -fa 1 -c 98304 -np 1 \
     --override-kv inkling2_loop.loopcd.mode=str:logits,inkling2_loop.loopcd.w=float:0.3
 ```
 
@@ -189,7 +191,7 @@ The draft head proposes several tokens at a time and the model verifies them in 
 through `llama-server`; `llama-bench` cannot draft.
 
 ```bash
-./build/bin/llama-server -m T-Inkling2-Mini.gguf -ngl 99 -fa 1 -c 32768 -np 1 \
+./build/bin/llama-server -m T-Inkling2-Mini.gguf -ngl 99 -fa 1 -c 98304 -np 1 \
     -md inkling2mini_dspark_q8_0.gguf --spec-type draft-dspark --spec-draft-n-max 4 --spec-draft-n-ubatch 64 -ngld 99
 ```
 
