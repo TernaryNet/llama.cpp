@@ -1437,13 +1437,15 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         const int64_t n_tokens      = ids->ne[1];
         const int64_t nentries      = n_tokens*n_expert_used;
         const int64_t nused         = std::min(ne02, nentries);
-        // an expert with c > 0 entries (at most one per token) has ceil(c/MMQ_FEW_NCOLS) pairs
-        npairs_max = (int) std::min(nused + (nentries - nused)/MMQ_FEW_NCOLS, ne02*((n_tokens + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS));
+        // an expert with c > 0 entries has ceil(c/MMQ_FEW_NCOLS) pairs (skipped slots: ids may repeat within a token, so c
+        // is not bounded by the token count)
+        npairs_max = (int) (nused + (nentries - nused)/MMQ_FEW_NCOLS);
 
         pairs.alloc(int64_t(npairs_max)*MMQ_FEW_PAIR_INTS);
         src1_q.alloc(int64_t(npairs_max)*nunits*MMQ_FEW_Q8_1_INT4);
         quantize_mmq_few_id_q8_1_cuda(src1->data, src1->type, (const int32_t *) ids->data, src1_q.get(), pairs.get(), mmq_few_ds_layout(src0->type),
-            ne00, nb11/nb10, nb12/nb10, ne11, ne02, n_expert_used, n_tokens, ids->nb[1]/sizeof(int32_t), npairs_max, stream);
+            ne00, nb11/nb10, nb12/nb10, ne11, ne02, n_expert_used, n_tokens, ids->nb[1]/sizeof(int32_t), npairs_max, stream,
+            /*skipped slots: zero rows of skipped slots =*/ (float *) dst->data, ne01, nb1/sizeof(float), nb2/sizeof(float));
     } else {
         GGML_ASSERT(ne11 <= MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS);
         GGML_ASSERT(ne12 % ne02 == 0 && ne13 % ne03 == 0);

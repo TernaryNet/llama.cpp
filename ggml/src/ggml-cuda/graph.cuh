@@ -3,6 +3,7 @@
 // CUDA graph capture and concurrent stream state, only needed by ggml-cuda.cu and fusion.cu
 
 #include "common.cuh"
+#include "side-stream.cuh"
 
 #include <algorithm>
 #include <unordered_map>
@@ -52,6 +53,12 @@ struct ggml_cuda_graph {
     std::vector<cudaGraphNode_t> nodes;
     bool disable_due_to_gpu_arch = false;
     bool warmup_complete = false;
+    // side stream (side-stream.cuh)
+    // per node, the number of nodes covered by the kernel launched at it when the graph was last evaluated directly
+    std::vector<int> side_group_len;
+    // the regions planned before allocation, one kernel per node, and the graph they were planned for
+    std::vector<ggml_cuda_side_region> side_spans;
+    uint64_t side_sig = 0;
     uint64_t uid = 0;
     int64_t last_used_time = 0;
     struct node_properties {

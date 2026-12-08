@@ -29,7 +29,7 @@ static __device__ __forceinline__ void check_experts(
         mm_ids_helper_store * store, int & nex_prev, int & it_compact,
         const int expert, const int it, const int iex, const int expert_found) {
     if (increment_nex_prev) {
-        nex_prev += expert_found < expert;
+        nex_prev += uint32_t(expert_found) < uint32_t(expert); // skipped slots: ids < 0 skip
     }
 
     if (write_to_store) {
@@ -80,11 +80,72 @@ static __global__ void mm_ids_helper(
         const int32_t * __restrict__ ids,
         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
         const int n_tokens, const int n_expert_used_var, const int nchannels_y, const uint3 tile_width,
-        const int si1, const int sis1, const bool write_inverse, const int ne_store) {
+        const int si1, const int sis1, const bool write_inverse, const int ne_store,
+        const int n_experts, float * __restrict__ dst_zero, const int ne0_zero, const int64_t s1_zero, const int64_t s2_zero) {
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     const int n_expert_used = n_expert_used_template == 0 ? n_expert_used_var : n_expert_used_template;
 
     const int expert = blockIdx.x; // The expert this CUDA block handles.
+
+    // skipped slots: blocks past the experts handle the skipped slots (id < 0). Block n_experts gives them the compact columns
+    // [n_valid, N) after all experts (the forward / inverse maps stay complete, so the src1 quantization reads and writes in
+    // bounds) and writes empty tiles for the seams past n_valid, so no expert computes them; the blocks after it write the
+    // zero rows of the result.
+    if (expert >= n_experts) {
+        const int nentries = n_tokens*n_expert_used;
+        if (expert > n_experts) {
+            const int nzb = gridDim.x - (n_experts + 1);
+            for (int i = expert - (n_experts + 1); i < nentries; i += nzb) {
+                const int it  = i / n_expert_used;
+                const int iex = i % n_expert_used;
+                if (ids[it*si1 + iex] >= 0) {
+                    continue;
+                }
+                float * row = dst_zero + it*s2_zero + iex*s1_zero;
+                for (int i0 = threadIdx.x; i0 < ne0_zero; i0 += warp_size) {
+                    row[i0] = 0.0f;
+                }
+            }
+            return;
+        }
+
+        // each lane takes a contiguous chunk of slots, an exclusive prefix sum over the lanes orders them
+        const int chunk = (nentries + warp_size - 1) / warp_size;
+        const int i_lo  = min(int(threadIdx.x)*chunk, nentries);
+        const int i_hi  = min(i_lo + chunk, nentries);
+        int nneg = 0;
+        for (int i = i_lo; i < i_hi; ++i) {
+            nneg += ids[(i / n_expert_used)*si1 + i % n_expert_used] < 0;
+        }
+        int nneg_incl = nneg;
+#pragma unroll
+        for (int offset = 1; offset < warp_size; offset *= 2) {
+            const int tmp = __shfl_up_sync(0xFFFFFFFF, nneg_incl, offset, warp_size);
+            if (int(threadIdx.x) >= offset) {
+                nneg_incl += tmp;
+            }
+        }
+        const int n_valid = nentries - __shfl_sync(0xFFFFFFFF, nneg_incl, warp_size - 1, warp_size);
+        int col = n_valid + nneg_incl - nneg;
+        for (int i = i_lo; i < i_hi; ++i) {
+            const int it  = i / n_expert_used;
+            const int iex = i % n_expert_used;
+            if (ids[it*si1 + iex] >= 0) {
+                continue;
+            }
+            ids_dst[col] = it*n_expert_used + iex;
+            if (write_inverse) {
+                ids_src1[it*n_expert_used + iex] = col;
+            } else {
+                ids_src1[col] = it*sis1 + iex % nchannels_y;
+            }
+            ++col;
+        }
+        for (int jt = fastdiv(n_valid + tile_width.z - 1, tile_width) + threadIdx.x; jt*int(tile_width.z) < nentries; jt += warp_size) {
+            tile_spec[jt] = {0, n_valid, n_valid, /*padding =*/ 0};
+        }
+        return;
+    }
 
     extern __shared__ char data_mm_ids_helper[];
     mm_ids_helper_store * store = (mm_ids_helper_store *) data_mm_ids_helper;
@@ -241,7 +302,8 @@ static void launch_mm_ids_helper(
         const int32_t * __restrict__ ids,
         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
         const int n_experts, const int n_tokens, const int n_expert_used_var, const int nchannels_y, const int tile_width,
-        const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
+        const int si1, const int sis1, const bool write_inverse, cudaStream_t stream,
+        float * dst_zero, const int ne0_zero, const int64_t s1_zero, const int64_t s2_zero) {
     GGML_ASSERT(n_tokens          < (1 << 22) && "too few bits in mm_ids_helper_store");
     GGML_ASSERT(n_expert_used_var < (1 << 10) && "too few bits in mm_ids_helper_store");
 
@@ -252,53 +314,86 @@ static void launch_mm_ids_helper(
 
     const uint3 tile_width_fd = init_fastdiv_values(tile_width);
 
-    const dim3 num_blocks(n_experts, 1, 1);
+    // skipped slots: block n_experts maps the skipped slots, the blocks after it zero their rows of dst (if given)
+    const int nblocks_zero = dst_zero ? std::max(1, std::min(n_tokens*n_expert_used_var, 1024)) : 0;
+    const dim3 num_blocks(n_experts + 1 + nblocks_zero, 1, 1);
     const dim3 block_size(warp_size, 1, 1);
     const size_t ne_shared_pad = n_expert_used_template == 0 ? std::max(n_expert_used_var, warp_size) : n_unroll*warp_size;
     const size_t nbytes_store_core = std::min(smpbo - ne_shared_pad * sizeof(mm_ids_helper_store), n_tokens * sizeof(mm_ids_helper_store));
     const size_t nbytes_shared = nbytes_store_core + ne_shared_pad * sizeof(mm_ids_helper_store);
     const size_t ne_store = nbytes_shared / sizeof(mm_ids_helper_store);
     mm_ids_helper<n_expert_used_template><<<num_blocks, block_size, nbytes_shared, stream>>>
-        (ids, ids_src1, ids_dst, tile_spec, n_tokens, n_expert_used_var, nchannels_y, tile_width_fd, si1, sis1, write_inverse, ne_store);
+        (ids, ids_src1, ids_dst, tile_spec, n_tokens, n_expert_used_var, nchannels_y, tile_width_fd, si1, sis1, write_inverse, ne_store,
+         n_experts, dst_zero, ne0_zero, s1_zero, s2_zero);
 }
 
 void ggml_cuda_launch_mm_ids_helper(
         const int32_t * __restrict__ ids,
         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
-        const int si1, const int sis1, const bool write_inverse, cudaStream_t stream) {
+        const int si1, const int sis1, const bool write_inverse, cudaStream_t stream,
+        float * dst_zero, const int ne0_zero, const int64_t s1_zero, const int64_t s2_zero) {
     switch (n_expert_used) {
         case  2:
             launch_mm_ids_helper< 2>(ids, ids_src1, ids_dst, tile_spec,
-                n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream);
+                n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream, dst_zero, ne0_zero, s1_zero, s2_zero);
             break;
         case  4:
             launch_mm_ids_helper< 4>(ids, ids_src1, ids_dst, tile_spec,
-                n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream);
+                n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream, dst_zero, ne0_zero, s1_zero, s2_zero);
             break;
         case  6:
             launch_mm_ids_helper< 6>(ids, ids_src1, ids_dst, tile_spec,
-                n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream);
+                n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream, dst_zero, ne0_zero, s1_zero, s2_zero);
             break;
         case  8:
             launch_mm_ids_helper< 8>(ids, ids_src1, ids_dst, tile_spec,
-                n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream);
+                n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream, dst_zero, ne0_zero, s1_zero, s2_zero);
             break;
         case 10:
             launch_mm_ids_helper<10>(ids, ids_src1, ids_dst, tile_spec,
-                n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream);
+                n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream, dst_zero, ne0_zero, s1_zero, s2_zero);
             break;
         case 16:
             launch_mm_ids_helper<16>(ids, ids_src1, ids_dst, tile_spec,
-                n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream);
+                n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream, dst_zero, ne0_zero, s1_zero, s2_zero);
             break;
         case 32:
             launch_mm_ids_helper<32>(ids, ids_src1, ids_dst, tile_spec,
-                n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream);
+                n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream, dst_zero, ne0_zero, s1_zero, s2_zero);
             break;
         default:
             launch_mm_ids_helper< 0>(ids, ids_src1, ids_dst, tile_spec,
-                n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream);
+                n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse, stream, dst_zero, ne0_zero, s1_zero, s2_zero);
             break;
     }
+}
+
+// skipped slots: the rows of dst (ne0 floats, slot stride s1, token stride s2) of the slots with id < 0 are set to zero, for
+// the ids paths that do not run mm_ids_helper (e.g. MMF's direct path for up to 16 tokens in trees before b94959a64)
+static __global__ void mm_ids_zero_skipped(
+        const int32_t * __restrict__ ids, float * __restrict__ dst, const int ne0, const int64_t s1, const int64_t s2,
+        const int n_tokens, const int n_expert_used, const int si1) {
+    const int nentries = n_tokens*n_expert_used;
+    for (int i = blockIdx.x; i < nentries; i += gridDim.x) {
+        const int it  = i / n_expert_used;
+        const int iex = i % n_expert_used;
+        if (ids[it*si1 + iex] >= 0) {
+            continue;
+        }
+        float * row = dst + it*s2 + iex*s1;
+        for (int i0 = threadIdx.x; i0 < ne0; i0 += blockDim.x) {
+            row[i0] = 0.0f;
+        }
+    }
+}
+
+void ggml_cuda_mm_ids_zero_skipped(
+        const int32_t * ids, float * dst, const int ne0, const int64_t s1, const int64_t s2,
+        const int n_tokens, const int n_expert_used, const int si1, cudaStream_t stream) {
+    const int nentries = n_tokens*n_expert_used;
+    if (nentries <= 0) {
+        return;
+    }
+    mm_ids_zero_skipped<<<std::min(nentries, 1024), 128, 0, stream>>>(ids, dst, ne0, s1, s2, n_tokens, n_expert_used, si1);
 }
