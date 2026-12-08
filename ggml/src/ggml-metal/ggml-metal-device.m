@@ -11,6 +11,9 @@
 #include <Metal/Metal.h>
 
 #include <stdatomic.h>
+#include <os/lock.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #ifndef TARGET_OS_VISION
 #define TARGET_OS_VISION 0
@@ -911,6 +914,9 @@ struct ggml_metal_device {
     // ref: https://github.com/ggml-org/llama.cpp/pull/15906
     id<MTLCommandQueue> mtl_queue;
 
+    // the ids { 0, -1 }: the id of a product over one bound expert, and the id of a slot to skip
+    id<MTLBuffer> ids_const;
+
     ggml_metal_rsets_t rsets;
 
     ggml_metal_library_t library;
@@ -1156,6 +1162,11 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
 
                 dev->addr_virt = 0x000000400ULL;
 
+                {
+                    const int32_t ids_const[2] = { 0, -1 };
+                    dev->ids_const = [dev->mtl_device newBufferWithBytes:ids_const length:sizeof(ids_const) options:MTLResourceStorageModeShared];
+                }
+
                 dev->props.device = device;
 
                 // the Metal backend uses the system default device as the single physical device;
@@ -1399,6 +1410,9 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
         if (dev->mtl_queue) {
             [dev->mtl_queue release];
             dev->mtl_queue = nil;
+
+            [dev->ids_const release];
+            dev->ids_const = nil;
         }
 
         if (dev->mtl_device) {
@@ -1998,6 +2012,12 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     case GGML_TYPE_Q5_1:
                     case GGML_TYPE_Q8_0:
                     case GGML_TYPE_TQ2_0:
+                    case GGML_TYPE_U27_1:
+                    case GGML_TYPE_U81_1:
+                    case GGML_TYPE_T3_2:
+                    case GGML_TYPE_P5_1:
+                    case GGML_TYPE_U9_1:
+                    case GGML_TYPE_T3_1:
                     case GGML_TYPE_NVFP4:
                         switch (op->type) {
                             case GGML_TYPE_F32:
@@ -2077,6 +2097,13 @@ struct ggml_metal_buffer_wrapper {
     id<MTLBuffer> metal;
 };
 
+// file offsets [first, last), page aligned
+struct ggml_metal_file_view {
+    size_t first;
+    size_t last;
+    id<MTLBuffer> metal;
+};
+
 struct ggml_metal_buffer {
     void * all_data;
     size_t all_size;
@@ -2094,6 +2121,16 @@ struct ggml_metal_buffer {
     // optional MTLResidencySet
     // note: cannot use explicitly "id<MTLResidencySet>" here because it is not available on certain OSes
     id rset;
+
+    // weights read straight from a file (ggml_metal_buffer_map_file): no address space is held
+    // a view is the Metal buffer of one tensor (or of one range of it), made at its first use and kept
+    bool   is_file;
+    int    file_fd;
+    size_t file_offs; // the file offset of all_data
+    struct ggml_metal_file_view * fviews; // sorted by first
+    int    n_fviews;
+    int    cap_fviews;
+    os_unfair_lock file_lock;
 
     // pointers to global device
     ggml_metal_device_t dev;
@@ -2355,12 +2392,147 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
     return res;
 }
 
+// Weights of a file without their address space. A no-copy buffer holds the pages of the file, not the mapping it
+// was made from (it reads the file after an munmap, and after another mapping took the address), so a view is
+// mapped, wrapped and unmapped at once. Metal makes a whole buffer resident when a command uses it: one view a
+// tensor keeps that to the tensors of the commands in flight. No residency set, for the same reason.
+ggml_metal_buffer_t ggml_metal_buffer_map_file(ggml_metal_device_t dev, int fd, size_t offs, size_t size) {
+    ggml_metal_buffer_t res = calloc(1, sizeof(struct ggml_metal_buffer));
+
+    res->dev = dev;
+
+    const size_t size_page = sysconf(_SC_PAGESIZE);
+    const size_t size_aligned = (size + size_page - 1) / size_page * size_page;
+
+    // a virtual address, as for a private buffer: the data is not reachable from the host
+    res->all_data = (void *) atomic_fetch_add_explicit(&dev->addr_virt, size_aligned + size_page, memory_order_relaxed);
+    res->all_size = size;
+
+    res->is_shared = false;
+    res->owned = false;
+    res->n_buffers = 0;
+
+    res->is_file   = true;
+    res->file_fd   = dup(fd);
+    res->file_offs = offs;
+    res->file_lock = OS_UNFAIR_LOCK_INIT;
+
+    res->use_residency_sets = false;
+    res->rset = nil;
+
+    if (res->file_fd < 0) {
+        GGML_LOG_ERROR("%s: error: failed to duplicate the file descriptor\n", __func__);
+        free(res);
+        return NULL;
+    }
+
+    return res;
+}
+
+// the view [vdata, vdata + vsize) of a file buffer, made if there is none, and where [data, data + size) is in it
+// a view is found by its own range only: the view of one expert and the view of its whole tensor are two buffers,
+// and binding the first leaves the rest of the tensor out of memory
+static struct ggml_metal_buffer_id ggml_metal_buffer_file_get_id(ggml_metal_buffer_t buf, const void * data, size_t size, const void * vdata, size_t vsize) {
+    struct ggml_metal_buffer_id res = { nil, 0 };
+
+    const size_t size_page = sysconf(_SC_PAGESIZE);
+
+    const size_t first = buf->file_offs + ((uintptr_t) data - (uintptr_t) buf->all_data);
+    const size_t last  = first + size;
+
+    const size_t vfirst = buf->file_offs + ((uintptr_t) vdata - (uintptr_t) buf->all_data);
+    const size_t vlast  = vfirst + vsize;
+    GGML_ASSERT(vfirst <= first && last <= vlast);
+
+    struct ggml_metal_file_view view;
+    view.first = vfirst / size_page * size_page;
+    view.last  = (vlast + size_page - 1) / size_page * size_page;
+    view.metal = nil;
+
+    os_unfair_lock_lock(&buf->file_lock);
+
+    // the first view that starts at view.first or later
+    int lo = 0;
+    int hi = buf->n_fviews;
+    while (lo < hi) {
+        const int mid = (lo + hi) / 2;
+        if (buf->fviews[mid].first < view.first) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    for (int i = lo; i < buf->n_fviews && buf->fviews[i].first == view.first; ++i) {
+        if (buf->fviews[i].last == view.last) {
+            res.metal = buf->fviews[i].metal;
+            res.offs  = first - view.first;
+            os_unfair_lock_unlock(&buf->file_lock);
+            return res;
+        }
+    }
+
+    void * ptr = mmap(NULL, view.last - view.first, PROT_READ, MAP_SHARED, buf->file_fd, (off_t) view.first);
+    if (ptr != MAP_FAILED) {
+        view.metal = [buf->dev->mtl_device newBufferWithBytesNoCopy:ptr length:(view.last - view.first) options:MTLResourceStorageModeShared deallocator:nil];
+        munmap(ptr, view.last - view.first);
+    }
+
+    if (view.metal == nil) {
+        os_unfair_lock_unlock(&buf->file_lock);
+        GGML_LOG_ERROR("%s: error: failed to make a view of %8.2f MiB at file offset %zu\n", __func__, (view.last - view.first) / 1024.0 / 1024.0, view.first);
+        return res;
+    }
+
+    if (buf->n_fviews == buf->cap_fviews) {
+        buf->cap_fviews = buf->cap_fviews ? 2*buf->cap_fviews : 256;
+        buf->fviews = realloc(buf->fviews, buf->cap_fviews * sizeof(struct ggml_metal_file_view));
+    }
+
+    // keep the order by first
+    memmove(buf->fviews + lo + 1, buf->fviews + lo, (buf->n_fviews - lo) * sizeof(struct ggml_metal_file_view));
+    buf->fviews[lo] = view;
+    ++buf->n_fviews;
+
+    res.metal = view.metal;
+    res.offs  = first - view.first;
+
+    os_unfair_lock_unlock(&buf->file_lock);
+
+    return res;
+}
+
+bool ggml_metal_buffer_is_file(ggml_metal_buffer_t buf) {
+    return buf->is_file;
+}
+
+struct ggml_metal_buffer_id ggml_metal_buffer_get_id_range(ggml_metal_buffer_t buf, const struct ggml_tensor * t, size_t offs, size_t size) {
+    GGML_ASSERT(buf->is_file);
+
+    const char * data = (const char *) t->data + offs;
+
+    return ggml_metal_buffer_file_get_id(buf, data, size, data, size);
+}
+
+struct ggml_metal_buffer_id ggml_metal_device_get_ids_const(ggml_metal_device_t dev, bool skip) {
+    struct ggml_metal_buffer_id res = { dev->ids_const, skip ? sizeof(int32_t) : 0 };
+
+    return res;
+}
+
 void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
     @autoreleasepool {
         ggml_metal_device_rsets_rm(buf->dev, buf->rset);
 
         for (int i = 0; i < buf->n_buffers; i++) {
             [buf->buffers[i].metal release];
+        }
+
+        for (int i = 0; i < buf->n_fviews; i++) {
+            [buf->fviews[i].metal release];
+        }
+        free(buf->fviews);
+        if (buf->is_file) {
+            close(buf->file_fd);
         }
 
         ggml_metal_buffer_rset_free(buf);
@@ -2468,6 +2640,12 @@ void ggml_metal_buffer_set_tensor(ggml_metal_buffer_t buf, struct ggml_tensor * 
 void ggml_metal_buffer_get_tensor(ggml_metal_buffer_t buf, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     if (buf->is_shared) {
         memcpy(data, (const char *) tensor->data + offset, size);
+        return;
+    }
+
+    if (buf->is_file) {
+        const off_t at = (off_t) (buf->file_offs + ((uintptr_t) tensor->data - (uintptr_t) buf->all_data) + offset);
+        GGML_ASSERT(pread(buf->file_fd, data, size, at) == (ssize_t) size);
         return;
     }
 
@@ -2784,6 +2962,15 @@ struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, co
     struct ggml_metal_buffer_id res = { nil, 0 };
 
     const int64_t tsize = ggml_nbytes(t);
+
+    if (buf->is_file) {
+        // one view a weight: a view of a weight shares it
+        const struct ggml_tensor * root = t;
+        while (root->view_src) {
+            root = root->view_src;
+        }
+        return ggml_metal_buffer_file_get_id(buf, t->data, tsize, root->data, ggml_nbytes(root));
+    }
 
     // find the view that contains the tensor fully
     for (int i = 0; i < buf->n_buffers; ++i) {

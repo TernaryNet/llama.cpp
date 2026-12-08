@@ -362,6 +362,12 @@ typedef struct ggml_metal_buffer * ggml_metal_buffer_t;
 
 ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size, bool shared);
 ggml_metal_buffer_t ggml_metal_buffer_map (ggml_metal_device_t dev, void * ptr, size_t size, size_t max_tensor_size);
+ggml_metal_buffer_t ggml_metal_buffer_map_file(ggml_metal_device_t dev, int fd, size_t offs, size_t size);
+
+// file buffers: the view of one range of a tensor alone (one expert of a stack), and the ids to bind with it
+bool ggml_metal_buffer_is_file(ggml_metal_buffer_t buf);
+struct ggml_metal_buffer_id ggml_metal_buffer_get_id_range(ggml_metal_buffer_t buf, const struct ggml_tensor * t, size_t offs, size_t size);
+struct ggml_metal_buffer_id ggml_metal_device_get_ids_const(ggml_metal_device_t dev, bool skip);
 
 void   ggml_metal_buffer_free     (ggml_metal_buffer_t buf);
 void * ggml_metal_buffer_get_base (ggml_metal_buffer_t buf);

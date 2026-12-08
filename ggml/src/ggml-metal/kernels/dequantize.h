@@ -776,3 +776,216 @@ void dequantize_tq2_0(device const block_tq2_0 * xb, short il, thread type4x4 & 
 
     reg = (type4x4) reg_f;
 }
+
+// U27_1: the 16 trits (0..2) of half h (0, 1) of chunk c (0..3) of one part (qs: its 24 five-trit bytes, qh: its 2
+// four-trit bytes), in weight order: lane k of t[i] is weight 32c + 16h + 4i + k of the part (see ggml-common.h).
+// The state b * 3^j of a byte stays in a lane: a multiply by 3 leaves digit j in bits 8-9.
+static inline float4 u27_1_trits(thread uint4 & m) {
+    const uint4 p = m*3u;
+    m = p & 255u;
+    return float4(p >> 8);
+}
+
+static inline void u27_1_part_half(device const uint8_t * qs, device const uint8_t * qh, short c, short h, thread float4 * t) {
+    device const uint8_t * w = qs + 4*c;
+    uint4 m = uint4(w[0], w[1], w[2], w[3]);
+    if (h == 0) {
+        // weights 4i + k (i = 0..3): digit i of w[k]
+        t[0] = u27_1_trits(m);
+        t[1] = u27_1_trits(m);
+        t[2] = u27_1_trits(m);
+        t[3] = u27_1_trits(m);
+    } else {
+        // weights 16 + 4i + k: digit 4 of w[k] (i = 0), digit k of qs[16 + 2c] (i = 1) and of qs[17 + 2c] (i = 2),
+        // digit 4 of qs[16 + 2c + k] (i = 3, k = 0, 1) and digit 2(c%2) + k - 2 of qh[c/2] (i = 3, k = 2, 3)
+        const uint x0 = qs[16 + 2*c];
+        const uint x1 = qs[17 + 2*c];
+        const uint s  = qh[c/2];
+        const uint ms = c%2 == 0 ? 1 : 9;
+
+        uint4 m0 = (m*81u) & 255u;
+        uint4 m1 = (uint4(x0)*uint4(1u, 3u, 9u, 27u)) & 255u;
+        uint4 m2 = (uint4(x1)*uint4(1u, 3u, 9u, 27u)) & 255u;
+        uint4 m3 = (uint4(x0, x1, s, s)*uint4(81u, 81u, ms, 3u*ms)) & 255u;
+
+        t[0] = u27_1_trits(m0);
+        t[1] = u27_1_trits(m1);
+        t[2] = u27_1_trits(m2);
+        t[3] = u27_1_trits(m3);
+    }
+}
+
+template <typename type4x4>
+void dequantize_u27_1(device const block_u27_1 * xb, short il, thread type4x4 & reg) {
+    // il is 0...7 for QK_U27_1 = 128 => chunk of 32 is il/2, its first or second 16 weights il%2
+    const short c = il/2;
+    const short h = il%2;
+    const float d = xb->d;
+
+    float4 ta[4];
+    float4 tb[4];
+    float4 tc[4];
+    u27_1_part_half(xb->qsa, xb->qha, c, h, ta);
+    u27_1_part_half(xb->qsb, xb->qhb, c, h, tb);
+    u27_1_part_half(xb->qsc, xb->qhc, c, h, tc);
+
+    float4x4 reg_f;
+
+    // the code -13..13 (exact in fp32) times d: one fp32 product, as dequantize_row_u27_1
+    for (int i = 0; i < 4; i++) {
+        reg_f[i] = (9.0f*ta[i] + 3.0f*tb[i] + tc[i] - 13.0f) * d;
+    }
+
+    reg = (type4x4) reg_f;
+}
+
+template <typename type4x4>
+void dequantize_u81_1(device const block_u81_1 * xb, short il, thread type4x4 & reg) {
+    // il is 0...7 for QK_U81_1 = 128 => chunk of 32 is il/2, its first or second 16 weights il%2
+    const short c = il/2;
+    const short h = il%2;
+    const float d = xb->d;
+
+    float4 ta[4];
+    float4 tb[4];
+    float4 tc[4];
+    float4 te[4];
+    u27_1_part_half(xb->qsa, xb->qha, c, h, ta);
+    u27_1_part_half(xb->qsb, xb->qhb, c, h, tb);
+    u27_1_part_half(xb->qsc, xb->qhc, c, h, tc);
+    u27_1_part_half(xb->qse, xb->qhe, c, h, te);
+
+    float4x4 reg_f;
+
+    // the code -40..40 (exact in fp32) times d: one fp32 product, as dequantize_row_u81_1
+    for (int i = 0; i < 4; i++) {
+        reg_f[i] = (27.0f*ta[i] + 9.0f*tb[i] + 3.0f*tc[i] + te[i] - 40.0f) * d;
+    }
+
+    reg = (type4x4) reg_f;
+}
+
+template <typename type4x4>
+void dequantize_t3_2(device const block_t3_2 * xb, short il, thread type4x4 & reg) {
+    // il is 0...31 for QK_T3_2 = 512 => sub-block of 128 is il/8, chunk of 32 in it (il%8)/2, its first or second 16
+    // weights il%2; a sub-block's trits are laid out as a part of U27_1 (see ggml-common.h)
+    const short s = il/8;
+    const short c = (il%8)/2;
+    const short h = il%2;
+    const float d = t3_2_grid[xb->k[s]];
+
+    float4 t[4];
+    u27_1_part_half(xb->qs[s], xb->qh[s], c, h, t);
+
+    float4x4 reg_f;
+
+    // the code -1..1 times D[k]: one fp32 product, as dequantize_row_t3_2
+    for (int i = 0; i < 4; i++) {
+        reg_f[i] = (t[i] - 1.0f) * d;
+    }
+
+    reg = (type4x4) reg_f;
+}
+
+template <typename type4x4>
+void dequantize_p5_1(device const block_p5_1 * xb, short il, thread type4x4 & reg) {
+    // il is 0...7 for QK_P5_1 = 128 => chunk of 32 is il/2, its first or second 16 weights il%2
+    const short c = il/2;
+    const short h = il%2;
+    const float d = xb->d;
+
+    // weight 32c + 4i + k (lane k) is digit i of byte k of word A (i = 0..2), digit i - 3 of byte k of word B
+    // (i = 3..5) or digit i - 6 of the pair P_k (i = 6, 7), each digit u = code + 2 (see ggml-common.h)
+    device const uint8_t * qa = xb->qs + 8*c;
+    device const uint8_t * qb = xb->qs + 8*c + 4;
+
+    // the fraction bytes of the four lanes; a multiply by 5 leaves the next digit in bits 8-10
+    const uint4 a4 = uint4(qa[0], qa[1], qa[2], qa[3]);
+    const uint4 b4 = uint4(qb[0], qb[1], qb[2], qb[3]);
+
+    uint4 fa = a4 & 0xFEu;
+    uint4 fb = b4 & 0xFEu;
+
+    float4 u[4];
+    if (h == 0) {
+        // weights 4i + k: digits 0, 1, 2 of A_k (i = 0..2), digit 0 of B_k (i = 3)
+        for (int i = 0; i < 3; i++) {
+            const uint4 t = fa*5u;
+            u[i] = float4(t >> 8);
+            fa = t & 255u;
+        }
+        u[3] = float4((fb*5u) >> 8);
+    } else {
+        // weights 16 + 4i + k: digits 1, 2 of B_k (i = 0, 1), digits 0, 1 of P_k (i = 2, 3); P_k is bit 0 of A_k, bit 0
+        // of B_k and, as bits 2..4, bits 12c + 3k .. 12c + 3k + 2 of the 48-bit little-endian field qs[32..37]
+        const int  o  = 12*c;
+        const uint hw = ((uint) xb->qs[32 + o/8] | ((uint) xb->qs[33 + o/8] << 8)) >> (o%8);
+
+        uint4 fp = ((a4 & 1u) | ((b4 & 1u) << 1) | (((uint4(hw) >> uint4(0u, 3u, 6u, 9u)) & 7u) << 2)) << 3;
+
+        fb = (fb*5u) & 255u;
+        for (int i = 0; i < 2; i++) {
+            const uint4 t = fb*5u;
+            u[i] = float4(t >> 8);
+            fb = t & 255u;
+        }
+        for (int i = 2; i < 4; i++) {
+            const uint4 t = fp*5u;
+            u[i] = float4(t >> 8);
+            fp = t & 255u;
+        }
+    }
+
+    float4x4 reg_f;
+
+    // the code -2..2 times d: one fp32 product, as dequantize_row_p5_1
+    for (int i = 0; i < 4; i++) {
+        reg_f[i] = (u[i] - 2.0f) * d;
+    }
+
+    reg = (type4x4) reg_f;
+}
+
+template <typename type4x4>
+void dequantize_u9_1(device const block_u9_1 * xb, short il, thread type4x4 & reg) {
+    // il is 0...7 for QK_U9_1 = 128 => chunk of 32 is il/2, its first or second 16 weights il%2; the two parts are
+    // laid out as those of U27_1 (see ggml-common.h)
+    const short c = il/2;
+    const short h = il%2;
+    const float d = xb->d;
+
+    float4 ta[4];
+    float4 tb[4];
+    u27_1_part_half(xb->qsa, xb->qha, c, h, ta);
+    u27_1_part_half(xb->qsb, xb->qhb, c, h, tb);
+
+    float4x4 reg_f;
+
+    // the code -4..4 (exact in fp32) times d: one fp32 product, as dequantize_row_u9_1
+    for (int i = 0; i < 4; i++) {
+        reg_f[i] = (3.0f*ta[i] + tb[i] - 4.0f) * d;
+    }
+
+    reg = (type4x4) reg_f;
+}
+
+template <typename type4x4>
+void dequantize_t3_1(device const block_t3_1 * xb, short il, thread type4x4 & reg) {
+    // il is 0...7 for QK_T3_1 = 128 => chunk of 32 is il/2, its first or second 16 weights il%2; the trits are laid
+    // out as a part of U27_1 (see ggml-common.h)
+    const short c = il/2;
+    const short h = il%2;
+    const float d = xb->d;
+
+    float4 t[4];
+    u27_1_part_half(xb->qs, xb->qh, c, h, t);
+
+    float4x4 reg_f;
+
+    // the code -1..1 times d: one fp32 product, as dequantize_row_t3_1
+    for (int i = 0; i < 4; i++) {
+        reg_f[i] = (t[i] - 1.0f) * d;
+    }
+
+    reg = (type4x4) reg_f;
+}
