@@ -260,7 +260,13 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        GGML_TYPE_T3_1    = 63, // fork: ternary, 128-weight blocks in 28 bytes (1.75 bpw)
+        GGML_TYPE_P5_1    = 64, // fork: five-level, 128-weight blocks (2.5 bpw)
+        GGML_TYPE_U9_1    = 65, // fork: nine-level, 128-weight blocks in 54 bytes (3.375 bpw)
+        GGML_TYPE_U27_1   = 66, // fork: 27-level, 128-weight blocks in 80 bytes (5.0 bpw)
+        GGML_TYPE_T3_2    = 67, // fork: ternary on a fixed 8-bit scale grid, 512-weight blocks in 108 bytes (1.6875 bpw)
+        GGML_TYPE_U81_1   = 68, // fork: 81-level, 128-weight blocks in 108 bytes (6.75 bpw)
+        GGML_TYPE_COUNT   = 69,
     };
 
     // [TAG_GGML_PREC]
@@ -415,6 +421,7 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_CONCAT_GATHER0,
 
         GGML_OP_UNARY,
 
@@ -2562,6 +2569,16 @@ extern "C" {
             struct ggml_tensor  * x,
             struct ggml_tensor  * gate,
             float                 scale);
+
+    // the rows of a and b laid end to end along dimension 0, in the order of an index (the logits of a head split in
+    // two tensors, in the order of the vocabulary): a [n_a, n], b [n_b, n], rows [n_rows] I32 -> [n_rows, n]
+    //   result[i, t] = rows[i] < n_a ? a[rows[i], t] : b[rows[i] - n_a, t]
+    //
+    GGML_API struct ggml_tensor * ggml_concat_gather0(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            struct ggml_tensor  * rows);
 
     // hc_post: x [n_embd, n_tokens], residual [n_embd, hc, n_tokens],
     //          post [hc, n_tokens], comb [dst_hc, src_hc, n_tokens]

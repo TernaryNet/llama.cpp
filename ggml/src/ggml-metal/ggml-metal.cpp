@@ -825,6 +825,21 @@ static ggml_backend_buffer_t ggml_backend_metal_device_buffer_mapped(ggml_backen
     return ggml_backend_buffer_init(ggml_backend_metal_buffer_type_mapped(props_dev->device), ggml_backend_metal_buffer_shared_i, res, size);
 }
 
+// the weights of [offs, offs + size) of a file, read by the GPU without their address space (see ggml_metal_buffer_map_file)
+// a tensor is placed at base + (its file offset - offs); the host reads the data through get_tensor only
+static ggml_backend_buffer_t ggml_backend_metal_buffer_from_file(ggml_backend_dev_t dev, int fd, size_t offs, size_t size) {
+    ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
+
+    ggml_metal_buffer_t res = ggml_metal_buffer_map_file(ctx_dev, fd, offs, size);
+    if (res == NULL) {
+        return NULL;
+    }
+
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx_dev);
+
+    return ggml_backend_buffer_init(ggml_backend_metal_buffer_type_private(props_dev->device), ggml_backend_metal_buffer_private_i, res, size);
+}
+
 static bool ggml_backend_metal_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
 
@@ -1020,6 +1035,9 @@ static void ggml_backend_metal_fusion_set_enabled(ggml_backend_fusion_t finfo, b
 static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_metal_get_features;
+    }
+    if (strcmp(name, "ggml_backend_metal_buffer_from_file") == 0) {
+        return (void *)ggml_backend_metal_buffer_from_file;
     }
     if (strcmp(name, "ggml_backend_metal_tuning_set_fa_vec_override") == 0) {
         return (void *)ggml_backend_metal_tuning_set_fa_vec_override;

@@ -677,6 +677,498 @@ class Q1_0(__Quant, qtype=GGMLQuantizationType.Q1_0):
         return np.where(qs != 0, d, -d)
 
 
+class T3_1(__Quant, qtype=GGMLQuantizationType.T3_1):
+    # fork (id 63): 128 ternary weights in 28 bytes: d (f16), qh[2] (4-trit bytes), qs[24] (5-trit bytes). A byte of n
+    # trits t (digit 0 first) stores ceil(256 q / 3^n), q = sum t_j 3^(n-1-j); digit j = ((b * 3^j) & 255) * 3 >> 8.
+    # Weight 32c + 4i + k: i <= 4: qs[4c+k] digit i; i = 5, 6: qs[16+2c+i-5] digit k; i = 7: k < 2: qs[16+2c+k]
+    # digit 4, else qh[c//2] digit 2(c%2)+k-2.
+    @staticmethod
+    def _slots() -> tuple[np.ndarray, np.ndarray]:
+        byte = np.empty(128, dtype=np.intp)
+        digit = np.empty(128, dtype=np.intp)
+        for c in range(4):
+            for i in range(8):
+                for k in range(4):
+                    if i <= 4:
+                        b, n = 2 + 4 * c + k, i
+                    elif i <= 6:
+                        b, n = 2 + 16 + 2 * c + (i - 5), k
+                    elif k < 2:
+                        b, n = 2 + 16 + 2 * c + k, 4
+                    else:
+                        b, n = c // 2, 2 * (c % 2) + k - 2
+                    byte[32 * c + 4 * i + k], digit[32 * c + 4 * i + k] = b, n
+        return byte, digit
+
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+
+        d = abs(blocks).max(axis=-1, keepdims=True)
+        with np.errstate(divide="ignore"):
+            id = np.where(d == 0, 0, 1 / d)
+        t = (np_roundf(blocks * id).clip(-1, 1) + 1).astype(np.int64)
+
+        byte, digit = cls._slots()
+        grid = np.zeros((n_blocks, 26, 5), dtype=np.int64)
+        grid[:, byte, digit] = t
+        qh = ((grid[:, :2, :4] @ np.array([27, 9, 3, 1])) * 256 + 80) // 81
+        qs = ((grid[:, 2:, :] @ np.array([81, 27, 9, 3, 1])) * 256 + 242) // 243
+
+        d = d.astype(np.float16).view(np.uint8)
+
+        return np.concatenate([d, qh.astype(np.uint8), qs.astype(np.uint8)], axis=-1)
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        d, tb = np.hsplit(blocks, [2])
+
+        d = d.view(np.float16).astype(np.float32)
+
+        byte, digit = cls._slots()
+        pw = np.array([1, 3, 9, 27, 81], dtype=np.uint16)[digit]
+        q = (((tb[:, byte].astype(np.uint16) * pw) & 0xFF) * 3) >> 8
+
+        return d * (q.astype(np.float32) - 1)
+
+
+class U9_1(__Quant, qtype=GGMLQuantizationType.U9_1):
+    # fork (id 65): 128 nine-level weights (code = 3a + b, a and b ternary) in 54 bytes: d (f16), qha[2], qsa[24],
+    # qsb[24], qhb[2]: two parts (as the id-63 ternary type) sharing d. A byte of n trits t = trit + 1 (digit 0 first) stores
+    # ceil(256 q / 3^n), q = sum t_j 3^(n-1-j); digit j = ((b * 3^j) & 255) * 3 >> 8. Weight 32c + 4i + k, in each
+    # part: i <= 4: qs[4c+k] digit i; i = 5, 6: qs[16+2c+i-5] digit k; i = 7: k < 2: qs[16+2c+k] digit 4, else
+    # qh[c//2] digit 2(c%2)+k-2. Quantizer: bit-exact on codes * d (d fp16), else U9_0's clipping search (ggml-quants.c).
+    _PARTS = (np.array([2, 3] + list(range(4, 28))), np.array([52, 53] + list(range(28, 52))))
+
+    @staticmethod
+    def _slots() -> tuple[np.ndarray, np.ndarray]:
+        byte = np.empty(128, dtype=np.intp)
+        digit = np.empty(128, dtype=np.intp)
+        for c in range(4):
+            for i in range(8):
+                for k in range(4):
+                    if i <= 4:
+                        b, n = 2 + 4 * c + k, i
+                    elif i <= 6:
+                        b, n = 2 + 16 + 2 * c + (i - 5), k
+                    elif k < 2:
+                        b, n = 2 + 16 + 2 * c + k, 4
+                    else:
+                        b, n = c // 2, 2 * (c % 2) + k - 2
+                    byte[32 * c + 4 * i + k], digit[32 * c + 4 * i + k] = b, n
+        return byte, digit
+
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+        x = blocks.astype(np.float32)
+        amax = np.abs(x).max(axis=-1)
+        q = np.zeros(x.shape, dtype=np.float32)
+        d = np.zeros(n_blocks, dtype=np.float32)
+        done = amax == 0
+        q[done] = -np.signbit(x[done]).astype(np.float32)
+        for m in (4, 3, 2, 1):
+            with np.errstate(over="ignore"):
+                da = (amax / np.float32(m)).astype(np.float16).astype(np.float32)
+            for sgn in (1, -1):
+                dm = (da * np.float32(sgn)).astype(np.float32)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    inv = np.where(da > 0, np.float32(1) / dm, np.float32(0)).astype(np.float32)
+                    qm = np_roundf(x * inv[:, None]).clip(-4, 4).astype(np.float32)
+                    same = (qm * dm[:, None]).view(np.uint32) == x.view(np.uint32)
+                    exact = (da > 0) & np.isfinite(da) & np.all(same, axis=-1) & ~done
+                q[exact] = qm[exact]
+                d[exact] = dm[exact]
+                done |= exact
+        rest = ~done
+        if rest.any():
+            xr, ar = x[rest], amax[rest]
+            best = np.full(xr.shape[0], np.inf, dtype=np.float32)
+            bd = np.zeros(xr.shape[0], dtype=np.float32)
+            bq = np.zeros(xr.shape, dtype=np.float32)
+            for kc in (4.0, 4.5, 5.0, 5.5, 6.0, 6.5):
+                qk = np_roundf(xr * (np.float32(kc) / ar)[:, None]).clip(-4, 4).astype(np.float32)
+                sxq = (xr * qk).sum(axis=-1, dtype=np.float32)
+                sqq = (qk * qk).sum(axis=-1, dtype=np.float32)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    dc = np.where(sqq > 0, sxq / sqq, np.float32(0)).astype(np.float32)
+                err = ((xr - dc[:, None] * qk) ** 2).sum(axis=-1, dtype=np.float32)
+                better = err < best
+                best[better], bd[better], bq[better] = err[better], dc[better], qk[better]
+            q[rest], d[rest] = bq, bd
+
+        u = (q + 4).astype(np.int64)
+        byte, digit = cls._slots()
+        out = np.empty((n_blocks, 54), dtype=np.uint8)
+        out[:, 0:2] = d.astype(np.float16).view(np.uint8).reshape(n_blocks, 2)
+        for part, t in zip(cls._PARTS, (u // 3, u % 3)):
+            grid = np.zeros((n_blocks, 26, 5), dtype=np.int64)
+            grid[:, byte, digit] = t
+            qh = ((grid[:, :2, :4] @ np.array([27, 9, 3, 1])) * 256 + 80) // 81
+            qs = ((grid[:, 2:, :] @ np.array([81, 27, 9, 3, 1])) * 256 + 242) // 243
+            out[:, part] = np.concatenate([qh, qs], axis=-1).astype(np.uint8)
+        return out
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        d, _ = np.hsplit(blocks, [2])
+
+        d = d.view(np.float16).astype(np.float32)
+
+        byte, digit = cls._slots()
+        pw = np.array([1, 3, 9, 27, 81], dtype=np.uint16)[digit]
+        ta = (((blocks[:, cls._PARTS[0][byte]].astype(np.uint16) * pw) & 0xFF) * 3) >> 8
+        tb = (((blocks[:, cls._PARTS[1][byte]].astype(np.uint16) * pw) & 0xFF) * 3) >> 8
+
+        return d * (3 * ta.astype(np.float32) + tb.astype(np.float32) - 4)
+
+
+class U27_1(__Quant, qtype=GGMLQuantizationType.U27_1):
+    # fork (id 66): 128 27-level weights (code = 9a + 3b + c, a, b, c ternary) in 80 bytes: d (f16), qha[2], qsa[24],
+    # qsb[24], qhb[2], qhc[2], qsc[24]: three parts (as the id-63 ternary type) sharing d. A byte of n trits
+    # t = trit + 1 (digit 0 first) stores ceil(256 q / 3^n), q = sum t_j 3^(n-1-j); digit j = ((b * 3^j) & 255) * 3 >> 8.
+    # Weight 32c + 4i + k, in each part: i <= 4: qs[4c+k] digit i; i = 5, 6: qs[16+2c+i-5] digit k; i = 7: k < 2:
+    # qs[16+2c+k] digit 4, else qh[c//2] digit 2(c%2)+k-2. Quantizer: bit-exact on codes * d (d fp16), else a clipping
+    # search (ggml-quants.c).
+    _PARTS = (
+        np.array([2, 3] + list(range(4, 28))),
+        np.array([52, 53] + list(range(28, 52))),
+        np.array([54, 55] + list(range(56, 80))),
+    )
+
+    @staticmethod
+    def _slots() -> tuple[np.ndarray, np.ndarray]:
+        byte = np.empty(128, dtype=np.intp)
+        digit = np.empty(128, dtype=np.intp)
+        for c in range(4):
+            for i in range(8):
+                for k in range(4):
+                    if i <= 4:
+                        b, n = 2 + 4 * c + k, i
+                    elif i <= 6:
+                        b, n = 2 + 16 + 2 * c + (i - 5), k
+                    elif k < 2:
+                        b, n = 2 + 16 + 2 * c + k, 4
+                    else:
+                        b, n = c // 2, 2 * (c % 2) + k - 2
+                    byte[32 * c + 4 * i + k], digit[32 * c + 4 * i + k] = b, n
+        return byte, digit
+
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+        x = blocks.astype(np.float32)
+        amax = np.abs(x).max(axis=-1)
+        q = np.zeros(x.shape, dtype=np.float32)
+        d = np.zeros(n_blocks, dtype=np.float32)
+        done = amax == 0
+        q[done] = -np.signbit(x[done]).astype(np.float32)
+        for m in range(13, 0, -1):
+            with np.errstate(over="ignore"):
+                da = (amax / np.float32(m)).astype(np.float16).astype(np.float32)
+            for sgn in (1, -1):
+                dm = (da * np.float32(sgn)).astype(np.float32)
+                with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+                    inv = np.where(da > 0, np.float32(1) / dm, np.float32(0)).astype(np.float32)
+                    qm = np_roundf(x * inv[:, None]).clip(-13, 13).astype(np.float32)
+                    same = (qm * dm[:, None]).view(np.uint32) == x.view(np.uint32)
+                    exact = (da > 0) & np.isfinite(da) & np.all(same, axis=-1) & ~done
+                q[exact] = qm[exact]
+                d[exact] = dm[exact]
+                done |= exact
+        rest = ~done
+        if rest.any():
+            xr, ar = x[rest], amax[rest]
+            best = np.full(xr.shape[0], np.inf, dtype=np.float32)
+            bd = np.zeros(xr.shape[0], dtype=np.float32)
+            bq = np.zeros(xr.shape, dtype=np.float32)
+            for kc in (13.0, 13.5, 14.0, 14.5, 15.0, 16.0):
+                qk = np_roundf(xr * (np.float32(kc) / ar)[:, None]).clip(-13, 13).astype(np.float32)
+                sxq = (xr * qk).sum(axis=-1, dtype=np.float32)
+                sqq = (qk * qk).sum(axis=-1, dtype=np.float32)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    dc = np.where(sqq > 0, sxq / sqq, np.float32(0)).astype(np.float32)
+                err = ((xr - dc[:, None] * qk) ** 2).sum(axis=-1, dtype=np.float32)
+                better = err < best
+                best[better], bd[better], bq[better] = err[better], dc[better], qk[better]
+            q[rest], d[rest] = bq, bd
+
+        u = (q + 13).astype(np.int64)
+        byte, digit = cls._slots()
+        out = np.empty((n_blocks, 80), dtype=np.uint8)
+        out[:, 0:2] = d.astype(np.float16).view(np.uint8).reshape(n_blocks, 2)
+        for part, t in zip(cls._PARTS, (u // 9, (u // 3) % 3, u % 3)):
+            grid = np.zeros((n_blocks, 26, 5), dtype=np.int64)
+            grid[:, byte, digit] = t
+            qh = ((grid[:, :2, :4] @ np.array([27, 9, 3, 1])) * 256 + 80) // 81
+            qs = ((grid[:, 2:, :] @ np.array([81, 27, 9, 3, 1])) * 256 + 242) // 243
+            out[:, part] = np.concatenate([qh, qs], axis=-1).astype(np.uint8)
+        return out
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        d, _ = np.hsplit(blocks, [2])
+
+        d = d.view(np.float16).astype(np.float32)
+
+        byte, digit = cls._slots()
+        pw = np.array([1, 3, 9, 27, 81], dtype=np.uint16)[digit]
+        t = [(((blocks[:, p[byte]].astype(np.uint16) * pw) & 0xFF) * 3) >> 8 for p in cls._PARTS]
+        codes = 9 * t[0].astype(np.int32) + 3 * t[1].astype(np.int32) + t[2].astype(np.int32) - 13
+
+        return d * codes.astype(np.float32)
+
+
+class U81_1(__Quant, qtype=GGMLQuantizationType.U81_1):
+    # fork (id 68): 128 81-level weights (code = 27a + 9b + 3c + e, a, b, c, e ternary) in 108 bytes: d (f16), qha[2],
+    # qsa[24], qsb[24], qhb[2], qhc[2], qsc[24], qse[24], qhe[2], pad[2] (zero): four parts (as the id-63 ternary
+    # type) sharing d, trit bytes and weight order as U27_1; bytes 0..79 are a U27_1 block of parts a, b, c. quantize_blocks
+    # is byte-identical to quantize_row_u81_1_ref (ggml-quants.c); pack_codes packs given codes and scales as they are.
+    _PARTS = (
+        np.array([2, 3] + list(range(4, 28))),
+        np.array([52, 53] + list(range(28, 52))),
+        np.array([54, 55] + list(range(56, 80))),
+        np.array([104, 105] + list(range(80, 104))),
+    )
+    _BYTE, _DIGIT = U27_1._slots()
+
+    @classmethod
+    def _pack(cls, codes: np.ndarray, d: np.ndarray) -> np.ndarray:
+        # codes: (n_blocks, 128) integers in -40..40; d: (n_blocks,) float16
+        n_blocks = codes.shape[0]
+        u = codes.astype(np.int64) + 40
+        out = np.zeros((n_blocks, 108), dtype=np.uint8)
+        out[:, 0:2] = d.astype(np.float16).view(np.uint8).reshape(n_blocks, 2)
+        for part, t in zip(cls._PARTS, (u // 27, (u // 9) % 3, (u // 3) % 3, u % 3)):
+            grid = np.zeros((n_blocks, 26, 5), dtype=np.int64)
+            grid[:, cls._BYTE, cls._DIGIT] = t
+            qh = ((grid[:, :2, :4] @ np.array([27, 9, 3, 1])) * 256 + 80) // 81
+            qs = ((grid[:, 2:, :] @ np.array([81, 27, 9, 3, 1])) * 256 + 242) // 243
+            out[:, part] = np.concatenate([qh, qs], axis=-1).astype(np.uint8)
+        return out
+
+    @classmethod
+    def _digits(cls, blocks: np.ndarray) -> list[np.ndarray]:
+        # digits (trit + 1, 0..2) of parts a, b, c, e, each (n_blocks, 128) in weight order
+        pw = np.array([1, 3, 9, 27, 81], dtype=np.uint16)[cls._DIGIT]
+        return [(((blocks[:, p[cls._BYTE]].astype(np.uint16) * pw) & 0xFF) * 3) >> 8 for p in cls._PARTS]
+
+    @classmethod
+    def pack_codes(cls, codes: np.ndarray, d: np.ndarray) -> np.ndarray:
+        """Pack integer codes and per-block fp16 scales into U81_1 blocks as they are (no scale fit).
+
+        codes: integers in -40..40, shape [..., 128 * n]. d: one fp16 scale per 128 codes, shape [..., n], as float16 or as
+        a float array whose values are all exact fp16 values. Returns uint8, shape [..., 108 * n] (the GGUF tensor bytes);
+        weight j of block i dequantizes to codes[..., 128 * i + j] * float32(d[..., i]).
+        """
+        codes = np.asarray(codes)
+        d = np.asarray(d)
+        if codes.ndim == 0 or codes.shape[-1] % cls.block_size != 0:
+            raise ValueError(f"U81_1 codes: the last dimension of shape {codes.shape} is not a multiple of {cls.block_size}")
+        n = codes.shape[-1] // cls.block_size
+        if d.shape != (*codes.shape[:-1], n):
+            raise ValueError(f"U81_1 scales: shape {d.shape} does not match codes of shape {codes.shape}, expected {(*codes.shape[:-1], n)}")
+        if not np.issubdtype(codes.dtype, np.integer):
+            if not np.issubdtype(codes.dtype, np.floating) or not np.all(np.isfinite(codes) & (np.round(codes) == codes)):
+                raise ValueError("U81_1 codes: not integers")
+        if codes.size and (codes.min() < -40 or codes.max() > 40):
+            raise ValueError(f"U81_1 codes: {codes.min()}..{codes.max()} is outside -40..40")
+        if d.dtype != np.float16:
+            if not np.issubdtype(d.dtype, np.floating):
+                raise ValueError(f"U81_1 scales: dtype {d.dtype} is not a float type")
+            with np.errstate(over="ignore"):
+                d16 = d.astype(np.float16)
+            if not np.array_equal(d16.astype(d.dtype), d, equal_nan=True):
+                raise ValueError("U81_1 scales: d holds values that are not exact fp16 values")
+            d = d16
+        q = codes.reshape(-1, cls.block_size)
+        dd = d.reshape(-1)
+        out = np.empty((q.shape[0], cls.type_size), dtype=np.uint8)
+        # in steps of blocks, to bound the temporaries of _pack
+        step = 1 << 14
+        for i in range(0, q.shape[0], step):
+            out[i:i + step] = cls._pack(q[i:i + step], dd[i:i + step])
+        return out.reshape(*codes.shape[:-1], n * cls.type_size)
+
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+        x = blocks.astype(np.float32)
+        amax = np.abs(x).max(axis=-1)
+        q = np.zeros(x.shape, dtype=np.float32)
+        d = np.zeros(n_blocks, dtype=np.float32)
+        done = amax == 0
+        q[done] = -np.signbit(x[done]).astype(np.float32)
+        for m in range(40, 0, -1):
+            with np.errstate(over="ignore"):
+                da = (amax / np.float32(m)).astype(np.float16).astype(np.float32)
+            for sgn in (1, -1):
+                dm = (da * np.float32(sgn)).astype(np.float32)
+                with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+                    inv = np.where(da > 0, np.float32(1) / dm, np.float32(0)).astype(np.float32)
+                    qm = np_roundf(x * inv[:, None]).clip(-40, 40).astype(np.float32)
+                    same = (qm * dm[:, None]).view(np.uint32) == x.view(np.uint32)
+                    exact = (da > 0) & np.isfinite(da) & np.all(same, axis=-1) & ~done
+                q[exact] = qm[exact]
+                d[exact] = dm[exact]
+                done |= exact
+        rest = ~done
+        if rest.any():
+            xr, ar = x[rest], amax[rest]
+            best = np.full(xr.shape[0], np.inf, dtype=np.float32)
+            bd = np.zeros(xr.shape[0], dtype=np.float32)
+            bq = np.zeros(xr.shape, dtype=np.float32)
+            for kc in (40.0, 40.5, 41.0, 41.5, 42.0, 43.0):
+                with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+                    qk = np_roundf(xr * (np.float32(kc) / ar)[:, None]).clip(-40, 40).astype(np.float32)
+                    # np.cumsum adds in order as the C loops do (np.sum adds pairwise and can round differently)
+                    sxq = np.cumsum(xr * qk, axis=-1, dtype=np.float32)[:, -1]
+                    sqq = np.cumsum(qk * qk, axis=-1, dtype=np.float32)[:, -1]
+                    dc = np.where(sqq > 0, sxq / sqq, np.float32(0)).astype(np.float32)
+                    e = xr - dc[:, None] * qk
+                    err = np.cumsum(e * e, axis=-1, dtype=np.float32)[:, -1]
+                better = err < best
+                best[better], bd[better], bq[better] = err[better], dc[better], qk[better]
+            q[rest], d[rest] = bq, bd
+
+        with np.errstate(over="ignore"):
+            d16 = d.astype(np.float16)
+        return cls._pack(q.astype(np.int64), d16)
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        d, _ = np.hsplit(blocks, [2])
+
+        d = d.view(np.float16).astype(np.float32)
+
+        t = [x.astype(np.int32) for x in cls._digits(blocks)]
+        codes = 27 * t[0] + 9 * t[1] + 3 * t[2] + t[3] - 40
+
+        return d * codes.astype(np.float32)
+
+
+class T3_2(__Quant, qtype=GGMLQuantizationType.T3_2):
+    # fork (id 67): 512 ternary weights in 108 bytes: k[4] (grid codes), qh[4][2] (4-trit bytes), qs[4][24] (5-trit
+    # bytes); sub-block s (weights 128 s ..) is code * D[k[s]], D the fixed grid below (D[0] = 0, D[k] =
+    # fp32(2^((k - K0) / S)) * 2^-C, S = 32, C = 0, K0 = 328: D[k] = fp32(2^((k - 328) / 32)), the literals of ggml-quants.c), its trits laid out as the 28-byte ternary type's
+    # (id 63) block: a byte of n trits t (digit 0 first) stores ceil(256 q / 3^n), q = sum t_j 3^(n-1-j); digit j =
+    # ((b * 3^j) & 255) * 3 >> 8. Weight 32c + 4i + l of a sub-block: i <= 4: qs[4c+l] digit i; i = 5, 6: qs[16+2c+i-5]
+    # digit l; i = 7: l < 2: qs[16+2c+l] digit 4, else qh[c//2] digit 2(c%2)+l-2. The quantizer is ggml-quants.c's
+    # reference (amax codes, least-squares scale, nearest grid entry clamped to the grid; test-side only).
+    _GRID = np.array([float.fromhex(h) for h in (
+        "0x0p+0", "0x1.b7f770p-11", "0x1.c199bep-11", "0x1.cb720ep-11", "0x1.d5818ep-11", "0x1.dfc974p-11",
+        "0x1.ea4afap-11", "0x1.f50766p-11", "0x1.000000p-10", "0x1.059b0ep-10", "0x1.0b5586p-10", "0x1.11301ep-10",
+        "0x1.172b84p-10", "0x1.1d4874p-10", "0x1.2387a6p-10", "0x1.29e9e0p-10", "0x1.306fe0p-10", "0x1.371a74p-10",
+        "0x1.3dea64p-10", "0x1.44e086p-10", "0x1.4bfdaep-10", "0x1.5342b6p-10", "0x1.5ab07ep-10", "0x1.6247ecp-10",
+        "0x1.6a09e6p-10", "0x1.71f75ep-10", "0x1.7a1148p-10", "0x1.82589ap-10", "0x1.8ace54p-10", "0x1.93737cp-10",
+        "0x1.9c4918p-10", "0x1.a5503cp-10", "0x1.ae89fap-10", "0x1.b7f770p-10", "0x1.c199bep-10", "0x1.cb720ep-10",
+        "0x1.d5818ep-10", "0x1.dfc974p-10", "0x1.ea4afap-10", "0x1.f50766p-10", "0x1.000000p-9", "0x1.059b0ep-9",
+        "0x1.0b5586p-9", "0x1.11301ep-9", "0x1.172b84p-9", "0x1.1d4874p-9", "0x1.2387a6p-9", "0x1.29e9e0p-9",
+        "0x1.306fe0p-9", "0x1.371a74p-9", "0x1.3dea64p-9", "0x1.44e086p-9", "0x1.4bfdaep-9", "0x1.5342b6p-9",
+        "0x1.5ab07ep-9", "0x1.6247ecp-9", "0x1.6a09e6p-9", "0x1.71f75ep-9", "0x1.7a1148p-9", "0x1.82589ap-9",
+        "0x1.8ace54p-9", "0x1.93737cp-9", "0x1.9c4918p-9", "0x1.a5503cp-9", "0x1.ae89fap-9", "0x1.b7f770p-9",
+        "0x1.c199bep-9", "0x1.cb720ep-9", "0x1.d5818ep-9", "0x1.dfc974p-9", "0x1.ea4afap-9", "0x1.f50766p-9",
+        "0x1.000000p-8", "0x1.059b0ep-8", "0x1.0b5586p-8", "0x1.11301ep-8", "0x1.172b84p-8", "0x1.1d4874p-8",
+        "0x1.2387a6p-8", "0x1.29e9e0p-8", "0x1.306fe0p-8", "0x1.371a74p-8", "0x1.3dea64p-8", "0x1.44e086p-8",
+        "0x1.4bfdaep-8", "0x1.5342b6p-8", "0x1.5ab07ep-8", "0x1.6247ecp-8", "0x1.6a09e6p-8", "0x1.71f75ep-8",
+        "0x1.7a1148p-8", "0x1.82589ap-8", "0x1.8ace54p-8", "0x1.93737cp-8", "0x1.9c4918p-8", "0x1.a5503cp-8",
+        "0x1.ae89fap-8", "0x1.b7f770p-8", "0x1.c199bep-8", "0x1.cb720ep-8", "0x1.d5818ep-8", "0x1.dfc974p-8",
+        "0x1.ea4afap-8", "0x1.f50766p-8", "0x1.000000p-7", "0x1.059b0ep-7", "0x1.0b5586p-7", "0x1.11301ep-7",
+        "0x1.172b84p-7", "0x1.1d4874p-7", "0x1.2387a6p-7", "0x1.29e9e0p-7", "0x1.306fe0p-7", "0x1.371a74p-7",
+        "0x1.3dea64p-7", "0x1.44e086p-7", "0x1.4bfdaep-7", "0x1.5342b6p-7", "0x1.5ab07ep-7", "0x1.6247ecp-7",
+        "0x1.6a09e6p-7", "0x1.71f75ep-7", "0x1.7a1148p-7", "0x1.82589ap-7", "0x1.8ace54p-7", "0x1.93737cp-7",
+        "0x1.9c4918p-7", "0x1.a5503cp-7", "0x1.ae89fap-7", "0x1.b7f770p-7", "0x1.c199bep-7", "0x1.cb720ep-7",
+        "0x1.d5818ep-7", "0x1.dfc974p-7", "0x1.ea4afap-7", "0x1.f50766p-7", "0x1.000000p-6", "0x1.059b0ep-6",
+        "0x1.0b5586p-6", "0x1.11301ep-6", "0x1.172b84p-6", "0x1.1d4874p-6", "0x1.2387a6p-6", "0x1.29e9e0p-6",
+        "0x1.306fe0p-6", "0x1.371a74p-6", "0x1.3dea64p-6", "0x1.44e086p-6", "0x1.4bfdaep-6", "0x1.5342b6p-6",
+        "0x1.5ab07ep-6", "0x1.6247ecp-6", "0x1.6a09e6p-6", "0x1.71f75ep-6", "0x1.7a1148p-6", "0x1.82589ap-6",
+        "0x1.8ace54p-6", "0x1.93737cp-6", "0x1.9c4918p-6", "0x1.a5503cp-6", "0x1.ae89fap-6", "0x1.b7f770p-6",
+        "0x1.c199bep-6", "0x1.cb720ep-6", "0x1.d5818ep-6", "0x1.dfc974p-6", "0x1.ea4afap-6", "0x1.f50766p-6",
+        "0x1.000000p-5", "0x1.059b0ep-5", "0x1.0b5586p-5", "0x1.11301ep-5", "0x1.172b84p-5", "0x1.1d4874p-5",
+        "0x1.2387a6p-5", "0x1.29e9e0p-5", "0x1.306fe0p-5", "0x1.371a74p-5", "0x1.3dea64p-5", "0x1.44e086p-5",
+        "0x1.4bfdaep-5", "0x1.5342b6p-5", "0x1.5ab07ep-5", "0x1.6247ecp-5", "0x1.6a09e6p-5", "0x1.71f75ep-5",
+        "0x1.7a1148p-5", "0x1.82589ap-5", "0x1.8ace54p-5", "0x1.93737cp-5", "0x1.9c4918p-5", "0x1.a5503cp-5",
+        "0x1.ae89fap-5", "0x1.b7f770p-5", "0x1.c199bep-5", "0x1.cb720ep-5", "0x1.d5818ep-5", "0x1.dfc974p-5",
+        "0x1.ea4afap-5", "0x1.f50766p-5", "0x1.000000p-4", "0x1.059b0ep-4", "0x1.0b5586p-4", "0x1.11301ep-4",
+        "0x1.172b84p-4", "0x1.1d4874p-4", "0x1.2387a6p-4", "0x1.29e9e0p-4", "0x1.306fe0p-4", "0x1.371a74p-4",
+        "0x1.3dea64p-4", "0x1.44e086p-4", "0x1.4bfdaep-4", "0x1.5342b6p-4", "0x1.5ab07ep-4", "0x1.6247ecp-4",
+        "0x1.6a09e6p-4", "0x1.71f75ep-4", "0x1.7a1148p-4", "0x1.82589ap-4", "0x1.8ace54p-4", "0x1.93737cp-4",
+        "0x1.9c4918p-4", "0x1.a5503cp-4", "0x1.ae89fap-4", "0x1.b7f770p-4", "0x1.c199bep-4", "0x1.cb720ep-4",
+        "0x1.d5818ep-4", "0x1.dfc974p-4", "0x1.ea4afap-4", "0x1.f50766p-4", "0x1.000000p-3", "0x1.059b0ep-3",
+        "0x1.0b5586p-3", "0x1.11301ep-3", "0x1.172b84p-3", "0x1.1d4874p-3", "0x1.2387a6p-3", "0x1.29e9e0p-3",
+        "0x1.306fe0p-3", "0x1.371a74p-3", "0x1.3dea64p-3", "0x1.44e086p-3", "0x1.4bfdaep-3", "0x1.5342b6p-3",
+        "0x1.5ab07ep-3", "0x1.6247ecp-3", "0x1.6a09e6p-3", "0x1.71f75ep-3", "0x1.7a1148p-3", "0x1.82589ap-3",
+        "0x1.8ace54p-3", "0x1.93737cp-3", "0x1.9c4918p-3", "0x1.a5503cp-3",
+    )], dtype=np.float32)
+
+    @staticmethod
+    def _slots() -> tuple[np.ndarray, np.ndarray]:
+        # byte offset in the 108-byte block and digit of each of the 512 weights
+        byte = np.empty(512, dtype=np.intp)
+        digit = np.empty(512, dtype=np.intp)
+        for s in range(4):
+            for c in range(4):
+                for i in range(8):
+                    for l in range(4):
+                        if i <= 4:
+                            b, n = 12 + 24 * s + 4 * c + l, i
+                        elif i <= 6:
+                            b, n = 12 + 24 * s + 16 + 2 * c + (i - 5), l
+                        elif l < 2:
+                            b, n = 12 + 24 * s + 16 + 2 * c + l, 4
+                        else:
+                            b, n = 4 + 2 * s + c // 2, 2 * (c % 2) + l - 2
+                        w = 128 * s + 32 * c + 4 * i + l
+                        byte[w], digit[w] = b, n
+        return byte, digit
+
+    @classmethod
+    def _nearest(cls, d: np.ndarray) -> np.ndarray:
+        g = cls._GRID[1:].astype(np.float64)
+        a = np.clip(d.astype(np.float64), g[0], g[-1])
+        hi = np.clip(np.searchsorted(g, a, side="left"), 0, 254)
+        lo = np.clip(hi - 1, 0, 254)
+        return np.where(np.abs(g[hi] - a) < np.abs(a - g[lo]), hi, lo) + 1
+
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+        x = blocks.astype(np.float32).reshape(n_blocks, 4, 128)
+
+        amax = abs(x).max(axis=-1, keepdims=True)
+        with np.errstate(divide="ignore"):
+            inv = np.where(amax == 0, np.float32(0), np.float32(1) / np.where(amax == 0, np.float32(1), amax)).astype(np.float32)
+        q = np_roundf((x * inv).astype(np.float32)).clip(-1, 1)
+        # an all-zero sub-block: code -1 where x is -0 (code * D[0] gives back the zeros' signs)
+        q = np.where(amax == 0, -np.signbit(x).astype(np.float32), q)
+        sxq = (q.astype(np.float64) * x.astype(np.float64)).sum(axis=-1)
+        sqq = (q.astype(np.float64) ** 2).sum(axis=-1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            dls = np.where(sqq > 0, sxq / np.where(sqq > 0, sqq, 1.0), 0.0)
+        k = np.where(dls > 0, cls._nearest(np.where(dls > 0, dls, 1.0)), 0).astype(np.uint8)
+
+        byte, digit = cls._slots()
+        t = (q.reshape(n_blocks, 512) + 1).astype(np.int64)
+        grid = np.zeros((n_blocks, 108, 5), dtype=np.int64)
+        grid[:, byte, digit] = t
+        out = np.zeros((n_blocks, 108), dtype=np.uint8)
+        out[:, 0:4] = k
+        out[:, 4:12] = ((grid[:, 4:12, :4] @ np.array([27, 9, 3, 1])) * 256 + 80) // 81
+        out[:, 12:108] = ((grid[:, 12:108, :] @ np.array([81, 27, 9, 3, 1])) * 256 + 242) // 243
+        return out
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+        d = cls._GRID[blocks[:, 0:4].astype(np.intp)]
+
+        byte, digit = cls._slots()
+        pw = np.array([1, 3, 9, 27, 81], dtype=np.uint16)[digit]
+        q = (((blocks[:, byte].astype(np.uint16) * pw) & 0xFF) * 3) >> 8
+
+        return (d[:, :, None] * (q.astype(np.float32) - 1).reshape(n_blocks, 4, 128)).reshape(n_blocks, 512)
+
+
 class Q2_0(__Quant, qtype=GGMLQuantizationType.Q2_0):
     @classmethod
     def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
@@ -706,6 +1198,82 @@ class Q2_0(__Quant, qtype=GGMLQuantizationType.Q2_0):
         qs = (qs & 0x03).reshape((n_blocks, -1)).astype(np.int8) - np.int8(1)
 
         return (d * qs.astype(np.float32))
+
+
+class P5_1(__Quant, qtype=GGMLQuantizationType.P5_1):
+    # fork (type 64): five-level codes, one fp16 scale per 128 weights, 40-byte blocks (layout in ggml-common.h).
+    # quantize: an exact lattice (codes * one fp16 scale, |code| <= 1 tried before <= 2) is kept exactly, else the
+    # clipping search of the C reference. Its float sums can round differently from C's, so the two quantizers may
+    # disagree on such blocks; exact-lattice blocks (codes * scales) always match.
+    @staticmethod
+    def _pack(codes: np.ndarray) -> np.ndarray:
+        n = codes.shape[0]
+        u = (codes.astype(np.int64) + 2).reshape((n, 4, 32))
+        ta = ((25 * u[..., 0:4] + 5 * u[..., 4:8] + u[..., 8:12]) * 128 + 124) // 125
+        tb = ((25 * u[..., 12:16] + 5 * u[..., 16:20] + u[..., 20:24]) * 128 + 124) // 125
+        fp = ((5 * u[..., 24:28] + u[..., 28:32]) * 32 + 24) // 25
+        qs = np.concatenate([(ta << 1) | (fp & 1), (tb << 1) | ((fp >> 1) & 1)], axis=-1).reshape((n, 32))
+        sh = (12 * np.arange(4).reshape((1, 4, 1)) + 3 * np.arange(4).reshape((1, 1, 4))).astype(np.uint64)
+        h = ((fp >> 2).astype(np.uint64) << sh).sum(axis=(1, 2), dtype=np.uint64).reshape((n, 1))
+        hb = (h >> (8 * np.arange(6, dtype=np.uint64)).reshape((1, 6))) & np.uint64(0xFF)
+        return np.concatenate([qs.astype(np.uint8), hb.astype(np.uint8)], axis=-1)
+
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n = blocks.shape[0]
+        amax = np.abs(blocks).max(axis=-1, keepdims=True)
+        done = ~(amax > 0)
+        codes = np.zeros(blocks.shape, dtype=np.float32)
+        d = np.zeros((n, 1), dtype=np.float16)
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            for lim in (1, 2):
+                dh = (amax / np.float32(lim)).astype(np.float16)
+                df = dh.astype(np.float32)
+                v = np_roundf(blocks / df)
+                ok = (df > 0) & np.all((np.abs(v) <= lim) & (v * df == blocks), axis=-1, keepdims=True) & ~done
+                codes = np.where(ok, v, codes)
+                d = np.where(ok, dh, d)
+                done |= ok
+            best = np.full((n, 1), np.inf, dtype=np.float32)
+            bcodes = np.zeros(blocks.shape, dtype=np.float32)
+            bd = np.zeros((n, 1), dtype=np.float32)
+            for k in (2.0, 2.25, 2.5, 2.75, 3.0, 3.25):
+                iv = np.float32(k) / amax
+                v = np.clip(np_roundf(blocks * iv), -2, 2).astype(np.float32)
+                sxq = np.cumsum(blocks * v, axis=-1, dtype=np.float32)[..., -1:]
+                sqq = np.cumsum(v * v, axis=-1, dtype=np.float32)[..., -1:]
+                dc = np.where(sqq > 0, sxq / sqq, np.float32(0)).astype(np.float32)
+                err = np.cumsum((blocks - dc * v) ** 2, axis=-1, dtype=np.float32)[..., -1:]
+                better = err < best
+                best = np.where(better, err, best)
+                bcodes = np.where(better, v, bcodes)
+                bd = np.where(better, dc, bd)
+        codes = np.where(done, codes, bcodes)
+        d = np.where(done, d, bd.astype(np.float16))
+        return np.concatenate([cls._pack(codes.astype(np.int8)), d.astype(np.float16).view(np.uint8)], axis=-1)
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n = blocks.shape[0]
+        qs, rest = np.hsplit(blocks, [32])
+        hb, d = np.hsplit(rest, [6])
+        d = d.view(np.float16).astype(np.float32)
+        qs = qs.astype(np.int64).reshape((n, 4, 8))
+        h = (hb.astype(np.uint64) << (8 * np.arange(6, dtype=np.uint64)).reshape((1, 6))).sum(axis=-1, dtype=np.uint64)
+        sh = (12 * np.arange(4).reshape((4, 1)) + 3 * np.arange(4).reshape((1, 4))).astype(np.uint64)
+        hi = ((h.reshape((n, 1, 1)) >> sh) & np.uint64(7)).astype(np.int64)
+        u = np.empty((n, 4, 32), dtype=np.int64)
+        for base, f in ((0, qs[..., 0:4] & 0xFE), (12, qs[..., 4:8] & 0xFE)):
+            for lvl in range(3):
+                t = 5 * f
+                u[..., base + 4 * lvl : base + 4 * lvl + 4] = t >> 8
+                f = t & 0xFF
+        f = ((qs[..., 0:4] & 1) | ((qs[..., 4:8] & 1) << 1) | (hi << 2)) << 3
+        for lvl in range(2):
+            t = 5 * f
+            u[..., 24 + 4 * lvl : 28 + 4 * lvl] = t >> 8
+            f = t & 0xFF
+        return d * (u.reshape((n, 128)) - 2).astype(np.float32)
 
 
 class MXFP4(__Quant, qtype=GGMLQuantizationType.MXFP4):

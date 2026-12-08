@@ -324,8 +324,32 @@ static void ggml_cuda_get_rows_switch_src0_type(
             get_rows_cuda_q<QK1_0, QR1_0, dequantize_q1_0>(src0_d, src1_d, dst_d,
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             break;
+        case GGML_TYPE_T3_2:
+            get_rows_cuda_q<QK_T3_2, QR_T3_2, dequantize_t3_2>(src0_d, src1_d, dst_d,
+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            break;
+        case GGML_TYPE_U27_1:
+            get_rows_cuda_q<QK_U27_1, QR_U27_1, dequantize_u27_1>(src0_d, src1_d, dst_d,
+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            break;
+        case GGML_TYPE_U81_1:
+            get_rows_cuda_q<QK_U81_1, QR_U81_1, dequantize_u81_1>(src0_d, src1_d, dst_d,
+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            break;
+        case GGML_TYPE_U9_1:
+            get_rows_cuda_q<QK_U9_1, QR_U9_1, dequantize_u9_1>(src0_d, src1_d, dst_d,
+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            break;
+        case GGML_TYPE_T3_1:
+            get_rows_cuda_q<QK_T3_1, QR_T3_1, dequantize_t3_1>(src0_d, src1_d, dst_d,
+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            break;
         case GGML_TYPE_Q2_0:
             get_rows_cuda_q<QK2_0, QR2_0, dequantize_q2_0>(src0_d, src1_d, dst_d,
+                ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
+            break;
+        case GGML_TYPE_P5_1:
+            get_rows_cuda_q<QK_P5_1, QR_P5_1, dequantize_p5_1>(src0_d, src1_d, dst_d,
                 ne00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb1, nb2, nb3, stream);
             break;
         case GGML_TYPE_Q4_0:
@@ -489,4 +513,67 @@ void ggml_cuda_op_get_rows_back(ggml_backend_cuda_context & ctx, ggml_tensor * d
     const dim3 block_nums(block_num_x, MIN(ne1, (int64_t)UINT16_MAX), 1);
 
     k_get_rows_back_float<<<block_nums, block_dims, 0, stream>>>(src0_d, src1_d, dst_d, ne00, ne10, ne1);
+}
+
+// fork: three gathers of F32 rows by one index (the pending inputs of a delta net cell in the replay form of a recurrent
+// rollback: k, v and the gates), one launch. Element e of the three rows side by side, row r of the index.
+static __global__ void k_get_rows3_f32(
+        const float * s0, const float * s1, const float * s2, float * d0, float * d1, float * d2, const int32_t * rows,
+        const uint32_t n0, const uint32_t n1, const uint32_t n2,
+        const uint32_t ss0, const uint32_t ss1, const uint32_t ss2,
+        const uint32_t sd0, const uint32_t sd1, const uint32_t sd2) {
+    ggml_cuda_pdl_lc();
+    const uint32_t r = blockIdx.y;
+    const uint32_t e = blockIdx.x*blockDim.x + threadIdx.x;
+    ggml_cuda_pdl_sync();
+    const uint32_t row = (uint32_t) rows[r];
+    if (e < n0) {
+        d0[r*sd0 + e] = s0[row*ss0 + e];
+    } else if (e < n0 + n1) {
+        d1[r*sd1 + (e - n0)] = s1[row*ss1 + (e - n0)];
+    } else if (e < n0 + n1 + n2) {
+        d2[r*sd2 + (e - n0 - n1)] = s2[row*ss2 + (e - n0 - n1)];
+    }
+}
+
+void ggml_cuda_op_get_rows3(ggml_backend_cuda_context & ctx, ggml_tensor * const dst[3]) {
+    const uint32_t n0 = dst[0]->ne[0], n1 = dst[1]->ne[0], n2 = dst[2]->ne[0];
+    const dim3 block_dims(CUDA_GET_ROWS_BLOCK_SIZE, 1, 1);
+    const dim3 block_nums((n0 + n1 + n2 + CUDA_GET_ROWS_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BLOCK_SIZE, dst[0]->ne[1], 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{block_nums, block_dims, 0, ctx.stream()};
+    ggml_cuda_kernel_launch(k_get_rows3_f32, launch_params,
+        (const float *) dst[0]->src[0]->data, (const float *) dst[1]->src[0]->data, (const float *) dst[2]->src[0]->data,
+        (float *) dst[0]->data, (float *) dst[1]->data, (float *) dst[2]->data, (const int32_t *) dst[0]->src[1]->data,
+        n0, n1, n2,
+        (uint32_t) (dst[0]->src[0]->nb[1] / sizeof(float)), (uint32_t) (dst[1]->src[0]->nb[1] / sizeof(float)),
+        (uint32_t) (dst[2]->src[0]->nb[1] / sizeof(float)),
+        (uint32_t) (dst[0]->nb[1] / sizeof(float)), (uint32_t) (dst[1]->nb[1] / sizeof(float)), (uint32_t) (dst[2]->nb[1] / sizeof(float)));
+}
+
+// fork: the rows of two F32 tensors laid end to end, gathered by one index along dimension 0 (a head split in two
+// tensors: the logits in the order of the vocabulary): dst[v, t] = v' < n_a ? a[v', t] : b[v' - n_a, t], v' = rows[v]
+static __global__ void k_concat_gather0_f32(
+        const float * a, const float * b, float * dst, const int32_t * rows,
+        const uint32_t n_a, const uint32_t n, const uint32_t stride_a, const uint32_t stride_b, const uint32_t stride_dst) {
+    ggml_cuda_pdl_lc();
+    const uint32_t t = blockIdx.y;
+    const uint32_t v = blockIdx.x*blockDim.x + threadIdx.x;
+    if (v >= n) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    const uint32_t p = (uint32_t) rows[v];
+    dst[t*stride_dst + v] = p < n_a ? a[t*stride_a + p] : b[t*stride_b + (p - n_a)];
+}
+
+void ggml_cuda_op_concat_gather0(ggml_backend_cuda_context & ctx, const ggml_tensor * a, const ggml_tensor * b,
+        const ggml_tensor * rows, ggml_tensor * dst) {
+    const uint32_t n = (uint32_t) dst->ne[0];
+    const dim3 block_dims(CUDA_GET_ROWS_BLOCK_SIZE, 1, 1);
+    const dim3 block_nums((n + CUDA_GET_ROWS_BLOCK_SIZE - 1) / CUDA_GET_ROWS_BLOCK_SIZE, dst->ne[1], 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params{block_nums, block_dims, 0, ctx.stream()};
+    ggml_cuda_kernel_launch(k_concat_gather0_f32, launch_params,
+        (const float *) a->data, (const float *) b->data, (float *) dst->data, (const int32_t *) rows->data,
+        (uint32_t) a->ne[0], n,
+        (uint32_t) (a->nb[1] / sizeof(float)), (uint32_t) (b->nb[1] / sizeof(float)), (uint32_t) (dst->nb[1] / sizeof(float)));
 }

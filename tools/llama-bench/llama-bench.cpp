@@ -374,6 +374,7 @@ struct cmd_params {
     bool                             verbose;
     bool                             progress;
     bool                             no_warmup;
+    std::vector<std::string>         shards;
     output_formats                   output_format;
     output_formats                   output_format_stderr;
 };
@@ -420,6 +421,7 @@ static const cmd_params cmd_params_defaults = {
     /* verbose              */ false,
     /* progress             */ false,
     /* no_warmup            */ false,
+    /* shards               */ {},
     /* output_format        */ MARKDOWN,
     /* output_format_stderr */ NONE,
 };
@@ -440,6 +442,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -v, --verbose                               verbose output\n");
     printf("  --progress                                  print test progress indicators\n");
     printf("  --no-warmup                                 skip warmup runs before benchmarking\n");
+    printf("  --shard, --ple <f1,f2,...>                  extra GGUF files loaded with every model (e.g. a per-layer embedding table)\n");
     printf("  -fitt, --fit-target <MiB>                   fit model to device memory with this margin per device in MiB (default: off)\n");
     printf("  -fitc, --fit-ctx <n>                        minimum ctx size for --fit-target (default: 0)\n");
     if (llama_supports_rpc()) {
@@ -1027,6 +1030,14 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 params.progress = true;
             } else if (arg == "--no-warmup") {
                 params.no_warmup = true;
+            } else if (arg == "--shard" || arg == "--ple") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                // extra GGUF files loaded with every model (e.g. a per-layer embedding table), comma separated
+                auto p = string_split<std::string>(argv[i], split_delim);
+                params.shards.insert(params.shards.end(), p.begin(), p.end());
             } else if (arg == "-fitt" || arg == "--fit-target") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -2338,7 +2349,15 @@ int llama_bench(int argc, char ** argv) {
                 llama_model_free(lmodel);
             }
 
-            lmodel = llama_model_load_from_file(inst.model.c_str(), mparams);
+            if (params.shards.empty()) {
+                lmodel = llama_model_load_from_file(inst.model.c_str(), mparams);
+            } else {
+                std::vector<const char *> paths = { inst.model.c_str() };
+                for (const auto & shard : params.shards) {
+                    paths.push_back(shard.c_str());
+                }
+                lmodel = llama_model_load_from_splits(paths.data(), paths.size(), mparams);
+            }
             if (lmodel == NULL) {
                 fprintf(stderr, "%s: error: failed to load model '%s'\n", __func__, inst.model.c_str());
                 return 1;

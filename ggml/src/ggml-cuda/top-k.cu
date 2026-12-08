@@ -317,6 +317,17 @@ static void top_k_argsort_cuda(
     }
 }
 
+// k == ncols: every index is a top-k index and the result has no particular order, so no sort
+static __global__ void top_k_all_kernel(int * dst, const int ncols, const int64_t n) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+    dst[i] = (int) (i % ncols);
+}
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
@@ -334,6 +345,15 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_pool & pool  = ctx.pool();
 
     const int device = ggml_cuda_get_device();
+
+    if (k == ncols && ggml_is_contiguous(dst)) {
+        const int64_t n = ncols * nrows;
+        const dim3 block_dims(256, 1, 1);
+        const dim3 grid_dims((n + 255) / 256, 1, 1);
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
+        ggml_cuda_kernel_launch(top_k_all_kernel, launch_params, dst_d, (int) ncols, n);
+        return;
+    }
 
 #ifdef CUB_TOP_K_AVAILABLE
     // a single row always uses DeviceTopK if available

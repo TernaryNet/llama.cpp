@@ -106,6 +106,24 @@
 #define N_R0_TQ2_0 4
 #define N_SG_TQ2_0 2
 
+#define N_R0_U27_1 4
+#define N_SG_U27_1 2
+#define N_R0_U27_1_SPLIT 8
+
+#define N_SG_U81_1 2
+
+#define N_R0_T3_2 4
+#define N_SG_T3_2 2
+
+#define N_R0_P5_1 4
+#define N_SG_P5_1 2
+
+#define N_R0_U9_1 4
+#define N_SG_U9_1 2
+
+#define N_R0_T3_1 4
+#define N_SG_T3_1 2
+
 // function constants offsets
 #define FC_FLASH_ATTN_EXT_PAD          100
 #define FC_FLASH_ATTN_EXT_BLK          200

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 struct Model: Identifiable {
     var id = UUID()
@@ -25,6 +26,86 @@ class LlamaState: ObservableObject {
     init() {
         loadModelsFromDisk()
         loadDefaultModels()
+
+        // launched with "-q4model <file in Documents>": load it, run the bench and leave the log in Documents/q4bench.txt
+        // (a run without a tap, e.g. `xcrun devicectl device process launch ... -q4model <file>`)
+        if let name = UserDefaults.standard.string(forKey: "q4model") {
+            Task {
+                await self.autoBench(filename: name)
+            }
+        }
+    }
+
+    private func writeAutoLog() {
+        let url = getDocumentsDirectory().appendingPathComponent("q4bench.txt")
+        try? messageLog.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    // how much the app may map: the largest single reservation, and each model file in turn (all held together)
+    private func addressSpaceReport() -> String {
+        let gib = 1024 * 1024 * 1024
+        var best = 0
+        for g in 1...64 {
+            let p = mmap(nil, g * gib, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0)
+            if p == MAP_FAILED { break }
+            munmap(p, g * gib)
+            best = g
+        }
+        var out = "auto: largest single reservation \(best) GiB\n"
+        // everything the app may reserve, in 256 MiB pieces
+        var pieces: [UnsafeMutableRawPointer] = []
+        while pieces.count < 1024, let p = Optional(mmap(nil, gib / 4, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0)), p != MAP_FAILED {
+            pieces.append(p!)
+        }
+        for p in pieces { munmap(p, gib / 4) }
+        out += String(format: "auto: total reservable %.2f GiB, memory the app may still use %.2f GiB\n", Double(pieces.count) / 4.0, Double(os_proc_available_memory()) / Double(gib))
+        var held: [(UnsafeMutableRawPointer, Int)] = []
+        let urls = (try? FileManager.default.contentsOfDirectory(at: getDocumentsDirectory(), includingPropertiesForKeys: nil)) ?? []
+        for url in urls.sorted(by: { $0.lastPathComponent > $1.lastPathComponent }) where url.lastPathComponent.contains(".gguf") {
+            let fd = open(url.path, O_RDONLY)
+            if fd < 0 { continue }
+            let size = Int(lseek(fd, 0, SEEK_END))
+            let p = mmap(nil, size, PROT_READ, MAP_SHARED, fd, 0)
+            close(fd)
+            let ok = p != MAP_FAILED
+            out += String(format: "auto: map %@ (%.2f GiB): %@\n", url.lastPathComponent, Double(size) / Double(gib), ok ? "ok" : "FAILED errno \(errno)")
+            if ok { held.append((p!, size)) }
+        }
+        for (p, n) in held { munmap(p, n) }
+        return out
+    }
+
+    func autoBench(filename: String) async {
+        let mem = Double(ProcessInfo.processInfo.physicalMemory) / 1024.0 / 1024.0 / 1024.0
+        messageLog += String(format: "auto: %@, device memory %.1f GiB\n", filename, mem)
+        messageLog += addressSpaceReport()
+        writeAutoLog()
+        do {
+            try loadModel(modelUrl: getDocumentsDirectory().appendingPathComponent(filename))
+        } catch {
+            messageLog += "auto: load failed\n"
+            writeAutoLog()
+            return
+        }
+        writeAutoLog()
+        await bench()
+        // -q4prompt Some_words: a short completion after the bench, to see that the text is sound ("_" stands for a space)
+        if let prompt = UserDefaults.standard.string(forKey: "q4prompt"), let llamaContext {
+            let text = prompt.replacingOccurrences(of: "_", with: " ")
+            await llamaContext.set_n_len(96)
+            await llamaContext.completion_init(text: text)
+            messageLog += "auto: completion: \(text)"
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            var n = 0
+            while await !llamaContext.is_done {
+                messageLog += await llamaContext.completion_loop()
+                n += 1
+            }
+            messageLog += String(format: "\nauto: %d tokens, %.1f t/s\n", n, Double(n) / (Double(DispatchTime.now().uptimeNanoseconds - t0) / NS_PER_S))
+            await llamaContext.clear()
+        }
+        messageLog += "auto: done\n"
+        writeAutoLog()
     }
 
     private func loadModelsFromDisk() {
@@ -32,6 +113,10 @@ class LlamaState: ObservableObject {
             let documentsURL = getDocumentsDirectory()
             let modelURLs = try FileManager.default.contentsOfDirectory(at: documentsURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles, .skipsSubdirectoryDescendants])
             for modelURL in modelURLs {
+                // the n-gram table of a Qwen4 file and the second (empty) part load with their model
+                if modelURL.lastPathComponent.hasSuffix(".gguf_file") || modelURL.lastPathComponent.hasSuffix("-00002-of-00002.gguf") {
+                    continue
+                }
                 let modelName = modelURL.deletingPathExtension().lastPathComponent
                 downloadedModels.append(Model(name: modelName, url: "", filename: modelURL.lastPathComponent, status: "downloaded"))
             }
@@ -173,8 +258,8 @@ class LlamaState: ObservableObject {
         let t_heat = Double(t_end - t_start) / NS_PER_S
         messageLog += "Heat up time: \(t_heat) seconds, please wait...\n"
 
-        // if more than 5 seconds, then we're probably running on a slow device
-        if t_heat > 5.0 {
+        // the first run also compiles the Metal kernels of the model's weight types: more than a minute is a slow device
+        if t_heat > 60.0 {
             messageLog += "Heat up time is too long, aborting benchmark\n"
             return
         }

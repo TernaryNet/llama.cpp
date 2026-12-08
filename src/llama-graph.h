@@ -1171,6 +1171,22 @@ struct llm_graph_context {
 
     const llama_hadamard * hdmd;
 
+    // tiered expert stacks: when moe_tier_hi[t] is set, build_lora_mm_id on the plain stack
+    // moe_tier_lo[t] runs it and the rich stack, each on the routed ids mapped to its rows (-1: the slot is skipped),
+    // and adds the two
+    ggml_tensor * moe_tier_lo[3]     = {nullptr, nullptr, nullptr};
+    ggml_tensor * moe_tier_hi[3]     = {nullptr, nullptr, nullptr};
+    ggml_tensor * moe_tier_map_lo[3] = {nullptr, nullptr, nullptr};
+    ggml_tensor * moe_tier_map_hi[3] = {nullptr, nullptr, nullptr};
+    // the routed ids mapped by one tier map, kept for the layer: gate and up share their maps (qwen4exp clears it
+    // with the stacks)
+    struct moe_tier_ids_entry {
+        const ggml_tensor * map;
+        const ggml_tensor * ids;
+        ggml_tensor       * mapped;
+    };
+    mutable std::vector<moe_tier_ids_entry> moe_tier_ids_cache;
+
     ggml_tensor * layer_inp_dev;
     ggml_tensor * layer_inp_src;
     ggml_tensor * h_nextn_dev;

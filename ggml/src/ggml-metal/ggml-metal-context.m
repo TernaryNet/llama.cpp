@@ -569,11 +569,46 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
             const int n_nodes_chunk = 256;
 
+            // the nodes [0, n_done) and all that was submitted before this graph have run (-1: not known)
+            int n_done = -1;
+
             for (int i0 = 0; i0 < gf->n_nodes; ) {
                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
-                int i1 = i0;
+                // a node that reads its ids on the host starts a chunk, after the chunks before it have run
+                int  i1   = i0;
+                bool wait = false;
                 while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
-                    i1 += ggml_metal_fusion_max(gf, i1);
+                    const int n = ggml_metal_fusion_max(gf, i1);
+
+                    bool wants    = false;
+                    bool is_paged = false;
+                    for (int j = i1; j < MIN(i1 + n, gf->n_nodes); ++j) {
+                        int producer = -1;
+                        if (ggml_metal_op_wants_ids(ctx->dev, gf, j, &producer)) {
+                            is_paged = true;
+                            if (n_done < 0 || producer >= n_done) {
+                                wants = true;
+                            }
+                        }
+                    }
+
+                    if (wants) {
+                        if (i1 > i0) {
+                            wait = true;
+                            break;
+                        }
+                        if (ctx->cmd_buf_last) {
+                            [ctx->cmd_buf_last waitUntilCompleted];
+                        }
+                        n_done = i0;
+                    }
+
+                    i1 += n;
+
+                    // the GPU waited for this node: submit it at once, and encode what follows while it runs
+                    if (is_paged) {
+                        break;
+                    }
                 }
                 i1 = MIN(i1, gf->n_nodes);
 
@@ -583,6 +618,8 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                 ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
                         ctx->use_concurrency, false, ctx->debug_graph);
+
+                ggml_metal_op_set_n_done(ctx_op, n_done);
 
                 for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
                     const int res = ggml_metal_op_encode(ctx_op, idx);
@@ -601,6 +638,11 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 [ctx->cmd_bufs_ext addObject:cmd_buf];
 
                 ctx->cmd_buf_last = cmd_buf;
+
+                if (wait) {
+                    [cmd_buf waitUntilCompleted];
+                    n_done = i1;
+                }
 
                 i0 = i1;
             }

@@ -159,6 +159,229 @@ static void ssm_conv_f32_cuda(const float * src0, const float * src1, const floa
     }
 }
 
+// fork: a few tokens of a conv whose window is the state of a channel (its last d_conv - 1 inputs) and the new inputs:
+// the results as ssm_conv_f32 computes them on the concatenated window, and the last d_conv - 1 inputs of the window
+// stored as the new state. state_in and state_out are the same memory or apart: a thread reads its channel before it
+// writes it.
+// do_norm: RMS_NORM -> SCALE of up to two ranges of rows of dst as well, a row the SSM_CONV_STEP_BLOCK channels of a
+// thread block: the values of rms_norm_f32 at that row length (one warp, 4 values a lane).
+#define SSM_CONV_STEP_BLOCK 128
+#define SSM_CONV_STEP_MAX_TOKENS 8
+
+struct ssm_conv_step_norm {
+    float * dst[2];    // null: no rows
+    int     block0[2]; // the thread block of the first row
+    int     nrows[2];  // rows a token
+    float   eps[2];
+    float   scale[2];
+};
+
+// replay: the history of a recurrent rollback instead of the state (build_conv_state_replay): the window is the columns
+// win_cols of state_in ([d_inner, columns], a channel the first dimension), the last n_store columns of the window and
+// the new inputs are stored as the first columns of state_out (same layout, the same memory or apart).
+struct ssm_conv_step_replay {
+    const int32_t * win_cols;
+    int64_t         stride_in;  // values from a column of state_in to the next
+    int64_t         stride_out;
+    int             n_store;
+};
+
+template <bool apply_silu, size_t d_conv, bool do_norm, bool replay>
+static __global__ void ssm_conv_step_f32(const float * state_in, const float * x_new, const float * w_ptr, float * state_out,
+                                         float * dst, const int d_inner, const int stride_x, const int stride_w,
+                                         const ssm_conv_step_norm norm, const int n_tok, const int stride_tok,
+                                         const ssm_conv_step_replay rep) {
+    ggml_cuda_pdl_lc();
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= d_inner) {
+        return;
+    }
+
+    float x[d_conv - 1 + SSM_CONV_STEP_MAX_TOKENS] = { 0.0f };
+    float w[d_conv] = { 0.0f };
+    float outs[SSM_CONV_STEP_MAX_TOKENS];
+
+    ggml_cuda_pdl_sync();
+#pragma unroll
+    for (size_t j = 0; j < d_conv; j++) {
+        w[j] = w_ptr[c * stride_w + j];
+    }
+#pragma unroll
+    for (size_t j = 0; j + 1 < d_conv; j++) {
+        if constexpr (replay) {
+            x[j] = state_in[c + (int64_t) rep.win_cols[j] * rep.stride_in];
+        } else {
+            x[j] = state_in[c * (d_conv - 1) + j];
+        }
+    }
+    for (int t = 0; t < n_tok; t++) {
+        x[d_conv - 1 + t] = x_new[c * stride_x + (int64_t) t * stride_tok];
+    }
+
+    const float b = 0.0f;
+
+    for (int t = 0; t < n_tok; t++) {
+        float sumf = 0.0f;
+#pragma unroll
+        for (size_t j = 0; j < d_conv; j++) {
+            sumf += x[t + j] * w[j];
+        }
+        sumf += b;
+        const float out = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+        dst[(int64_t) t * d_inner + c] = out;
+        outs[t] = out;
+    }
+
+    if constexpr (replay) {
+        for (int j = 0; j < rep.n_store; j++) {
+            state_out[c + (int64_t) j * rep.stride_out] = x[(int) (d_conv - 1) + n_tok - rep.n_store + j];
+        }
+    } else {
+#pragma unroll
+        for (size_t j = 0; j + 1 < d_conv; j++) {
+            state_out[c * (d_conv - 1) + j] = x[n_tok + j];
+        }
+    }
+
+    if constexpr (do_norm) {
+        // d_inner is whole blocks here: every thread of the block arrives
+        __shared__ float4 s_out[SSM_CONV_STEP_BLOCK / 4];
+
+        const int ib = blockIdx.x;
+        int       n  = -1;
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            if (norm.dst[k] != nullptr && ib >= norm.block0[k] && ib < norm.block0[k] + norm.nrows[k]) {
+                n = k;
+            }
+        }
+        if (n < 0) {
+            return;
+        }
+
+        for (int t = 0; t < n_tok; t++) {
+            ((float *) s_out)[threadIdx.x] = outs[t];
+            __syncthreads();
+
+            if (threadIdx.x < WARP_SIZE) {
+                const int    ncols = SSM_CONV_STEP_BLOCK;
+                const float4 xs    = s_out[threadIdx.x];
+
+                float tmp = 0.0f;
+                tmp += xs.x*xs.x + xs.y*xs.y + xs.z*xs.z + xs.w*xs.w;
+                tmp = block_reduce<block_reduce_method::SUM, WARP_SIZE>(tmp, (float *) nullptr);
+                const float scale = rsqrtf(tmp / ncols + norm.eps[n]);
+
+                float4 r = make_float4(scale*xs.x, scale*xs.y, scale*xs.z, scale*xs.w);
+                r.x *= norm.scale[n];
+                r.y *= norm.scale[n];
+                r.z *= norm.scale[n];
+                r.w *= norm.scale[n];
+                // the rows of a token one after the other
+                ((float4 *) (norm.dst[n] + ((int64_t) t * norm.nrows[n] + ib - norm.block0[n]) * ncols))[threadIdx.x] = r;
+            }
+            // the first warp has read the row before the next one is written
+            __syncthreads();
+        }
+    }
+}
+
+bool ggml_cuda_ssm_conv_step_supported(const int64_t d_conv) {
+    return d_conv == 2 || d_conv == 3 || d_conv == 4 || d_conv == 5;
+}
+
+int ggml_cuda_ssm_conv_step_norm_cols() {
+    return SSM_CONV_STEP_BLOCK;
+}
+
+int ggml_cuda_ssm_conv_step_max_tokens() {
+    static const int max_tokens = getenv("GGML_CUDA_CONV_STEP_MAX_TOKENS") ?
+        std::max(1, std::min(SSM_CONV_STEP_MAX_TOKENS, atoi(getenv("GGML_CUDA_CONV_STEP_MAX_TOKENS")))) : SSM_CONV_STEP_MAX_TOKENS;
+    return max_tokens;
+}
+
+void ggml_cuda_op_ssm_conv_step(ggml_backend_cuda_context & ctx, const ggml_tensor * state, const ggml_tensor * x_new,
+        const ggml_tensor * w, ggml_tensor * cell, ggml_tensor * out, const bool apply_silu,
+        const int n_norm, const ggml_tensor * const * norm_rms, ggml_tensor * const * norm_scale,
+        const ggml_tensor * win_cols) {
+    const bool    replay = win_cols != nullptr;
+    const int64_t nc = w->ne[0];
+    const int64_t nr = w->ne[1];
+    // x_new: a row of d_inner values a token ([n_tok, d_inner] transposed), replay: [d_inner, n_tok]
+    const int64_t nt         = replay ? x_new->ne[1] : x_new->ne[0];
+    const int64_t stride_x   = (replay ? x_new->nb[0] : x_new->nb[1]) / sizeof(float);
+    const int64_t stride_tok = (replay ? x_new->nb[1] : x_new->nb[0]) / sizeof(float);
+
+    ssm_conv_step_norm norm = {};
+    GGML_ASSERT(n_norm >= 0 && n_norm <= 2 && (n_norm == 0 || nr % SSM_CONV_STEP_BLOCK == 0));
+    for (int k = 0; k < n_norm; ++k) {
+        const ggml_tensor * rows = norm_rms[k]->src[0];
+        ggml_tensor *       sc   = norm_scale[k];
+        const ptrdiff_t     offs = (const char *) rows->data - (const char *) out->data;
+        GGML_ASSERT(rows->type == GGML_TYPE_F32 && sc->type == GGML_TYPE_F32 && ggml_is_contiguous(sc));
+        GGML_ASSERT(rows->ne[0] == SSM_CONV_STEP_BLOCK && ggml_nelements(rows) == rows->ne[0]*rows->ne[1]*nt && ggml_are_same_shape(rows, sc));
+        GGML_ASSERT(offs >= 0 && offs % (SSM_CONV_STEP_BLOCK*sizeof(float)) == 0 &&
+                offs / sizeof(float) + rows->ne[0]*rows->ne[1] <= (size_t) nr);
+        GGML_ASSERT(ggml_cuda_is_aligned(sc, 16));
+        norm.dst[k]    = (float *) sc->data;
+        norm.block0[k] = (int) (offs / (SSM_CONV_STEP_BLOCK*sizeof(float)));
+        norm.nrows[k]  = (int) rows->ne[1];
+        memcpy(&norm.eps[k], norm_rms[k]->op_params, sizeof(float));
+        memcpy(&norm.scale[k], sc->op_params, sizeof(float));
+    }
+
+    GGML_ASSERT(ggml_cuda_ssm_conv_step_supported(nc));
+    GGML_ASSERT(state->type == GGML_TYPE_F32 && x_new->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 &&
+                cell->type == GGML_TYPE_F32 && out->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(out) && ggml_is_contiguous(w) && ggml_nelements(out) == nr * nt);
+    GGML_ASSERT(nt >= 1 && nt <= SSM_CONV_STEP_MAX_TOKENS && x_new->nb[0] % sizeof(float) == 0 &&
+                x_new->nb[1] % sizeof(float) == 0 && ggml_nelements(x_new) == nr * nt);
+    ssm_conv_step_replay rep = {};
+    if (replay) {
+        // state: the history [d_inner, columns], cell: the columns of it that are stored (the last ones of the window)
+        GGML_ASSERT(win_cols->type == GGML_TYPE_I32 && ggml_is_contiguous(win_cols) && ggml_nelements(win_cols) == nc - 1);
+        GGML_ASSERT(x_new->ne[0] == nr && state->ne[0] == nr && cell->ne[0] == nr && state->nb[0] == sizeof(float) &&
+                    cell->nb[0] == sizeof(float) && state->nb[1] % sizeof(float) == 0 && cell->nb[1] % sizeof(float) == 0);
+        GGML_ASSERT(ggml_nelements(cell) == nr * cell->ne[1] && cell->ne[1] >= 1 && cell->ne[1] <= nc - 1 + nt);
+        rep.win_cols   = (const int32_t *) win_cols->data;
+        rep.stride_in  = state->nb[1] / sizeof(float);
+        rep.stride_out = cell->nb[1] / sizeof(float);
+        rep.n_store    = (int) cell->ne[1];
+    } else {
+        GGML_ASSERT(ggml_is_contiguous(state) && ggml_is_contiguous(cell) && x_new->ne[1] == nr);
+        GGML_ASSERT(ggml_nelements(state) == (nc - 1) * nr && ggml_nelements(cell) == (nc - 1) * nr);
+    }
+
+    const int threads = SSM_CONV_STEP_BLOCK;
+    const dim3 blocks((nr + threads - 1) / threads, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
+
+    const auto launch = [&](auto NC) {
+        constexpr int kNC = decltype(NC)::value;
+#define SSM_CONV_STEP_LAUNCH(SILU, NORM, REPLAY) \
+            ggml_cuda_kernel_launch(ssm_conv_step_f32<SILU, kNC, NORM, REPLAY>, launch_params, (const float *) state->data, (const float *) x_new->data, \
+                (const float *) w->data, (float *) cell->data, (float *) out->data, (int) nr, (int) stride_x, (int) nc, norm, \
+                (int) nt, (int) stride_tok, rep)
+        if (replay) {
+            // the conv of a linear attention layer: with SILU
+            GGML_ASSERT(apply_silu);
+            if (n_norm > 0) { SSM_CONV_STEP_LAUNCH(true, true, true); } else { SSM_CONV_STEP_LAUNCH(true, false, true); }
+        } else if (apply_silu) {
+            if (n_norm > 0) { SSM_CONV_STEP_LAUNCH(true, true, false); } else { SSM_CONV_STEP_LAUNCH(true, false, false); }
+        } else {
+            if (n_norm > 0) { SSM_CONV_STEP_LAUNCH(false, true, false); } else { SSM_CONV_STEP_LAUNCH(false, false, false); }
+        }
+#undef SSM_CONV_STEP_LAUNCH
+    };
+    switch (nc) {
+        case 2: launch(std::integral_constant<int, 2>{}); break;
+        case 3: launch(std::integral_constant<int, 3>{}); break;
+        case 4: launch(std::integral_constant<int, 4>{}); break;
+        case 5: launch(std::integral_constant<int, 5>{}); break;
+        default: GGML_ABORT("ssm_conv_step: kernel size");
+    }
+}
+
 void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node, ggml_tensor * silu_dst) {
     const struct ggml_tensor * src0 = dst->src[0];  // conv_x
     const struct ggml_tensor * src1 = dst->src[1];  // conv1d.weight

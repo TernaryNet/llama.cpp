@@ -1,3 +1,4 @@
+#include "llama-mmap.h"
 #include "models.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
@@ -191,9 +192,27 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     hc_head_down = create_tensor(tn(LLM_TENSOR_HC_HEAD_DOWN, "weight"), { hc_dim, hc_lr }, trunk_flags);
     hc_head_up   = create_tensor(tn(LLM_TENSOR_HC_HEAD_UP,   "weight"), { hc_lr, hc_dim }, trunk_flags);
 
-    output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
-    if (output == NULL) {
-        output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+    // a head in two tensors of different precision: n_hi rows of the vocabulary in output_hi, the rest in output_lo, and
+    // for each token its row in [output_hi | output_lo]. The vocabulary keeps its order.
+    if (const ggml_tensor * hi_meta = ml.get_tensor_meta(tn(LLM_TENSOR_OUTPUT_HI, "weight").str().c_str())) {
+        const int64_t n_hi = hi_meta->ne[1];
+        if (n_hi <= 0 || n_hi >= n_vocab) {
+            throw std::runtime_error(format("output_hi has %lld rows of a vocabulary of %lld", (long long) n_hi, (long long) n_vocab));
+        }
+        if (ml.get_tensor_meta(tn(LLM_TENSOR_OUTPUT, "weight").str().c_str())) {
+            throw std::runtime_error("output_hi requires output.weight to be absent");
+        }
+        output_hi       = create_tensor(tn(LLM_TENSOR_OUTPUT_HI, "weight"), { n_embd, n_hi }, 0);
+        output_lo       = create_tensor(tn(LLM_TENSOR_OUTPUT_LO, "weight"), { n_embd, n_vocab - n_hi }, 0);
+        output_inv_perm = create_tensor(tn(LLM_TENSOR_OUTPUT_INV_PERM), { n_vocab }, 0);
+        if (output_inv_perm->type != GGML_TYPE_I32) {
+            throw std::runtime_error(format("output_inv_perm is %s, expected i32", ggml_type_name(output_inv_perm->type)));
+        }
+    } else {
+        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+        if (output == NULL) {
+            output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+        }
     }
 
     // flat [ple_head_dim, n_rows] gather target
@@ -306,8 +325,32 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         }
 
         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
-        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
-        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
+        // tiered expert stacks (optional): a projection with a _hi stack is split over two stacks,
+        // each holding as many experts as the file says
+        auto n_exp_of = [&](llm_tensor t) -> int64_t {
+            const ggml_tensor * meta = ml.get_tensor_meta(tn(t, "weight", il).str().c_str());
+            return meta ? meta->ne[2] : 0;
+        };
+        const int64_t n_gu_hi = n_exp_of(LLM_TENSOR_FFN_GATE_EXPS_HI);
+        const int64_t n_dn_hi = n_exp_of(LLM_TENSOR_FFN_DOWN_EXPS_HI);
+        const int64_t n_dn_lo = n_dn_hi ? n_exp_of(LLM_TENSOR_FFN_DOWN_EXPS) : n_expert;
+        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_dn_lo }, flags);
+        if (n_gu_hi) {
+            const int64_t n_gu_lo = n_exp_of(LLM_TENSOR_FFN_GATE_EXPS);
+            layer.ffn_gate_exps    = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS,    "weight", il), { n_embd, n_ff_exp, n_gu_lo }, flags);
+            layer.ffn_up_exps      = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,      "weight", il), { n_embd, n_ff_exp, n_gu_lo }, flags);
+            layer.ffn_gate_exps_hi = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS_HI, "weight", il), { n_embd, n_ff_exp, n_gu_hi }, flags);
+            layer.ffn_up_exps_hi   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS_HI,   "weight", il), { n_embd, n_ff_exp, n_gu_hi }, flags);
+            layer.ffn_gu_map_lo    = create_tensor(tn(LLM_TENSOR_FFN_GU_MAP_LO,    "weight", il), { 1, n_expert }, flags);
+            layer.ffn_gu_map_hi    = create_tensor(tn(LLM_TENSOR_FFN_GU_MAP_HI,    "weight", il), { 1, n_expert }, flags);
+        } else {
+            create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
+        }
+        if (n_dn_hi) {
+            layer.ffn_down_exps_hi = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS_HI, "weight", il), { n_ff_exp, n_embd, n_dn_hi }, flags);
+            layer.ffn_down_map_lo  = create_tensor(tn(LLM_TENSOR_FFN_DOWN_MAP_LO,  "weight", il), { 1, n_expert }, flags);
+            layer.ffn_down_map_hi  = create_tensor(tn(LLM_TENSOR_FFN_DOWN_MAP_HI,  "weight", il), { 1, n_expert }, flags);
+        }
 
         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
         layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);
@@ -582,9 +625,21 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    cur = build_head(cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
+}
+
+// the logits of cur [n_embd, n_outputs]: one head matmul, or the two of a split head and their rows in vocabulary order
+ggml_tensor * llama_model_qwen4exp::graph::build_head(ggml_tensor * cur) const {
+    if (model.output_hi == nullptr) {
+        return build_lora_mm(model.output, cur);
+    }
+    ggml_tensor * hi = build_lora_mm(model.output_hi, cur);
+    ggml_tensor * lo = build_lora_mm(model.output_lo, cur);
+    // the rows of the two tensors in the order of the vocabulary: one node, so that the graph holds the logits once
+    // (built from CONCAT, CONT and GET_ROWS it reserved four more buffers of their size)
+    return ggml_concat_gather0(ctx0, hi, lo, model.output_inv_perm);
 }
 
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
@@ -673,7 +728,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur);
+    cur = build_head(cur);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
@@ -1236,6 +1291,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
+    // tiered expert stacks: build_lora_mm_id splits these projections over their two stacks
+    {
+        const auto & ly = model.layers[il];
+        moe_tier_lo[0] = ly.ffn_gate_exps; moe_tier_hi[0] = ly.ffn_gate_exps_hi; moe_tier_map_lo[0] = ly.ffn_gu_map_lo;   moe_tier_map_hi[0] = ly.ffn_gu_map_hi;
+        moe_tier_lo[1] = ly.ffn_up_exps;   moe_tier_hi[1] = ly.ffn_up_exps_hi;   moe_tier_map_lo[1] = ly.ffn_gu_map_lo;   moe_tier_map_hi[1] = ly.ffn_gu_map_hi;
+        moe_tier_lo[2] = ly.ffn_down_exps; moe_tier_hi[2] = ly.ffn_down_exps_hi; moe_tier_map_lo[2] = ly.ffn_down_map_lo; moe_tier_map_hi[2] = ly.ffn_down_map_hi;
+    }
+    // a shared expert that reads the input through the rotation of the routed experts' input: that one transform
+    // ahead of the router, so that the router with the routed experts and the shared expert both start behind it
+    // (two chains that do not read each other)
+    if (hdmd != nullptr && model.layers[il].ffn_up_shexp != nullptr) {
+        const auto sh = hdmd->rot.find(model.layers[il].ffn_up_shexp);
+        const auto ex = hdmd->rot.find(model.layers[il].ffn_up_exps);
+        if (sh != hdmd->rot.end() && ex != hdmd->rot.end() && sh->second.rot == ex->second.rot &&
+                sh->second.signs == ex->second.signs && sh->second.perm_rep <= 1 && ex->second.perm_rep <= 1) {
+            ggml_build_forward_expand(gf, build_hadamard_input(model.layers[il].ffn_up_shexp, cur));
+        }
+    }
     ggml_tensor * moe_out =
         build_moe_ffn(cur,
             model.layers[il].ffn_gate_inp,
@@ -1249,6 +1322,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
             nullptr, model.layers[il].ffn_gate_up_exps);
     cb(moe_out, "ffn_moe_out", il);
+    for (int t = 0; t < 3; ++t) {
+        moe_tier_lo[t] = moe_tier_hi[t] = moe_tier_map_lo[t] = moe_tier_map_hi[t] = nullptr;
+    }
+    moe_tier_ids_cache.clear();
 
     // shared experts, as in the Qwen3Next reference
     if (model.layers[il].ffn_up_shexp != nullptr) {
@@ -1298,6 +1375,9 @@ public:
     }
 
     ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+
+    // file buffers: the rows themselves, read from the table's file; rows then counts 0, 1, 2, ...
+    ggml_tensor * stage = nullptr;  // the table's type, [ple_head_dim, ple_n_heads * n_tokens]
 
     const llama_model & model;
 
@@ -1378,6 +1458,20 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+    if (stage) {
+        const ggml_tensor * ple = model.per_layer_tok_embd;
+        const size_t row_bytes = ggml_row_size(ple->type, ple->ne[0]);
+
+        std::vector<uint8_t> data(idx.size() * row_bytes);
+        for (size_t i = 0; i < idx.size(); ++i) {
+            if (!llama_file_pread(model.file_rows_fd, data.data() + i * row_bytes, row_bytes, model.file_rows_offs + (size_t) idx[i] * ple->nb[1])) {
+                throw std::runtime_error("failed to read a row of the per-layer embedding table");
+            }
+            idx[i] = (int32_t) i;
+        }
+        ggml_backend_tensor_set(stage, data.data(), 0, data.size());
+    }
+
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
 }
 
@@ -1426,10 +1520,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
     ggml_tensor * rows = ple_inp->rows;
+
+    ggml_tensor * table = model.per_layer_tok_embd;
+    if (model.file_rows_fd >= 0) {
+        // the table is not in memory: the input reads the rows of this ubatch from its file
+        ple_inp->stage = ggml_new_tensor_2d(ctx0, table->type, table->ne[0], n_heads * n_tokens);
+        ggml_set_input(ple_inp->stage);
+        table = ple_inp->stage;
+    }
     res->add_input(std::move(ple_inp));
 
     // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    ggml_tensor * emb = ggml_get_rows(ctx0, table, rows);
     if (model.per_layer_tok_embd_s) {
         emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
     }

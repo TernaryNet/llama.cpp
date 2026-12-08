@@ -674,7 +674,13 @@ void ggml_compute_forward_add(
                 ggml_compute_forward_add_non_quantized(params, dst);
             } break;
         case GGML_TYPE_Q1_0:
+        case GGML_TYPE_T3_2:
+        case GGML_TYPE_U27_1:
+        case GGML_TYPE_U81_1:
+        case GGML_TYPE_U9_1:
+        case GGML_TYPE_T3_1:
         case GGML_TYPE_Q2_0:
+        case GGML_TYPE_P5_1:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -753,12 +759,12 @@ static void ggml_compute_forward_add_id_f32(
         // src1 indices
         const int i11 = *(int32_t *) ((char *) src2->data + i1*nb20 + i2*nb21);
 
-        GGML_ASSERT(i11 == -1 || (i11 >= 0 && i11 < ne11));
+        GGML_ASSERT(i11 < ne11); // skipped slots: every id < 0 skips the slot, as -1 does
 
         float       * dst_row  = (float *) ((char *) dst->data  + i3*nb3  + i2*nb2  + i1*nb1 );
         const float * src0_row = (float *) ((char *) src0->data + i3*nb03 + i2*nb02 + i1*nb01);
 
-        if (i11 == -1) {
+        if (i11 < 0) {
             memcpy(dst_row, src0_row, ne0*sizeof(float));
             continue;
         }
@@ -1131,7 +1137,13 @@ void ggml_compute_forward_add1(
                 }
             } break;
         case GGML_TYPE_Q1_0:
+        case GGML_TYPE_T3_2:
+        case GGML_TYPE_U27_1:
+        case GGML_TYPE_U81_1:
+        case GGML_TYPE_U9_1:
+        case GGML_TYPE_T3_1:
         case GGML_TYPE_Q2_0:
+        case GGML_TYPE_P5_1:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -1263,7 +1275,13 @@ void ggml_compute_forward_acc(
         case GGML_TYPE_F16:
         case GGML_TYPE_BF16:
         case GGML_TYPE_Q1_0:
+        case GGML_TYPE_T3_2:
+        case GGML_TYPE_U27_1:
+        case GGML_TYPE_U81_1:
+        case GGML_TYPE_U9_1:
+        case GGML_TYPE_T3_1:
         case GGML_TYPE_Q2_0:
+        case GGML_TYPE_P5_1:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -5004,7 +5022,13 @@ void ggml_compute_forward_out_prod(
 
     switch (src0->type) {
         case GGML_TYPE_Q1_0:
+        case GGML_TYPE_T3_2:
+        case GGML_TYPE_U27_1:
+        case GGML_TYPE_U81_1:
+        case GGML_TYPE_U9_1:
+        case GGML_TYPE_T3_1:
         case GGML_TYPE_Q2_0:
+        case GGML_TYPE_P5_1:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -5334,7 +5358,13 @@ void ggml_compute_forward_set(
         case GGML_TYPE_F16:
         case GGML_TYPE_BF16:
         case GGML_TYPE_Q1_0:
+        case GGML_TYPE_T3_2:
+        case GGML_TYPE_U27_1:
+        case GGML_TYPE_U81_1:
+        case GGML_TYPE_U9_1:
+        case GGML_TYPE_T3_1:
         case GGML_TYPE_Q2_0:
+        case GGML_TYPE_P5_1:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -5560,7 +5590,13 @@ void ggml_compute_forward_get_rows(
 
     switch (src0->type) {
         case GGML_TYPE_Q1_0:
+        case GGML_TYPE_T3_2:
+        case GGML_TYPE_U27_1:
+        case GGML_TYPE_U81_1:
+        case GGML_TYPE_U9_1:
+        case GGML_TYPE_T3_1:
         case GGML_TYPE_Q2_0:
+        case GGML_TYPE_P5_1:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -6267,7 +6303,13 @@ void ggml_compute_forward_clamp(
                 ggml_compute_forward_clamp_half<ggml_bf16_t>(params, dst);
             } break;
         case GGML_TYPE_Q1_0:
+        case GGML_TYPE_T3_2:
+        case GGML_TYPE_U27_1:
+        case GGML_TYPE_U81_1:
+        case GGML_TYPE_U9_1:
+        case GGML_TYPE_T3_1:
         case GGML_TYPE_Q2_0:
+        case GGML_TYPE_P5_1:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_Q5_0:
@@ -11689,6 +11731,54 @@ void ggml_compute_forward_dsv4_hc_comb(
             {
                 GGML_ABORT("fatal error");
             }
+    }
+}
+
+// ggml_compute_forward_concat_gather0
+
+void ggml_compute_forward_concat_gather0(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * a    = dst->src[0];
+    const ggml_tensor * b    = dst->src[1];
+    const ggml_tensor * rows = dst->src[2];
+
+    GGML_ASSERT(a->type == GGML_TYPE_F32);
+    GGML_ASSERT(b->type == GGML_TYPE_F32);
+    GGML_ASSERT(rows->type == GGML_TYPE_I32);
+    GGML_ASSERT(dst->type == GGML_TYPE_F32);
+
+    const int64_t n_a = a->ne[0];
+    const int64_t n_b = b->ne[0];
+    const int64_t n_r = dst->ne[0];
+    const int64_t n_t = dst->ne[1];
+
+    GGML_ASSERT(rows->ne[0] == n_r);
+    GGML_ASSERT(a->ne[1] == n_t && b->ne[1] == n_t);
+
+    GGML_TENSOR_LOCALS(size_t, nba, a,   nb);
+    GGML_TENSOR_LOCALS(size_t, nbb, b,   nb);
+    GGML_TENSOR_LOCALS(size_t, nbd, dst, nb);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    // rows of the result per thread
+    const int64_t dr  = (n_r + nth - 1) / nth;
+    const int64_t ir0 = dr * ith;
+    const int64_t ir1 = MIN(ir0 + dr, n_r);
+
+    for (int64_t it = 0; it < n_t; ++it) {
+        for (int64_t ir = ir0; ir < ir1; ++ir) {
+            const int64_t p = *(const int32_t *) ((const char *) rows->data + ir*rows->nb[0]);
+            GGML_ASSERT(p >= 0 && p < n_a + n_b);
+
+            const float v = p < n_a ?
+                *(const float *) ((const char *) a->data + p*nba0 + it*nba1) :
+                *(const float *) ((const char *) b->data + (p - n_a)*nbb0 + it*nbb1);
+
+            *(float *) ((char *) dst->data + ir*nbd0 + it*nbd1) = v;
+        }
     }
 }
 
