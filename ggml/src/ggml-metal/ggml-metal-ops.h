@@ -25,6 +25,13 @@ void ggml_metal_op_free(ggml_metal_op_t ctx);
 
 int ggml_metal_op_n_nodes(ggml_metal_op_t ctx);
 
+// the nodes [0, n_done) of the graph and all that was submitted before it have run (-1: not known)
+void ggml_metal_op_set_n_done(ggml_metal_op_t ctx, int n_done);
+
+// whether node i reads its ids on the host when it is encoded (an expert product over a file buffer), and the node
+// that computes the ids (-1: none before i)
+bool ggml_metal_op_wants_ids(ggml_metal_device_t dev, struct ggml_cgraph * gf, int i, int * producer);
+
 int ggml_metal_op_encode(ggml_metal_op_t ctx, int idx);
 
 //

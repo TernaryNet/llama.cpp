@@ -1054,6 +1054,19 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     return res;
 }
 
+// the mat-vec of the plane types (U27_1, U81_1, T3_2, T3_1, P5_1): rows of fewer than 32 chunks are split over the
+// lanes of a simdgroup. A product of few rows is bound by the length of a thread's loop and not by the GPU, so its
+// simdgroups take fewer rows each.
+static void ggml_metal_plane_mv_shape(int64_t ne00, int64_t n_rows, int & nr0, bool & split) {
+    const int64_t nb32 = ne00/32;
+    if (nb32 < 32 && (32 % nb32) == 0) {
+        nr0   = N_R0_U27_1_SPLIT;
+        split = true;
+        return;
+    }
+    nr0 = n_rows <= 512 ? 1 : n_rows <= 1024 ? 2 : N_R0_U27_1;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_metal_library_t lib, const ggml_tensor * op) {
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS( int32_t, ne1, op->src[1], ne);
@@ -1263,6 +1276,36 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                 nsg = N_SG_TQ2_0;
                 nr0 = N_R0_TQ2_0;
             } break;
+        case GGML_TYPE_U27_1:
+            {
+                nsg = N_SG_U27_1;
+                ggml_metal_plane_mv_shape(ne00, ne01, nr0, split);
+            } break;
+        case GGML_TYPE_U81_1:
+            {
+                nsg = N_SG_U81_1;
+                ggml_metal_plane_mv_shape(ne00, ne01, nr0, split);
+            } break;
+        case GGML_TYPE_T3_2:
+            {
+                nsg = N_SG_U27_1;
+                ggml_metal_plane_mv_shape(ne00, ne01, nr0, split);
+            } break;
+        case GGML_TYPE_P5_1:
+            {
+                nsg = N_SG_U27_1;
+                ggml_metal_plane_mv_shape(ne00, ne01, nr0, split);
+            } break;
+        case GGML_TYPE_U9_1:
+            {
+                nsg = N_SG_U9_1;
+                nr0 = N_R0_U9_1;
+            } break;
+        case GGML_TYPE_T3_1:
+            {
+                nsg = N_SG_U27_1;
+                ggml_metal_plane_mv_shape(ne00, ne01, nr0, split);
+            } break;
         default:
             {
                 GGML_LOG_ERROR("Asserting on type %d\n", (int) tsrc0);
@@ -1275,7 +1318,20 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
     const int16_t r3 = (int16_t) (ne13 / ne03);
 
     snprintf(base, 256, "kernel_mul_mv_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
-    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_split=%d", base, nsg, ne12, r2, r3, split);
+    // the plane kernels take two rows of src1 a thread (the weights of a chunk are decoded once)
+    switch (tsrc0) {
+        case GGML_TYPE_U27_1:
+        case GGML_TYPE_U81_1:
+        case GGML_TYPE_T3_2:
+        case GGML_TYPE_T3_1:
+        case GGML_TYPE_P5_1:
+            nr1 = ne11 >= 2 ? 2 : 1;
+            break;
+        default:
+            break;
+    }
+
+    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_split=%d_nr0=%d_nr1=%d", base, nsg, ne12, r2, r3, split, nr0, nr1);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1286,6 +1342,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
         ggml_metal_cv_set_int16(cv, r2,             FC_MUL_MV + 3);
         ggml_metal_cv_set_int16(cv, r3,             FC_MUL_MV + 4);
         ggml_metal_cv_set_bool (cv, split,          FC_MUL_MV + 5);
+        ggml_metal_cv_set_int16(cv, (int16_t) nr0,  FC_MUL_MV + 6);
+        ggml_metal_cv_set_int16(cv, (int16_t) nr1,  FC_MUL_MV + 7);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 
@@ -1575,6 +1633,36 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 nsg = N_SG_TQ2_0;
                 nr0 = N_R0_TQ2_0;
             } break;
+        case GGML_TYPE_U27_1:
+            {
+                nsg = N_SG_U27_1;
+                ggml_metal_plane_mv_shape(ne00, (int64_t) ne01*op->src[2]->ne[0]*op->src[2]->ne[1], nr0, split);
+            } break;
+        case GGML_TYPE_U81_1:
+            {
+                nsg = N_SG_U81_1;
+                ggml_metal_plane_mv_shape(ne00, (int64_t) ne01*op->src[2]->ne[0]*op->src[2]->ne[1], nr0, split);
+            } break;
+        case GGML_TYPE_T3_2:
+            {
+                nsg = N_SG_U27_1;
+                ggml_metal_plane_mv_shape(ne00, (int64_t) ne01*op->src[2]->ne[0]*op->src[2]->ne[1], nr0, split);
+            } break;
+        case GGML_TYPE_P5_1:
+            {
+                nsg = N_SG_U27_1;
+                ggml_metal_plane_mv_shape(ne00, (int64_t) ne01*op->src[2]->ne[0]*op->src[2]->ne[1], nr0, split);
+            } break;
+        case GGML_TYPE_U9_1:
+            {
+                nsg = N_SG_U9_1;
+                nr0 = N_R0_U9_1;
+            } break;
+        case GGML_TYPE_T3_1:
+            {
+                nsg = N_SG_U27_1;
+                ggml_metal_plane_mv_shape(ne00, (int64_t) ne01*op->src[2]->ne[0]*op->src[2]->ne[1], nr0, split);
+            } break;
         default:
             {
                 GGML_LOG_ERROR("Asserting on type %d\n", (int)op->src[2]->type);
@@ -1583,7 +1671,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
     };
 
     snprintf(base, 256, "kernel_mul_mv_id_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
-    snprintf(name, 256, "%s_nsg=%d_split=%d", base, nsg, split);
+    snprintf(name, 256, "%s_nsg=%d_split=%d_nr0=%d", base, nsg, split, nr0);
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
@@ -1594,6 +1682,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
         ggml_metal_cv_set_int16(cv, 1,   FC_MUL_MV + 3);
         ggml_metal_cv_set_int16(cv, 1,   FC_MUL_MV + 4);
         ggml_metal_cv_set_bool (cv, split, FC_MUL_MV + 5);
+        ggml_metal_cv_set_int16(cv, (int16_t) nr0, FC_MUL_MV + 6);
+        ggml_metal_cv_set_int16(cv, 1,             FC_MUL_MV + 7);
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
 

@@ -66,6 +66,10 @@ struct ggml_metal_op {
         }
     }
 
+    // the nodes [0, n_done) of the graph, and all that was submitted before it, have run: their results can be read
+    // on the host while later nodes are encoded. -1: nothing is known to have run
+    int n_done = -1;
+
     ~ggml_metal_op() {
         ggml_metal_encoder_end_encoding(this->enc);
         ggml_metal_encoder_free(this->enc);
@@ -79,6 +83,15 @@ struct ggml_metal_op {
     ggml_tensor * node(int i) const {
         assert(i >= 0 && i < (int) idxs.size());
         return ggml_graph_node(gf, idxs[i]);
+    }
+
+    // the graph, and the index in it of node i
+    ggml_cgraph * graph() const {
+        return gf;
+    }
+
+    int node_idx(int i) const {
+        return idxs[i];
     }
 
     // consult the fusion table for the longest pattern starting at i0
@@ -150,6 +163,58 @@ ggml_metal_op_t ggml_metal_op_init(
 
 void ggml_metal_op_free(ggml_metal_op_t ctx) {
     delete ctx;
+}
+
+void ggml_metal_op_set_n_done(ggml_metal_op_t ctx, int n_done) {
+    ctx->n_done = n_done;
+}
+
+// A MUL_MAT_ID over an expert stack held in a file buffer, with few slots: each slot binds the view of its own
+// expert. Metal makes a whole buffer resident when a command uses it, so binding the stack would page in every
+// expert of every layer at each token; with a view an expert, a decode step keeps to the experts it selects
+// (8 of 256 here). The price: the ids are read on the host, so the node is encoded after its ids were computed.
+static const int GGML_METAL_PAGED_SLOTS_MAX = 64;
+
+static bool ggml_metal_op_mul_mat_id_is_paged(ggml_metal_device_t dev, const ggml_tensor * op) {
+    if (op->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+
+    const ggml_tensor * src0 = op->src[0];
+    if (src0->view_src || !src0->buffer || !ggml_metal_buffer_is_file((ggml_metal_buffer_t) src0->buffer->context)) {
+        return false;
+    }
+
+    if (op->src[2]->ne[0]*op->src[2]->ne[1] > GGML_METAL_PAGED_SLOTS_MAX) {
+        return false;
+    }
+
+    return !ggml_metal_op_mul_mat_id_use_mm(op, ggml_metal_device_get_props(dev)->has_simdgroup_mm);
+}
+
+// the node that computes t, or -1 when t is not computed by a node before i
+static int ggml_metal_op_producer(const ggml_cgraph * gf, int i, const ggml_tensor * t) {
+    while (t->view_src) {
+        t = t->view_src;
+    }
+    for (int j = i - 1; j >= 0; --j) {
+        if (gf->nodes[j] == t) {
+            return j;
+        }
+    }
+    return -1;
+}
+
+bool ggml_metal_op_wants_ids(ggml_metal_device_t dev, struct ggml_cgraph * gf, int i, int * producer) {
+    const ggml_tensor * op = gf->nodes[i];
+
+    if (!ggml_metal_op_mul_mat_id_is_paged(dev, op)) {
+        return false;
+    }
+
+    *producer = ggml_metal_op_producer(gf, i, op->src[2]);
+
+    return true;
 }
 
 int ggml_metal_op_n_nodes(ggml_metal_op_t ctx) {
@@ -3232,6 +3297,61 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
             GGML_ASSERT(ne00 >= nsg*nr0);
         }
 
+        const int64_t _ne1 = 1;
+
+        const bool is_blk = !(op->src[0]->type == GGML_TYPE_F32 ||
+                              op->src[0]->type == GGML_TYPE_F16 ||
+                              op->src[0]->type == GGML_TYPE_BF16 ||
+                              op->src[0]->type == GGML_TYPE_Q8_0);
+
+        // one dispatch a slot, with the view of the slot's expert (see ggml_metal_op_mul_mat_id_is_paged)
+        if (ctx->n_done >= 0 && ggml_metal_op_mul_mat_id_is_paged(ctx->dev, op) &&
+                ggml_metal_op_producer(ctx->graph(), ctx->node_idx(idx), op->src[2]) < ctx->n_done) {
+            ggml_metal_buffer_t buf_src0 = (ggml_metal_buffer_t) op->src[0]->buffer->context;
+
+            std::vector<int32_t> ids(ne20*ne21);
+            for (int i21 = 0; i21 < ne21; ++i21) {
+                ggml_backend_tensor_get(op->src[2], ids.data() + i21*ne20, i21*nb21, ne20*sizeof(int32_t));
+            }
+
+            // the kernel sees one slot: token 0, slot 0, and the expert 0 of what is bound
+            args.nei0 = 1;
+            args.nei1 = 1;
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline);
+            ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+
+            for (int i21 = 0; i21 < ne21; ++i21) {
+                for (int i20 = 0; i20 < ne20; ++i20) {
+                    const int32_t id = ids[i21*ne20 + i20];
+                    GGML_ASSERT(id < ne02);
+
+                    ggml_metal_buffer_id bid_src1_cur = bid_src1;
+                    bid_src1_cur.offs += (i20 % ne11)*nb11 + i21*nb12;
+
+                    ggml_metal_buffer_id bid_dst_cur = bid_dst;
+                    bid_dst_cur.offs += ((size_t) i20*ne0 + (size_t) i21*ne1*ne0)*sizeof(float);
+
+                    // a negative id skips its slot: the kernel zeroes it, with whatever stack is bound
+                    ggml_metal_buffer_id bid_src0_cur = ggml_metal_buffer_get_id_range(buf_src0, op->src[0], (size_t) (id < 0 ? 0 : id)*nb02, nb02);
+
+                    ggml_metal_encoder_set_buffer(enc, bid_src0_cur, 1);
+                    ggml_metal_encoder_set_buffer(enc, bid_src1_cur, 2);
+                    ggml_metal_encoder_set_buffer(enc, bid_dst_cur,  3);
+                    ggml_metal_encoder_set_buffer(enc, ggml_metal_device_get_ids_const(ctx->dev, id < 0), 4);
+
+                    if (!is_blk) {
+                        ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nr0 - 1)/(nr0), (_ne1 + nr1 - 1)/nr1, 1, 32, nsg, 1);
+                    } else {
+                        ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nr0*nsg - 1)/(nr0*nsg), (_ne1 + nr1 - 1)/nr1, 1, 32, nsg, 1);
+                    }
+                }
+            }
+
+            return 1;
+        }
+
         ggml_metal_encoder_set_pipeline(enc, pipeline);
         ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
         ggml_metal_encoder_set_buffer(enc, bid_src0, 1);
@@ -3239,7 +3359,6 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer(enc, bid_dst,  3);
         ggml_metal_encoder_set_buffer(enc, bid_src2, 4);
 
-        const int64_t _ne1 = 1;
         const int64_t ne123 = ne20*ne21;
 
         ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
