@@ -3161,6 +3161,8 @@ struct llama_model_qwen4exp : public llama_model_base {
             ggml_tensor * inject;  // [hc, T] scatter weights, null when the inject weights are null
         };
 
+        ggml_tensor * build_head(ggml_tensor * cur) const;
+
         hc_mix build_hc_mix(
                     ggml_tensor * x,
                     ggml_tensor * w_norm,
