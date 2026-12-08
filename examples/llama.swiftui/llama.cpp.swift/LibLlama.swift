@@ -63,7 +63,44 @@ actor LlamaContext {
         model_params.n_gpu_layers = 0
         print("Running on simulator, force use n_gpu_layers = 0")
 #endif
-        let model = llama_model_load_from_file(path, model_params)
+        // a Qwen4 file comes as two: the model (...-00001-of-00002.gguf) and the n-gram table (*.gguf_file) next to it.
+        // The table stays in host memory (the placement of the bench rows): it is read a few rows a token.
+        var table: String? = nil
+        if path.hasSuffix("-00001-of-00002.gguf") {
+            let dir = (path as NSString).deletingLastPathComponent
+            if let names = try? FileManager.default.contentsOfDirectory(atPath: dir) {
+                if let name = names.sorted().first(where: { $0.hasSuffix(".gguf_file") }) {
+                    table = (dir as NSString).appendingPathComponent(name)
+                }
+            }
+        }
+
+        var model: OpaquePointer? = nil
+        if let table {
+            print("Loading \(path) with the table \(table)")
+            let pattern = strdup("per_layer_token_embd")
+            let c_path  = strdup(path)
+            let c_table = strdup(table)
+            defer {
+                free(pattern)
+                free(c_path)
+                free(c_table)
+            }
+            var overrides = [
+                llama_model_tensor_buft_override(pattern: UnsafePointer(pattern), buft: ggml_backend_cpu_buffer_type()),
+                llama_model_tensor_buft_override(pattern: nil, buft: nil),
+            ]
+            var paths: [UnsafePointer<CChar>?] = [UnsafePointer(c_path), UnsafePointer(c_table)]
+            overrides.withUnsafeMutableBufferPointer { ov in
+                model_params.tensor_buft_overrides = UnsafePointer(ov.baseAddress)
+                paths.withUnsafeMutableBufferPointer { ps in
+                    model = llama_model_load_from_splits(ps.baseAddress, 2, model_params)
+                }
+            }
+            model_params.tensor_buft_overrides = nil
+        } else {
+            model = llama_model_load_from_file(path, model_params)
+        }
         guard let model else {
             print("Could not load model at \(path)")
             throw LlamaError.couldNotInitializeContext
@@ -104,6 +141,10 @@ actor LlamaContext {
         }
 
         return SwiftString
+    }
+
+    func set_n_len(_ n: Int32) {
+        n_len = n
     }
 
     func completion_init(text: String) {
