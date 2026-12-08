@@ -234,9 +234,45 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_Q8_0,
         .nrows                    = 1,
     },
+    [GGML_TYPE_T3_2] = {
+        .from_float               = quantize_row_t3_2,
+        .vec_dot                  = ggml_vec_dot_t3_2_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_U27_1] = {
+        .from_float               = quantize_row_u27_1,
+        .vec_dot                  = ggml_vec_dot_u27_1_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_U81_1] = {
+        .from_float               = quantize_row_u81_1,
+        .vec_dot                  = ggml_vec_dot_u81_1_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_U9_1] = {
+        .from_float               = quantize_row_u9_1,
+        .vec_dot                  = ggml_vec_dot_u9_1_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_T3_1] = {
+        .from_float               = quantize_row_t3_1,
+        .vec_dot                  = ggml_vec_dot_t3_1_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
     [GGML_TYPE_Q2_0] = {
         .from_float               = quantize_row_q2_0,
         .vec_dot                  = ggml_vec_dot_q2_0_q8_0,
+        .vec_dot_type             = GGML_TYPE_Q8_0,
+        .nrows                    = 1,
+    },
+    [GGML_TYPE_P5_1] = {
+        .from_float               = quantize_row_p5_1,
+        .vec_dot                  = ggml_vec_dot_p5_1_q8_0,
         .vec_dot_type             = GGML_TYPE_Q8_0,
         .nrows                    = 1,
     },
@@ -1798,9 +1834,9 @@ static void ggml_compute_forward_mul_mat_id(
             for (int id = 0; id < n_ids; ++id) {
                 const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1*ids->nb[1] + id*ids->nb[0]);
 
-                assert(i02 == -1 || (i02 >= 0 && i02 < n_as));
+                assert(i02 < n_as); // skipped slots: every id < 0 skips the slot, as -1 does
 
-                if (i02 == -1) {
+                if (i02 < 0) {
                     memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
                     continue;
                 }
@@ -2251,6 +2287,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_dsv4_hc_comb(params, tensor);
             } break;
+        case GGML_OP_CONCAT_GATHER0:
+            {
+                ggml_compute_forward_concat_gather0(params, tensor);
+            } break;
         case GGML_OP_DSV4_HC_PRE:
             {
                 ggml_compute_forward_dsv4_hc_pre(params, tensor);
@@ -2446,6 +2486,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
         case GGML_OP_TOP_K_MASK:
+        case GGML_OP_CONCAT_GATHER0:
             {
                 n_tasks = n_threads;
             } break;
