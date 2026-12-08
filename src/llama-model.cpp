@@ -1559,6 +1559,9 @@ llama_model::~llama_model() {
     for (auto * lora : loras) {
         delete lora;
     }
+    if (file_rows_fd >= 0) {
+        llama_file_close_dup(file_rows_fd);
+    }
 }
 
 void llama_model_base::load_stats(llama_model_loader & ml) {
@@ -2043,7 +2046,27 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         // a lazy context is mapped whatever the load mode, but the memory-fit pass maps nothing
         const bool is_lazy_mapped = ctx_key.lazy && !ml.no_alloc;
 
-        if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
+        // file buffers: the device reads its weights from the file, nothing is mapped
+        typedef ggml_backend_buffer_t (*buffer_from_file_t)(ggml_backend_dev_t dev, int fd, size_t offs, size_t size);
+        buffer_from_file_t buffer_from_file = nullptr;
+        if (ml.file_bufs && !ml.no_alloc && !ctx_key.lazy && is_default_buft) {
+            buffer_from_file = (buffer_from_file_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_metal_buffer_from_file");
+        }
+
+        if (ml.file_bufs && !ml.no_alloc && ctx_key.lazy) {
+            // no buffer: the rows of a lazy tensor are read from the file (see file_rows)
+        } else if (buffer_from_file) {
+            for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
+                for (const auto & range : ml.get_mapping_ranges(idx, ctx)) {
+                    ggml_backend_buffer_t buf = buffer_from_file(dev, ml.files.at(idx)->file_id(), range.first, range.last - range.first);
+                    if (buf == nullptr) {
+                        throw std::runtime_error(format("unable to make a file buffer of %s", ggml_backend_buft_name(buft)));
+                    }
+                    ml.file_buf_ranges.push_back({ buf, idx, range.first, range.last });
+                    bufs.emplace_back(buf);
+                }
+            }
+        } else if ((ml.use_mmap || is_lazy_mapped) && use_mmap_buffer && buffer_from_host_ptr_supported && is_default_buft) {
             GGML_ASSERT(!ml.no_alloc);
             const size_t max_size = ggml_get_max_tensor_size(ctx);
 
@@ -2160,6 +2183,17 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    if (ml.file_bufs && per_layer_tok_embd && ml.lazy.has(per_layer_tok_embd)) {
+        // the table stays in its file: keep a descriptor of our own, the loader closes its files
+        const auto & w = ml.require_weight(ggml_get_name(per_layer_tok_embd));
+        file_rows_fd   = llama_file_dup(ml.files.at(w.idx)->file_id());
+        file_rows_offs = w.offs;
+        if (file_rows_fd < 0) {
+            throw std::runtime_error("unable to keep the file of the per-layer embedding table open");
+        }
+        LLAMA_LOG_INFO("%s: '%s' is read from its file a row at a time\n", __func__, per_layer_tok_embd->name);
+    }
+
     if (per_layer_tok_embd_s) {
         ggml_backend_tensor_get(per_layer_tok_embd_s, &per_layer_tok_embd_scale, 0, sizeof(per_layer_tok_embd_scale));
     }
@@ -2174,7 +2208,8 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
     uint32_t hadamard_version = 0;
     ml.get_key(LLM_KV_PRISM_HADAMARD_TIED_OUTPUT, hdmd.tied_output, false);
     if (ml.get_key(LLM_KV_PRISM_HADAMARD_VERSION, hadamard_version, false)) {
-        if (hadamard_version != 1 && hadamard_version != 2) {
+        // version 3: version 1 with a block size per weight (prism.hadamard.block_sizes / inverse_block_sizes)
+        if (hadamard_version < 1 || hadamard_version > 3) {
             throw std::runtime_error(format("unsupported prism.hadamard.version: %u", hadamard_version));
         }
 
@@ -2206,6 +2241,28 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         if (block_size == 0 || (block_size & (block_size - 1)) != 0) {
             throw std::runtime_error(format("invalid prism.hadamard.block_size: %u", block_size));
         }
+
+        // block sizes per weight, parallel to weight_names / inverse_weight_names: 0 is prism.hadamard.block_size.
+        // A loader that does not know the arrays would rotate every weight with the default block, so a file that
+        // has either one says version 3.
+        std::vector<uint32_t> block_sizes;
+        std::vector<uint32_t> inverse_block_sizes;
+        const bool has_block_sizes = ml.get_arr(LLM_KV_PRISM_HADAMARD_BLOCK_SIZES, block_sizes, false);
+        const bool has_inverse_block_sizes = ml.get_arr(LLM_KV_PRISM_HADAMARD_INVERSE_BLOCK_SIZES, inverse_block_sizes, false);
+        if ((has_block_sizes || has_inverse_block_sizes) && hadamard_version != 3) {
+            throw std::runtime_error("prism.hadamard.block_sizes / inverse_block_sizes require prism.hadamard.version 3");
+        }
+        if (has_block_sizes && block_sizes.size() != weight_names.size()) {
+            throw std::runtime_error(format("prism.hadamard.block_sizes has %zu entries for %zu weight names",
+                block_sizes.size(), weight_names.size()));
+        }
+        const auto block_of = [block_size](const std::vector<uint32_t> & sizes, const size_t i, const std::string & name) {
+            const uint32_t b = i < sizes.size() && sizes[i] != 0 ? sizes[i] : block_size;
+            if ((b & (b - 1)) != 0) {
+                throw std::runtime_error(format("invalid prism.hadamard block size %u for %s", b, name.c_str()));
+            }
+            return b;
+        };
         if (transform != "normalized-sylvester-walsh-hadamard") {
             throw std::runtime_error(format("unsupported prism.hadamard.transform: %s", transform.c_str()));
         }
@@ -2230,7 +2287,10 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             }
             size_t off = 0;
             for (const int32_t width : sign_widths) {
-                if (width <= 0 || (uint32_t) width % block_size != 0 || off + width > sign_values.size()) {
+                // version 3: a width may carry blocks of several sizes, none of them the default; load_tensors_hadamard
+                // checks that the block of every weight divides its input width, which is the length of its sign vector
+                const bool block_ok = hadamard_version == 3 || (uint32_t) width % block_size == 0;
+                if (width <= 0 || !block_ok || off + width > sign_values.size()) {
                     throw std::runtime_error(format("invalid prism.hadamard sign width: %d", width));
                 }
                 if (hdmd.sign_data.count(width)) {
@@ -2261,6 +2321,9 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             case LLM_ARCH_QWEN35:
             case LLM_ARCH_QWEN35MOE:
             case LLM_ARCH_QWEN3NEXT:
+            // qwen4exp: every weight matmul goes through build_lora_mm / build_lora_mm_id (audited, the PLE conv weight
+            // excepted: it must not be listed)
+            case LLM_ARCH_QWEN4EXP:
                 break;
             default:
                 throw std::runtime_error(format(
@@ -2275,12 +2338,23 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
                 "attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate", "attn_output",
                 "ffn_gate", "ffn_up", "ffn_down",
                 "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_up_exps",
+                // tiered expert stacks: build_lora_mm_id runs the rich stack on its own transformed input
+                "ffn_gate_exps_hi", "ffn_up_exps_hi", "ffn_down_exps_hi",
                 "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
                 "ssm_out",
                 "shortconv.in_proj", "shortconv.out_proj",
+                // qwen4exp: the linear-attention in-projection with its gate in one weight, its beta / alpha
+                // projections, the indexer projections and the up projection of a hyper-connection mixer (256-wide
+                // input), all built through build_lora_mm
+                "attn_qkv_gate", "indexer.q_proj", "indexer.k_proj",
+                "ssm_beta_alpha", "ssm_beta", "ssm_alpha",
+                "hc_attn_up", "hc_ffn_up",
             };
             if (name == "output.weight") {
                 return true; // the output head is built through build_lora_mm in every arch
+            }
+            if (name == "output_hc_up.weight") {
+                return true; // qwen4exp: the mixer of the head's hyper-connection block, as hc_attn_up
             }
             if (name.compare(0, 4, "blk.") != 0) {
                 return false;
@@ -2302,12 +2376,13 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             return false;
         };
 
-        for (const auto & weight_name : weight_names) {
+        for (size_t i = 0; i < weight_names.size(); ++i) {
+            const std::string & weight_name = weight_names[i];
             if (!is_foldable_weight(weight_name)) {
                 throw std::runtime_error(format(
                     "prism.hadamard: weight '%s' is not on a verified Hadamard-aware matmul path", weight_name.c_str()));
             }
-            if (!hdmd.weight_blocks.emplace(weight_name, block_size).second) {
+            if (!hdmd.weight_blocks.emplace(weight_name, block_of(block_sizes, i, weight_name)).second) {
                 throw std::runtime_error(format("duplicate prism.hadamard weight: %s", weight_name.c_str()));
             }
         }
@@ -2315,13 +2390,18 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
         // tables read by row lookup store latent rows: the inverse transform goes on the lookup result
         std::vector<std::string> inverse_names;
         ml.get_arr(LLM_KV_PRISM_HADAMARD_INVERSE_WEIGHT_NAMES, inverse_names, false);
-        for (const auto & name : inverse_names) {
+        if (has_inverse_block_sizes && inverse_block_sizes.size() != inverse_names.size()) {
+            throw std::runtime_error(format("prism.hadamard.inverse_block_sizes has %zu entries for %zu weight names",
+                inverse_block_sizes.size(), inverse_names.size()));
+        }
+        for (size_t i = 0; i < inverse_names.size(); ++i) {
+            const std::string & name = inverse_names[i];
             // the graph applies the inverse only after the token-embedding lookup, other latent tables stay rotated
             if (name != "token_embd.weight") {
                 throw std::runtime_error(format(
                     "prism.hadamard: weight '%s' is not a verified inverse-after-lookup table", name.c_str()));
             }
-            if (hdmd.weight_blocks.count(name) || !hdmd.inverse_blocks.emplace(name, block_size).second) {
+            if (hdmd.weight_blocks.count(name) || !hdmd.inverse_blocks.emplace(name, block_of(inverse_block_sizes, i, name)).second) {
                 throw std::runtime_error(format("duplicate prism.hadamard inverse weight: %s", name.c_str()));
             }
         }

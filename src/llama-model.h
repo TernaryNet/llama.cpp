@@ -366,6 +366,14 @@ struct llama_layer {
     struct ggml_tensor * ffn_gate_inp_s    = nullptr; // gemma4
     struct ggml_tensor * ffn_gate_exps     = nullptr;
     struct ggml_tensor * ffn_down_exps     = nullptr;
+    // tiered expert stacks: the rich stacks and the routed-id maps; the plain stacks are ffn_*_exps
+    struct ggml_tensor * ffn_gate_exps_hi  = nullptr;
+    struct ggml_tensor * ffn_up_exps_hi    = nullptr;
+    struct ggml_tensor * ffn_down_exps_hi  = nullptr;
+    struct ggml_tensor * ffn_gu_map_lo     = nullptr;
+    struct ggml_tensor * ffn_gu_map_hi     = nullptr;
+    struct ggml_tensor * ffn_down_map_lo   = nullptr;
+    struct ggml_tensor * ffn_down_map_hi   = nullptr;
     struct ggml_tensor * ffn_up_exps       = nullptr;
     struct ggml_tensor * ffn_gate_up_exps  = nullptr;
     struct ggml_tensor * ffn_gate_inp_b    = nullptr;
@@ -853,6 +861,10 @@ struct llama_model {
     struct ggml_tensor * output_res_query = nullptr; // inkling2: query of the final attention-residual mix
     struct ggml_tensor * output_norm_b   = nullptr;
     struct ggml_tensor * output          = nullptr;
+    // a head split by row precision (qwen4exp): logits of token t = row output_inv_perm[t] of [output_hi | output_lo]
+    struct ggml_tensor * output_hi       = nullptr;
+    struct ggml_tensor * output_lo       = nullptr;
+    struct ggml_tensor * output_inv_perm = nullptr;
     struct ggml_tensor * output_b        = nullptr;
     struct ggml_tensor * output_norm_enc = nullptr;
 
@@ -913,6 +925,10 @@ struct llama_model {
     struct ggml_tensor * per_layer_tok_embd   = nullptr;
     struct ggml_tensor * per_layer_tok_embd_s = nullptr; // optional scalar scale of an FP8 table
     float per_layer_tok_embd_scale            = 1.0f;    // value of per_layer_tok_embd_s, read after load
+
+    // file buffers (LLAMA_FILE_BUFFERS): per_layer_tok_embd has no data, its rows are read from this file
+    int    file_rows_fd   = -1;
+    size_t file_rows_offs = 0;
 
     // limite value embeddings
     struct ggml_tensor * value_embd = nullptr;

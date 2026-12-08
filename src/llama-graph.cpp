@@ -1839,6 +1839,19 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
     if (ggml_tensor * x = res->get_hdmd_input(cur, t.rot)) {
         return x;
     }
+    // a reshape of an activation holds the same values in the same order: the weights that read either share one
+    // transform (the routed experts read [n_embd, 1, n_tokens], the shared expert [n_embd, n_tokens])
+    const ggml_tensor * base = cur;
+    while (base->op == GGML_OP_RESHAPE) {
+        base = base->src[0];
+    }
+    if (base != cur) {
+        if (ggml_tensor * x = res->get_hdmd_input(base, t.rot)) {
+            x = ggml_reshape_4d(ctx0, x, cur->ne[0], cur->ne[1], cur->ne[2], cur->ne[3]);
+            res->set_hdmd_input(cur, t.rot, x);
+            return x;
+        }
+    }
     ggml_tensor * x = cur;
     if (t.perm_rep > 1) {
         // tiled [hd, nk, rep] -> grouped [hd, rep, nk] feature order
@@ -1853,6 +1866,10 @@ ggml_tensor * llm_graph_context::build_hadamard_input(
     }
     x = llama_mul_mat_hadamard(ctx0, x, t.rot);
     res->set_hdmd_input(cur, t.rot, x);
+    if (base != cur) {
+        // under the activation itself in its own shape (a node only if a weight reads it)
+        res->set_hdmd_input(base, t.rot, ggml_reshape_4d(ctx0, x, base->ne[0], base->ne[1], base->ne[2], base->ne[3]));
+    }
     return x;
 }
 
@@ -1986,6 +2003,48 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     ggml_tensor * x_s = get_input_scale(w);
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+    // tiered expert stacks: each routed id -> its row in the plain stack and in the rich stack, -1
+    // (a skipped slot, a zero row) in the stack that does not hold it; the expert's product is the sum of the two
+    for (int t = 0; t < 3; ++t) {
+        if (moe_tier_hi[t] == nullptr || w != moe_tier_lo[t]) {
+            continue;
+        }
+        GGML_ASSERT(slots == nullptr && "tiered expert stacks and the MoE cache do not mix");
+        GGML_ASSERT(w_s == nullptr && x_s == nullptr && loras->empty() && "tiered expert stacks: no scales, no LoRA");
+        const int64_t n_used = ids->ne[0];
+        const int64_t n_tok  = ids->ne[1];
+        ggml_tensor * ids_flat = nullptr;
+        auto tier_ids = [&](ggml_tensor * map) {
+            for (const auto & e : moe_tier_ids_cache) {
+                if (e.map == map && e.ids == ids) {
+                    return e.mapped;
+                }
+            }
+            if (ids_flat == nullptr) {
+                // the routed ids of one token are contiguous as they are: no copy
+                ids_flat = ggml_reshape_1d(ctx0, ggml_is_contiguous(ids) ? ids : ggml_cont(ctx0, ids), ggml_nelements(ids));
+            }
+            ggml_tensor * m = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, map, ids_flat), n_used, n_tok);
+            m = ggml_cast(ctx0, m, GGML_TYPE_I32);
+            // into the graph now: the ids of both stacks are then computed before either product, so a backend can
+            // run the two products as one (both id buffers are live when the first product starts)
+            ggml_build_forward_expand(gf, m);
+            moe_tier_ids_cache.push_back({map, ids, m});
+            return m;
+        };
+        // graph order of a tiered projection: the inputs of the two products, the ids of the two stacks, product,
+        // product, sum, with nothing in between. A backend can then run the id lookups and the products as one.
+        ggml_tensor * cur_hi = build_hadamard_input(moe_tier_hi[t], cur);
+        ggml_build_forward_expand(gf, cur_mm);
+        ggml_build_forward_expand(gf, cur_hi);
+        ggml_tensor * ids_lo = tier_ids(moe_tier_map_lo[t]);
+        ggml_tensor * ids_hi = tier_ids(moe_tier_map_hi[t]);
+        ggml_tensor * sum = ggml_add(ctx0,
+                ggml_mul_mat_id(ctx0, w, cur_mm, ids_lo),
+                ggml_mul_mat_id(ctx0, moe_tier_hi[t], cur_hi, ids_hi));
+        ggml_build_forward_expand(gf, sum);
+        return sum;
+    }
     // the experts in the MoE cache are selected by their slots
     ggml_tensor * res = slots == nullptr ?
         ggml_mul_mat_id_ext(ctx0, w, cur_mm, ids, w_s, x_s) :
