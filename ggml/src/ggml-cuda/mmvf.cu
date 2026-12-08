@@ -66,6 +66,14 @@ static __global__ void mul_mat_vec_f(
         dst += token_idx*stride_col_dst;
     }
 
+    // skipped slots: a skipped slot (id < 0) has a zero row in the result (ids: one column per block)
+    if (ids && channel_x < 0) {
+        if (tid == 0) {
+            dst[row] = 0.0f;
+        }
+        return;
+    }
+
     bool use_gate = false;
     bool use_bias = false;
     bool use_gate_bias = false;
@@ -949,6 +957,16 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
                 // MMF needs full row tiles, for other row counts MMVF still beats cuBLAS at small batch size
                 if (src0_small && !ggml_cuda_should_use_mmf(type_src0, cc, warp_size, src0_ne, src0_nb, ne11, /*mul_mat_id =*/ false)) {
                     return ne11 <= MMVF_MAX_BATCH_SIZE;
+                }
+                // fork: a thin matrix at a few columns (the routers of a MoE at a short batch): MMF has a handful of
+                // blocks there and takes more than twice the time of the matvec, whose sums are those of one column
+                // (H100, 256 x 2048 at two columns: 8.0 us against 3.3 us at one). GGML_CUDA_MMVF_F16_THIN_COLS: the
+                // most columns for it, 1 for the upstream choice.
+                {
+                    static const int thin_cols = getenv("GGML_CUDA_MMVF_F16_THIN_COLS") ? atoi(getenv("GGML_CUDA_MMVF_F16_THIN_COLS")) : 4;
+                    if (src0_ne[1] <= 512 && src0_ne[2]*src0_ne[3] == 1 && ne11 <= thin_cols && ne11 <= MMVF_MAX_BATCH_SIZE) {
+                        return true;
+                    }
                 }
                 if (ampere_mma_available(cc)) {
                     return src0_small && ne11 == 1;

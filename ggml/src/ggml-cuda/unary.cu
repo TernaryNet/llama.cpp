@@ -1,4 +1,5 @@
 #include "unary.cuh"
+#include "quantize.cuh"
 #include "convert.cuh"
 
 static __device__ __forceinline__ float op_abs(float x) {
@@ -334,6 +335,23 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, 
 
     ggml_cuda_pdl_sync();
     dst[i] = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(x[j0])) * ggml_cuda_cast<float>(g[j1]));
+}
+
+// fork: op(x) * g on contiguous float tensors, with the q8_1 form of the result written as well (ggml_cuda_q8_1_cache
+// layout; k is a multiple of 32, so the 32 lanes of a warp hold one q8_1 block)
+template <float (*op)(float)>
+static __global__ void unary_gated_q8_kernel(const float * x, const float * g, float * dst, block_q8_1 * q8, const int64_t k) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+    const float v = op(x[i]) * g[i];
+    dst[i] = v;
+    ggml_cuda_q8_1_emit_lane(q8, i / QK8_1, i % QK8_1, v);
 }
 
 template <float (*op)(float), typename T>
@@ -721,7 +739,7 @@ void ggml_cuda_op_leaky_relu(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
 /* fused unary + mul */
 
 template <float (*op)(float)>
-static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node) {
+static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node, void * mul_q8_1) {
     // unary_node: UNARY op applied to unary_node->src[0]
     // mul_node:   MUL(a, b) where one of a/b is unary_node
     // Output goes to mul_node->data
@@ -746,6 +764,16 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
     const int64_t unary_stride = unary_src->nb[1];
     const int64_t other_stride = other_src->nb[1];
 
+    if (mul_q8_1 != nullptr) {
+        GGML_ASSERT(unary_src->type == GGML_TYPE_F32 && ggml_is_contiguous(unary_src) && ggml_is_contiguous(other_src) &&
+                ggml_is_contiguous(mul_node) && k % QK8_1 == 0);
+        const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3) num_blocks, CUDA_GLU_BLOCK_SIZE, 0, stream);
+        ggml_cuda_kernel_launch(unary_gated_q8_kernel<op>, launch_params,
+                (const float *) unary_src->data, (const float *) other_src->data, (float *) mul_node->data, (block_q8_1 *) mul_q8_1, k);
+        return;
+    }
+
     if (unary_src->type == GGML_TYPE_F16) {
         unary_gated_cuda<op>((const half *) unary_src->data, (const half *) other_src->data,
                              (half *) mul_node->data, k, nc,
@@ -761,20 +789,86 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
     }
 }
 
-void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node) {
+void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node, void * mul_q8_1) {
     switch (ggml_get_unary_op(unary_node)) {
         case GGML_UNARY_OP_SILU:
-            ggml_cuda_op_unary_mul_impl<op_silu>(ctx, unary_node, mul_node);
+            ggml_cuda_op_unary_mul_impl<op_silu>(ctx, unary_node, mul_node, mul_q8_1);
             break;
         case GGML_UNARY_OP_SIGMOID:
-            ggml_cuda_op_unary_mul_impl<op_sigmoid>(ctx, unary_node, mul_node);
+            ggml_cuda_op_unary_mul_impl<op_sigmoid>(ctx, unary_node, mul_node, mul_q8_1);
             break;
         case GGML_UNARY_OP_SOFTPLUS:
-            ggml_cuda_op_unary_mul_impl<op_softplus>(ctx, unary_node, mul_node);
+            ggml_cuda_op_unary_mul_impl<op_softplus>(ctx, unary_node, mul_node, mul_q8_1);
             break;
         default:
             GGML_ABORT("Unsupported unary op for fused unary+mul");
     }
+}
+
+/* fork: the gate chain of the qwen4exp gated delta net */
+
+// ADD (bias) -> SOFTPLUS -> MUL, and the SIGMOID of the beta rows, in one kernel:
+// gate[e] = softplus(alpha[e] + bias[e % nb]) * a[e % nb], beta_out[e] = sigmoid(beta[e]).
+// The values are those of the separate kernels (the sum is rounded before the softplus). A thread reads its alpha and
+// beta before it writes, so an output may sit exactly on one of them when they are contiguous.
+// stride_alpha, stride_beta: the distance of the columns of nb values (nb when contiguous; at several tokens the two
+// are views of the rows of one matvec).
+static __global__ void gdn_gates_f32(const float * alpha, const float * bias, const float * a, const float * beta,
+        float * gate, float * beta_out, const int n, const int nb, const int stride_alpha, const int stride_beta) {
+    ggml_cuda_pdl_lc();
+    const int e = blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (e >= n) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+    const int col = e / nb;
+    const int row = e % nb;
+    const float t = __fadd_rn(alpha[col*stride_alpha + row], bias[row]);
+    const float b = beta[col*stride_beta + row];
+    const float g = a[row];
+
+    gate[e]     = op_softplus(t) * g;
+    beta_out[e] = op_sigmoid(b);
+}
+
+// The distance in floats of the columns of nb values of t (nb when t is contiguous), or 0 when t is not columns of nb
+// contiguous values at one distance.
+int64_t ggml_cuda_gdn_gates_col_stride(const ggml_tensor * t, const int64_t nb) {
+    if (ggml_is_contiguous(t)) {
+        return nb;
+    }
+    // [nb, n] or [1, nb, n] with the columns apart
+    const int d = t->ne[0] == nb ? 0 : 1;
+    if (t->ne[d] != nb || (d == 1 && t->ne[0] != 1) || t->nb[d] != sizeof(float) || t->nb[d + 1] % sizeof(float) != 0 ||
+            (int64_t) t->nb[d + 1] < nb*(int64_t) sizeof(float) || ggml_nelements(t) != nb*t->ne[d + 1] ||
+            t->nb[d + 1] / sizeof(float) > (1 << 20)) {
+        return 0;
+    }
+    return t->nb[d + 1] / sizeof(float);
+}
+
+void ggml_cuda_op_gdn_gates(ggml_backend_cuda_context & ctx, const ggml_tensor * alpha, const ggml_tensor * bias, const ggml_tensor * a,
+        ggml_tensor * gate, ggml_tensor * beta_sigmoid) {
+    const ggml_tensor * beta = beta_sigmoid->src[0];
+    const int64_t n  = ggml_nelements(gate);
+    const int64_t nb = ggml_nelements(bias);
+
+    GGML_ASSERT(alpha->type == GGML_TYPE_F32 && bias->type == GGML_TYPE_F32 && a->type == GGML_TYPE_F32 &&
+            beta->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 && beta_sigmoid->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(bias) && ggml_is_contiguous(a) && ggml_is_contiguous(gate) && ggml_is_contiguous(beta_sigmoid));
+    GGML_ASSERT(ggml_nelements(alpha) == n && ggml_nelements(beta) == n && ggml_nelements(beta_sigmoid) == n &&
+            ggml_nelements(a) == nb && alpha->ne[0] == nb && n <= (1 << 30));
+    const int64_t stride_alpha = ggml_cuda_gdn_gates_col_stride(alpha, nb);
+    const int64_t stride_beta  = ggml_cuda_gdn_gates_col_stride(beta, nb);
+    GGML_ASSERT(stride_alpha > 0 && stride_beta > 0);
+
+    const dim3 grid((n + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid, CUDA_GLU_BLOCK_SIZE, 0, ctx.stream());
+    ggml_cuda_kernel_launch(gdn_gates_f32, launch_params,
+            (const float *) alpha->data, (const float *) bias->data, (const float *) a->data, (const float *) beta->data,
+            (float *) gate->data, (float *) beta_sigmoid->data, (int) n, (int) nb, (int) stride_alpha, (int) stride_beta);
 }
 
 /* fused relu + sqr */

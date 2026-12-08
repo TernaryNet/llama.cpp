@@ -11,6 +11,27 @@
 static_assert(MATRIX_ROW_PADDING %    CUDA_QUANTIZE_BLOCK_SIZE      == 0, "Risk of out-of-bounds access.");
 static_assert(MATRIX_ROW_PADDING % (4*CUDA_QUANTIZE_BLOCK_SIZE_MMQ) == 0, "Risk of out-of-bounds access.");
 
+// One lane of a warp whose 32 lanes hold the 32 values of q8_1 block ib in order: quantises value xi (index iqs = lane).
+// This is the whole arithmetic of quantize_q8_1, for kernels that write the q8_1 form of what they compute.
+static __device__ __forceinline__ void ggml_cuda_q8_1_emit_lane(block_q8_1 * y, const int64_t ib, const int64_t iqs, const float xi) {
+    float amax = fabsf(xi);
+
+    amax = warp_reduce_max<QK8_1>(amax);
+
+    const float  d = amax / 127.0f;
+    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+
+    const int sum = warp_reduce_sum<QK8_1, true>((int) q);
+
+    y[ib].qs[iqs] = q;
+
+    if (iqs > 0) {
+        return;
+    }
+
+    y[ib].ds = make_half2(d, d * sum);
+}
+
 // x holds the src1 values, type_src1 is GGML_TYPE_F32 or GGML_TYPE_BF16
 
 void quantize_row_q8_1_cuda(
@@ -53,7 +74,8 @@ static constexpr int MMQ_FEW_PAIR_INTS = 2 + MMQ_FEW_NCOLS;
 
 void quantize_mmq_few_id_q8_1_cuda(
         const void * x, ggml_type type_src1, const int32_t * ids, void * vy, int * pairs, mmq_q8_1_ds_layout ds_layout, int64_t ne00, int64_t s11, int64_t s12,
-        int64_t ne11, int64_t n_experts, int64_t n_expert_used, int64_t n_tokens, int64_t si1, int64_t npairs_max, cudaStream_t stream);
+        int64_t ne11, int64_t n_experts, int64_t n_expert_used, int64_t n_tokens, int64_t si1, int64_t npairs_max, cudaStream_t stream,
+        float * dst_zero = nullptr, int64_t ne0_zero = 0, int64_t s1_zero = 0, int64_t s2_zero = 0); // skipped slots: zero rows of skipped slots
 
 // src1 of the few-row MMQ for RDNA3 WMMA, which multiplies 16 src1 columns and needs the same A and B data in both half-warps.
 // Per channel, 256 values and group of MMQ_FEW_WMMA_NCOLS columns:

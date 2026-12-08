@@ -91,7 +91,16 @@ void ggml_cuda_op_geglu_quick(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
 void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
-void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node);
+// mul_q8_1 (fork): if not null, the kernel also writes the q8_1 form of the result there (ggml_cuda_q8_1_cache layout;
+// contiguous float tensors, a multiple of 32 values)
+void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary_node, ggml_tensor * mul_node, void * mul_q8_1 = nullptr);
+
+// fork: gate = softplus(alpha + bias) * a and beta_sigmoid = sigmoid(its src[0]) in one kernel (the gate chain of the
+// qwen4exp gated delta net); bias and a hold alpha->ne[0] values
+int64_t ggml_cuda_gdn_gates_col_stride(const ggml_tensor * t, int64_t nb);
+
+void ggml_cuda_op_gdn_gates(ggml_backend_cuda_context & ctx, const ggml_tensor * alpha, const ggml_tensor * bias, const ggml_tensor * a,
+        ggml_tensor * gate, ggml_tensor * beta_sigmoid);
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node);
 

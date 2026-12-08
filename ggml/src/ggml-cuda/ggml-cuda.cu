@@ -999,6 +999,11 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
     }
+    for (cudaEvent_t event : { side_fork_event, side_join_event }) {
+        if (event != nullptr) {
+            CUDA_CHECK(cudaEventDestroy(event));
+        }
+    }
     for (int i = 0; i < GGML_CUDA_MAX_DEVICES; ++i) {
         for (int j = 0; j < GGML_CUDA_MAX_STREAMS; ++j) {
             if (streams[i][j] != nullptr) {
@@ -2424,7 +2429,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         for (int64_t i12 = 0; i12 < ne12; ++i12) { // tokens
             for (int64_t iex = 0; iex < n_expert_used; ++iex) {
                 const int32_t expert_to_use = *(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]);
-                assert(expert_to_use >= 0 && expert_to_use < ne02);
+                assert(expert_to_use < ne02); // skipped slots: ids < 0 skip the slot
                 if (expert_to_use == i02) {
                     ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
                     ids_to_sorted_host.push_back(i12*ne11 + iex % ne11);
@@ -2432,6 +2437,17 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
                     // TODO: removing the break here was done to make duplicate IDs work but this caused a ~10% performance regression, better solution needed.
                     // break;
                 }
+            }
+        }
+    }
+    // skipped slots: skipped slots (id < 0) take the rows after the experts' rows; src1 row 0 is gathered for them (unused),
+    // their rows of dst_sorted are zeroed below and gathered into dst
+    const int64_t n_rows_valid = ids_to_sorted_host.size();
+    for (int64_t i12 = 0; i12 < ne12; ++i12) {
+        for (int64_t iex = 0; iex < n_expert_used; ++iex) {
+            if (*(const int32_t *)(ids_host.data() + i12*ids->nb[1] + iex*ids->nb[0]) < 0) {
+                ids_from_sorted_host[i12*n_expert_used + iex] = ids_to_sorted_host.size();
+                ids_to_sorted_host.push_back(0);
             }
         }
     }
@@ -2500,6 +2516,10 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
         src1_data_cur += src1_slice.nb[2];
         dst_data_cur  +=  dst_slice.nb[2];
+    }
+
+    if (n_rows_valid < ne_get_rows) {
+        CUDA_CHECK(cudaMemsetAsync(dst_sorted.ptr + n_rows_valid*ne0*ts_dst_sorted, 0, (ne_get_rows - n_rows_valid)*ne0*ts_dst_sorted, stream));
     }
 
     get_rows_cuda(dst_sorted.ptr, type_dst_sorted, ids_from_sorted, dst->data, dst->type,
@@ -2910,6 +2930,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_DSV4_HC_PRE:
             ggml_cuda_op_dsv4_hc_pre(ctx, dst);
             break;
+        case GGML_OP_CONCAT_GATHER0:
+            ggml_cuda_op_concat_gather0(ctx, dst->src[0], dst->src[1], dst->src[2], dst);
+            break;
         case GGML_OP_DSV4_HC_POST:
             ggml_cuda_op_dsv4_hc_post(ctx, dst);
             break;
@@ -3280,6 +3303,95 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
+#ifdef USE_CUDA_GRAPH
+static bool ggml_cuda_side_debug() {
+    static const bool debug = getenv("GGML_CUDA_SIDE_DEBUG") != nullptr;
+    return debug;
+}
+
+// The regions of a capture: planned again inside the regions of ggml_cuda_side_optimize with the kernels as the
+// last direct evaluation launched them, and kept if the allocation allows them.
+static std::vector<ggml_cuda_side_region> ggml_cuda_side_regions(ggml_backend_cuda_context * cuda_ctx, const ggml_cuda_graph * graph, const ggml_cgraph * cgraph) {
+    std::vector<ggml_cuda_side_region> res;
+    if ((int) graph->side_group_len.size() != cgraph->n_nodes) {
+        return res;
+    }
+    const std::vector<ggml_cuda_side_region> planned = ggml_cuda_side_plan(cgraph, &graph->side_group_len, &graph->side_spans);
+    for (const ggml_cuda_side_region & r : planned) {
+        if (ggml_cuda_side_region_is_valid(cgraph, r)) {
+            res.push_back(r);
+        } else if (ggml_cuda_side_debug()) {
+            GGML_LOG_INFO("%s: region %d %d %d (%s) dropped, memory shared\n", __func__, r.m0, r.s0, r.s1, cgraph->nodes[r.s0]->name);
+        }
+    }
+    if (ggml_cuda_side_debug()) {
+        int main_nodes = 0;
+        int side_nodes = 0;
+        for (const ggml_cuda_side_region & r : res) {
+            main_nodes += r.s0 - r.m0;
+            side_nodes += r.s1 - r.s0;
+            GGML_LOG_INFO("%s: region %d %d %d: main %s .. side %s .. %s\n", __func__, r.m0, r.s0, r.s1,
+                    cgraph->nodes[r.m0]->name, cgraph->nodes[r.s0]->name, cgraph->nodes[r.s1 - 1]->name);
+        }
+        GGML_LOG_INFO("%s: %zu of %zu regions in %d nodes, %d main nodes, %d side nodes\n", __func__, res.size(), planned.size(),
+                cgraph->n_nodes, main_nodes, side_nodes);
+    }
+    if (!res.empty() && cuda_ctx->side_fork_event == nullptr) {
+        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->side_fork_event, cudaEventDisableTiming));
+        CUDA_CHECK(cudaEventCreateWithFlags(&cuda_ctx->side_join_event, cudaEventDisableTiming));
+    }
+    return res;
+}
+
+// Before allocation: plan the regions with one kernel per node and keep what the main nodes of a region read and
+// write allocated until its side nodes are done, so that the two chains do not get the same memory.
+static void ggml_cuda_side_optimize(ggml_cuda_graph * graph, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    // results of the nodes of a region, in bytes: small graphs only, a batch fills the GPU with one kernel
+    static constexpr size_t max_region_nbytes = 4u << 20;
+
+    const uint64_t sig = ggml_cuda_side_signature(cgraph);
+    if (sig != graph->side_sig) {
+        graph->side_sig = sig;
+        graph->side_spans.clear();
+        for (const ggml_cuda_side_region & r : ggml_cuda_side_plan(cgraph, nullptr, nullptr)) {
+            if (ggml_cuda_side_region_nbytes(cgraph, r) <= max_region_nbytes) {
+                graph->side_spans.push_back(r);
+            }
+        }
+    }
+
+    for (const ggml_cuda_side_region & r : graph->side_spans) {
+        if (r.s1 > cgraph->n_nodes) {
+            break;
+        }
+        ggml_tensor * until = nullptr;
+        for (int i = r.s1 - 1; i >= r.s0 && until == nullptr; --i) {
+            if (!ggml_cuda_is_view_or_noop(cgraph->nodes[i])) {
+                until = cgraph->nodes[i];
+            }
+        }
+        if (until == nullptr) {
+            continue;
+        }
+        for (int i = r.m0; i < r.s0; ++i) {
+            ggml_tensor * node = cgraph->nodes[i];
+            params->add_alloc_dep(params->user_data, node, until);
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (node->src[s] != nullptr) {
+                    params->add_alloc_dep(params->user_data, node->src[s], until);
+                }
+                // and what a fused kernel of the main nodes reads through a source, later than its node
+                for (const ggml_tensor * t : ggml_cuda_side_late_reads(node->src[s])) {
+                    if (t != nullptr) {
+                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), until);
+                    }
+                }
+            }
+        }
+    }
+}
+#endif // USE_CUDA_GRAPH
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -3322,6 +3434,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
         if (!use_cuda_graph || cuda_graph_update_required) {
             [[maybe_unused]] int prev_i = 0;
+            cuda_ctx->q8_1_cache.reset();
+            cuda_ctx->deferred_reduction = ggml_cuda_deferred_reduction();
+            cuda_ctx->conv_replay        = ggml_cuda_conv_replay_plan();
+            cuda_ctx->n_nodes_all        = cgraph->n_nodes;
 
             if (stream_ctx.concurrent_events.size() > 0) {
                 should_launch_concurrent_events = true;
@@ -3385,12 +3501,59 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
-            for (int i = 0; i < cgraph->n_nodes; i++) {
+            // side stream (side-stream.cuh): the regions of this capture, and where the walk is in the next one
+            // 0: before its main nodes, 1: in its main nodes, 2: in its side nodes
+            std::vector<ggml_cuda_side_region> side_regions;
+            size_t                             side_next  = 0;
+            int                                side_state = 0;
+            const int                          n_nodes    = cgraph->n_nodes;
+#ifdef USE_CUDA_GRAPH
+            ggml_cuda_graph * side_graph = ggml_cuda_side_stream_enabled() ? cuda_ctx->cuda_graph(graph_key) : nullptr;
+            // a direct evaluation comes before every capture (warmup) and records which nodes each kernel covers
+            std::vector<int> side_group_len;
+            if (side_graph != nullptr && use_cuda_graph && stream_ctx.concurrent_events.empty() && !side_graph->side_spans.empty()) {
+                side_regions = ggml_cuda_side_regions(cuda_ctx, side_graph, cgraph);
+            } else if (side_graph != nullptr && !use_cuda_graph && !side_graph->side_spans.empty()) {
+                side_group_len.assign(n_nodes, 0);
+            }
+#endif // USE_CUDA_GRAPH
+            const auto side_join = [&]() {
+                CUDA_CHECK(cudaEventRecord(cuda_ctx->side_join_event, cuda_ctx->stream()));
+                cuda_ctx->curr_stream_no  = 0;
+                cuda_ctx->q8_1_cache.side = false;
+                CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->side_join_event));
+                side_state = 0;
+                side_next++;
+            };
+
+            for (int i = 0; i < n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
+
+                if (side_state == 2 && i >= side_regions[side_next].s1) {
+                    side_join();
+                }
+                while (side_state == 0 && side_next < side_regions.size() && i >= side_regions[side_next].m0) {
+                    if (i >= side_regions[side_next].s0) {
+                        // a kernel ran over the start of the side nodes
+                        side_next++;
+                        continue;
+                    }
+                    CUDA_CHECK(cudaEventRecord(cuda_ctx->side_fork_event, cuda_ctx->stream()));
+                    cuda_ctx->q8_1_cache.side_begin(i);
+                    side_state = 1;
+                }
+                if (side_state == 1 && i >= side_regions[side_next].s0) {
+                    cuda_ctx->curr_stream_no  = ggml_backend_cuda_context::side_stream_no;
+                    cuda_ctx->q8_1_cache.side = true;
+                    CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), cuda_ctx->side_fork_event));
+                    side_state = 2;
+                }
+                // no kernel of a region covers nodes of both of its parts
+                const int side_limit = side_state == 1 ? side_regions[side_next].s0 : side_state == 2 ? side_regions[side_next].s1 : n_nodes;
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
-                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active) {
+                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && side_state == 0) {
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     chunk_end = i + chunk_size;
@@ -3436,9 +3599,40 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
-                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                // the q8_1 cache drops what this node (or fused group of nodes) writes over
+                cuda_ctx->q8_1_cache.node = i;
+                const auto q8_1_cache_wrote = [&](const int last) {
+                    for (int k = i; k <= last; ++k) {
+                        const ggml_tensor * t = cgraph->nodes[k];
+                        if (t->data != nullptr && !ggml_cuda_is_view_or_noop(t)) {
+                            cuda_ctx->q8_1_cache.invalidate(t->data, ggml_nbytes(t));
+                        }
+                    }
+                };
+
+                // the fusion matchers stop at the end of the graph
+                cgraph->n_nodes = side_limit;
+                const bool computed_q8_1 = !ggml_cuda_fusion_disabled() && ggml_cuda_try_compute_q8_1(cuda_ctx, cgraph, i);
+                const int  nodes_to_skip = computed_q8_1 || ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                cgraph->n_nodes = n_nodes;
+#ifdef USE_CUDA_GRAPH
+                if (!side_group_len.empty()) {
+                    side_group_len[i] = std::max(nodes_to_skip, 0) + 1;
+                }
+#endif // USE_CUDA_GRAPH
+
+                if (nodes_to_skip == GGML_CUDA_FUSE_SKIP_NODE) {
+                    // the kernel of a later node does the work of this one
+                    continue;
+                }
+
+                if (computed_q8_1) {
+                    q8_1_cache_wrote(i);
+                    continue;
+                }
 
                 if (nodes_to_skip != 0) {
+                    q8_1_cache_wrote(i + nodes_to_skip);
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -3470,11 +3664,21 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                q8_1_cache_wrote(i);
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
                }
             }
+
+            if (side_state == 2) {
+                side_join();
+            }
+#ifdef USE_CUDA_GRAPH
+            if (!side_group_len.empty()) {
+                side_graph->side_group_len = std::move(side_group_len);
+            }
+#endif // USE_CUDA_GRAPH
         }
 
 #ifdef USE_CUDA_GRAPH
@@ -3632,6 +3836,12 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     const bool use_cuda_graph = false;
     GGML_UNUSED(cuda_ctx);
     GGML_UNUSED(cgraph);
+#endif
+
+#ifdef USE_CUDA_GRAPH
+    if (use_cuda_graph && ggml_cuda_side_stream_enabled()) {
+        ggml_cuda_side_optimize(cuda_ctx->cuda_graph(graph_key), cgraph, params);
+    }
 #endif
 
     static bool enable_graph_optimization = [] {
@@ -4265,7 +4475,13 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_F32:
                     case GGML_TYPE_F16:
                     case GGML_TYPE_Q1_0:
+                    case GGML_TYPE_T3_2:
+                    case GGML_TYPE_U27_1:
+                    case GGML_TYPE_U81_1:
+                    case GGML_TYPE_U9_1:
+                    case GGML_TYPE_T3_1:
                     case GGML_TYPE_Q2_0:
+                    case GGML_TYPE_P5_1:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:
                     case GGML_TYPE_Q5_0:
@@ -4305,7 +4521,13 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_BF16:
                     case GGML_TYPE_I32:
                     case GGML_TYPE_Q1_0:
+                    case GGML_TYPE_T3_2:
+                    case GGML_TYPE_U27_1:
+                    case GGML_TYPE_U81_1:
+                    case GGML_TYPE_U9_1:
+                    case GGML_TYPE_T3_1:
                     case GGML_TYPE_Q2_0:
+                    case GGML_TYPE_P5_1:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:
                     case GGML_TYPE_Q5_0:
@@ -4657,6 +4879,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_DSV4_HC_PRE:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->type == GGML_TYPE_F32;
+        case GGML_OP_CONCAT_GATHER0:
+            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                op->src[2]->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32;
         case GGML_OP_DSV4_HC_POST:
             return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                 op->src[2]->type == GGML_TYPE_F32 && (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32) &&
