@@ -163,7 +163,33 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader & ml) {
         layer.ffn_norm         = create_tensor(tn(LLM_TENSOR_FFN_NORM,         "weight", i), {n_embd}, 0);
         layer.ffn_gate_inp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,     "weight", i), {n_embd, n_expert}, 0);
         layer.ffn_exp_probs_b  = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,  "bias",   i), {n_expert}, TENSOR_NOT_REQUIRED);
-        layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd, 2*n_ff_exp, n_expert}, 0);
+        // Optional: tiered expert stacks. A block whose file holds ffn_gate_exps_hi keeps gate and up as separate stacks,
+        // each split into a plain stack and a rich stack of other formats, with one pair of routed-id maps for both
+        // (stack sizes from the file); any other block has the joined gate_up stack.
+        {
+            auto meta_of = [&](llm_tensor t) { return ml.get_tensor_meta(tn(t, "weight", i).str().c_str()); };
+            const std::string down_hi = format("blk.%d.ffn_down_exps_hi.weight", i);
+            if (ml.get_tensor_meta(down_hi.c_str())) {
+                throw std::runtime_error(format("inkling2: %s: a rich down stack is not supported", down_hi.c_str()));
+            }
+            if (const ggml_tensor * hi = meta_of(LLM_TENSOR_FFN_GATE_EXPS_HI)) {
+                const ggml_tensor * lo = meta_of(LLM_TENSOR_FFN_GATE_EXPS);
+                const int64_t n_hi = hi->ne[2];
+                const int64_t n_lo = lo ? lo->ne[2] : 0;
+                if (n_lo < 1 || n_hi < 1 || n_lo + n_hi != n_expert) {
+                    throw std::runtime_error(format("inkling2: layer %d: tiered gate / up stacks of %lld + %lld experts, "
+                            "expected %lld in all", i, (long long) n_lo, (long long) n_hi, (long long) n_expert));
+                }
+                layer.ffn_gate_exps    = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS,    "weight", i), {n_embd, n_ff_exp, n_lo}, 0);
+                layer.ffn_up_exps      = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,      "weight", i), {n_embd, n_ff_exp, n_lo}, 0);
+                layer.ffn_gate_exps_hi = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS_HI, "weight", i), {n_embd, n_ff_exp, n_hi}, 0);
+                layer.ffn_up_exps_hi   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS_HI,   "weight", i), {n_embd, n_ff_exp, n_hi}, 0);
+                layer.ffn_gu_map_lo    = create_tensor(tn(LLM_TENSOR_FFN_GU_MAP_LO,    "weight", i), {1, n_expert}, 0);
+                layer.ffn_gu_map_hi    = create_tensor(tn(LLM_TENSOR_FFN_GU_MAP_HI,    "weight", i), {1, n_expert}, 0);
+            } else {
+                layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd, 2*n_ff_exp, n_expert}, 0);
+            }
+        }
         // Optional: rotated experts. The Hadamard block is the lowest set bit of the width, at most 1024.
         {
             auto rot_block = [](int64_t c) { return std::min<int64_t>(c & -c, 1024); };
@@ -383,6 +409,60 @@ void llama_model_inkling2::post_load_data() {
     }
     rot_lat_fwht = !off_lat && n_lat > 0 && ok_lat == n_lat;
     rot_ff_fwht  = !off_ff  && n_ff  > 0 && ok_ff  == n_ff;
+
+    // tiered expert stacks: every routed id must sit in exactly one stack, at a row inside it, and every row of each
+    // stack must be used once (a wrong map would otherwise only show as a quiet change of the output)
+    int n_tiered = 0;
+    for (int il = 0; il < n_layer_phys(); ++il) {
+        const auto & l = layers[il];
+        if (!l.ffn_gate_exps_hi) {
+            continue;
+        }
+        const int64_t n_exp = hparams.n_expert;
+        const int64_t n_lo  = l.ffn_gate_exps->ne[2];
+        const int64_t n_hi  = l.ffn_gate_exps_hi->ne[2];
+        if (l.ffn_up_exps->ne[2] != n_lo || l.ffn_up_exps_hi->ne[2] != n_hi) {
+            throw std::runtime_error(format("inkling2: layer %d: gate and up stacks of different sizes", il));
+        }
+        std::vector<float> lo(n_exp), hi(n_exp);
+        for (const ggml_tensor * m : {l.ffn_gu_map_lo, l.ffn_gu_map_hi}) {
+            if (m->type != GGML_TYPE_F32 || m->ne[0] != 1 || m->ne[1] != n_exp) {
+                throw std::runtime_error(format("inkling2: %s: expected F32 {1, %lld}", ggml_get_name(m), (long long) n_exp));
+            }
+        }
+        if (!l.ffn_gu_map_lo->buffer || !l.ffn_gu_map_hi->buffer) {
+            LLAMA_LOG_WARN("%s: layer %d: tiered gate / up maps have no data here, not checked\n", __func__, il);
+            continue;
+        }
+        ggml_backend_tensor_get(l.ffn_gu_map_lo, lo.data(), 0, n_exp*sizeof(float));
+        ggml_backend_tensor_get(l.ffn_gu_map_hi, hi.data(), 0, n_exp*sizeof(float));
+        std::vector<int> used_lo(n_lo, 0), used_hi(n_hi, 0);
+        double sum_lo = 0.0, sum_hi = 0.0;
+        for (int64_t e = 0; e < n_exp; ++e) {
+            const float a = lo[e], b = hi[e];
+            const bool in_lo = a >= 0.0f, in_hi = b >= 0.0f;
+            const bool ok = in_lo != in_hi && a == floorf(a) && b == floorf(b) && a >= -1.0f && b >= -1.0f &&
+                    (!in_lo || a < n_lo) && (!in_hi || b < n_hi);
+            if (!ok) {
+                throw std::runtime_error(format("inkling2: layer %d: routed expert %lld maps to %g (plain) and %g (rich): "
+                        "expected one row in exactly one stack", il, (long long) e, a, b));
+            }
+            if (in_lo) { used_lo[(int64_t) a]++; sum_lo += a; } else { used_hi[(int64_t) b]++; sum_hi += b; }
+        }
+        for (int64_t r = 0; r < n_lo; ++r) {
+            if (used_lo[r] != 1) throw std::runtime_error(format("inkling2: layer %d: plain row %lld used %d times", il, (long long) r, used_lo[r]));
+        }
+        for (int64_t r = 0; r < n_hi; ++r) {
+            if (used_hi[r] != 1) throw std::runtime_error(format("inkling2: layer %d: rich row %lld used %d times", il, (long long) r, used_hi[r]));
+        }
+        LLAMA_LOG_INFO("%s: layer %d: tiered gate / up, %lld plain (%s) + %lld rich (%s) experts; map sums %.0f / %.0f\n",
+                __func__, il, (long long) n_lo, ggml_type_name(l.ffn_gate_exps->type), (long long) n_hi,
+                ggml_type_name(l.ffn_gate_exps_hi->type), sum_lo, sum_hi);
+        n_tiered++;
+    }
+    if (n_tiered) {
+        LLAMA_LOG_INFO("%s: %d layers with tiered gate / up stacks\n", __func__, n_tiered);
+    }
 
     LLAMA_LOG_INFO("%s: expert rotations, normalized Sylvester Hadamard blocks: input %d of %d (n = %lld), down %d of %d "
             "(n = %lld); Walsh-Hadamard transform for the input rotation %s, the down rotation %s%s\n", __func__,
@@ -903,10 +983,20 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     moe_down_rot_had   = layer.ffn_rot_ff_had;
     moe_in_rot_fwht    = static_cast<const llama_model_inkling2 &>(model).rot_lat_fwht;
     moe_down_rot_fwht  = static_cast<const llama_model_inkling2 &>(model).rot_ff_fwht;
+    // tiered gate / up stacks (nullptr elsewhere, where the joined gate_up stack is used): both stacks read the same
+    // rotated input, and build_lora_mm_id adds their products
+    if (layer.ffn_gate_exps_hi) {
+        moe_tier_lo[0]     = layer.ffn_gate_exps;
+        moe_tier_hi[0]     = layer.ffn_gate_exps_hi;
+        moe_tier_lo[1]     = layer.ffn_up_exps;
+        moe_tier_hi[1]     = layer.ffn_up_exps_hi;
+        moe_tier_map_lo[0] = moe_tier_map_lo[1] = layer.ffn_gu_map_lo;
+        moe_tier_map_hi[0] = moe_tier_map_hi[1] = layer.ffn_gu_map_hi;
+    }
     cur = build_moe_ffn(cur,
             layer.ffn_gate_inp,
-            nullptr,
-            nullptr,
+            layer.ffn_up_exps,
+            layer.ffn_gate_exps,
             layer.ffn_down_exps,
             layer.ffn_exp_probs_b,
             hparams.n_expert,
@@ -918,6 +1008,10 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             nullptr,
             layer.ffn_gate_up_exps);
     moe_in_rot_signs = moe_in_rot_had = moe_down_rot_signs = moe_down_rot_had = nullptr;
+    for (int t = 0; t < 2; ++t) {
+        moe_tier_lo[t] = moe_tier_hi[t] = moe_tier_map_lo[t] = moe_tier_map_hi[t] = nullptr;
+    }
+    moe_tier_ids_cache.clear();
 
     cur = convolve(cur, layer.ffn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa + n_embd, il,
             cparams.fused_short_conv ? ffn_inp : nullptr);

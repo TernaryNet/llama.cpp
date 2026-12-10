@@ -1915,6 +1915,43 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
 
     // as in build_lora_mm: the folded weight reads the transformed input, the LoRA delta reads `cur`
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
+    // tiered expert stacks: each routed id -> its row in the plain stack and in the rich stack, -1 (a skipped slot, a
+    // zero row) in the stack that does not hold it; the expert's product is the sum of the two
+    for (int t = 0; t < 2; ++t) {
+        if (moe_tier_hi[t] == nullptr || w != moe_tier_lo[t]) {
+            continue;
+        }
+        GGML_ASSERT(slots == nullptr && "tiered expert stacks and the MoE cache do not mix");
+        GGML_ASSERT(w_s == nullptr && model.get_w_scale(moe_tier_hi[t]) == nullptr && "tiered expert stacks: no scales");
+        GGML_ASSERT(loras->empty() && "tiered expert stacks: no LoRA");
+        const int64_t n_used = ids->ne[0];
+        const int64_t n_tok  = ids->ne[1];
+        ggml_tensor * ids_flat = nullptr;
+        auto tier_ids = [&](ggml_tensor * map) {
+            for (const auto & e : moe_tier_ids_cache) {
+                if (e.map == map && e.ids == ids) {
+                    return e.mapped;
+                }
+            }
+            if (ids_flat == nullptr) {
+                ids_flat = ggml_reshape_1d(ctx0, ggml_is_contiguous(ids) ? ids : ggml_cont(ctx0, ids), ggml_nelements(ids));
+            }
+            ggml_tensor * m = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, map, ids_flat), n_used, n_tok);
+            m = ggml_cast(ctx0, m, GGML_TYPE_I32);
+            ggml_build_forward_expand(gf, m);
+            moe_tier_ids_cache.push_back({map, ids, m});
+            return m;
+        };
+        ggml_tensor * cur_hi = build_hadamard_input(moe_tier_hi[t], cur);
+        GGML_ASSERT(cur_hi == cur_mm && "tiered expert stacks: both stacks must read the same input");
+        ggml_tensor * ids_lo = tier_ids(moe_tier_map_lo[t]);
+        ggml_tensor * ids_hi = tier_ids(moe_tier_map_hi[t]);
+        ggml_tensor * res_lo = ggml_mul_mat_id(ctx0, w, cur_mm, ids_lo);
+        ggml_tensor * res_hi = ggml_mul_mat_id(ctx0, moe_tier_hi[t], cur_hi, ids_hi);
+        prec_policy.apply(res_lo);
+        prec_policy.apply(res_hi);
+        return ggml_add(ctx0, res_lo, res_hi);
+    }
     // the experts in the MoE cache are selected by their slots
     ggml_tensor * res = slots == nullptr ?
         ggml_mul_mat_id(ctx0, w, cur_mm, ids) :
