@@ -489,8 +489,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_grid256(
         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     GGML_UNUSED(x_gate);
-    static_assert(type == GGML_TYPE_T3_4 || type == GGML_TYPE_U9_2, "T3_4 / U9_2 only");
-    static_assert(ggml_cuda_type_traits<type>::qk == MMQ_ITER_K, "one block per MMQ_ITER_K step");
+    // no static_assert on type: the loader tables take this function's address for every type (only T3_4 / U9_2 call it)
 
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
