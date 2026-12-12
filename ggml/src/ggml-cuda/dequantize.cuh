@@ -53,6 +53,35 @@ static __device__ __forceinline__ void dequantize_t3_1(const void * vx, const in
     v.y = (float) t3_1_code(x, iqs + 1) * d;
 }
 
+// T3_3 (fork): T3_1's code of weight j with the qh / qs bytes after the 4-byte scale pair
+static __device__ __forceinline__ int t3_3_code(const block_t3_3 * x, const int j) {
+    const int c = j >> 5;
+    const int i = (j >> 2) & 7;
+    const int k = j & 3;
+    int b;
+    int n;
+    if (i <= 4) {
+        b = 2 + 4*c + k;  n = i;
+    } else if (i <= 6) {
+        b = 2 + 16 + 2*c + (i - 5);  n = k;
+    } else if (k < 2) {
+        b = 2 + 16 + 2*c + k;  n = 4;
+    } else {
+        b = c >> 1;  n = 2*(c & 1) + (k - 2);
+    }
+    const int m = n == 0 ? 1 : (n == 1 ? 3 : (n == 2 ? 9 : (n == 3 ? 27 : 81)));
+    const int v = ((const uint8_t *) x)[4 + b];
+    return ((((v * m) & 0xFF) * 3) >> 8) - 1;
+}
+
+static __device__ __forceinline__ void dequantize_t3_3(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_t3_3 * x = (const block_t3_3 *) vx + ib;
+    const float d = x->d[iqs >> 6];
+    // weights iqs and iqs + 1 of the block (iqs even)
+    v.x = (float) t3_3_code(x, iqs + 0) * d;
+    v.y = (float) t3_3_code(x, iqs + 1) * d;
+}
+
 // U9_1 (fork): trit (0..2) of weight j (0..127) in one part (qs: its 24 five-trit bytes, qh: its 2 four-trit bytes)
 static __device__ __forceinline__ int u9_1_trit(const uint8_t * qs, const uint8_t * qh, const int j) {
     const int c = j >> 5;
@@ -184,6 +213,17 @@ static __device__ __forceinline__ void dequantize_p5_1(const void * vx, const in
     // weights iqs and iqs + 1 of the block
     v.x = p5_1_code(x, iqs + 0) * d;
     v.y = p5_1_code(x, iqs + 1) * d;
+}
+
+static __device__ __forceinline__ void dequantize_p5_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_p5_0 * x = (const block_p5_0 *) vx;
+    const float d = x[ib].d;
+    // weights iqs and iqs + 1 of the block (iqs even, so both in the same half)
+    const int h  = iqs / 32;
+    const int j0 = iqs % 32;
+    const int j1 = j0 + 1;
+    v.x = p5_0_code(x[ib].qs[h*P5_0_HALF_BYTES + j0/3], j0 % 3) * d;
+    v.y = p5_0_code(x[ib].qs[h*P5_0_HALF_BYTES + j1/3], j1 % 3) * d;
 }
 
 static __device__ __forceinline__ void dequantize_q4_0(const void * vx, const int64_t ib, const int iqs, float2 & v){

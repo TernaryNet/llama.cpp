@@ -2,9 +2,18 @@
 #include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
+#include "mmq-few.cuh"
 
 #include <cstdint>
 #include <type_traits>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <tuple>
+#include <vector>
+#include <cstring>
 
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
 // has little exposed latency left to hide and the extra requests cost more than they save.
@@ -41,7 +50,9 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
         case GGML_TYPE_U81_1:    return vec_dot_u81_1_q8_1;
         case GGML_TYPE_U9_1:    return vec_dot_u9_1_q8_1;
         case GGML_TYPE_T3_1:    return vec_dot_t3_1_q8_1;
+        case GGML_TYPE_T3_3:    return vec_dot_t3_3_q8_1;
         case GGML_TYPE_Q2_0:    return vec_dot_q2_0_q8_1;
+        case GGML_TYPE_P5_0:    return vec_dot_p5_0_q8_1;
         case GGML_TYPE_P5_1:    return vec_dot_p5_1_q8_1;
         case GGML_TYPE_Q4_0:    return vec_dot_q4_0_q8_1;
         case GGML_TYPE_Q4_1:    return vec_dot_q4_1_q8_1;
@@ -76,7 +87,9 @@ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
         case GGML_TYPE_U81_1:    return VDR_U81_1_Q8_1_MMVQ;
         case GGML_TYPE_U9_1:    return VDR_U9_1_Q8_1_MMVQ;
         case GGML_TYPE_T3_1:    return VDR_T3_1_Q8_1_MMVQ;
+        case GGML_TYPE_T3_3:    return VDR_T3_3_Q8_1_MMVQ;
         case GGML_TYPE_Q2_0:    return VDR_Q2_0_Q8_1_MMVQ;
+        case GGML_TYPE_P5_0:    return VDR_P5_0_Q8_1_MMVQ;
         case GGML_TYPE_P5_1:    return VDR_P5_1_Q8_1_MMVQ;
         case GGML_TYPE_Q4_0:    return VDR_Q4_0_Q8_1_MMVQ;
         case GGML_TYPE_Q4_1:    return VDR_Q4_1_Q8_1_MMVQ;
@@ -2079,8 +2092,20 @@ static void mul_mat_vec_q_switch_type(
                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
                  nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
             break;
+        case GGML_TYPE_T3_3:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_T3_3>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
         case GGML_TYPE_Q2_0:
             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q2_0>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_P5_0:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_P5_0>
                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
                  nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
@@ -2299,6 +2324,187 @@ static void mul_mat_vec_q_tier_launch(
     } else {
         glu ? launch(std::integral_constant<int, 64>{}, std::true_type{}, std::false_type{})
             : launch(std::integral_constant<int, 64>{}, std::false_type{}, std::false_type{});
+    }
+}
+
+// ---- fork: tiered expert stacks in the generic layout (one token; a T3_3 or Q2_0 plain stack beside a P5_0 rich one)
+//
+// The separate launches: MUL_MAT_ID (plain) + MUL_MAT_ID (rich) + ADD [and the same for the gate + GLU], each MUL_MAT_ID
+// the generic mul_mat_vec_q of its type at one column (small_k as that launch chooses it). Here one launch with that
+// kernel's grid and block: a CUDA block runs the slot's expert from the stack that holds it (the other stack's id is -1,
+// its rows 0.0f, and x + 0.0f is x) with the type's chunk order, partial sums and reductions, so a slot's sum is the sum
+// of its separate launch; with the gate, the GLU op's value silu(gate) * up. Both types must give the generic kernel the
+// same warps and rows a block (static_assert), which makes the grid and the reductions those of either launch.
+template <ggml_type type, int nwarps, int rows_per_cuda_block, bool glu>
+static __device__ __forceinline__ void mmvq_tier_gen_sums(
+        const void * GGML_CUDA_RESTRICT vx, const void * GGML_CUDA_RESTRICT vgate, const block_q8_1 * GGML_CUDA_RESTRICT y,
+        const int ncols_x, const int kbx_offset, const int * row_offset_x,
+        float (&tmp)[rows_per_cuda_block], float (&tmp_gate)[rows_per_cuda_block]) {
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+
+    const     int tid = warp_size*threadIdx.y + threadIdx.x;
+    const     int blocks_per_row_x = ncols_x / qk;
+    constexpr int blocks_per_iter = vdr * nwarps*warp_size / qi;
+
+    // mul_mat_vec_q's K loop at one column
+    for (int kbx = tid / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk/QK8_1);
+        const int kqs = vdr * (tid % (qi/vdr));
+#pragma unroll
+        for (int i = 0; i < rows_per_cuda_block; ++i) {
+            tmp[i] += vec_dot_q_cuda(vx, &y[kby], kbx_offset + row_offset_x[i] + kbx, kqs);
+            if constexpr (glu) {
+                tmp_gate[i] += vec_dot_q_cuda(vgate, &y[kby], kbx_offset + row_offset_x[i] + kbx, kqs);
+            }
+        }
+    }
+}
+
+template <ggml_type type_lo, ggml_type type_hi, bool glu, bool small_k>
+__launch_bounds__(calc_nwarps(type_lo, 1, get_device_table_id(), small_k)*ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_vec_q_tier_gen(
+        const void * up_lo_ptr, const void * up_hi_ptr, const void * gate_lo_ptr, const void * gate_hi_ptr,
+        const void * vy_ptr, const int32_t * ids_lo_ptr, const int32_t * ids_hi_ptr, float * dst_ptr,
+        const uint32_t ncols_x, const uint32_t nrows_x,
+        const uint32_t stride_row_lo, const uint32_t stride_channel_lo,
+        const uint32_t stride_row_hi, const uint32_t stride_channel_hi,
+        const uint3 nchannels_y, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
+        const float * map_lo_ptr, const float * map_hi_ptr, const uint32_t stride_map_lo, const uint32_t stride_map_hi) {
+    constexpr mmvq_parameter_table_id table_id = get_device_table_id();
+    constexpr int nwarps = calc_nwarps(type_lo, 1, table_id, small_k);
+    constexpr int rows_per_cuda_block = calc_rows_per_block(type_lo, 1, table_id, small_k, nwarps);
+    static_assert(nwarps == calc_nwarps(type_hi, 1, table_id, small_k), "mul_mat_vec_q_tier_gen: warps of the two types");
+    static_assert(rows_per_cuda_block == calc_rows_per_block(type_hi, 1, table_id, small_k, nwarps),
+        "mul_mat_vec_q_tier_gen: rows a block of the two types");
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+
+    const int      row0        = rows_per_cuda_block*blockIdx.x;
+    const uint32_t channel_dst = blockIdx.y;
+
+    ggml_cuda_pdl_sync();
+    // with a map, the ids are the routed expert ids and the row of each stack (or -1) is looked up here (the value the
+    // graph's GET_ROWS -> cast to I32 makes)
+    const int32_t row_lo = map_lo_ptr ? (int32_t) map_lo_ptr[ids_lo_ptr[channel_dst]*stride_map_lo] : ids_lo_ptr[channel_dst];
+    const int32_t row_hi = map_hi_ptr ? (int32_t) map_hi_ptr[ids_hi_ptr[channel_dst]*stride_map_hi] : ids_hi_ptr[channel_dst];
+    const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
+    float * dst = dst_ptr + channel_dst*stride_channel_dst + row0;
+
+    if (row_lo < 0 && row_hi < 0) {
+        // in neither stack (not a routed slot of a well-formed tier map): the zero row of a skipped slot
+        if (threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block &&
+            (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_x)) {
+            dst[threadIdx.x] = 0.0f;
+        }
+        return;
+    }
+
+    const block_q8_1 * y = ((const block_q8_1 *) vy_ptr) + channel_y*stride_channel_y;
+
+    float tmp[rows_per_cuda_block]      = {0.0f};
+    float tmp_gate[rows_per_cuda_block] = {0.0f};
+    int   row_offset_x[rows_per_cuda_block];
+    if (row_lo >= 0) {
+#pragma unroll
+        for (int i = 0; i < rows_per_cuda_block; ++i) {
+            row_offset_x[i] = (rows_per_cuda_block == 1 ? 0 : min(i, int(nrows_x) - 1 - row0)) * int(stride_row_lo);
+        }
+        mmvq_tier_gen_sums<type_lo, nwarps, rows_per_cuda_block, glu>(up_lo_ptr, gate_lo_ptr, y, ncols_x,
+            row_lo*stride_channel_lo + row0*stride_row_lo, row_offset_x, tmp, tmp_gate);
+    } else {
+#pragma unroll
+        for (int i = 0; i < rows_per_cuda_block; ++i) {
+            row_offset_x[i] = (rows_per_cuda_block == 1 ? 0 : min(i, int(nrows_x) - 1 - row0)) * int(stride_row_hi);
+        }
+        mmvq_tier_gen_sums<type_hi, nwarps, rows_per_cuda_block, glu>(up_hi_ptr, gate_hi_ptr, y, ncols_x,
+            row_hi*stride_channel_hi + row0*stride_row_hi, row_offset_x, tmp, tmp_gate);
+    }
+
+    // mul_mat_vec_q's reductions: the other warps' partials through shared memory onto warp 0, then the warp sum
+    __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][rows_per_cuda_block][warp_size];
+    [[maybe_unused]] __shared__ float tmp_shared_gate[(glu && (nwarps-1 > 0)) ? nwarps-1 : 1][rows_per_cuda_block][warp_size];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int i = 0; i < rows_per_cuda_block; ++i) {
+            tmp_shared[threadIdx.y-1][i][threadIdx.x] = tmp[i];
+            if constexpr (glu) {
+                tmp_shared_gate[threadIdx.y-1][i][threadIdx.x] = tmp_gate[i];
+            }
+        }
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) {
+        return;
+    }
+
+#pragma unroll
+    for (int i = 0; i < rows_per_cuda_block; ++i) {
+#pragma unroll
+        for (int l = 0; l < nwarps-1; ++l) {
+            tmp[i] += tmp_shared[l][i][threadIdx.x];
+            if constexpr (glu) {
+                tmp_gate[i] += tmp_shared_gate[l][i][threadIdx.x];
+            }
+        }
+        tmp[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[i]) : warp_reduce_sum<warp_size>(tmp[i]);
+        if constexpr (glu) {
+            tmp_gate[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp_gate[i]) : warp_reduce_sum<warp_size>(tmp_gate[i]);
+        }
+        if (threadIdx.x == i && (rows_per_cuda_block == 1 || uint32_t(row0 + i) < nrows_x)) {
+            if constexpr (glu) {
+                // the GLU op's expression (unary_gated_op_kernel with op_silu: op(gate) * up)
+                dst[i] = ggml_cuda_op_silu_single(tmp_gate[i]) * tmp[i];
+            } else {
+                dst[i] = tmp[i];
+            }
+        }
+    }
+}
+
+// the generic launch's small_k decision at one column (mul_mat_vec_q_switch_ncols_dst: should_use_small_k for these
+// types, which none of its exception lists name)
+static bool mmvq_tier_gen_small_k(const ggml_type type, const int64_t ncols_x, const mmvq_parameter_table_id table_id,
+        const int warp_size) {
+    const int qk  = ggml_blck_size(type);
+    const int qi  = type == GGML_TYPE_P5_0 ? QI_P5_0 : type == GGML_TYPE_T3_3 ? QI_T3_3 : QI2_0;
+    const int vdr = type == GGML_TYPE_P5_0 ? VDR_P5_0_Q8_1_MMVQ : type == GGML_TYPE_T3_3 ? VDR_T3_3_Q8_1_MMVQ : VDR_Q2_0_Q8_1_MMVQ;
+    const int nwarps = calc_nwarps(type, 1, table_id);
+    return nwarps > 1 && ncols_x / qk < nwarps * (vdr * warp_size / qi);
+}
+
+template <ggml_type type_lo, ggml_type type_hi>
+static void mul_mat_vec_q_tier_gen_launch(
+        const void * up_lo, const void * up_hi, const void * gate_lo, const void * gate_hi,
+        const void * vy, const int32_t * ids_lo, const int32_t * ids_hi, float * dst,
+        const int64_t ncols_x, const int64_t nrows_x, const int64_t nchannels_dst,
+        const int64_t stride_row_lo, const int64_t stride_channel_lo, const int64_t stride_row_hi, const int64_t stride_channel_hi,
+        const int64_t nchannels_y, const int64_t stride_channel_y, const int64_t stride_channel_dst,
+        const float * map_lo, const float * map_hi, const int64_t stride_map_lo, const int64_t stride_map_hi,
+        const bool small_k, cudaStream_t stream) {
+    const int device = ggml_cuda_get_device();
+    const int warp_size = ggml_cuda_info().devices[device].warp_size;
+    const mmvq_parameter_table_id table_id = get_device_table_id(ggml_cuda_info().devices[device].cc);
+    const uint3 nchannels_y_fd = init_fastdiv_values(nchannels_y);
+    const bool  glu            = gate_lo != nullptr;
+
+    const auto launch = [&](auto glu_tag, auto small_k_tag) {
+        constexpr bool c_glu     = decltype(glu_tag)::value;
+        constexpr bool c_small_k = decltype(small_k_tag)::value;
+        const std::pair<dim3, dim3> dims = calc_launch_params<type_lo>(1, nrows_x, nchannels_dst, 1, warp_size, table_id, c_small_k);
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(dims.first, dims.second, 0, stream);
+        ggml_cuda_kernel_launch(mul_mat_vec_q_tier_gen<type_lo, type_hi, c_glu, c_small_k>, launch_params,
+            up_lo, up_hi, gate_lo, gate_hi, vy, ids_lo, ids_hi, dst, (uint32_t) ncols_x, (uint32_t) nrows_x,
+            (uint32_t) stride_row_lo, (uint32_t) stride_channel_lo, (uint32_t) stride_row_hi, (uint32_t) stride_channel_hi,
+            nchannels_y_fd, (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
+            map_lo, map_hi, (uint32_t) stride_map_lo, (uint32_t) stride_map_hi);
+    };
+    if (glu) {
+        small_k ? launch(std::true_type{}, std::true_type{}) : launch(std::true_type{}, std::false_type{});
+    } else {
+        small_k ? launch(std::false_type{}, std::true_type{}) : launch(std::false_type{}, std::false_type{});
     }
 }
 
@@ -2754,6 +2960,587 @@ void ggml_cuda_mul_mat_vec_q_tier(ggml_backend_cuda_context & ctx, const ggml_te
         lookup_lo ? (const float *) lookup_lo->src[0]->data : nullptr, lookup_hi ? (const float *) lookup_hi->src[0]->data : nullptr,
         lookup_lo ? lookup_lo->src[0]->nb[1] / sizeof(float) : 0, lookup_hi ? lookup_hi->src[0]->nb[1] / sizeof(float) : 0,
         dst->ne[2], stride_col_y, stride_col_dst, dst->ne[1], ctx.stream());
+}
+
+// ---- fork: with GGML_CUDA_TIER_STATS set, how often each fused tier path ran, by its token count (host calls: a
+// call that a CUDA graph captured counts once), printed to stderr at exit once a path has run or an MMQ check declined
+// for a split tile, so that a run that checks a path's exactness shows the path ran. Off (nothing counted or printed) otherwise.
+static bool ggml_cuda_tier_stats_enabled() {
+    static const bool enabled = getenv("GGML_CUDA_TIER_STATS") != nullptr;
+    return enabled;
+}
+
+static std::atomic<long long> g_tier_calls[4]; // one token, 2-8 tokens, MMQ 9-64 tokens, MMQ 65+ tokens
+static std::atomic<long long> g_tier_mmq_split;
+
+static void ggml_cuda_tier_calls_print() {
+    fprintf(stderr, "ggml_cuda tier paths (host calls): one token %lld, 2-8 tokens %lld, MMQ 9-64 tokens %lld, "
+        "MMQ 65+ tokens %lld; MMQ support checks declined for a split tile %lld\n", g_tier_calls[0].load(), g_tier_calls[1].load(),
+        g_tier_calls[2].load(), g_tier_calls[3].load(), g_tier_mmq_split.load());
+}
+
+static void ggml_cuda_tier_calls_register() {
+    static std::once_flag once;
+    std::call_once(once, [] { atexit(ggml_cuda_tier_calls_print); });
+}
+
+void ggml_cuda_tier_count(const int64_t n_tokens) {
+    if (!ggml_cuda_tier_stats_enabled()) {
+        return;
+    }
+    ggml_cuda_tier_calls_register();
+    g_tier_calls[n_tokens <= 1 ? 0 : n_tokens <= MMVQ_MAX_BATCH_SIZE ? 1 : n_tokens <= 64 ? 2 : 3]++;
+}
+
+void ggml_cuda_tier_count_mmq_split() {
+    if (!ggml_cuda_tier_stats_enabled()) {
+        return;
+    }
+    ggml_cuda_tier_calls_register();
+    g_tier_mmq_split++;
+}
+
+// ---- fork: the tiered group at 2 to 8 tokens (mul_mat_vec_q_tier_moe)
+//
+// The separate launches there are mul_mat_vec_q_moe (two rows a block, a warp a token, each warp its own K loop and warp
+// sum; no fusion: the products feed the ADD). Here one launch with that grid and block: the warp of a (slot, token) runs
+// the expert from the stack that holds it with that type's K loop and the same warp sum, so its sum is the separate
+// launch's sum; the ADD of the other stack's 0.0f is the sum itself; with the gate, the GLU op's value silu(gate) * up.
+template <ggml_type type, int rows_per_block, bool glu>
+static __device__ __forceinline__ void mmvq_tier_moe_sums(
+        const void * GGML_CUDA_RESTRICT vx, const void * GGML_CUDA_RESTRICT vgate, const block_q8_1 * GGML_CUDA_RESTRICT y,
+        const int ncols_x, const int kbx_offset, const int * row_offset_x,
+        float (&tmp)[rows_per_block], float (&tmp_gate)[rows_per_block]) {
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = get_vdr_mmvq(type);
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+
+    const     int blocks_per_row_x = ncols_x / qk;
+    constexpr int blocks_per_iter  = vdr * warp_size / qi;
+
+    // mul_mat_vec_q_moe's K loop
+    for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+        const int kby = kbx * (qk/QK8_1);
+        const int kqs = vdr * (threadIdx.x % (qi/vdr));
+#pragma unroll
+        for (int i = 0; i < rows_per_block; ++i) {
+            tmp[i] += vec_dot_q_cuda(vx, &y[kby], kbx_offset + row_offset_x[i] + kbx, kqs);
+            if constexpr (glu) {
+                tmp_gate[i] += vec_dot_q_cuda(vgate, &y[kby], kbx_offset + row_offset_x[i] + kbx, kqs);
+            }
+        }
+    }
+}
+
+template <ggml_type type_lo, ggml_type type_hi, bool glu>
+__launch_bounds__(get_mmvq_mmid_max_batch_for_device<type_lo>()*ggml_cuda_get_physical_warp_size(), 1)
+static __global__ void mul_mat_vec_q_tier_moe(
+        const void * up_lo_ptr, const void * up_hi_ptr, const void * gate_lo_ptr, const void * gate_hi_ptr,
+        const void * vy_ptr, const int32_t * ids_lo_ptr, const int32_t * ids_hi_ptr, float * dst_ptr,
+        const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
+        const uint32_t stride_row_lo, const uint32_t stride_channel_lo,
+        const uint32_t stride_row_hi, const uint32_t stride_channel_hi,
+        const uint32_t stride_col_y, const uint32_t stride_col_dst, const uint32_t stride_channel_y,
+        const uint32_t stride_channel_dst, const uint32_t ncols_dst, const uint32_t ids_stride_lo, const uint32_t ids_stride_hi,
+        const float * map_lo_ptr, const float * map_hi_ptr, const uint32_t stride_map_lo, const uint32_t stride_map_hi) {
+    constexpr int rows_per_block = 2; // mul_mat_vec_q_moe_launch's
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+
+    const uint32_t token_idx   = threadIdx.y;
+    const int      row0        = rows_per_block*blockIdx.x;
+    const uint32_t channel_dst = blockIdx.y;
+
+    if (token_idx >= ncols_dst) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+    // with a map, the ids are the routed expert ids and the row of each stack (or -1) is looked up here (the value the
+    // graph's GET_ROWS -> cast to I32 makes)
+    const int32_t id_lo  = ids_lo_ptr[channel_dst + token_idx*ids_stride_lo];
+    const int32_t id_hi  = ids_hi_ptr[channel_dst + token_idx*ids_stride_hi];
+    const int32_t row_lo = map_lo_ptr ? (int32_t) map_lo_ptr[id_lo*stride_map_lo] : id_lo;
+    const int32_t row_hi = map_hi_ptr ? (int32_t) map_hi_ptr[id_hi*stride_map_hi] : id_hi;
+    float * dst = dst_ptr + channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0;
+
+    if (row_lo < 0 && row_hi < 0) {
+        // in neither stack (not a routed slot of a well-formed tier map): the zero row of a skipped slot
+        if (threadIdx.x < rows_per_block && uint32_t(row0 + threadIdx.x) < nrows_x) {
+            dst[threadIdx.x] = 0.0f;
+        }
+        return;
+    }
+
+    const uint32_t channel_y = fastmodulo(channel_dst, nchannels_y);
+    const block_q8_1 * y = ((const block_q8_1 *) vy_ptr) + channel_y*stride_channel_y + token_idx*stride_col_y;
+
+    float tmp[rows_per_block]      = {0.0f};
+    float tmp_gate[rows_per_block] = {0.0f};
+    int   row_offset_x[rows_per_block];
+    if (row_lo >= 0) {
+#pragma unroll
+        for (int i = 0; i < rows_per_block; ++i) {
+            row_offset_x[i] = min(i, int(nrows_x) - 1 - row0) * int(stride_row_lo);
+        }
+        mmvq_tier_moe_sums<type_lo, rows_per_block, glu>(up_lo_ptr, gate_lo_ptr, y, ncols_x,
+            row_lo*stride_channel_lo + row0*stride_row_lo, row_offset_x, tmp, tmp_gate);
+    } else {
+#pragma unroll
+        for (int i = 0; i < rows_per_block; ++i) {
+            row_offset_x[i] = min(i, int(nrows_x) - 1 - row0) * int(stride_row_hi);
+        }
+        mmvq_tier_moe_sums<type_hi, rows_per_block, glu>(up_hi_ptr, gate_hi_ptr, y, ncols_x,
+            row_hi*stride_channel_hi + row0*stride_row_hi, row_offset_x, tmp, tmp_gate);
+    }
+
+    ggml_cuda_pdl_lc();
+
+    // mul_mat_vec_q_moe's warp sums
+#pragma unroll
+    for (int i = 0; i < rows_per_block; ++i) {
+        tmp[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp[i]) : warp_reduce_sum<warp_size>(tmp[i]);
+        if constexpr (glu) {
+            tmp_gate[i] = i == 0 ? warp_reduce_sum<warp_size, true>(tmp_gate[i]) : warp_reduce_sum<warp_size>(tmp_gate[i]);
+        }
+    }
+
+    if (threadIdx.x < rows_per_block && uint32_t(row0 + threadIdx.x) < nrows_x) {
+        if constexpr (glu) {
+            // the GLU op's expression (unary_gated_op_kernel with op_silu: op(gate) * up)
+            dst[threadIdx.x] = ggml_cuda_op_silu_single(tmp_gate[threadIdx.x]) * tmp[threadIdx.x];
+        } else {
+            dst[threadIdx.x] = tmp[threadIdx.x];
+        }
+    }
+}
+
+template <ggml_type type_lo, ggml_type type_hi>
+static void mul_mat_vec_q_tier_moe_launch(
+        const void * up_lo, const void * up_hi, const void * gate_lo, const void * gate_hi,
+        const void * vy, const int32_t * ids_lo, const int32_t * ids_hi, float * dst,
+        const int64_t ncols_x, const int64_t nrows_x, const int64_t nchannels_dst, const int64_t ncols_dst,
+        const int64_t stride_row_lo, const int64_t stride_channel_lo, const int64_t stride_row_hi, const int64_t stride_channel_hi,
+        const int64_t nchannels_y, const int64_t stride_col_y, const int64_t stride_channel_y,
+        const int64_t stride_col_dst, const int64_t stride_channel_dst, const int64_t ids_stride_lo, const int64_t ids_stride_hi,
+        const float * map_lo, const float * map_hi, const int64_t stride_map_lo, const int64_t stride_map_hi,
+        cudaStream_t stream) {
+    constexpr int rows_per_block = 2;
+    const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+    const dim3 block_nums((nrows_x + rows_per_block - 1) / rows_per_block, nchannels_dst);
+    const dim3 block_dims(warp_size, ncols_dst);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+    const uint3 nchannels_y_fd = init_fastdiv_values(nchannels_y);
+
+    const auto launch = [&](auto glu_tag) {
+        constexpr bool c_glu = decltype(glu_tag)::value;
+        ggml_cuda_kernel_launch(mul_mat_vec_q_tier_moe<type_lo, type_hi, c_glu>, launch_params,
+            up_lo, up_hi, gate_lo, gate_hi, vy, ids_lo, ids_hi, dst, (uint32_t) ncols_x, nchannels_y_fd, (uint32_t) nrows_x,
+            (uint32_t) stride_row_lo, (uint32_t) stride_channel_lo, (uint32_t) stride_row_hi, (uint32_t) stride_channel_hi,
+            (uint32_t) stride_col_y, (uint32_t) stride_col_dst, (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
+            (uint32_t) ncols_dst, (uint32_t) ids_stride_lo, (uint32_t) ids_stride_hi,
+            map_lo, map_hi, (uint32_t) stride_map_lo, (uint32_t) stride_map_hi);
+    };
+    if (gate_lo != nullptr) {
+        launch(std::true_type{});
+    } else {
+        launch(std::false_type{});
+    }
+}
+
+// ---- fork: the generic-layout tier path (mul_mat_vec_q_tier_gen) and the dispatch between it and the fork's tier kernel
+
+static bool mmvq_tier_gen_types(const ggml_type type_lo, const ggml_type type_hi) {
+    return (type_lo == GGML_TYPE_T3_3 || type_lo == GGML_TYPE_Q2_0) && type_hi == GGML_TYPE_P5_0;
+}
+
+bool ggml_cuda_mul_mat_vec_q_tier_gen_supported(const ggml_tensor * up_lo, const ggml_tensor * up_hi,
+        const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, const ggml_tensor * dst) {
+    static const bool enabled = getenv("GGML_CUDA_NO_TIER_GEN") == nullptr;
+    if (!enabled) {
+        return false;
+    }
+    const int device = ggml_cuda_get_device();
+    const mmvq_parameter_table_id table_id = get_device_table_id(ggml_cuda_info().devices[device].cc);
+    const int warp_size = ggml_cuda_info().devices[device].warp_size;
+    if (table_id != MMVQ_PARAMETERS_GENERIC || warp_size != 32 || (gate_lo == nullptr) != (gate_hi == nullptr)) {
+        return false;
+    }
+
+    const ggml_tensor * w_lo   = up_lo->src[0];
+    const ggml_tensor * w_hi   = up_hi->src[0];
+    const ggml_tensor * x      = up_lo->src[1];
+    const ggml_tensor * ids_lo = up_lo->src[2];
+    const ggml_tensor * ids_hi = up_hi->src[2];
+
+    if (!mmvq_tier_gen_types(w_lo->type, w_hi->type)) {
+        return false;
+    }
+    // one token; one input row for every slot (gate / up) or one a slot (down)
+    if (up_hi->src[1] != x || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || (x->ne[1] != 1 && x->ne[1] != dst->ne[1]) ||
+            x->ne[2] != 1 ||
+            x->ne[3] != 1 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || dst->ne[2] != 1 || dst->ne[3] != 1 ||
+            !ggml_are_same_shape(up_lo, dst) || !ggml_are_same_shape(up_hi, dst)) {
+        return false;
+    }
+    const int64_t k = x->ne[0];
+    if (k % ggml_blck_size(w_lo->type) != 0 || k % ggml_blck_size(w_hi->type) != 0 ||
+            w_lo->ne[0] != k || w_hi->ne[0] != k || w_lo->ne[1] != dst->ne[0] || w_hi->ne[1] != dst->ne[0] ||
+            w_lo->ne[3] != 1 || w_hi->ne[3] != 1 ||
+            w_lo->nb[0] != ggml_type_size(w_lo->type) || w_hi->nb[0] != ggml_type_size(w_hi->type)) {
+        return false;
+    }
+    // the two types' generic launches must be the same launch (warps, rows a block, small_k)
+    const bool small_k = mmvq_tier_gen_small_k(w_lo->type, k, table_id, warp_size);
+    if (small_k != mmvq_tier_gen_small_k(w_hi->type, k, table_id, warp_size) ||
+            calc_nwarps(w_lo->type, 1, table_id, small_k) != calc_nwarps(w_hi->type, 1, table_id, small_k) ||
+            calc_rows_per_block(w_lo->type, 1, table_id, small_k, calc_nwarps(w_lo->type, 1, table_id, small_k)) !=
+            calc_rows_per_block(w_hi->type, 1, table_id, small_k, calc_nwarps(w_hi->type, 1, table_id, small_k))) {
+        return false;
+    }
+    for (const ggml_tensor * ids : { ids_lo, ids_hi }) {
+        if (ids->type != GGML_TYPE_I32 || !ggml_is_contiguous(ids) || ids->ne[0] != dst->ne[1] || ids->ne[1] != 1 ||
+                ids->ne[2] != 1 || ids->ne[3] != 1) {
+            return false;
+        }
+    }
+    for (const ggml_tensor * w : { w_lo, w_hi }) {
+        if (ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            return false;
+        }
+    }
+    for (const ggml_tensor * node : { up_lo, up_hi, gate_lo, gate_hi }) {
+        if (node != nullptr && ggml_get_src_scale(node, 0) != nullptr) {
+            return false;
+        }
+    }
+    if (gate_lo != nullptr) {
+        const ggml_tensor * g_lo = gate_lo->src[0];
+        const ggml_tensor * g_hi = gate_hi->src[0];
+        if (gate_lo->src[1] != x || gate_hi->src[1] != x || gate_lo->src[2] != ids_lo || gate_hi->src[2] != ids_hi ||
+                g_lo->type != w_lo->type || g_hi->type != w_hi->type ||
+                !ggml_are_same_shape(g_lo, w_lo) || !ggml_are_same_shape(g_hi, w_hi) ||
+                !ggml_are_same_stride(g_lo, w_lo) || !ggml_are_same_stride(g_hi, w_hi) ||
+                ggml_backend_buffer_get_usage(g_lo->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+                ggml_backend_buffer_get_usage(g_hi->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            return false;
+        }
+    }
+    // fork: the maps give no expert a row in both stacks (the kernel runs one stack a slot)
+    return ggml_cuda_tier_maps_exclusive(ids_lo, ids_hi);
+}
+
+void ggml_cuda_mul_mat_vec_q_tier_gen(ggml_backend_cuda_context & ctx, const ggml_tensor * up_lo, const ggml_tensor * up_hi,
+        const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, ggml_tensor * dst,
+        const ggml_tensor * lookup_lo, const ggml_tensor * lookup_hi) {
+    GGML_ASSERT(ggml_cuda_mul_mat_vec_q_tier_gen_supported(up_lo, up_hi, gate_lo, gate_hi, dst));
+    // the call counters, so that a run shows the fused path was taken
+    ggml_cuda_tier_count(1);
+
+    // a lookup that was not run: the kernel maps the routed ids (src[1] of the GET_ROWS) through the map (src[0])
+    for (const ggml_tensor * lookup : { lookup_lo, lookup_hi }) {
+        if (lookup != nullptr) {
+            const ggml_tensor * map = lookup->src[0];
+            const ggml_tensor * raw = lookup->src[1];
+            GGML_ASSERT(lookup->op == GGML_OP_GET_ROWS && map->type == GGML_TYPE_F32 && map->ne[0] == 1 &&
+                    map->nb[1] % sizeof(float) == 0 && raw->type == GGML_TYPE_I32 && ggml_is_contiguous(raw) &&
+                    ggml_nelements(raw) == dst->ne[1]*dst->ne[2]);
+        }
+    }
+
+    const ggml_tensor * w_lo   = up_lo->src[0];
+    const ggml_tensor * w_hi   = up_hi->src[0];
+    const ggml_tensor * x      = up_lo->src[1];
+    const ggml_tensor * ids_lo = up_lo->src[2];
+    const ggml_tensor * ids_hi = up_hi->src[2];
+
+    // the input in the q8_1 form the separate launches read (mmvq_src1_q8_1: cached or quantised the same way)
+    ggml_cuda_pool_alloc<char> x_q8_1_pool(ctx.pool());
+    const char * x_q8_1 = mmvq_src1_q8_1(ctx, x, x_q8_1_pool);
+
+    const size_t ts_lo = ggml_type_size(w_lo->type);
+    const size_t ts_hi = ggml_type_size(w_hi->type);
+    const int64_t stride_channel_y   = GGML_PAD(x->ne[0], MATRIX_ROW_PADDING) / QK8_1;
+    const int64_t stride_channel_dst = dst->nb[1] / sizeof(float);
+
+    const int device = ggml_cuda_get_device();
+    const bool small_k = mmvq_tier_gen_small_k(w_lo->type, x->ne[0],
+        get_device_table_id(ggml_cuda_info().devices[device].cc), ggml_cuda_info().devices[device].warp_size);
+
+    const auto run = [&](auto lo_tag) {
+        constexpr ggml_type c_lo = decltype(lo_tag)::value;
+        mul_mat_vec_q_tier_gen_launch<c_lo, GGML_TYPE_P5_0>(
+            w_lo->data, w_hi->data, gate_lo ? gate_lo->src[0]->data : nullptr, gate_hi ? gate_hi->src[0]->data : nullptr,
+            x_q8_1, (const int32_t *) (lookup_lo ? lookup_lo->src[1]->data : ids_lo->data),
+            (const int32_t *) (lookup_hi ? lookup_hi->src[1]->data : ids_hi->data), (float *) dst->data,
+            x->ne[0], dst->ne[0], dst->ne[1],
+            w_lo->nb[1] / ts_lo, w_lo->nb[2] / ts_lo, w_hi->nb[1] / ts_hi, w_hi->nb[2] / ts_hi,
+            x->ne[1], stride_channel_y, stride_channel_dst,
+            lookup_lo ? (const float *) lookup_lo->src[0]->data : nullptr, lookup_hi ? (const float *) lookup_hi->src[0]->data : nullptr,
+            lookup_lo ? lookup_lo->src[0]->nb[1] / sizeof(float) : 0, lookup_hi ? lookup_hi->src[0]->nb[1] / sizeof(float) : 0,
+            small_k, ctx.stream());
+    };
+    if (w_lo->type == GGML_TYPE_T3_3) {
+        run(std::integral_constant<ggml_type, GGML_TYPE_T3_3>{});
+    } else {
+        run(std::integral_constant<ggml_type, GGML_TYPE_Q2_0>{});
+    }
+}
+
+// ---- fork: the shapes of the tier paths at one token and at 2-8 tokens
+
+// the map a looked-up ids tensor came from (CPY to I32 <- RESHAPE <- GET_ROWS(map, routed ids)), or nullptr
+static const ggml_tensor * ggml_cuda_tier_map_of(const ggml_tensor * ids) {
+    const ggml_tensor * reshape = ids->op == GGML_OP_CPY ? ids->src[0] : nullptr;
+    const ggml_tensor * rows    = reshape != nullptr && reshape->op == GGML_OP_RESHAPE ? reshape->src[0] : nullptr;
+    if (rows == nullptr || rows->op != GGML_OP_GET_ROWS) {
+        return nullptr;
+    }
+    const ggml_tensor * map = rows->src[0];
+    return map->type == GGML_TYPE_F32 && map->ne[0] == 1 && ggml_is_contiguous(map) && map->buffer != nullptr &&
+        ggml_backend_buffer_get_usage(map->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE ? map : nullptr;
+}
+
+// The tier kernels run a slot's expert from ONE stack, while the graph adds both
+// stacks' products: they are exact only when the two maps give no expert a row in both stacks. Read once a map pair (a
+// synchronous copy of the two small maps, model weights), cached by the maps' addresses and size; the entries of a CUDA
+// buffer are dropped when it is freed (ggml_cuda_tier_maps_forget), so another model loaded at the same addresses is
+// read afresh. Unknown maps or a failed copy: false, the paths decline.
+// (never destroyed: a buffer can be freed during exit, after file-scope statics are gone)
+static std::mutex & ggml_cuda_tier_maps_mutex() {
+    static std::mutex * mutex = new std::mutex();
+    return *mutex;
+}
+
+static std::map<std::tuple<const void *, const void *, int64_t>, bool> & ggml_cuda_tier_maps_known() {
+    static auto * known = new std::map<std::tuple<const void *, const void *, int64_t>, bool>();
+    return *known;
+}
+
+void ggml_cuda_tier_maps_forget(const void * base, const size_t size) {
+    const auto inside = [&](const void * p) {
+        return (const char *) p >= (const char *) base && (const char *) p < (const char *) base + size;
+    };
+    std::lock_guard<std::mutex> lock(ggml_cuda_tier_maps_mutex());
+    auto & known = ggml_cuda_tier_maps_known();
+    for (auto it = known.begin(); it != known.end();) {
+        if (inside(std::get<0>(it->first)) || inside(std::get<1>(it->first))) {
+            it = known.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+bool ggml_cuda_tier_maps_exclusive(const ggml_tensor * ids_lo, const ggml_tensor * ids_hi) {
+    const ggml_tensor * map_lo = ggml_cuda_tier_map_of(ids_lo);
+    const ggml_tensor * map_hi = ggml_cuda_tier_map_of(ids_hi);
+    if (map_lo == nullptr || map_hi == nullptr || ggml_nelements(map_lo) != ggml_nelements(map_hi)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(ggml_cuda_tier_maps_mutex());
+    auto & known = ggml_cuda_tier_maps_known();
+    const std::tuple<const void *, const void *, int64_t> key(map_lo->data, map_hi->data, ggml_nelements(map_lo));
+    const auto it = known.find(key);
+    if (it != known.end()) {
+        return it->second;
+    }
+    const int64_t n = ggml_nelements(map_lo);
+    std::vector<float> lo(n);
+    std::vector<float> hi(n);
+    // a map in host memory (weights kept on the host) is read directly, one in device memory copied
+    const auto read = [&](const ggml_tensor * map, std::vector<float> & out) {
+        if (ggml_backend_buffer_is_host(map->buffer)) {
+            memcpy(out.data(), map->data, n*sizeof(float));
+            return true;
+        }
+        if (cudaMemcpy(out.data(), map->data, n*sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return true;
+    };
+    if (!read(map_lo, lo) || !read(map_hi, hi)) {
+        return false;
+    }
+    bool exclusive = true;
+    for (int64_t e = 0; e < n && exclusive; ++e) {
+        exclusive = !(lo[e] >= 0.0f && hi[e] >= 0.0f);
+    }
+    if (!exclusive) {
+        GGML_LOG_WARN("%s: the tier maps %s / %s give an expert a row in both stacks: the fused tier paths decline them\n",
+            __func__, map_lo->name, map_hi->name);
+    }
+    known[key] = exclusive;
+    return exclusive;
+}
+
+bool ggml_cuda_tier_group_shapes_ok(const ggml_tensor * up_lo, const ggml_tensor * up_hi,
+        const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, const ggml_tensor * dst) {
+    if ((gate_lo == nullptr) != (gate_hi == nullptr)) {
+        return false;
+    }
+    const ggml_tensor * w_lo   = up_lo->src[0];
+    const ggml_tensor * w_hi   = up_hi->src[0];
+    const ggml_tensor * x      = up_lo->src[1];
+    const ggml_tensor * ids_lo = up_lo->src[2];
+    const ggml_tensor * ids_hi = up_hi->src[2];
+    if (!mmvq_tier_gen_types(w_lo->type, w_hi->type)) {
+        return false;
+    }
+    const int64_t n_used = dst->ne[1];
+    const int64_t n_tok  = dst->ne[2];
+    // one input for both products: one row for every slot (gate / up) or one a slot (down)
+    if (up_hi->src[1] != x || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || (x->ne[1] != 1 && x->ne[1] != n_used) ||
+            x->ne[2] != n_tok || x->ne[3] != 1 || dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || dst->ne[3] != 1 ||
+            !ggml_are_same_shape(up_lo, dst) || !ggml_are_same_shape(up_hi, dst)) {
+        return false;
+    }
+    const int64_t k = x->ne[0];
+    if (k % ggml_blck_size(w_lo->type) != 0 || k % ggml_blck_size(w_hi->type) != 0 ||
+            w_lo->ne[0] != k || w_hi->ne[0] != k || w_lo->ne[1] != dst->ne[0] || w_hi->ne[1] != dst->ne[0] ||
+            w_lo->ne[3] != 1 || w_hi->ne[3] != 1 ||
+            w_lo->nb[0] != ggml_type_size(w_lo->type) || w_hi->nb[0] != ggml_type_size(w_hi->type)) {
+        return false;
+    }
+    for (const ggml_tensor * ids : { ids_lo, ids_hi }) {
+        if (ids->type != GGML_TYPE_I32 || !ggml_is_contiguous(ids) || ids->ne[0] != n_used || ids->ne[1] != n_tok ||
+                ids->ne[2] != 1 || ids->ne[3] != 1) {
+            return false;
+        }
+    }
+    for (const ggml_tensor * w : { w_lo, w_hi }) {
+        if (ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            return false;
+        }
+    }
+    for (const ggml_tensor * node : { up_lo, up_hi, gate_lo, gate_hi }) {
+        if (node != nullptr && ggml_get_src_scale(node, 0) != nullptr) {
+            return false;
+        }
+    }
+    if (gate_lo != nullptr) {
+        const ggml_tensor * g_lo = gate_lo->src[0];
+        const ggml_tensor * g_hi = gate_hi->src[0];
+        if (gate_lo->src[1] != x || gate_hi->src[1] != x || gate_lo->src[2] != ids_lo || gate_hi->src[2] != ids_hi ||
+                g_lo->type != w_lo->type || g_hi->type != w_hi->type ||
+                !ggml_are_same_shape(g_lo, w_lo) || !ggml_are_same_shape(g_hi, w_hi) ||
+                !ggml_are_same_stride(g_lo, w_lo) || !ggml_are_same_stride(g_hi, w_hi) ||
+                ggml_backend_buffer_get_usage(g_lo->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
+                ggml_backend_buffer_get_usage(g_hi->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            return false;
+        }
+    }
+    return ggml_cuda_tier_maps_exclusive(ids_lo, ids_hi);
+}
+
+// what ggml_cuda_mul_mat_id runs for one product at 2-8 tokens: mul_mat_vec_q_moe (not few-row MMQ, within MMVQ's batch
+// limit for the type, not the rows layout)
+static bool mmvq_tier_moe_product_ok(const ggml_tensor * mm, const int cc) {
+    const ggml_tensor * w     = mm->src[0];
+    const int64_t       n_tok = mm->ne[2];
+    return !ggml_cuda_should_use_mmq_few(w, mm->src[1], mm->src[2], mm, cc) && n_tok >= 2 && n_tok <= MMVQ_MAX_BATCH_SIZE &&
+        n_tok <= get_mmvq_mmid_max_batch(w->type, cc) && !mmvq_rows_layout(w->type);
+}
+
+bool ggml_cuda_mul_mat_vec_q_tier_moe_supported(const ggml_tensor * up_lo, const ggml_tensor * up_hi,
+        const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, const ggml_tensor * dst) {
+    static const bool enabled = getenv("GGML_CUDA_NO_TIER_GEN") == nullptr;
+    if (!enabled || dst->ne[2] < 2 || dst->ne[2] > MMVQ_MAX_BATCH_SIZE) {
+        return false;
+    }
+    const int device = ggml_cuda_get_device();
+    const int cc     = ggml_cuda_info().devices[device].cc;
+    if (ggml_cuda_info().devices[device].warp_size != 32 || !ggml_cuda_tier_group_shapes_ok(up_lo, up_hi, gate_lo, gate_hi, dst)) {
+        return false;
+    }
+    for (const ggml_tensor * node : { up_lo, up_hi, gate_lo, gate_hi }) {
+        if (node != nullptr && !mmvq_tier_moe_product_ok(node, cc)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void ggml_cuda_mul_mat_vec_q_tier_moe(ggml_backend_cuda_context & ctx, const ggml_tensor * up_lo, const ggml_tensor * up_hi,
+        const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, ggml_tensor * dst,
+        const ggml_tensor * lookup_lo, const ggml_tensor * lookup_hi) {
+    GGML_ASSERT(ggml_cuda_mul_mat_vec_q_tier_moe_supported(up_lo, up_hi, gate_lo, gate_hi, dst));
+    const int64_t n_used = dst->ne[1];
+    const int64_t n_tok  = dst->ne[2];
+    ggml_cuda_tier_count(n_tok);
+
+    // a lookup that was not run: the kernel maps the routed ids (src[1] of the GET_ROWS) through the map (src[0])
+    for (const ggml_tensor * lookup : { lookup_lo, lookup_hi }) {
+        if (lookup != nullptr) {
+            const ggml_tensor * map = lookup->src[0];
+            const ggml_tensor * raw = lookup->src[1];
+            GGML_ASSERT(lookup->op == GGML_OP_GET_ROWS && map->type == GGML_TYPE_F32 && map->ne[0] == 1 &&
+                    map->nb[1] % sizeof(float) == 0 && raw->type == GGML_TYPE_I32 && ggml_is_contiguous(raw) &&
+                    ggml_nelements(raw) == n_used*n_tok);
+        }
+    }
+
+    const ggml_tensor * w_lo   = up_lo->src[0];
+    const ggml_tensor * w_hi   = up_hi->src[0];
+    const ggml_tensor * x      = up_lo->src[1];
+    const ggml_tensor * ids_lo = up_lo->src[2];
+    const ggml_tensor * ids_hi = up_hi->src[2];
+
+    // the input in the q8_1 form the separate launches read (mmvq_src1_q8_1: cached or quantised the same way)
+    ggml_cuda_pool_alloc<char> x_q8_1_pool(ctx.pool());
+    const char * x_q8_1 = mmvq_src1_q8_1(ctx, x, x_q8_1_pool);
+
+    // ggml_cuda_mul_mat_vec_q's strides with ids
+    const int64_t s11 = GGML_PAD(x->ne[0], MATRIX_ROW_PADDING) / QK8_1;
+    const size_t  ts_lo = ggml_type_size(w_lo->type);
+    const size_t  ts_hi = ggml_type_size(w_hi->type);
+
+    const auto run = [&](auto lo_tag) {
+        constexpr ggml_type c_lo = decltype(lo_tag)::value;
+        mul_mat_vec_q_tier_moe_launch<c_lo, GGML_TYPE_P5_0>(
+            w_lo->data, w_hi->data, gate_lo ? gate_lo->src[0]->data : nullptr, gate_hi ? gate_hi->src[0]->data : nullptr,
+            x_q8_1, (const int32_t *) (lookup_lo ? lookup_lo->src[1]->data : ids_lo->data),
+            (const int32_t *) (lookup_hi ? lookup_hi->src[1]->data : ids_hi->data), (float *) dst->data,
+            x->ne[0], dst->ne[0], n_used, n_tok,
+            w_lo->nb[1] / ts_lo, w_lo->nb[2] / ts_lo, w_hi->nb[1] / ts_hi, w_hi->nb[2] / ts_hi,
+            x->ne[1], x->ne[1]*s11, s11, dst->nb[2] / sizeof(float), dst->nb[1] / sizeof(float),
+            lookup_lo ? n_used : ids_lo->nb[1] / sizeof(int32_t), lookup_hi ? n_used : ids_hi->nb[1] / sizeof(int32_t),
+            lookup_lo ? (const float *) lookup_lo->src[0]->data : nullptr, lookup_hi ? (const float *) lookup_hi->src[0]->data : nullptr,
+            lookup_lo ? lookup_lo->src[0]->nb[1] / sizeof(float) : 0, lookup_hi ? lookup_hi->src[0]->nb[1] / sizeof(float) : 0,
+            ctx.stream());
+    };
+    if (w_lo->type == GGML_TYPE_T3_3) {
+        run(std::integral_constant<ggml_type, GGML_TYPE_T3_3>{});
+    } else {
+        run(std::integral_constant<ggml_type, GGML_TYPE_Q2_0>{});
+    }
+}
+
+bool ggml_cuda_mul_mat_vec_q_tier_any_supported(const ggml_tensor * up_lo, const ggml_tensor * up_hi,
+        const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, const ggml_tensor * dst) {
+    // fork: also 2-8 tokens, and MMQ for one pair (the GLU stays its own node there)
+    return ggml_cuda_mul_mat_vec_q_tier_supported(up_lo, up_hi, gate_lo, gate_hi, dst) ||
+           ggml_cuda_mul_mat_vec_q_tier_gen_supported(up_lo, up_hi, gate_lo, gate_hi, dst) ||
+           ggml_cuda_mul_mat_vec_q_tier_moe_supported(up_lo, up_hi, gate_lo, gate_hi, dst) ||
+           (gate_lo == nullptr && ggml_cuda_mul_mat_q_tier_supported(up_lo, up_hi, dst));
+}
+
+void ggml_cuda_mul_mat_vec_q_tier_any(ggml_backend_cuda_context & ctx, const ggml_tensor * up_lo, const ggml_tensor * up_hi,
+        const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, ggml_tensor * dst,
+        const ggml_tensor * lookup_lo, const ggml_tensor * lookup_hi) {
+    // the fork's kernel wherever it applies (its path is unchanged), the generic-layout one elsewhere
+    if (ggml_cuda_mul_mat_vec_q_tier_supported(up_lo, up_hi, gate_lo, gate_hi, dst)) {
+        ggml_cuda_mul_mat_vec_q_tier(ctx, up_lo, up_hi, gate_lo, gate_hi, dst, lookup_lo, lookup_hi);
+    } else if (ggml_cuda_mul_mat_vec_q_tier_gen_supported(up_lo, up_hi, gate_lo, gate_hi, dst)) {
+        ggml_cuda_mul_mat_vec_q_tier_gen(ctx, up_lo, up_hi, gate_lo, gate_hi, dst, lookup_lo, lookup_hi);
+    } else if (ggml_cuda_mul_mat_vec_q_tier_moe_supported(up_lo, up_hi, gate_lo, gate_hi, dst)) {
+        ggml_cuda_mul_mat_vec_q_tier_moe(ctx, up_lo, up_hi, gate_lo, gate_hi, dst, lookup_lo, lookup_hi);
+    } else {
+        GGML_ASSERT(gate_lo == nullptr);
+        ggml_cuda_mul_mat_q_tier(ctx, up_lo, up_hi, dst, lookup_lo, lookup_hi);
+    }
 }
 
 void ggml_cuda_mul_mat_vec_q(

@@ -1168,6 +1168,14 @@ struct ggml_cuda_type_traits<GGML_TYPE_T3_1> {
 };
 
 template<>
+struct ggml_cuda_type_traits<GGML_TYPE_T3_3> {
+    static constexpr int qk = QK_T3_3;
+    static constexpr int qr = QR_T3_3;
+    static constexpr int qi = QI_T3_3;
+    static constexpr int bs = sizeof(block_t3_3);
+};
+
+template<>
 struct ggml_cuda_type_traits<GGML_TYPE_U9_1> {
     static constexpr int qk = QK_U9_1;
     static constexpr int qr = QR_U9_1;
@@ -1344,6 +1352,36 @@ static __device__ __forceinline__ int p5_1_code(const block_p5_1 * __restrict__ 
         f = (5*f) & 0xFF;
     }
     return ((5*f) >> 8) - 2;
+}
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_P5_0> {
+    static constexpr int qk = QK_P5_0;
+    static constexpr int qr = QR_P5_0;
+    static constexpr int qi = QI_P5_0;
+    static constexpr int bs = sizeof(block_p5_0);
+};
+
+// P5_0 (fork): digit n of a packed byte b (see ggml-common.h), as a signed weight code -2..2.
+static __device__ __forceinline__ int p5_0_code(const int b, const int n) {
+    const int m = n == 0 ? 1 : (n == 1 ? 5 : 25);
+    return ((((b * m) & 0xFF) * 5) >> 8) - 2;
+}
+
+// The 32 codes of one half (11 bytes) as 8 ints of 4 signed bytes each (code j in byte j%4 of int j/4).
+static __device__ __forceinline__ void p5_0_unpack_half(const uint8_t * __restrict__ qs, int * __restrict__ out) {
+    int c[33];
+#pragma unroll
+    for (int b = 0; b < P5_0_HALF_BYTES; ++b) {
+        const int v = qs[b];
+        c[3*b + 0] = p5_0_code(v, 0);
+        c[3*b + 1] = p5_0_code(v, 1);
+        c[3*b + 2] = p5_0_code(v, 2);
+    }
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        out[k] = (c[4*k] & 0xFF) | ((c[4*k + 1] & 0xFF) << 8) | ((c[4*k + 2] & 0xFF) << 16) | ((c[4*k + 3] & 0xFF) << 24);
+    }
 }
 
 template<>

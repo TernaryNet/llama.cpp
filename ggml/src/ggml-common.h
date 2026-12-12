@@ -111,8 +111,14 @@ typedef sycl::half2 ggml_half2;
 #define QI_T3_1 (QK_T3_1 / 32)
 #define QR_T3_1 1
 
+#define QI_T3_3 (QK_T3_3 / 32)
+#define QR_T3_3 1
+
 #define QI2_0 (QK2_0 / 32)
 #define QR2_0 1
+
+#define QI_P5_0 (QK_P5_0 / 32)
+#define QR_P5_0 1
 
 #define QI_P5_1 (QK_P5_1 / 32)
 #define QR_P5_1 1
@@ -288,12 +294,33 @@ typedef struct {
 } block_t3_1;
 static_assert(sizeof(block_t3_1) == sizeof(ggml_half) + 26, "wrong t3_1 block size/padding");
 
+// T3_3 (fork, id 69): 128 weights in {-1, 0, 1}, a scale per 64 (weights 0..63 take d[0], 64..127 d[1]), 30 bytes
+// (1.875 bpw). qh and qs are T3_1's (the same trit bytes, chunks and weight order); chunk c takes d[c / 2]. The blocks
+// are 2-byte aligned only: CUDA reads T3_1's 32-bit trit words as two 16-bit halves.
+#define QK_T3_3 128
+typedef struct {
+    ggml_half d[2];  // scales of weights 0..63 and 64..127
+    uint8_t qh[2];   // 4-trit bytes, as T3_1's
+    uint8_t qs[24];  // 5-trit bytes, as T3_1's
+} block_t3_3;
+static_assert(sizeof(block_t3_3) == 2*sizeof(ggml_half) + 26, "wrong t3_3 block size/padding");
+
 #define QK2_0 64
 typedef struct {
     ggml_half d;              // delta (scale)
     uint8_t qs[QK2_0 / 4];   // 2 bits per element
 } block_q2_0;
 static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 block size/padding");
+
+// P5_0 (fork): 64 weights in {-2..2} * d. Two 32-weight halves of 11 bytes; byte k of a half holds weights
+// 3k..3k+2 as base-5 digits (q = 25*d0 + 5*d1 + d2, stored ceil(q*256/125); digit n = ((b*5^n) & 255)*5 >> 8).
+#define QK_P5_0 64
+#define P5_0_HALF_BYTES 11
+typedef struct {
+    ggml_half d;
+    uint8_t qs[2*P5_0_HALF_BYTES];
+} block_p5_0;
+static_assert(sizeof(block_p5_0) == sizeof(ggml_half) + 2*P5_0_HALF_BYTES, "wrong p5_0 block size/padding");
 
 // P5_1 (fork, type 64): 128 weights in {-2..2} * d, 2.5 bits a weight. qs[0..31] are eight little-endian uint32 words;
 // chunk c (weights 32c..32c+31) owns words 2c (A) and 2c+1 (B) and bits 12c..12c+11 of the 48-bit little-endian field
