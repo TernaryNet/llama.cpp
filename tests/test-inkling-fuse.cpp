@@ -688,7 +688,10 @@ static void add_rms_norm_cat_shape_cases(std::vector<fuse_case> & cases) {
         {128, 128}, {512, 512}, {1024, 1024}, {2048, 2048}, {8192, 8192}, {20480, 20480}, {1002, 1002}, {2050, 2050},
         {2304, 8192}, {8192, 2304}, {1002, 2304}, {128, 2050},
     };
-    for (const auto & [da, db] : dims) {
+    for (const auto & dim : dims) {
+        // plain copies: a lambda cannot capture a structured binding before C++20
+        const int64_t da = dim.first;
+        const int64_t db = dim.second;
         const int64_t T = 3;
         fuse_case c;
         c.name = "rms_norm_cat " + std::to_string(da) + " + " + std::to_string(db) + ", T=3";
