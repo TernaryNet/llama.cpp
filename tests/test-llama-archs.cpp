@@ -2046,6 +2046,7 @@ static bool add_rpc_devices(const std::string & endpoints) {
 // tiered expert stacks: a plain stack ffn_<k>_exps.weight split into a plain part (same name) and a rich part
 // ffn_<k>_exps_hi.weight, with F32 maps [1, n_expert] from the expert to its row in each stack (-1: not in that stack)
 enum tier_layout {
+    TIER_LAYOUT_NONE,     // nothing split (with add_scales: the unsplit reference with scales)
     TIER_LAYOUT_GU_DOWN,  // gate and up share one partition and the ffn_gu_map pair, down has its own pair
     TIER_LAYOUT_SEPARATE, // gate, up and down each have their own partition and map pair
     TIER_LAYOUT_DOWN,     // only the down stacks are split
@@ -2062,13 +2063,16 @@ struct tier_partition {
     std::vector<int32_t> rows[2];  // rows[s][e]: the row of expert e in stack s, -1 if it is in the other stack
 };
 
-// a random partition with both stacks non-empty, and the rows of each stack in a random order
-static tier_partition make_tier_partition(const int64_t n_expert, std::mt19937 & gen) {
-    GGML_ASSERT(n_expert >= 2);
+// a random partition with both stacks non-empty (n_hi experts in the rich stack, random if 0), and the rows of each
+// stack in a random order
+static tier_partition make_tier_partition(const int64_t n_expert, std::mt19937 & gen, int64_t n_hi = 0) {
+    GGML_ASSERT(n_expert >= 2 && n_hi >= 0 && n_hi < n_expert);
     std::vector<int32_t> experts(n_expert);
     std::iota(experts.begin(), experts.end(), 0);
     std::shuffle(experts.begin(), experts.end(), gen);
-    const int64_t n_hi = std::uniform_int_distribution<int64_t>(1, n_expert - 1)(gen);
+    if (n_hi == 0) {
+        n_hi = std::uniform_int_distribution<int64_t>(1, n_expert - 1)(gen);
+    }
     tier_partition p;
     p.order[1].assign(experts.begin(), experts.begin() + n_hi);
     p.order[0].assign(experts.begin() + n_hi, experts.end());
@@ -2081,8 +2085,21 @@ static tier_partition make_tier_partition(const int64_t n_expert, std::mt19937 &
     return p;
 }
 
-// rewrites the model file src with its expert stacks split per layout; returns the number of stacks split
-static int write_tiered_gguf(const std::string & src, const std::string & dst, const tier_layout layout, const tier_fault fault, const size_t seed) {
+// a per-channel per-expert weight scale [rows, n_expert] for an expert stack: the same values whatever the split
+static std::vector<float> tier_stack_scale(const std::string & name, const int64_t n_rows, const int64_t n_expert) {
+    std::mt19937 gen(std::hash<std::string>{}(name));
+    std::uniform_real_distribution<float> dist(0.5f, 2.0f);
+    std::vector<float> ret(n_rows*n_expert);
+    for (float & v : ret) {
+        v = dist(gen);
+    }
+    return ret;
+}
+
+// rewrites the model file src with its expert stacks split per layout, and with add_scales a weight scale
+// <stack>.scale [rows, n] on every expert stack (split with it, in its row order); returns the number of stacks changed
+static int write_tiered_gguf(const std::string & src, const std::string & dst, const tier_layout layout, const tier_fault fault, const size_t seed,
+        const bool add_scales = false) {
     ggml_context * ctx_src_raw = nullptr;
     gguf_context_ptr gguf_src(gguf_init_from_file(src.c_str(), { /*no_alloc =*/ false, /*ctx =*/ &ctx_src_raw }));
     if (!gguf_src) {
@@ -2094,8 +2111,8 @@ static int write_tiered_gguf(const std::string & src, const std::string & dst, c
     size_t mem = 0;
     for (int64_t i = 0; i < n_tensors; i++) {
         const ggml_tensor * t = ggml_get_tensor(ctx_src.get(), gguf_get_tensor_name(gguf_src.get(), i));
-        // a split stack's two parts, and up to two maps
-        mem += ggml_nbytes(t) + 4*(ggml_tensor_overhead() + GGML_MEM_ALIGN) + 2*t->ne[2]*sizeof(float);
+        // a split stack's two parts, up to two maps, and the scales of the two parts
+        mem += ggml_nbytes(t) + 6*(ggml_tensor_overhead() + GGML_MEM_ALIGN) + (2*t->ne[2] + 2*t->ne[1]*t->ne[2])*sizeof(float);
     }
     ggml_context_ptr ctx_dst(ggml_init({ mem, nullptr, /*no_alloc =*/ false }));
     gguf_context_ptr gguf_dst(gguf_init_empty());
@@ -2104,16 +2121,36 @@ static int write_tiered_gguf(const std::string & src, const std::string & dst, c
     std::mt19937 gen(seed);
     std::map<std::string, tier_partition> partitions; // by map prefix, e.g. blk.3.ffn_gu
     bool fault_done = false;
-    int n_split = 0;
+    int n_changed = 0;
     const std::regex re_stack(R"(^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$)");
+    const std::regex re_stack_scale(R"(^blk\.\d+\.ffn_(gate|up|down)_exps\.(scale|input_scale)$)");
+    // the scale of a stack (or of one part of it) with the experts in the given order
+    const auto add_scale = [&](const ggml_tensor * stack, const std::string & part_name, const std::vector<int32_t> & experts) {
+        const std::vector<float> full = tier_stack_scale(ggml_get_name(stack), stack->ne[1], stack->ne[2]);
+        ggml_tensor * sc = ggml_new_tensor_2d(ctx_dst.get(), GGML_TYPE_F32, stack->ne[1], (int64_t) experts.size());
+        ggml_set_name(sc, (part_name.substr(0, part_name.size() - strlen(".weight")) + ".scale").c_str());
+        for (size_t r = 0; r < experts.size(); r++) {
+            memcpy((float *) sc->data + r*stack->ne[1], full.data() + experts[r]*stack->ne[1], stack->ne[1]*sizeof(float));
+        }
+        gguf_add_tensor(gguf_dst.get(), sc);
+    };
     for (int64_t i = 0; i < n_tensors; i++) {
         const char * name = gguf_get_tensor_name(gguf_src.get(), i);
         ggml_tensor * t = ggml_get_tensor(ctx_src.get(), name);
+        if (std::regex_match(name, re_stack_scale)) {
+            throw std::runtime_error(std::string("the fixture already has expert scales: ") + name);
+        }
         std::cmatch match;
         const bool is_stack = std::regex_match(name, match, re_stack) && ggml_n_dims(t) == 3 && t->ne[2] >= 2;
         const std::string kind = is_stack ? match[2].str() : "";
-        if (!is_stack || (layout == TIER_LAYOUT_DOWN && kind != "down")) {
+        if (!is_stack || layout == TIER_LAYOUT_NONE || (layout == TIER_LAYOUT_DOWN && kind != "down")) {
             gguf_add_tensor(gguf_dst.get(), t);
+            if (is_stack && add_scales) {
+                std::vector<int32_t> all(t->ne[2]);
+                std::iota(all.begin(), all.end(), 0);
+                add_scale(t, name, all);
+                n_changed++;
+            }
             continue;
         }
         const std::string map_kind = layout == TIER_LAYOUT_GU_DOWN && kind != "down" ? "gu" : kind;
@@ -2121,7 +2158,9 @@ static int write_tiered_gguf(const std::string & src, const std::string & dst, c
         auto it = partitions.find(prefix);
         const bool new_maps = it == partitions.end();
         if (new_maps) {
-            it = partitions.emplace(prefix, make_tier_partition(t->ne[2], gen)).first;
+            // with scales, stacks of one expert in turn (a scale [rows, 1]): one rich expert, then one plain expert
+            const int64_t n_hi = !add_scales ? 0 : partitions.size() % 2 == 0 ? 1 : t->ne[2] - 1;
+            it = partitions.emplace(prefix, make_tier_partition(t->ne[2], gen, n_hi)).first;
         }
         const tier_partition & p = it->second;
 
@@ -2134,8 +2173,11 @@ static int write_tiered_gguf(const std::string & src, const std::string & dst, c
                 memcpy((char *) parts[s]->data + r*parts[s]->nb[2], (const char *) t->data + p.order[s][r]*t->nb[2], t->nb[2]);
             }
             gguf_add_tensor(gguf_dst.get(), parts[s]);
+            if (add_scales) {
+                add_scale(t, ggml_get_name(parts[s]), p.order[s]);
+            }
         }
-        n_split++;
+        n_changed++;
 
         if (new_maps) {
             std::vector<int32_t> rows[2] = { p.rows[0], p.rows[1] };
@@ -2162,10 +2204,10 @@ static int write_tiered_gguf(const std::string & src, const std::string & dst, c
             }
         }
     }
-    if (n_split > 0 && !gguf_write_to_file(gguf_dst.get(), dst.c_str(), /*only_meta =*/ false)) {
+    if (n_changed > 0 && !gguf_write_to_file(gguf_dst.get(), dst.c_str(), /*only_meta =*/ false)) {
         throw std::runtime_error("failed to write " + dst);
     }
-    return n_split;
+    return n_changed;
 }
 
 // the logits of a model file; on the CPU alone unless devs names devices
@@ -2229,12 +2271,12 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
     for (const llm_arch & arch : llama_arch_all()) {
         max_arch_name_length = std::max(max_arch_name_length, strlen(llama_arch_name(arch)));
     }
-    const std::string template_row = "|%" + std::to_string(max_arch_name_length) + "s|%10s|%10s|%10s|%10s|%10s|%s\n";
+    const std::string template_row = "|%" + std::to_string(max_arch_name_length) + "s|%10s|%10s|%10s|%10s|%10s|%10s|%s\n";
 
     size_t n_tests  = 0;
     size_t n_failed = 0;
     common_log_flush(common_log_main());
-    LOG(template_row.c_str(), "Model arch.", "gu + down", "separate", "down", "swap", "bad row", "Status");
+    LOG(template_row.c_str(), "Model arch.", "gu + down", "separate", "down", "scaled", "swap", "bad row", "Status");
 
     for (const llm_arch & arch : llama_arch_all()) {
         if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !arch_supported(arch) || !moe_implemented(arch)) {
@@ -2250,9 +2292,13 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
 
         const std::string path_plain = get_tmp_gguf_path();
         const std::string path_tier  = get_tmp_gguf_path();
-        std::string res[5] = { "-", "-", "-", "-", "-" };
+        const std::string path_scaled = get_tmp_gguf_path();
+        // gu + down, separate, down, scaled, swap, bad row
+        std::string res[6] = { "-", "-", "-", "-", "-", "-" };
         std::string status = "OK";
         bool ok = true;
+        // the archs with tiered releases: the controls must bite, and their stacks must take scales
+        const bool must_tier = arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_DEEPSEEK41;
         try {
             {
                 gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, /*moe =*/ true, 0, /*n_expert =*/ 8);
@@ -2286,8 +2332,8 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
                 const double d_swap = nmse(logits_ref, get_file_logits(path_tier, seed, stdev, devs, tokens));
                 char buf[16];
                 snprintf(buf, sizeof(buf), "%.2e", d_swap);
-                res[3] = buf;
-                const bool must_reach = arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_DEEPSEEK41;
+                res[4] = buf;
+                const bool must_reach = must_tier;
                 if (d_swap == 0.0 && !must_reach) {
                     status = "swap has no effect";
                 } else if (!(d_swap > std::max(10.0*nmse_max, 1e-12))) {
@@ -2306,8 +2352,42 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
                     refused = ud.map_refused;
                 }
                 ud.verbosity = verbosity;
-                res[4] = refused ? "refused" : "NOT REFUSED";
+                res[5] = refused ? "refused" : "NOT REFUSED";
                 ok = ok && refused;
+
+                // every stack with a per-channel per-expert weight scale, split with the stack: the scaled unsplit model's
+                // logits. The scales must reach the logits, else the comparison proves nothing.
+                std::vector<float> logits_scaled;
+                bool scaled_ok = false;
+                if (write_tiered_gguf(path_plain, path_scaled, TIER_LAYOUT_NONE, TIER_FAULT_NONE, seed, true) > 0) {
+                    ud.verbosity = LOG_LEVEL_OUTPUT;
+                    try {
+                        logits_scaled = get_file_logits(path_scaled, seed, stdev, devs, tokens);
+                        scaled_ok = nmse(logits_ref, logits_scaled) > std::max(10.0*nmse_max, 1e-12);
+                    } catch (const std::runtime_error &) {
+                        scaled_ok = false;
+                    }
+                    ud.verbosity = verbosity;
+                }
+                if (!scaled_ok) {
+                    // the arch takes no scales on its expert stacks, split or not
+                    res[3] = "n/a";
+                    if (must_tier) {
+                        ok = false;
+                    }
+                } else {
+                    double d_max = 0.0;
+                    for (const tier_layout layout : { TIER_LAYOUT_GU_DOWN, TIER_LAYOUT_SEPARATE }) {
+                        write_tiered_gguf(path_plain, path_tier, layout, TIER_FAULT_NONE, seed + 11 + (int) layout, true);
+                        const double d = nmse(logits_scaled, get_file_logits(path_tier, seed, stdev, devs, tokens));
+                        d_max = d > d_max || std::isnan(d) ? d : d_max;
+                    }
+                    snprintf(buf, sizeof(buf), "%.2e", d_max);
+                    res[3] = buf;
+                    if (!(d_max <= nmse_max)) {
+                        ok = false;
+                    }
+                }
             }
         } catch (const std::runtime_error & err) {
             ud.verbosity = verbosity;
@@ -2316,9 +2396,11 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
         }
         std::filesystem::remove(path_plain);
         std::filesystem::remove(path_tier);
+        std::filesystem::remove(path_scaled);
 
         if (status == "no expert stacks" || (ok && status == "swap has no effect")) {
-            LOG(template_row.c_str(), llama_arch_name(arch), res[0].c_str(), res[1].c_str(), res[2].c_str(), res[3].c_str(), res[4].c_str(), status.c_str());
+            LOG(template_row.c_str(), llama_arch_name(arch), res[0].c_str(), res[1].c_str(), res[2].c_str(), res[3].c_str(), res[4].c_str(),
+                res[5].c_str(), status.c_str());
             continue;
         }
         n_tests++;
@@ -2329,7 +2411,7 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
             }
         }
         LOG(template_row.c_str(), llama_arch_name(arch), res[0].c_str(), res[1].c_str(), res[2].c_str(), res[3].c_str(), res[4].c_str(),
-            ok ? "\033[1;32mOK\033[0m" : ("\033[1;31m" + status + "\033[0m").c_str());
+            res[5].c_str(), ok ? "\033[1;32mOK\033[0m" : ("\033[1;31m" + status + "\033[0m").c_str());
     }
 
     if (n_tests == 0) {

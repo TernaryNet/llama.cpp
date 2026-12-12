@@ -2008,7 +2008,9 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     // (a skipped slot, a zero row) in the stack that does not hold it; the expert's product is the sum of the two
     if (const llama_tier_stack * tier = tiers ? tiers->find(w) : nullptr) {
         GGML_ASSERT(slots == nullptr && "tiered expert stacks and the MoE cache do not mix");
-        GGML_ASSERT(w_s == nullptr && x_s == nullptr && loras->empty() && "tiered expert stacks: no scales, no LoRA");
+        // the fused tier kernels take a weight scale into account (they decline), not an input scale
+        GGML_ASSERT(loras->empty() && x_s == nullptr && get_input_scale(tier->hi) == nullptr &&
+                "tiered expert stacks: no LoRA, no input scale");
         const int64_t n_used = ids->ne[0];
         const int64_t n_tok  = ids->ne[1];
         ggml_tensor * ids_flat = nullptr;
@@ -2037,9 +2039,10 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         ggml_build_forward_expand(gf, cur_hi);
         ggml_tensor * ids_lo = tier_ids(tier->map_lo);
         ggml_tensor * ids_hi = tier_ids(tier->map_hi);
+        // each stack has its own weight scale (<stack>.scale), in its own row order: the mapped ids select it
         ggml_tensor * sum = ggml_add(ctx0,
-                ggml_mul_mat_id(ctx0, w, cur_mm, ids_lo),
-                ggml_mul_mat_id(ctx0, tier->hi, cur_hi, ids_hi));
+                ggml_mul_mat_id_ext(ctx0, w,        cur_mm, ids_lo, w_s, nullptr),
+                ggml_mul_mat_id_ext(ctx0, tier->hi, cur_hi, ids_hi, get_weight_scale(tier->hi), nullptr));
         ggml_build_forward_expand(gf, sum);
         return sum;
     }
