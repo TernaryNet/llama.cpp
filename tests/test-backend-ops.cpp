@@ -110,7 +110,16 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
         }
     }
 
-    if (tensor->type == GGML_TYPE_F32 || tensor->type == GGML_TYPE_I32) {
+    if (tensor->type == GGML_TYPE_T3_4 || tensor->type == GGML_TYPE_U9_2) {
+        // fork: blocks of random bytes. Quantized uniform data would clamp every sub-block to the top of the scale grid,
+        // so a kernel that swapped or misread the grid codes would pass; every byte pattern is a valid block.
+        std::vector<uint8_t> bytes(ggml_nbytes(tensor));
+        std::mt19937 gen(std::random_device{}());
+        for (uint8_t & b : bytes) {
+            b = (uint8_t) (gen() & 0xFF);
+        }
+        ggml_backend_tensor_set(tensor, bytes.data(), 0, bytes.size());
+    } else if (tensor->type == GGML_TYPE_F32 || tensor->type == GGML_TYPE_I32) {
         ggml_backend_tensor_set(tensor, data.data(), 0, nels * sizeof(float));
     } else if (ggml_is_quantized(tensor->type) || ggml_needs_scale(tensor->type) || tensor->type == GGML_TYPE_F16 || tensor->type == GGML_TYPE_BF16) {
         GGML_ASSERT(nels % ggml_blck_size(tensor->type) == 0);
@@ -15375,6 +15384,37 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     for (ggml_type type_a : all_types) {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 2, false, 64, 16, 3*ggml_blck_size(type_a)));
+    }
+
+    // fork: T3_4 / U9_2 (256-weight blocks on T3_2's grid): blocks of random bytes (any grid code in either sub-block, see
+    // init_tensor_uniform); the input widths 2304 and 5120 (rows starting at 2 mod 4 bytes), mat-vec and MMQ batch sizes,
+    // and experts with skipped slots and per-channel per-expert weight scales
+    for (ggml_type t : {GGML_TYPE_T3_4, GGML_TYPE_U9_2}) {
+        for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+            for (int n : {1, 4, 16}) {
+                test_cases.emplace_back(new test_mul_mat(t, type_b, 16, n, 512, {1, 1}, {1, 1}));
+                test_cases.emplace_back(new test_mul_mat(t, type_b, 16, n, 512, {3, 2}, {2, 2}));
+                test_cases.emplace_back(new test_mul_mat(t, type_b, 16, n, 512, {2, 3}, {1, 1}, {0, 2, 1, 3}));
+            }
+        }
+        for (int n : {1, 2, 3, 5, 8, 9, 17, 33, 129}) {
+            for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{1, 256}, {7, 2304}, {48, 5120}, {1001, 2304}, {1024, 4096}}) {
+                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+            }
+        }
+        for (int n : {1, 4, 9, 33}) {
+            for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{256, 2304}, {512, 5120}}) {
+                // plain, then with skipped slots and a per-channel per-expert scale [m, n_mats]
+                test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 8, 2, false, mk.first, n, mk.second));
+                test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 8, 2, false, mk.first, n, mk.second, 0, false, true, 2));
+            }
+        }
+        for (int b : {1, 7}) {
+            for (bool v : {false, true}) {
+                test_cases.emplace_back(new test_get_rows(t, 2304, 5, 4, b, 1, v, false));
+            }
+        }
+        test_cases.emplace_back(new test_cpy(t, GGML_TYPE_F32, {2304, 2, 3, 4}));
     }
 
     // fork: GGML_TYPE_T3_2 (512-weight blocks) has its own cases: the shared type lists feed loops with K = 256
