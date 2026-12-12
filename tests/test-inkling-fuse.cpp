@@ -1131,7 +1131,13 @@ int main(int argc, char ** argv) {
 
     // FWHT_QUANT checks a CUDA fusion that was off by default (GGML_CUDA_FWHT_QUANT_FUSE, now on): on for this process unless
     // the environment says otherwise
+#ifdef _WIN32
+    if (getenv("GGML_CUDA_FWHT_QUANT_FUSE") == nullptr) {
+        _putenv_s("GGML_CUDA_FWHT_QUANT_FUSE", "1");
+    }
+#else
     setenv("GGML_CUDA_FWHT_QUANT_FUSE", "1", 0);
+#endif
 
     ggml_backend_load_all();
     ggml_backend_dev_t dev = ggml_backend_dev_by_name(backend_name.c_str());
