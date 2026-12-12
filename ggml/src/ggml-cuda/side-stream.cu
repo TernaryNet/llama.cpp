@@ -200,14 +200,14 @@ struct side_range {
     const char * end;
 };
 
-void side_add_range(std::vector<side_range> & ranges, const ggml_tensor * t) {
+static void side_add_range(std::vector<side_range> & ranges, const ggml_tensor * t) {
     if (t != nullptr && t->data != nullptr) {
         const char * begin = (const char *) t->data;
         ranges.push_back({ begin, begin + ggml_nbytes(t) });
     }
 }
 
-bool side_ranges_overlap(const std::vector<side_range> & a, const std::vector<side_range> & b) {
+static bool side_ranges_overlap(const std::vector<side_range> & a, const std::vector<side_range> & b) {
     for (const side_range & x : a) {
         for (const side_range & y : b) {
             if (x.begin < y.end && y.begin < x.end) {
@@ -218,7 +218,7 @@ bool side_ranges_overlap(const std::vector<side_range> & a, const std::vector<si
     return false;
 }
 
-void side_collect(const ggml_cgraph * cgraph, const int begin, const int end, std::vector<side_range> & reads, std::vector<side_range> & writes) {
+static void side_collect(const ggml_cgraph * cgraph, const int begin, const int end, std::vector<side_range> & reads, std::vector<side_range> & writes) {
     for (int i = begin; i < end; ++i) {
         const ggml_tensor * node = cgraph->nodes[i];
         if (!ggml_cuda_side_is_kernel(node)) {
