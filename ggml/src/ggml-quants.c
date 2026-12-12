@@ -1084,7 +1084,7 @@ static void u9_2_quantize_sub(const float * GGML_RESTRICT xb, uint8_t * GGML_RES
             const double dls = sqq > 0.0 ? sxq/sqq : 0.0;
             cand[n_cand++] = dls > 0.0 ? t3_2_nearest(dls) : 1;
         }
-        double best_err = INFINITY;
+        double best_err = HUGE_VAL;
         for (int c = 0; c < n_cand; c++) {
             const float d  = t3_2_grid[cand[c]];
             const float id = 1.0f/d;
