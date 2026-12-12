@@ -6183,6 +6183,108 @@ struct test_mul_mat_id_skip : public test_mul_mat_id {
     }
 };
 
+// tiered expert stacks: the routed ids of each token go through two F32 maps (routed id -> row of a stack, -1 for the
+// other stack) to a plain stack and a rich stack of other formats, and the two products are added, as llama-graph's
+// build_lora_mm_id does. The input is one column per token read by every slot, as in a MoE layer's up / gate.
+struct test_mul_mat_id_tier : public test_case {
+    const ggml_type type_lo;
+    const ggml_type type_hi;
+    const int n_expert;
+    const int n_hi;
+    const int n_used;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const bool twice; // a second tiered product with other ids in the same graph: rows a skipped slot leaves unwritten
+                      // would show the first product's values where the allocator reuses its buffers
+
+    std::string vars() override {
+        return VARS_TO_STR9(type_lo, type_hi, n_expert, n_hi, n_used, m, n, k, twice);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    uint64_t op_flops(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return 2 * m * k * n * n_used;
+    }
+
+    test_mul_mat_id_tier(ggml_type type_lo = GGML_TYPE_T3_1, ggml_type type_hi = GGML_TYPE_P5_1, int n_expert = 128,
+            int n_hi = 16, int n_used = 8, int64_t m = 1152, int64_t n = 1, int64_t k = 2304, bool twice = false)
+        : type_lo(type_lo), type_hi(type_hi), n_expert(n_expert), n_hi(n_hi), n_used(n_used), m(m), n(n), k(k), twice(twice) {
+            GGML_ASSERT(0 < n_hi && n_hi < n_expert && n_used <= n_expert);
+        }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a_lo = ggml_new_tensor_3d(ctx, type_lo, k, m, n_expert - n_hi);
+        ggml_set_name(a_lo, "a_lo");
+        ggml_tensor * a_hi = ggml_new_tensor_3d(ctx, type_hi, k, m, n_hi);
+        ggml_set_name(a_hi, "a_hi");
+        ggml_tensor * map_lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_expert);
+        ggml_set_name(map_lo, "map_lo");
+        ggml_tensor * map_hi = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_expert);
+        ggml_set_name(map_hi, "map_hi");
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
+        ggml_set_name(ids, "ids");
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, n);
+        ggml_set_name(b, "b");
+
+        auto tier = [&](ggml_tensor * ids) {
+            ggml_tensor * ids_flat = ggml_reshape_1d(ctx, ids, n_used*n);
+            ggml_tensor * ids_lo = ggml_cast(ctx, ggml_reshape_2d(ctx, ggml_get_rows(ctx, map_lo, ids_flat), n_used, n), GGML_TYPE_I32);
+            ggml_tensor * ids_hi = ggml_cast(ctx, ggml_reshape_2d(ctx, ggml_get_rows(ctx, map_hi, ids_flat), n_used, n), GGML_TYPE_I32);
+            return ggml_add(ctx, ggml_mul_mat_id(ctx, a_lo, b, ids_lo), ggml_mul_mat_id(ctx, a_hi, b, ids_hi));
+        };
+        ggml_tensor * out = tier(ids);
+        if (twice) {
+            ggml_tensor * ids2 = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
+            ggml_set_name(ids2, "ids2");
+            // the first product reduced to one value per token, so its buffers are free before the second one runs
+            out = ggml_add(ctx, tier(ids2), ggml_repeat(ctx, ggml_sum_rows(ctx, ggml_cont(ctx, out)), out));
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::default_random_engine rng(1234 + n_hi);
+        std::vector<int32_t> order(n_expert);
+        for (int e = 0; e < n_expert; ++e) {
+            order[e] = e;
+        }
+        std::shuffle(order.begin(), order.end(), rng);
+        // the rich experts: the first n_hi of a shuffle, in that order; the plain ones in ascending order
+        std::vector<float> lo(n_expert, -1.0f), hi(n_expert, -1.0f);
+        for (int r = 0; r < n_hi; ++r) {
+            hi[order[r]] = (float) r;
+        }
+        for (int e = 0, r = 0; e < n_expert; ++e) {
+            if (hi[e] < 0.0f) {
+                lo[e] = (float) r++;
+            }
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            const std::string name = ggml_get_name(t);
+            if (name == "map_lo" || name == "map_hi") {
+                ggml_backend_tensor_set(t, name == "map_lo" ? lo.data() : hi.data(), 0, n_expert*sizeof(float));
+            } else if (name == "ids" || name == "ids2") {
+                std::vector<int32_t> data(n_used*n);
+                for (int64_t r = 0; r < n; ++r) {
+                    std::shuffle(order.begin(), order.end(), rng);
+                    for (int i = 0; i < n_used; ++i) {
+                        data[r*n_used + i] = order[i];
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (t->type != GGML_TYPE_I32 && !ggml_is_view_op(t->op) && t->op == GGML_OP_NONE) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // MUL_MAT_ID with expert ids repeated within a token's row
 struct test_mul_mat_id_dup : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
@@ -13331,6 +13433,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id_skip(type_a, 128, 8, false, 256, n, 2304, 5));
         }
     }
+    // tiered expert stacks at the Inkling-2-Mini gate / up shapes (2304 -> 1152, 112 plain + 16 rich experts, top-8), every
+    // MUL_MAT_ID path; and each stack alone with skipped slots
+    for (int64_t n : {1, 4, 16, 64, 257}) {
+        test_cases.emplace_back(new test_mul_mat_id_tier(GGML_TYPE_T3_1, GGML_TYPE_P5_1, 128, 16, 8, 1152, n, 2304));
+        test_cases.emplace_back(new test_mul_mat_id_tier(GGML_TYPE_T3_1, GGML_TYPE_P5_1, 128, 16, 8, 1152, n, 2304, true));
+        for (int pattern : {0, 3}) {
+            test_cases.emplace_back(new test_mul_mat_id_skip(GGML_TYPE_T3_1, 112, 8, true, 1152, n, 2304, pattern));
+            test_cases.emplace_back(new test_mul_mat_id_skip(GGML_TYPE_P5_1, 16, 8, true, 1152, n, 2304, pattern));
+        }
+    }
     // few-row MMQ (Q8_0, 9-24 tokens where the GPU has it)
     for (int pattern = 0; pattern < 5; ++pattern) {
         for (int64_t n : {9, 16, 24}) {
@@ -14604,6 +14716,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             }
         }
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 200058, 1, 1152, {1, 1}, {1, 1}));
+    }
+    // tiered gate / up stacks at the Inkling-2-Mini shapes (112 T3_1 + 16 P5_1 experts, top-8)
+    for (int64_t n : {1, 4, 16, 512}) {
+        test_cases.emplace_back(new test_mul_mat_id_tier(GGML_TYPE_T3_1, GGML_TYPE_P5_1, 128, 16, 8, 1152, n, 2304));
     }
 
     // the weight mat-vecs of an Inkling-2-Mini decode token, at their exact shapes: Q8_0 [q; gate; k; v] 2304 -> 8192 at

@@ -610,6 +610,11 @@ enum llm_tensor {
     LLM_TENSOR_FFN_GATE_EXPS,
     LLM_TENSOR_FFN_UP_EXPS,
     LLM_TENSOR_FFN_GATE_UP_EXPS,
+    // tiered expert stacks: the rich gate / up stacks and the routed-id maps of the two stacks
+    LLM_TENSOR_FFN_GATE_EXPS_HI,
+    LLM_TENSOR_FFN_UP_EXPS_HI,
+    LLM_TENSOR_FFN_GU_MAP_LO,
+    LLM_TENSOR_FFN_GU_MAP_HI,
     LLM_TENSOR_FFN_ROT_LAT_SIGNS,
     LLM_TENSOR_FFN_ROT_LAT_HAD,
     LLM_TENSOR_FFN_ROT_FF_SIGNS,
