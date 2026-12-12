@@ -120,12 +120,12 @@ static __global__ void mm_ids_helper(
         int nneg_incl = nneg;
 #pragma unroll
         for (int offset = 1; offset < warp_size; offset *= 2) {
-            const int tmp = __shfl_up_sync(0xFFFFFFFF, nneg_incl, offset, warp_size);
+            const int tmp = ggml_cuda_shfl_up(nneg_incl, offset, warp_size);
             if (int(threadIdx.x) >= offset) {
                 nneg_incl += tmp;
             }
         }
-        const int n_valid = nentries - __shfl_sync(0xFFFFFFFF, nneg_incl, warp_size - 1, warp_size);
+        const int n_valid = nentries - ggml_cuda_shfl(nneg_incl, warp_size - 1, warp_size);
         int col = n_valid + nneg_incl - nneg;
         for (int i = i_lo; i < i_hi; ++i) {
             const int it  = i / n_expert_used;

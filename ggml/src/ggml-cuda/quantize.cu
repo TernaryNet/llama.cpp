@@ -867,7 +867,7 @@ static __global__ void quantize_mmq_few_id_q8_1(
     }
     __syncthreads();
 
-    auto rank = [&](const int i, const int e) {
+    auto rank = [&](const int i, const int e) -> int {
         if (!has_dup) {
             return __popc(tokens[e] & ((1u << (i / n_expert_used)) - 1u));
         }
