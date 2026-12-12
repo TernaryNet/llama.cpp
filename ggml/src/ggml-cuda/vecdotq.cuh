@@ -125,7 +125,9 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
 #define VDR_T3_1_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
 #define VDR_T3_3_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
 #define VDR_T3_4_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
+#define VDR_T3_4_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
 #define VDR_U9_2_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
+#define VDR_U9_2_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
 
 #define VDR_Q2_0_Q8_1_MMVQ 1  // Process one 32-element chunk at a time for parallelism
 #define VDR_Q2_0_Q8_1_MMQ  2  // Q2_0 group 64: 128 bits (4 ints) per block, 2 32-element chunks
@@ -1193,9 +1195,11 @@ static __device__ __forceinline__ float vec_dot_t3_2_q8_1(
     return d * (sumi * ds8f.x - ds8f.y);
 }
 
-// T3_4 (fork): the 8 dp4a operands (digits t = code + 1, 4 byte lanes each) of chunk c (0..3) of sub-block s (0..1) of
-// a block. A sub-block's trit bytes are laid out as a U9_1 part's, decoded as U9_1 decodes one part. The block is 54
-// bytes (2-byte aligned): qs[s] starts at byte 6 + 24 s, so every 32-bit word is two 16-bit loads.
+// T3_4 (fork): the 8 dp4a operands of chunk c (0..3) of sub-block s (0..1) of a block, 4 byte lanes each: digits
+// t = code + 1 (signed_codes = false) or the codes -1..1 as int8 (signed_codes = true). A sub-block's trit bytes are laid
+// out as a U9_1 part's, decoded as U9_1 decodes one part. The block is 54 bytes (2-byte aligned): qs[s] starts at byte
+// 6 + 24 s, so every 32-bit word is two 16-bit loads.
+template <bool signed_codes>
 static __device__ __forceinline__ void t3_4_decode_chunk(const block_t3_4 * __restrict__ bx, const int s, const int c, int * __restrict__ v) {
     const uint16_t * q16 = (const uint16_t *) bx->qs[s];
     const uint32_t W  = q16[2*c] | ((uint32_t) q16[2*c + 1] << 16);  // qs[s][4c .. 4c+3]
@@ -1203,15 +1207,21 @@ static __device__ __forceinline__ void t3_4_decode_chunk(const block_t3_4 * __re
     const uint32_t sh = bx->qh[s][c >> 1];
     uint32_t P[9];
     u9_1_part_p(W, V, sh, c, P);
+    uint32_t dw[8];
     uint32_t prev = 0;
 #pragma unroll
     for (int i = 0; i < 5; ++i) {
-        v[i] = (int) (P[i] - 3u*prev);
+        dw[i] = P[i] - 3u*prev;
         prev = P[i];
     }
-    v[5] = (int) (P[5] * 0xFFFFFD01u);
-    v[6] = (int) (P[6] * 0xFFFFFD01u);
-    v[7] = (int) (P[7] - 3u*P[8]);
+    dw[5] = P[5] * 0xFFFFFD01u;
+    dw[6] = P[6] * 0xFFFFFD01u;
+    dw[7] = P[7] - 3u*P[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        // lanes 0..2 -> int8 -1..1
+        v[i] = signed_codes ? (int) ((dw[i] + 0x7F7F7F7Fu) ^ 0x80808080u) : (int) dw[i];
+    }
 }
 
 static __device__ __forceinline__ float vec_dot_t3_4_q8_1(
@@ -1226,7 +1236,7 @@ static __device__ __forceinline__ float vec_dot_t3_4_q8_1(
 
     const float d = t3_2_grid[bx->k[s]];
     int v[8];
-    t3_4_decode_chunk(bx, s, iqs & 3, v);
+    t3_4_decode_chunk<false>(bx, s, iqs & 3, v);
 
     int sumi = 0;
 #pragma unroll
