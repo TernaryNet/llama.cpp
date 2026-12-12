@@ -14684,6 +14684,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 4096, 1, 4096));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 8192, 1, 8192));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 1024, 7, 1024));  // many rows
+    // the block counts of rotated inputs of a token and of 16 (DeepSeek-V4.1: 5120 / 1024, 2304 / 256, 1280 / 256,
+    // 4096 / 1024 a group x 8 groups, 8192 / 1024)
+    for (int64_t n_tok : {1, 16}) {
+        for (auto [b, n_blk] : std::vector<std::pair<int64_t, int64_t>>{{1024, 5}, {256, 9}, {256, 5}, {1024, 32}, {1024, 8}}) {
+            test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, b, n_blk*n_tok, b));
+        }
+    }
+    // a grouped low-rank output projection (DeepSeek-V4.1 attn_output_a): one matrix a group, the groups in dim 2
+    for (int64_t n : {1, 4, 32}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_U27_1, GGML_TYPE_F32, 1024, n, 4096, {8, 1}, {1, 1}));
+    }
 
     // src1 precision: few-row paths, aligned tiles, partial tiles (K and output), broadcast batches
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0}) {

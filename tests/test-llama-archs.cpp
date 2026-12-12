@@ -2053,6 +2053,7 @@ enum tier_layout {
     TIER_LAYOUT_GU_DOWN,  // gate and up share one partition and the ffn_gu_map pair, down has its own pair
     TIER_LAYOUT_SEPARATE, // gate, up and down each have their own partition and map pair
     TIER_LAYOUT_DOWN,     // only the down stacks are split
+    TIER_LAYOUT_MIXED,    // own map pairs; per layer with experts in turn: down only, gate only, up + down, all three
 };
 
 enum tier_fault {
@@ -2125,6 +2126,7 @@ static int write_tiered_gguf(const std::string & src, const std::string & dst, c
     std::map<std::string, tier_partition> partitions; // by map prefix, e.g. blk.3.ffn_gu
     bool fault_done = false;
     int n_changed = 0;
+    std::map<int, int> mixed_patterns; // layer -> pattern of TIER_LAYOUT_MIXED, in the order the layers come
     const std::regex re_stack(R"(^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$)");
     const std::regex re_stack_scale(R"(^blk\.\d+\.ffn_(gate|up|down)_exps\.(scale|input_scale)$)");
     // the scale of a stack (or of one part of it) with the experts in the given order
@@ -2146,7 +2148,14 @@ static int write_tiered_gguf(const std::string & src, const std::string & dst, c
         std::cmatch match;
         const bool is_stack = std::regex_match(name, match, re_stack) && ggml_n_dims(t) == 3 && t->ne[2] >= 2;
         const std::string kind = is_stack ? match[2].str() : "";
-        if (!is_stack || layout == TIER_LAYOUT_NONE || (layout == TIER_LAYOUT_DOWN && kind != "down")) {
+        bool split = is_stack && layout != TIER_LAYOUT_NONE && (layout != TIER_LAYOUT_DOWN || kind == "down");
+        if (split && layout == TIER_LAYOUT_MIXED) {
+            const int il = std::stoi(match[1].str());
+            const auto it_p = mixed_patterns.emplace(il, (int) mixed_patterns.size() % 4).first;
+            static const char * const tiered[4] = { "down", "gate", "up down", "gate up down" };
+            split = std::regex_search(tiered[it_p->second], std::regex("\\b" + kind + "\\b"));
+        }
+        if (!split) {
             gguf_add_tensor(gguf_dst.get(), t);
             if (is_stack && add_scales) {
                 std::vector<int32_t> all(t->ne[2]);
@@ -2274,12 +2283,12 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
     for (const llm_arch & arch : llama_arch_all()) {
         max_arch_name_length = std::max(max_arch_name_length, strlen(llama_arch_name(arch)));
     }
-    const std::string template_row = "|%" + std::to_string(max_arch_name_length) + "s|%10s|%10s|%10s|%10s|%10s|%10s|%s\n";
+    const std::string template_row = "|%" + std::to_string(max_arch_name_length) + "s|%10s|%10s|%10s|%10s|%10s|%10s|%10s|%s\n";
 
     size_t n_tests  = 0;
     size_t n_failed = 0;
     common_log_flush(common_log_main());
-    LOG(template_row.c_str(), "Model arch.", "gu + down", "separate", "down", "scaled", "swap", "bad row", "Status");
+    LOG(template_row.c_str(), "Model arch.", "gu + down", "separate", "down", "mixed", "scaled", "swap", "bad row", "Status");
 
     for (const llm_arch & arch : llama_arch_all()) {
         if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !arch_supported(arch) || !moe_implemented(arch)) {
@@ -2296,8 +2305,10 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
         const std::string path_plain = get_tmp_gguf_path();
         const std::string path_tier  = get_tmp_gguf_path();
         const std::string path_scaled = get_tmp_gguf_path();
-        // gu + down, separate, down, scaled, swap, bad row
-        std::string res[6] = { "-", "-", "-", "-", "-", "-" };
+        // gu + down, separate, down, mixed, scaled, swap, bad row
+        std::string res[7] = { "-", "-", "-", "-", "-", "-", "-" };
+        // the largest difference of a split model that must match: a control must stand well above it
+        double d_pass_max = 0.0;
         std::string status = "OK";
         bool ok = true;
         // the archs with tiered releases: the controls must bite, and their stacks must take scales
@@ -2311,9 +2322,9 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
             // the reference: the unsplit model, from its file
             const std::vector<float> logits_ref = get_file_logits(path_plain, seed, stdev, devs, tokens);
 
-            const tier_layout layouts[3] = { TIER_LAYOUT_GU_DOWN, TIER_LAYOUT_SEPARATE, TIER_LAYOUT_DOWN };
+            const tier_layout layouts[4] = { TIER_LAYOUT_GU_DOWN, TIER_LAYOUT_SEPARATE, TIER_LAYOUT_DOWN, TIER_LAYOUT_MIXED };
             bool any_split = false;
-            for (int il = 0; il < 3; il++) {
+            for (int il = 0; il < 4; il++) {
                 if (write_tiered_gguf(path_plain, path_tier, layouts[il], TIER_FAULT_NONE, seed + il) == 0) {
                     continue;
                 }
@@ -2322,6 +2333,7 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
                 char buf[16];
                 snprintf(buf, sizeof(buf), "%.2e", d);
                 res[il] = buf;
+                d_pass_max = d > d_pass_max || std::isnan(d) ? d : d_pass_max;
                 if (!(d <= nmse_max)) {
                     ok = false;
                 }
@@ -2335,11 +2347,11 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
                 const double d_swap = nmse(logits_ref, get_file_logits(path_tier, seed, stdev, devs, tokens));
                 char buf[16];
                 snprintf(buf, sizeof(buf), "%.2e", d_swap);
-                res[4] = buf;
+                res[5] = buf;
                 const bool must_reach = must_tier;
                 if (d_swap == 0.0 && !must_reach) {
                     status = "swap has no effect";
-                } else if (!(d_swap > std::max(10.0*nmse_max, 1e-12))) {
+                } else if (!(d_swap > std::max(1e3*d_pass_max, 1e-12))) {
                     ok = false;
                 }
 
@@ -2355,7 +2367,7 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
                     refused = ud.map_refused;
                 }
                 ud.verbosity = verbosity;
-                res[5] = refused ? "refused" : "NOT REFUSED";
+                res[6] = refused ? "refused" : "NOT REFUSED";
                 ok = ok && refused;
 
                 // every stack with a per-channel per-expert weight scale, split with the stack: the scaled unsplit model's
@@ -2366,7 +2378,7 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
                     ud.verbosity = LOG_LEVEL_OUTPUT;
                     try {
                         logits_scaled = get_file_logits(path_scaled, seed, stdev, devs, tokens);
-                        scaled_ok = nmse(logits_ref, logits_scaled) > std::max(10.0*nmse_max, 1e-12);
+                        scaled_ok = nmse(logits_ref, logits_scaled) > std::max(1e3*d_pass_max, 1e-12);
                     } catch (const std::runtime_error &) {
                         scaled_ok = false;
                     }
@@ -2374,19 +2386,19 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
                 }
                 if (!scaled_ok) {
                     // the arch takes no scales on its expert stacks, split or not
-                    res[3] = "n/a";
+                    res[4] = "n/a";
                     if (must_tier) {
                         ok = false;
                     }
                 } else {
                     double d_max = 0.0;
-                    for (const tier_layout layout : { TIER_LAYOUT_GU_DOWN, TIER_LAYOUT_SEPARATE }) {
+                    for (const tier_layout layout : { TIER_LAYOUT_GU_DOWN, TIER_LAYOUT_SEPARATE, TIER_LAYOUT_MIXED }) {
                         write_tiered_gguf(path_plain, path_tier, layout, TIER_FAULT_NONE, seed + 11 + (int) layout, true);
                         const double d = nmse(logits_scaled, get_file_logits(path_tier, seed, stdev, devs, tokens));
                         d_max = d > d_max || std::isnan(d) ? d : d_max;
                     }
                     snprintf(buf, sizeof(buf), "%.2e", d_max);
-                    res[3] = buf;
+                    res[4] = buf;
                     if (!(d_max <= nmse_max)) {
                         ok = false;
                     }
@@ -2403,7 +2415,7 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
 
         if (status == "no expert stacks" || (ok && status == "swap has no effect")) {
             LOG(template_row.c_str(), llama_arch_name(arch), res[0].c_str(), res[1].c_str(), res[2].c_str(), res[3].c_str(), res[4].c_str(),
-                res[5].c_str(), status.c_str());
+                res[5].c_str(), res[6].c_str(), status.c_str());
             continue;
         }
         n_tests++;
@@ -2414,7 +2426,7 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
             }
         }
         LOG(template_row.c_str(), llama_arch_name(arch), res[0].c_str(), res[1].c_str(), res[2].c_str(), res[3].c_str(), res[4].c_str(),
-            res[5].c_str(), ok ? "\033[1;32mOK\033[0m" : ("\033[1;31m" + status + "\033[0m").c_str());
+            res[5].c_str(), res[6].c_str(), ok ? "\033[1;32mOK\033[0m" : ("\033[1;31m" + status + "\033[0m").c_str());
     }
 
     if (n_tests == 0) {
@@ -2666,7 +2678,7 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
                 const double dk = nmse(logits_ref, get_file_logits(path_rot, seed, stdev, devs, tokens));
                 n_controls++;
                 d_ctrl_min = std::min(d_ctrl_min, dk);
-                if (!(dk > 100.0*nmse_max)) {
+                if (!(dk > std::max(1e3*d, 1e-12))) {
                     ok = false;
                     snprintf(buf, sizeof(buf), "; %s unlisted: nmse %.2e", kind.c_str(), dk);
                     line += buf;
