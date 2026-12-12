@@ -325,32 +325,10 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
         }
 
         layer.ffn_gate_inp  = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", il), { n_embd, n_expert }, flags);
-        // tiered expert stacks (optional): a projection with a _hi stack is split over two stacks,
-        // each holding as many experts as the file says
-        auto n_exp_of = [&](llm_tensor t) -> int64_t {
-            const ggml_tensor * meta = ml.get_tensor_meta(tn(t, "weight", il).str().c_str());
-            return meta ? meta->ne[2] : 0;
-        };
-        const int64_t n_gu_hi = n_exp_of(LLM_TENSOR_FFN_GATE_EXPS_HI);
-        const int64_t n_dn_hi = n_exp_of(LLM_TENSOR_FFN_DOWN_EXPS_HI);
-        const int64_t n_dn_lo = n_dn_hi ? n_exp_of(LLM_TENSOR_FFN_DOWN_EXPS) : n_expert;
-        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_dn_lo }, flags);
-        if (n_gu_hi) {
-            const int64_t n_gu_lo = n_exp_of(LLM_TENSOR_FFN_GATE_EXPS);
-            layer.ffn_gate_exps    = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS,    "weight", il), { n_embd, n_ff_exp, n_gu_lo }, flags);
-            layer.ffn_up_exps      = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,      "weight", il), { n_embd, n_ff_exp, n_gu_lo }, flags);
-            layer.ffn_gate_exps_hi = create_tensor(tn(LLM_TENSOR_FFN_GATE_EXPS_HI, "weight", il), { n_embd, n_ff_exp, n_gu_hi }, flags);
-            layer.ffn_up_exps_hi   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS_HI,   "weight", il), { n_embd, n_ff_exp, n_gu_hi }, flags);
-            layer.ffn_gu_map_lo    = create_tensor(tn(LLM_TENSOR_FFN_GU_MAP_LO,    "weight", il), { 1, n_expert }, flags);
-            layer.ffn_gu_map_hi    = create_tensor(tn(LLM_TENSOR_FFN_GU_MAP_HI,    "weight", il), { 1, n_expert }, flags);
-        } else {
-            create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
-        }
-        if (n_dn_hi) {
-            layer.ffn_down_exps_hi = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS_HI, "weight", il), { n_ff_exp, n_embd, n_dn_hi }, flags);
-            layer.ffn_down_map_lo  = create_tensor(tn(LLM_TENSOR_FFN_DOWN_MAP_LO,  "weight", il), { 1, n_expert }, flags);
-            layer.ffn_down_map_hi  = create_tensor(tn(LLM_TENSOR_FFN_DOWN_MAP_HI,  "weight", il), { 1, n_expert }, flags);
-        }
+        // tiered expert stacks (optional): create_tensor splits a projection over its plain and rich stacks when the
+        // file holds the _hi stack, and makes the maps (the generic step, any arch)
+        layer.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", il), { n_ff_exp, n_embd, n_expert }, flags);
+        create_tensor_gate_up_exps(layer, il, n_embd, n_ff_exp, n_expert, flags);
 
         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
         layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);
@@ -1291,13 +1269,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         return cur;
     }
 
-    // tiered expert stacks: build_lora_mm_id splits these projections over their two stacks
-    {
-        const auto & ly = model.layers[il];
-        moe_tier_lo[0] = ly.ffn_gate_exps; moe_tier_hi[0] = ly.ffn_gate_exps_hi; moe_tier_map_lo[0] = ly.ffn_gu_map_lo;   moe_tier_map_hi[0] = ly.ffn_gu_map_hi;
-        moe_tier_lo[1] = ly.ffn_up_exps;   moe_tier_hi[1] = ly.ffn_up_exps_hi;   moe_tier_map_lo[1] = ly.ffn_gu_map_lo;   moe_tier_map_hi[1] = ly.ffn_gu_map_hi;
-        moe_tier_lo[2] = ly.ffn_down_exps; moe_tier_hi[2] = ly.ffn_down_exps_hi; moe_tier_map_lo[2] = ly.ffn_down_map_lo; moe_tier_map_hi[2] = ly.ffn_down_map_hi;
-    }
     // a shared expert that reads the input through the rotation of the routed experts' input: that one transform
     // ahead of the router, so that the router with the routed experts and the shared expert both start behind it
     // (two chains that do not read each other)
@@ -1322,10 +1293,6 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
             LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
             nullptr, model.layers[il].ffn_gate_up_exps);
     cb(moe_out, "ffn_moe_out", il);
-    for (int t = 0; t < 3; ++t) {
-        moe_tier_lo[t] = moe_tier_hi[t] = moe_tier_map_lo[t] = moe_tier_map_hi[t] = nullptr;
-    }
-    moe_tier_ids_cache.clear();
 
     // shared experts, as in the Qwen3Next reference
     if (model.layers[il].ffn_up_shexp != nullptr) {

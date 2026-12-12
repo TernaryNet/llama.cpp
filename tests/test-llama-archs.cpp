@@ -17,6 +17,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <map>
+#include <numeric>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -190,6 +192,7 @@ static void usage(char ** argv) {
     LOG("  -b, --backend <backend>  Run only on the given backend device\n");
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
+    LOG("  --tiers                  Check MoE models with their expert stacks split into plain and rich stacks\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -260,7 +263,8 @@ struct kv_writer {
     }
 };
 
-static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0) {
+// n_expert > 0 sets the expert count of a MoE model (the tier check needs more experts than a token uses)
+static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const uint32_t n_layer_min = 0, const uint32_t n_expert = 0) {
     gguf_context_ptr ret(gguf_init_empty());
     kv_writer ms(arch, ret.get());
     const uint32_t n_ctx = 256;
@@ -848,7 +852,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_EXPERT_LATENT_LENGTH,       arch == LLM_ARCH_HY_V4_FLASH ? uint32_t(64) : n_ff);
         ms.add_kv(LLM_KV_INTERLEAVE_MOE_LAYER_STEP,  uint32_t(2));
         // with more experts than a ubatch uses, the copy of the used experts in host memory skips some of them
-        ms.add_kv(LLM_KV_EXPERT_COUNT,               uint32_t(host_experts_test(arch) ? 64 : arch == LLM_ARCH_CLOVER_MOE ? 4 : 2));
+        ms.add_kv(LLM_KV_EXPERT_COUNT,               n_expert > 0 ? n_expert : uint32_t(host_experts_test(arch) ? 64 : arch == LLM_ARCH_CLOVER_MOE ? 4 : 2));
         ms.add_kv(LLM_KV_EXPERT_USED_COUNT,          uint32_t(arch == LLM_ARCH_ZAYA1 ? 1 : 2)); // ZAYA routes top-1
         ms.add_kv(LLM_KV_EXPERT_SHARED_COUNT,        uint32_t(1));
 
@@ -2039,6 +2043,307 @@ static bool add_rpc_devices(const std::string & endpoints) {
     return true;
 }
 
+// tiered expert stacks: a plain stack ffn_<k>_exps.weight split into a plain part (same name) and a rich part
+// ffn_<k>_exps_hi.weight, with F32 maps [1, n_expert] from the expert to its row in each stack (-1: not in that stack)
+enum tier_layout {
+    TIER_LAYOUT_GU_DOWN,  // gate and up share one partition and the ffn_gu_map pair, down has its own pair
+    TIER_LAYOUT_SEPARATE, // gate, up and down each have their own partition and map pair
+    TIER_LAYOUT_DOWN,     // only the down stacks are split
+};
+
+enum tier_fault {
+    TIER_FAULT_NONE,
+    TIER_FAULT_SWAP,  // every map names two experts' rows the other way round: valid maps, the wrong weights
+    TIER_FAULT_RANGE, // the map of the first split stack names a row past the end of its stack: the load must refuse it
+};
+
+struct tier_partition {
+    std::vector<int32_t> order[2]; // order[s][r]: the expert in row r of stack s (0 plain, 1 rich)
+    std::vector<int32_t> rows[2];  // rows[s][e]: the row of expert e in stack s, -1 if it is in the other stack
+};
+
+// a random partition with both stacks non-empty, and the rows of each stack in a random order
+static tier_partition make_tier_partition(const int64_t n_expert, std::mt19937 & gen) {
+    GGML_ASSERT(n_expert >= 2);
+    std::vector<int32_t> experts(n_expert);
+    std::iota(experts.begin(), experts.end(), 0);
+    std::shuffle(experts.begin(), experts.end(), gen);
+    const int64_t n_hi = std::uniform_int_distribution<int64_t>(1, n_expert - 1)(gen);
+    tier_partition p;
+    p.order[1].assign(experts.begin(), experts.begin() + n_hi);
+    p.order[0].assign(experts.begin() + n_hi, experts.end());
+    for (int s = 0; s < 2; s++) {
+        p.rows[s].assign(n_expert, -1);
+        for (size_t r = 0; r < p.order[s].size(); r++) {
+            p.rows[s][p.order[s][r]] = (int32_t) r;
+        }
+    }
+    return p;
+}
+
+// rewrites the model file src with its expert stacks split per layout; returns the number of stacks split
+static int write_tiered_gguf(const std::string & src, const std::string & dst, const tier_layout layout, const tier_fault fault, const size_t seed) {
+    ggml_context * ctx_src_raw = nullptr;
+    gguf_context_ptr gguf_src(gguf_init_from_file(src.c_str(), { /*no_alloc =*/ false, /*ctx =*/ &ctx_src_raw }));
+    if (!gguf_src) {
+        throw std::runtime_error("failed to read " + src);
+    }
+    ggml_context_ptr ctx_src(ctx_src_raw);
+    const int64_t n_tensors = gguf_get_n_tensors(gguf_src.get());
+
+    size_t mem = 0;
+    for (int64_t i = 0; i < n_tensors; i++) {
+        const ggml_tensor * t = ggml_get_tensor(ctx_src.get(), gguf_get_tensor_name(gguf_src.get(), i));
+        // a split stack's two parts, and up to two maps
+        mem += ggml_nbytes(t) + 4*(ggml_tensor_overhead() + GGML_MEM_ALIGN) + 2*t->ne[2]*sizeof(float);
+    }
+    ggml_context_ptr ctx_dst(ggml_init({ mem, nullptr, /*no_alloc =*/ false }));
+    gguf_context_ptr gguf_dst(gguf_init_empty());
+    gguf_set_kv(gguf_dst.get(), gguf_src.get());
+
+    std::mt19937 gen(seed);
+    std::map<std::string, tier_partition> partitions; // by map prefix, e.g. blk.3.ffn_gu
+    bool fault_done = false;
+    int n_split = 0;
+    const std::regex re_stack(R"(^blk\.(\d+)\.ffn_(gate|up|down)_exps\.weight$)");
+    for (int64_t i = 0; i < n_tensors; i++) {
+        const char * name = gguf_get_tensor_name(gguf_src.get(), i);
+        ggml_tensor * t = ggml_get_tensor(ctx_src.get(), name);
+        std::cmatch match;
+        const bool is_stack = std::regex_match(name, match, re_stack) && ggml_n_dims(t) == 3 && t->ne[2] >= 2;
+        const std::string kind = is_stack ? match[2].str() : "";
+        if (!is_stack || (layout == TIER_LAYOUT_DOWN && kind != "down")) {
+            gguf_add_tensor(gguf_dst.get(), t);
+            continue;
+        }
+        const std::string map_kind = layout == TIER_LAYOUT_GU_DOWN && kind != "down" ? "gu" : kind;
+        const std::string prefix   = "blk." + match[1].str() + ".ffn_" + map_kind;
+        auto it = partitions.find(prefix);
+        const bool new_maps = it == partitions.end();
+        if (new_maps) {
+            it = partitions.emplace(prefix, make_tier_partition(t->ne[2], gen)).first;
+        }
+        const tier_partition & p = it->second;
+
+        // the two parts hold the experts' weights in the partition's row order
+        ggml_tensor * parts[2];
+        for (int s = 0; s < 2; s++) {
+            parts[s] = ggml_new_tensor_3d(ctx_dst.get(), t->type, t->ne[0], t->ne[1], (int64_t) p.order[s].size());
+            ggml_set_name(parts[s], s == 0 ? name : (std::string(name).substr(0, strlen(name) - strlen(".weight")) + "_hi.weight").c_str());
+            for (size_t r = 0; r < p.order[s].size(); r++) {
+                memcpy((char *) parts[s]->data + r*parts[s]->nb[2], (const char *) t->data + p.order[s][r]*t->nb[2], t->nb[2]);
+            }
+            gguf_add_tensor(gguf_dst.get(), parts[s]);
+        }
+        n_split++;
+
+        if (new_maps) {
+            std::vector<int32_t> rows[2] = { p.rows[0], p.rows[1] };
+            if (fault == TIER_FAULT_SWAP || (fault == TIER_FAULT_RANGE && !fault_done)) {
+                // a stack with two rows
+                const int s = p.order[0].size() >= 2 ? 0 : 1;
+                GGML_ASSERT(p.order[s].size() >= 2);
+                const int32_t e0 = p.order[s][0];
+                const int32_t e1 = p.order[s][1];
+                if (fault == TIER_FAULT_SWAP) {
+                    std::swap(rows[s][e0], rows[s][e1]);
+                } else {
+                    rows[s][e0] = (int32_t) p.order[s].size();
+                }
+                fault_done = true;
+            }
+            for (int s = 0; s < 2; s++) {
+                ggml_tensor * m = ggml_new_tensor_2d(ctx_dst.get(), GGML_TYPE_F32, 1, t->ne[2]);
+                ggml_set_name(m, (prefix + (s == 0 ? "_map_lo.weight" : "_map_hi.weight")).c_str());
+                for (int64_t e = 0; e < t->ne[2]; e++) {
+                    ((float *) m->data)[e] = (float) rows[s][e];
+                }
+                gguf_add_tensor(gguf_dst.get(), m);
+            }
+        }
+    }
+    if (n_split > 0 && !gguf_write_to_file(gguf_dst.get(), dst.c_str(), /*only_meta =*/ false)) {
+        throw std::runtime_error("failed to write " + dst);
+    }
+    return n_split;
+}
+
+// the logits of a model file; on the CPU alone unless devs names devices
+static std::vector<float> get_file_logits(const std::string & path, const size_t seed, const float stdev,
+        const std::vector<ggml_backend_dev_t> & devs, const std::vector<llama_token> & tokens) {
+    FILE * file = fopen(path.c_str(), "rb");
+    if (file == nullptr) {
+        throw std::runtime_error("failed to open " + path);
+    }
+    std::vector<float> logits;
+    try {
+        auto model_and_ctx = get_model_and_ctx(nullptr, file, seed, stdev, devs);
+        logits = get_logits(model_and_ctx.first.get(), model_and_ctx.second.get(), tokens, false);
+    } catch (const std::runtime_error &) {
+        fclose(file);
+        throw;
+    }
+    fclose(file);
+    return logits;
+}
+
+// each MoE arch with its expert stacks split into plain and rich stacks: the same weights, so the logits must match the
+// unsplit model's (bit for bit on the CPU, where a skipped slot is an exact zero); a map naming the wrong rows must change
+// them, and a map naming a row past its stack must be refused at load
+static int test_tiers(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+        bool map_refused = false; // the loader logged its refusal of a tier map
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        user_data_t * ud = (user_data_t *) user_data;
+        if (level == GGML_LOG_LEVEL_ERROR && strstr(text, "tier map") != nullptr) {
+            ud->map_refused = true;
+        }
+        int verbosity = common_log_get_verbosity(level);
+        if (verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    std::vector<ggml_backend_dev_t> devs;
+    if (target_backend != nullptr) {
+        devs.push_back(ggml_backend_dev_by_name(target_backend));
+    }
+    // bit-exact on the CPU; a device may pick other kernels for the smaller stacks
+    const double nmse_max = devs.empty() ? 0.0 : 1e-6;
+    const std::vector<llama_token> tokens = get_tokens(64, 128, seed);
+
+    size_t max_arch_name_length = 0;
+    for (const llm_arch & arch : llama_arch_all()) {
+        max_arch_name_length = std::max(max_arch_name_length, strlen(llama_arch_name(arch)));
+    }
+    const std::string template_row = "|%" + std::to_string(max_arch_name_length) + "s|%10s|%10s|%10s|%10s|%10s|%s\n";
+
+    size_t n_tests  = 0;
+    size_t n_failed = 0;
+    common_log_flush(common_log_main());
+    LOG(template_row.c_str(), "Model arch.", "gu + down", "separate", "down", "swap", "bad row", "Status");
+
+    for (const llm_arch & arch : llama_arch_all()) {
+        if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !arch_supported(arch) || !moe_implemented(arch)) {
+            continue;
+        }
+        if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT || !llama_arch_supports_save(arch)) {
+            continue;
+        }
+        const bool encode = arch == LLM_ARCH_T5 || arch == LLM_ARCH_DREAM || arch == LLM_ARCH_LLADA || arch == LLM_ARCH_LLADA_MOE || arch == LLM_ARCH_RND1;
+        if (encode) {
+            continue;
+        }
+
+        const std::string path_plain = get_tmp_gguf_path();
+        const std::string path_tier  = get_tmp_gguf_path();
+        std::string res[5] = { "-", "-", "-", "-", "-" };
+        std::string status = "OK";
+        bool ok = true;
+        try {
+            {
+                gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, /*moe =*/ true, 0, /*n_expert =*/ 8);
+                llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+                llama_model_save_to_file(model.get(), path_plain.c_str());
+            }
+            // the reference: the unsplit model, from its file
+            const std::vector<float> logits_ref = get_file_logits(path_plain, seed, stdev, devs, tokens);
+
+            const tier_layout layouts[3] = { TIER_LAYOUT_GU_DOWN, TIER_LAYOUT_SEPARATE, TIER_LAYOUT_DOWN };
+            bool any_split = false;
+            for (int il = 0; il < 3; il++) {
+                if (write_tiered_gguf(path_plain, path_tier, layouts[il], TIER_FAULT_NONE, seed + il) == 0) {
+                    continue;
+                }
+                any_split = true;
+                const double d = nmse(logits_ref, get_file_logits(path_tier, seed, stdev, devs, tokens));
+                char buf[16];
+                snprintf(buf, sizeof(buf), "%.2e", d);
+                res[il] = buf;
+                if (!(d <= nmse_max)) {
+                    ok = false;
+                }
+            }
+            if (!any_split) {
+                status = "no expert stacks";
+            } else {
+                // the swapped maps must change the logits; if they do not, the swap does not reach the logits in this
+                // fixture and the matches above prove nothing. The archs with tiered releases must be sensitive to it.
+                write_tiered_gguf(path_plain, path_tier, TIER_LAYOUT_SEPARATE, TIER_FAULT_SWAP, seed + 7);
+                const double d_swap = nmse(logits_ref, get_file_logits(path_tier, seed, stdev, devs, tokens));
+                char buf[16];
+                snprintf(buf, sizeof(buf), "%.2e", d_swap);
+                res[3] = buf;
+                const bool must_reach = arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_DEEPSEEK41;
+                if (d_swap == 0.0 && !must_reach) {
+                    status = "swap has no effect";
+                } else if (!(d_swap > std::max(10.0*nmse_max, 1e-12))) {
+                    ok = false;
+                }
+
+                // the out-of-range row must be refused at load; mute the expected error log
+                write_tiered_gguf(path_plain, path_tier, TIER_LAYOUT_SEPARATE, TIER_FAULT_RANGE, seed + 8);
+                bool refused = false;
+                ud.verbosity = LOG_LEVEL_OUTPUT;
+                ud.map_refused = false;
+                try {
+                    get_file_logits(path_tier, seed, stdev, devs, tokens);
+                } catch (const std::runtime_error &) {
+                    // refused for its map, not for anything else
+                    refused = ud.map_refused;
+                }
+                ud.verbosity = verbosity;
+                res[4] = refused ? "refused" : "NOT REFUSED";
+                ok = ok && refused;
+            }
+        } catch (const std::runtime_error & err) {
+            ud.verbosity = verbosity;
+            ok = false;
+            status = std::string("error: ") + err.what();
+        }
+        std::filesystem::remove(path_plain);
+        std::filesystem::remove(path_tier);
+
+        if (status == "no expert stacks" || (ok && status == "swap has no effect")) {
+            LOG(template_row.c_str(), llama_arch_name(arch), res[0].c_str(), res[1].c_str(), res[2].c_str(), res[3].c_str(), res[4].c_str(), status.c_str());
+            continue;
+        }
+        n_tests++;
+        if (!ok) {
+            n_failed++;
+            if (status == "OK") {
+                status = "FAIL";
+            }
+        }
+        LOG(template_row.c_str(), llama_arch_name(arch), res[0].c_str(), res[1].c_str(), res[2].c_str(), res[3].c_str(), res[4].c_str(),
+            ok ? "\033[1;32mOK\033[0m" : ("\033[1;31m" + status + "\033[0m").c_str());
+    }
+
+    if (n_tests == 0) {
+        LOG("Summary: no tests executed\n");
+    } else if (n_failed == 0) {
+        LOG("Summary: all %zu test(s) passed\n", n_tests);
+    } else {
+        LOG("Summary: %zu test(s) executed, %zu failed\n", n_tests, n_failed);
+    }
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return n_failed == 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -2053,6 +2358,7 @@ int main(int argc, char ** argv) {
     std::string out;
     const char * target_backend = nullptr;
     bool kv_shift = false;
+    bool tiers = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2132,6 +2438,8 @@ int main(int argc, char ** argv) {
             }
         } else if (strcmp(argv[i], "--kv-shift") == 0) {
             kv_shift = true;
+        } else if (strcmp(argv[i], "--tiers") == 0) {
+            tiers = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2152,6 +2460,9 @@ int main(int argc, char ** argv) {
         }
         if (kv_shift) {
             return test_kv_shift(arch_filter, seed, stdev, verbosity);
+        }
+        if (tiers) {
+            return test_tiers(arch_filter, seed, stdev, verbosity, target_backend);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {

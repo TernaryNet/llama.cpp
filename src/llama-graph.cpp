@@ -1798,6 +1798,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     cross            (params.cross),
     moe_cache        (params.moe_cache),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
+    tiers            (model.tiers.map.empty() ? nullptr : &model.tiers),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
     h_nextn_dev      (params.h_nextn_dev),
@@ -2005,10 +2006,7 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     // tiered expert stacks: each routed id -> its row in the plain stack and in the rich stack, -1
     // (a skipped slot, a zero row) in the stack that does not hold it; the expert's product is the sum of the two
-    for (int t = 0; t < 3; ++t) {
-        if (moe_tier_hi[t] == nullptr || w != moe_tier_lo[t]) {
-            continue;
-        }
+    if (const llama_tier_stack * tier = tiers ? tiers->find(w) : nullptr) {
         GGML_ASSERT(slots == nullptr && "tiered expert stacks and the MoE cache do not mix");
         GGML_ASSERT(w_s == nullptr && x_s == nullptr && loras->empty() && "tiered expert stacks: no scales, no LoRA");
         const int64_t n_used = ids->ne[0];
@@ -2034,14 +2032,14 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         };
         // graph order of a tiered projection: the inputs of the two products, the ids of the two stacks, product,
         // product, sum, with nothing in between. A backend can then run the id lookups and the products as one.
-        ggml_tensor * cur_hi = build_hadamard_input(moe_tier_hi[t], cur);
+        ggml_tensor * cur_hi = build_hadamard_input(tier->hi, cur);
         ggml_build_forward_expand(gf, cur_mm);
         ggml_build_forward_expand(gf, cur_hi);
-        ggml_tensor * ids_lo = tier_ids(moe_tier_map_lo[t]);
-        ggml_tensor * ids_hi = tier_ids(moe_tier_map_hi[t]);
+        ggml_tensor * ids_lo = tier_ids(tier->map_lo);
+        ggml_tensor * ids_hi = tier_ids(tier->map_hi);
         ggml_tensor * sum = ggml_add(ctx0,
                 ggml_mul_mat_id(ctx0, w, cur_mm, ids_lo),
-                ggml_mul_mat_id(ctx0, moe_tier_hi[t], cur_hi, ids_hi));
+                ggml_mul_mat_id(ctx0, tier->hi, cur_hi, ids_hi));
         ggml_build_forward_expand(gf, sum);
         return sum;
     }

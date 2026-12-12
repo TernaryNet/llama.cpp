@@ -263,6 +263,14 @@ set_tests_properties(test-generate-models PROPERTIES
     FIXTURES_SETUP generate-models
 )
 
+# every MoE arch with its expert stacks split into plain and rich stacks with maps, against the unsplit model
+llama_test(
+    test-llama-archs
+    NAME test-llama-archs-tiers
+    LABEL "main behavior backend"
+    ARGS --tiers -s 1
+)
+
 # Target model for test-speculative-rejection-sampling
 set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
 file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")

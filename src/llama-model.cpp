@@ -2199,6 +2199,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+    validate_tier_maps();
 
     return true;
 }
@@ -2588,7 +2589,140 @@ void llama_model_base::load_tensors_hadamard() {
             __func__, hdmd.rot.size() + hdmd.inv.size(), hdmd.inv.size(), rotations.size(), sign_tensors.size());
 }
 
+// tiered expert stacks (any arch): the rich stack of a plain expert stack
+static bool llama_tier_hi_of(llm_tensor t, llm_tensor & hi) {
+    switch (t) {
+        case LLM_TENSOR_FFN_GATE_EXPS: hi = LLM_TENSOR_FFN_GATE_EXPS_HI; return true;
+        case LLM_TENSOR_FFN_UP_EXPS:   hi = LLM_TENSOR_FFN_UP_EXPS_HI;   return true;
+        case LLM_TENSOR_FFN_DOWN_EXPS: hi = LLM_TENSOR_FFN_DOWN_EXPS_HI; return true;
+        default:                       return false;
+    }
+}
+
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+    // a plain expert stack whose file also holds its _hi stack is split over the two stacks; the arch asks for n_expert
+    // experts and gets the file's n_lo here, with the rich stack and the maps made and registered beside it
+    llm_tensor t_hi;
+    if (ne.size() == 3 && tn.bid >= 0 && tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 &&
+            llama_tier_hi_of(tn.tensor, t_hi)) {
+        const LLM_TN_IMPL tn_hi(tn.arch, t_hi, "weight", tn.bid, tn.xid);
+        if (ml.get_tensor_meta(tn_hi.str().c_str()) != nullptr) {
+            const int64_t * e = ne.begin();
+            return create_tensor_tiered(ml, tn, e[0], e[1], e[2], flags);
+        }
+    }
+    return create_tensor_one(ml, tn, ne, flags);
+}
+
+ggml_tensor * llama_model_base::create_tensor_tiered(llama_model_loader & ml, const LLM_TN_IMPL & tn, int64_t ne0, int64_t ne1, int64_t n_expert_, int flags) {
+    llm_tensor t_hi;
+    GGML_ASSERT(llama_tier_hi_of(tn.tensor, t_hi));
+    const LLM_TN_IMPL tn_hi(tn.arch, t_hi, "weight", tn.bid, tn.xid);
+    const std::string name_lo = tn.str();
+    const std::string name_hi = tn_hi.str();
+    const ggml_tensor * meta_lo = ml.get_tensor_meta(name_lo.c_str());
+    const ggml_tensor * meta_hi = ml.get_tensor_meta(name_hi.c_str());
+    if (meta_lo == nullptr) {
+        throw std::runtime_error(format("the file holds %s but not %s", name_hi.c_str(), name_lo.c_str()));
+    }
+    const int64_t n_lo = meta_lo->ne[2];
+    const int64_t n_hi = meta_hi->ne[2];
+    // each stack holds at least one expert: with every expert in one tier, the file holds the plain stack alone
+    if (n_hi <= 0 || n_lo <= 0 || n_lo + n_hi != n_expert_) {
+        throw std::runtime_error(format("%s / %s hold %lld + %lld experts, the layer has %lld (each stack needs one)", name_lo.c_str(),
+            name_hi.c_str(), (long long) n_lo, (long long) n_hi, (long long) n_expert_));
+    }
+    if ((size_t) tn.bid >= layers.size()) {
+        throw std::runtime_error(format("%s: tiered expert stacks outside the model's layers are not supported", name_hi.c_str()));
+    }
+    ggml_tensor * lo = create_tensor_one(ml, tn,    {ne0, ne1, n_lo}, flags);
+    ggml_tensor * hi = create_tensor_one(ml, tn_hi, {ne0, ne1, n_hi}, flags);
+
+    // the maps: down has its pair; gate and up each have their own pair, or share the gu pair
+    llama_layer & layer = layers[tn.bid];
+    ggml_tensor ** map_lo = nullptr;
+    ggml_tensor ** map_hi = nullptr;
+    llm_tensor t_map_lo = LLM_TENSOR_FFN_DOWN_MAP_LO;
+    llm_tensor t_map_hi = LLM_TENSOR_FFN_DOWN_MAP_HI;
+    if (tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS) {
+        layer.ffn_down_exps_hi = hi;
+        map_lo = &layer.ffn_down_map_lo;  t_map_lo = LLM_TENSOR_FFN_DOWN_MAP_LO;
+        map_hi = &layer.ffn_down_map_hi;  t_map_hi = LLM_TENSOR_FFN_DOWN_MAP_HI;
+    } else {
+        const bool gate = tn.tensor == LLM_TENSOR_FFN_GATE_EXPS;
+        (gate ? layer.ffn_gate_exps_hi : layer.ffn_up_exps_hi) = hi;
+        const llm_tensor own_lo = gate ? LLM_TENSOR_FFN_GATE_MAP_LO : LLM_TENSOR_FFN_UP_MAP_LO;
+        const llm_tensor own_hi = gate ? LLM_TENSOR_FFN_GATE_MAP_HI : LLM_TENSOR_FFN_UP_MAP_HI;
+        if (ml.get_tensor_meta(LLM_TN_IMPL(tn.arch, own_lo, "weight", tn.bid, tn.xid).str().c_str()) != nullptr) {
+            map_lo = gate ? &layer.ffn_gate_map_lo : &layer.ffn_up_map_lo;  t_map_lo = own_lo;
+            map_hi = gate ? &layer.ffn_gate_map_hi : &layer.ffn_up_map_hi;  t_map_hi = own_hi;
+        } else {
+            map_lo = &layer.ffn_gu_map_lo;  t_map_lo = LLM_TENSOR_FFN_GU_MAP_LO;
+            map_hi = &layer.ffn_gu_map_hi;  t_map_hi = LLM_TENSOR_FFN_GU_MAP_HI;
+        }
+    }
+    // a shared pair is made once, by the first of gate / up
+    // the maps follow the stack in being skipped, nothing else: they are required, whole and read at load
+    const int map_flags = (flags & (TENSOR_SKIP | TENSOR_SKIP_IF_VIRTUAL)) | TENSOR_NO_SCALE;
+    if (*map_lo == nullptr) {
+        *map_lo = create_tensor_one(ml, LLM_TN_IMPL(tn.arch, t_map_lo, "weight", tn.bid, tn.xid), {1, n_expert_}, map_flags);
+    }
+    if (*map_hi == nullptr) {
+        *map_hi = create_tensor_one(ml, LLM_TN_IMPL(tn.arch, t_map_hi, "weight", tn.bid, tn.xid), {1, n_expert_}, map_flags);
+    }
+    for (const ggml_tensor * m : {*map_lo, *map_hi}) {
+        if (m != nullptr && m->type != GGML_TYPE_F32) {
+            throw std::runtime_error(format("tier map %s must be F32", m->name));
+        }
+    }
+    if (lo != nullptr && hi != nullptr && *map_lo != nullptr && *map_hi != nullptr) {
+        tiers.map[lo] = { hi, *map_lo, *map_hi };
+    }
+    return lo;
+}
+
+// every expert is in exactly one of its two stacks, and no row of a stack is named twice; with n_lo + n_hi == n_expert
+// (checked at creation) each map is then a bijection onto its stack's rows. A wrong map would read past a stack (MUL_MAT_ID
+// checks its ids only in debug builds) or quietly use another expert's weights.
+void llama_model_base::validate_tier_maps() const {
+    for (const auto & [lo, tier] : tiers.map) {
+        const ggml_tensor * maps[2]   = { tier.map_lo, tier.map_hi };
+        const int64_t       n_rows[2] = { lo->ne[2], tier.hi->ne[2] };
+        const int64_t       n_exp     = tier.map_lo->ne[1];
+        std::vector<float> m[2];
+        std::vector<bool>  used[2];
+        for (int s = 0; s < 2; s++) {
+            m[s].resize(n_exp);
+            ggml_backend_tensor_get(maps[s], m[s].data(), 0, n_exp*sizeof(float));
+            used[s].assign(n_rows[s], false);
+        }
+        for (int64_t e = 0; e < n_exp; e++) {
+            int n_in = 0;
+            for (int s = 0; s < 2; s++) {
+                const float v = m[s][e];
+                if (v == -1.0f) {
+                    continue;
+                }
+                if (!(v >= 0.0f && v < (float) n_rows[s] && v == std::floor(v))) {
+                    throw std::runtime_error(format("tier map %s: expert %lld has row %g, but %s has %lld rows",
+                        maps[s]->name, (long long) e, (double) v, s ? tier.hi->name : lo->name, (long long) n_rows[s]));
+                }
+                if (used[s][(int64_t) v]) {
+                    throw std::runtime_error(format("tier map %s: row %lld of %s is named twice",
+                        maps[s]->name, (long long) v, s ? tier.hi->name : lo->name));
+                }
+                used[s][(int64_t) v] = true;
+                n_in++;
+            }
+            if (n_in != 1) {
+                throw std::runtime_error(format("tier maps %s / %s: expert %lld is in %d of the stacks %s / %s, it must be in one",
+                    tier.map_lo->name, tier.map_hi->name, (long long) e, n_in, lo->name, tier.hi->name));
+            }
+        }
+    }
+}
+
+ggml_tensor * llama_model_base::create_tensor_one(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     const buft_list_t * buft_list_layer = nullptr;
     if (tn.bid != -1) {
         // blocks that are not model layers (e.g. the blocks of a head) go with the output

@@ -22,6 +22,7 @@ struct llama_layer;
 struct llama_model;
 struct llama_prec_policy;
 struct llama_hadamard;
+struct llama_tier_stacks;
 
 class llama_moe_cache;
 struct llama_weight_scales;
@@ -1171,15 +1172,11 @@ struct llm_graph_context {
 
     const llama_hadamard * hdmd;
 
-    // tiered expert stacks: when moe_tier_hi[t] is set, build_lora_mm_id on the plain stack
-    // moe_tier_lo[t] runs it and the rich stack, each on the routed ids mapped to its rows (-1: the slot is skipped),
-    // and adds the two
-    ggml_tensor * moe_tier_lo[3]     = {nullptr, nullptr, nullptr};
-    ggml_tensor * moe_tier_hi[3]     = {nullptr, nullptr, nullptr};
-    ggml_tensor * moe_tier_map_lo[3] = {nullptr, nullptr, nullptr};
-    ggml_tensor * moe_tier_map_hi[3] = {nullptr, nullptr, nullptr};
-    // the routed ids mapped by one tier map, kept for the layer: gate and up share their maps (qwen4exp clears it
-    // with the stacks)
+    // tiered expert stacks (the model's table, any arch): build_lora_mm_id on a plain stack listed there runs it and its
+    // rich stack, each on the routed ids mapped to its rows (-1: the slot is skipped), and adds the two products
+    const llama_tier_stacks * tiers;
+    // the routed ids mapped by one tier map, kept for the graph: gate and up may share their maps (a map and an id
+    // tensor are one layer's, so entries of different layers never match)
     struct moe_tier_ids_entry {
         const ggml_tensor * map;
         const ggml_tensor * ids;
