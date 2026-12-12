@@ -734,11 +734,11 @@ class T3_1(__Quant, qtype=GGMLQuantizationType.T3_1):
 
 class U9_1(__Quant, qtype=GGMLQuantizationType.U9_1):
     # fork (id 65): 128 nine-level weights (code = 3a + b, a and b ternary) in 54 bytes: d (f16), qha[2], qsa[24],
-    # qsb[24], qhb[2]: two trit planes (as the id-63 ternary type) sharing d. A byte of n trits t = trit + 1 (digit 0 first) stores
+    # qsb[24], qhb[2]: two trit parts (as the id-63 ternary type) sharing d. A byte of n trits t = trit + 1 (digit 0 first) stores
     # ceil(256 q / 3^n), q = sum t_j 3^(n-1-j); digit j = ((b * 3^j) & 255) * 3 >> 8. Weight 32c + 4i + k, in each
-    # plane: i <= 4: qs[4c+k] digit i; i = 5, 6: qs[16+2c+i-5] digit k; i = 7: k < 2: qs[16+2c+k] digit 4, else
+    # part: i <= 4: qs[4c+k] digit i; i = 5, 6: qs[16+2c+i-5] digit k; i = 7: k < 2: qs[16+2c+k] digit 4, else
     # qh[c//2] digit 2(c%2)+k-2. Quantizer: bit-exact on codes * d (d fp16), else U9_0's clipping search (ggml-quants.c).
-    _PLANES = (np.array([2, 3] + list(range(4, 28))), np.array([52, 53] + list(range(28, 52))))
+    _PARTS = (np.array([2, 3] + list(range(4, 28))), np.array([52, 53] + list(range(28, 52))))
 
     @staticmethod
     def _slots() -> tuple[np.ndarray, np.ndarray]:
@@ -801,12 +801,12 @@ class U9_1(__Quant, qtype=GGMLQuantizationType.U9_1):
         byte, digit = cls._slots()
         out = np.empty((n_blocks, 54), dtype=np.uint8)
         out[:, 0:2] = d.astype(np.float16).view(np.uint8).reshape(n_blocks, 2)
-        for plane, t in zip(cls._PLANES, (u // 3, u % 3)):
+        for part, t in zip(cls._PARTS, (u // 3, u % 3)):
             grid = np.zeros((n_blocks, 26, 5), dtype=np.int64)
             grid[:, byte, digit] = t
             qh = ((grid[:, :2, :4] @ np.array([27, 9, 3, 1])) * 256 + 80) // 81
             qs = ((grid[:, 2:, :] @ np.array([81, 27, 9, 3, 1])) * 256 + 242) // 243
-            out[:, plane] = np.concatenate([qh, qs], axis=-1).astype(np.uint8)
+            out[:, part] = np.concatenate([qh, qs], axis=-1).astype(np.uint8)
         return out
 
     @classmethod
@@ -817,8 +817,8 @@ class U9_1(__Quant, qtype=GGMLQuantizationType.U9_1):
 
         byte, digit = cls._slots()
         pw = np.array([1, 3, 9, 27, 81], dtype=np.uint16)[digit]
-        ta = (((blocks[:, cls._PLANES[0][byte]].astype(np.uint16) * pw) & 0xFF) * 3) >> 8
-        tb = (((blocks[:, cls._PLANES[1][byte]].astype(np.uint16) * pw) & 0xFF) * 3) >> 8
+        ta = (((blocks[:, cls._PARTS[0][byte]].astype(np.uint16) * pw) & 0xFF) * 3) >> 8
+        tb = (((blocks[:, cls._PARTS[1][byte]].astype(np.uint16) * pw) & 0xFF) * 3) >> 8
 
         return d * (3 * ta.astype(np.float32) + tb.astype(np.float32) - 4)
 

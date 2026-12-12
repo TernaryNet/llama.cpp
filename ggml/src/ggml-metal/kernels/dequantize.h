@@ -756,14 +756,14 @@ static inline uint t3_1_digit(uint b, uint m) {
     return (((b*m) & 0xFFu)*3u) >> 8;
 }
 
-// The 16 trits (0..2) of call il of one plane in block_t3_1's qs / qh layout (T3_1 itself and each U9_1 plane):
+// The 16 trits (0..2) of call il of one part in block_t3_1's qs / qh layout (T3_1 itself and each U9_1 part):
 // t[4 r + k] is weight 16 il + 4 r + k. With c = il >> 1, weight 32 c + 4 i + k is stored as
 //   i <= 4:  digit i of qs[4c + k]
 //   i = 5,6: digit k of qs[16 + 2c] (i = 5), qs[17 + 2c] (i = 6)
 //   i = 7:   k = 0, 1: digit 4 of qs[16 + 2c + k]; k = 2, 3: digit 2 (c & 1) + k - 2 of qh[c >> 1]
 // The low half (i = 0..3) and the high half (i = 4..7) pick their byte and power by select, not by branch, so the
 // threads of mul_mm that hold even and odd il run the same instructions.
-static inline void t3_1_plane_trits(device const uint8_t * qs, device const uint8_t * qh, short il, thread uint * t) {
+static inline void t3_1_part_trits(device const uint8_t * qs, device const uint8_t * qh, short il, thread uint * t) {
     const short c  = il >> 1;
     const bool  hi = (il & 1) != 0;
 
@@ -792,7 +792,7 @@ static inline void t3_1_plane_trits(device const uint8_t * qs, device const uint
 template <typename type4x4>
 void dequantize_t3_1(device const block_t3_1 * xb, short il, thread type4x4 & reg) {
     uint t[16];
-    t3_1_plane_trits(xb->qs, xb->qh, il, t);
+    t3_1_part_trits(xb->qs, xb->qh, il, t);
 
     const float d = xb->d;
 
@@ -805,13 +805,13 @@ void dequantize_t3_1(device const block_t3_1 * xb, short il, thread type4x4 & re
     reg = (type4x4) reg_f;
 }
 
-// U9_1: two T3_1 trit planes sharing d; code = 3 a + b = 3 ta + tb - 4 with t = trit + 1
+// U9_1: two T3_1 trit parts sharing d; code = 3 a + b = 3 ta + tb - 4 with t = trit + 1
 template <typename type4x4>
 void dequantize_u9_1(device const block_u9_1 * xb, short il, thread type4x4 & reg) {
     uint ta[16];
     uint tb[16];
-    t3_1_plane_trits(xb->qsa, xb->qha, il, ta);
-    t3_1_plane_trits(xb->qsb, xb->qhb, il, tb);
+    t3_1_part_trits(xb->qsa, xb->qha, il, ta);
+    t3_1_part_trits(xb->qsb, xb->qhb, il, tb);
 
     const float d = xb->d;
 

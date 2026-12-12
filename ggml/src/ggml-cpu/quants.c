@@ -265,8 +265,8 @@ static inline int u9_1_digit(int b, int n) {
     return (((b * pw[n]) & 0xFF) * 3) >> 8;
 }
 
-// U9_1: the 32 trits (0..2) of chunk c of one plane (qs: its 24 five-trit bytes, qh: its 2 four-trit bytes)
-static inline void u9_1_plane_chunk(const uint8_t * GGML_RESTRICT qs, const uint8_t * GGML_RESTRICT qh, int c, int * GGML_RESTRICT t) {
+// U9_1: the 32 trits (0..2) of chunk c of one part (qs: its 24 five-trit bytes, qh: its 2 four-trit bytes)
+static inline void u9_1_part_chunk(const uint8_t * GGML_RESTRICT qs, const uint8_t * GGML_RESTRICT qh, int c, int * GGML_RESTRICT t) {
     const uint8_t * w = qs + 4*c;
     const int x0 = qs[16 + 2*c];
     const int x1 = qs[17 + 2*c];
@@ -291,8 +291,8 @@ static inline void u9_1_plane_chunk(const uint8_t * GGML_RESTRICT qs, const uint
 static inline void u9_1_unpack_chunk(const block_u9_1 * GGML_RESTRICT x, int c, int8_t * GGML_RESTRICT q) {
     int ta[32];
     int tb[32];
-    u9_1_plane_chunk(x->qsa, x->qha, c, ta);
-    u9_1_plane_chunk(x->qsb, x->qhb, c, tb);
+    u9_1_part_chunk(x->qsa, x->qha, c, ta);
+    u9_1_part_chunk(x->qsb, x->qhb, c, tb);
     for (int r = 0; r < 32; r++) {
         q[r] = (int8_t) (3*ta[r] + tb[r] - 4);
     }

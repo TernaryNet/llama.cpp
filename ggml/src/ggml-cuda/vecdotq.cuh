@@ -830,11 +830,11 @@ static __device__ __forceinline__ float vec_dot_t3_1_q8_1(
     return d * (sumi * ds8f.x - ds8f.y);
 }
 
-// U9_1 (fork): the P words of chunk c of one ternary plane (as the id-63 type decodes it), from W = qs[4c..4c+3], V = qs[16+2c] | qs[17+2c] << 8 and
+// U9_1 (fork): the P words of chunk c of one ternary part (as the id-63 type decodes it), from W = qs[4c..4c+3], V = qs[16+2c] | qs[17+2c] << 8 and
 // s = qh[c >> 1]: P[0..4] (ints 0..4: P_i = floor(b 3^(i+1) / 256) per byte lane), P[5], P[6] (ints 5, 6: [P0..P3] of
-// one byte), P[7], P[8] (int 7: Pcur, Pprev). The plane's digit word is P - 3 P' (ints 0..4, 7) or Pw * (1 - 3*256)
+// one byte), P[7], P[8] (int 7: Pcur, Pprev). The part's digit word is P - 3 P' (ints 0..4, 7) or Pw * (1 - 3*256)
 // (ints 5, 6). Every 16-bit slot product is below 2^16, so byte lanes stay independent.
-static __device__ __forceinline__ void u9_1_plane_p(const uint32_t W, const uint32_t V, const uint32_t s, const int c, uint32_t * __restrict__ P) {
+static __device__ __forceinline__ void u9_1_part_p(const uint32_t W, const uint32_t V, const uint32_t s, const int c, uint32_t * __restrict__ P) {
     const uint32_t e = W & 0x00FF00FFu;
     const uint32_t o = (W >> 8) & 0x00FF00FFu;
 #pragma unroll
@@ -868,8 +868,8 @@ static __device__ __forceinline__ void u9_1_decode_chunk(const block_u9_1 * __re
     const uint32_t hb = b16[26];                                            // qhb[0] | qhb[1] << 8
     uint32_t pa[9];
     uint32_t pb[9];
-    u9_1_plane_p(Wa, Va, (w0 >> (16 + 8*(c >> 1))) & 0xFFu, c, pa);
-    u9_1_plane_p(Wb, Vb, (hb >> (8*(c >> 1))) & 0xFFu, c, pb);
+    u9_1_part_p(Wa, Va, (w0 >> (16 + 8*(c >> 1))) & 0xFFu, c, pa);
+    u9_1_part_p(Wb, Vb, (hb >> (8*(c >> 1))) & 0xFFu, c, pb);
     uint32_t dw[8];
     uint32_t sp = 0;
 #pragma unroll

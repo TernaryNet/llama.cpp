@@ -265,7 +265,7 @@ extern "C" {
         GGML_TYPE_T3_0    = 62, // fork: ternary, 128-weight blocks (1.875 bpw)
         GGML_TYPE_T3_1    = 63, // fork: ternary, 128-weight blocks in 28 bytes (1.75 bpw)
         GGML_TYPE_P5_1    = 64, // fork: five-level, 128-weight blocks (2.5 bpw)
-        GGML_TYPE_U9_1    = 65, // fork: nine-level (two ternary planes), 128-weight blocks in 54 bytes (3.375 bpw)
+        GGML_TYPE_U9_1    = 65, // fork: nine-level, 128-weight blocks in 54 bytes (3.375 bpw)
         GGML_TYPE_COUNT   = 66,
     };
 

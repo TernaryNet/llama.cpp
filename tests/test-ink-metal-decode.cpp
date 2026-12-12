@@ -45,8 +45,8 @@ static void put_u16(uint8_t * p, uint16_t v) {
 // ---------------------------------------------------------------------------------------------------------------------
 // packers, from the byte tables in dense_ggml/{t3,u9,p5}/LAYOUT.md (independent of the CPU decoder)
 
-// one trit plane: t[w] in 0..2 for weight w = 32c + 4i + k  ->  qs[24] (5-trit bytes), qh[2] (4-trit bytes)
-static void pack_trit_plane(const int * t, uint8_t * qs, uint8_t * qh) {
+// one trit part: t[w] in 0..2 for weight w = 32c + 4i + k  ->  qs[24] (5-trit bytes), qh[2] (4-trit bytes)
+static void pack_trit_part(const int * t, uint8_t * qs, uint8_t * qh) {
     int dg5[24][5];
     int dg4[2][4];
     memset(dg5, 0, sizeof(dg5));
@@ -93,7 +93,7 @@ static void pack_t3_1(const int * code, uint16_t d, uint8_t * blk) {
         t[j] = code[j] + 1;
     }
     put_u16(blk, d);
-    pack_trit_plane(t, blk + 4, blk + 2);
+    pack_trit_part(t, blk + 4, blk + 2);
 }
 
 // U9_1: d @0, qha[2] @2, qsa[24] @4, qsb[24] @28, qhb[2] @52; code + 4 = 3 ta + tb
@@ -105,8 +105,8 @@ static void pack_u9_1(const int * code, uint16_t d, uint8_t * blk) {
         tb[j] = (code[j] + 4) % 3;
     }
     put_u16(blk, d);
-    pack_trit_plane(ta, blk + 4, blk + 2);
-    pack_trit_plane(tb, blk + 28, blk + 52);
+    pack_trit_part(ta, blk + 4, blk + 2);
+    pack_trit_part(tb, blk + 28, blk + 52);
 }
 
 // P5_1: qs[38] @0 (words A, B of chunk c at 8c, 8c + 4; 48-bit field H at 32), d @38

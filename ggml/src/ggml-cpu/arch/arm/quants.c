@@ -1405,7 +1405,7 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 // with dotprod, stock llama.cpp's emulation without), and the per-chunk integer sums are scaled in exactly the scalar
 // (_generic) path's float order, written as the same C expressions, so the result is bit-identical to it.
 //
-// T3_1 / U9_1 planes: every code byte is base-3 (TQ1_0's ceil encoding). A source vector holds, in each lane, the byte
+// T3_1 / U9_1 parts: every code byte is base-3 (TQ1_0's ceil encoding). A source vector holds, in each lane, the byte
 // whose trit that lane needs (one DUP, then one TBX for the second vector), times 3^n mod 256 for the lane's digit n
 // (one MUL). The digit is (3 q) >> 8 for that product q: 0 below 86, 1 below 171, else 2, so the signed trit is two
 // compares and a subtract, (q < 86 ? -1 : 0) - (q >= 171 ? -1 : 0). U9_1 = 3 a + b (one MLA).
@@ -1443,19 +1443,19 @@ static inline int32x4_t ggml_neon_dot32(const int8x16_t lo, const int8x16_t hi, 
     return ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), lo, vld1q_s8(y->qs)), hi, vld1q_s8(y->qs + 16));
 }
 
-// T3_1 plane. Vector lo of chunk c (ints 0..3) is digits 0..3 of the chunk's four qs bytes: the source is those 4 bytes
+// T3_1 part. Vector lo of chunk c (ints 0..3) is digits 0..3 of the chunk's four qs bytes: the source is those 4 bytes
 // in every u32 lane (DUP of lane c of w = qs[0..15]), times 1, 3, 9, 27. Vector hi (ints 4..7) is digit 4 of the same
 // 4 bytes (x81), digits 0..3 of x0 = qs[16 + 2c] and of x1 = qs[17 + 2c] (x1, 3, 9, 27), then digit 4 of x0 and x1 and
 // digits 2 (c & 1), 2 (c & 1) + 1 of s = qh[c >> 1]: its source is the DUP vector with lanes 4..15 replaced by a TBX
 // from a 16-byte table X holding x0, x1 and s (index 0xFF is out of range, so lanes 0..3 keep the DUP's bytes).
-// T3_1 / U9_1 plane a: X = qs[16..23] (bytes 0..7), then block bytes 0..7 (qh[0], qh[1] at 10, 11).
+// T3_1 / U9_1 part a: X = qs[16..23] (bytes 0..7), then block bytes 0..7 (qh[0], qh[1] at 10, 11).
 static const uint8_t ggml_t3_1_neon_idx[4][16] = {
     {255, 255, 255, 255, 0, 0, 0, 0, 1, 1, 1, 1, 0, 1, 10, 10},
     {255, 255, 255, 255, 2, 2, 2, 2, 3, 3, 3, 3, 2, 3, 10, 10},
     {255, 255, 255, 255, 4, 4, 4, 4, 5, 5, 5, 5, 4, 5, 11, 11},
     {255, 255, 255, 255, 6, 6, 6, 6, 7, 7, 7, 7, 6, 7, 11, 11},
 };
-// U9_1 plane b: X = block bytes 38..53 = qsb[10..23], qhb[0..1] (qsb[16 + j] at 6 + j, qhb[h] at 14 + h)
+// U9_1 part b: X = block bytes 38..53 = qsb[10..23], qhb[0..1] (qsb[16 + j] at 6 + j, qhb[h] at 14 + h)
 static const uint8_t ggml_u9_1b_neon_idx[4][16] = {
     {255, 255, 255, 255,  6,  6,  6,  6,  7,  7,  7,  7,  6,  7, 14, 14},
     {255, 255, 255, 255,  8,  8,  8,  8,  9,  9,  9,  9,  8,  9, 14, 14},
@@ -1471,8 +1471,8 @@ static const uint8_t ggml_t3_1_neon_mul_hi[2][16] = {
 
 struct ggml_t3_1_neon_consts {
     uint8x16_t mlo, mhi0, mhi1;
-    uint8x16_t ia[4];  // plane a (T3_1) TBX indices
-    uint8x16_t ib[4];  // U9_1 plane b TBX indices
+    uint8x16_t ia[4];  // part a (T3_1) TBX indices
+    uint8x16_t ib[4];  // U9_1 part b TBX indices
 };
 
 static inline void ggml_t3_1_neon_consts_init(struct ggml_t3_1_neon_consts * K) {
@@ -1485,7 +1485,7 @@ static inline void ggml_t3_1_neon_consts_init(struct ggml_t3_1_neon_consts * K) 
     }
 }
 
-// plane sources of one block: w = qs[0..15] as u32 lanes, X = the TBX table
+// part sources of one block: w = qs[0..15] as u32 lanes, X = the TBX table
 #define GGML_T3_1_NEON_LOAD_A(w, X, b)                                                                              \
     const uint32x4_t w = vreinterpretq_u32_u8(vld1q_u8((b) + 4));                                                   \
     const uint8x16_t X = vcombine_u8(vld1_u8((b) + 20), vld1_u8(b))
@@ -1493,7 +1493,7 @@ static inline void ggml_t3_1_neon_consts_init(struct ggml_t3_1_neon_consts * K) 
     const uint32x4_t w = vreinterpretq_u32_u8(vld1q_u8((b) + 28));                                                  \
     const uint8x16_t X = vld1q_u8((b) + 38)
 
-// codes lo, hi of chunk c (a literal) of a T3_1 plane
+// codes lo, hi of chunk c (a literal) of a T3_1 part
 #define GGML_T3_1_NEON_CHUNK(lo, hi, w, X, idx, c, K)                                                               \
     do {                                                                                                            \
         const uint8x16_t src_ = vreinterpretq_u8_u32(vdupq_laneq_u32((w), (c)));                                   \
@@ -1728,7 +1728,7 @@ void ggml_vec_dot_u9_1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     float sumf = 0.0f;
     for (int i = 0; i < nb; i++) {
         const uint8_t * b = (const uint8_t *) &x[i];
-        GGML_T3_1_NEON_LOAD_A(wa, Xa, b);  // plane a: the first 28 bytes are a T3_1 block
+        GGML_T3_1_NEON_LOAD_A(wa, Xa, b);  // part a: the first 28 bytes are a T3_1 block
         GGML_U9_1_NEON_LOAD_B(wb, Xb, b);
         int8x16_t l0, h0, l1, h1, l2, h2, l3, h3;
         GGML_U9_1_NEON_CHUNK(l0, h0, wa, Xa, wb, Xb, 0, K);
