@@ -2325,6 +2325,10 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             // qwen4exp: every weight matmul goes through build_lora_mm / build_lora_mm_id (audited, the PLE conv weight
             // excepted: it must not be listed)
             case LLM_ARCH_QWEN4EXP:
+            // deepseek41: the attention projections (q_a, q_b, kv, output_a per group, output_b), the shared expert and
+            // the routed stacks go through build_lora_mm / build_lora_mm_id (audited); the compressor, indexer, Engram,
+            // hyper-connection and router weights are not listed kinds
+            case LLM_ARCH_DEEPSEEK41:
                 break;
             default:
                 throw std::runtime_error(format(
@@ -2350,6 +2354,9 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
                 "attn_qkv_gate", "indexer.q_proj", "indexer.k_proj",
                 "ssm_beta_alpha", "ssm_beta", "ssm_alpha",
                 "hc_attn_up", "hc_ffn_up",
+                // deepseek41: the low-rank attention projections; attn_output_a is one matrix a group, all groups read
+                // the same transform of their own input slice
+                "attn_q_a", "attn_q_b", "attn_kv", "attn_output_a", "attn_output_b",
             };
             if (name == "output.weight") {
                 return true; // the output head is built through build_lora_mm in every arch

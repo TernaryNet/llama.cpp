@@ -193,6 +193,7 @@ static void usage(char ** argv) {
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  --tiers                  Check MoE models with their expert stacks split into plain and rich stacks\n");
+    LOG("  --hadamard               Check models with Hadamard-folded weights (prism.hadamard) against the unfolded model\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -967,7 +968,9 @@ static bool silent_model_load_progress(float /*progress*/, void * /*user_data*/)
 
 static std::string get_tmp_gguf_path() {
     static size_t id = 0;
-    return (std::filesystem::temp_directory_path() / ("test-llama-archs-" + std::to_string(++id) + ".gguf")).string();
+    // a token per process: ctest runs the modes of this test in parallel, each writing its own files
+    static const std::string token = std::to_string(std::random_device{}());
+    return (std::filesystem::temp_directory_path() / ("test-llama-archs-" + token + "-" + std::to_string(++id) + ".gguf")).string();
 }
 
 static llama_model_ptr get_model(
@@ -2426,6 +2429,275 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
     return n_failed == 0 ? 0 : 1;
 }
 
+// prism.hadamard: a folded weight W_f = W D H (D the +1/-1 signs of its input width, H the normalized Sylvester-Walsh
+// Hadamard of its block, in blocks along the input) reads the input H (D x), which the graph computes, so the model's
+// logits do not change. Rewrites the file src with the weights of the given kinds (blk.N.<kind>.weight) stored as F32,
+// folded when rotate is set; the kind `unlisted` is folded but left out of prism.hadamard.weight_names (a control: the
+// logits must change). Returns the number of weights rewritten.
+static int write_rotated_gguf(const std::string & src, const std::string & dst, const std::vector<std::string> & kinds,
+        const bool rotate, const std::string & unlisted, const size_t seed, int * n_unlisted = nullptr) {
+    ggml_context * ctx_src_raw = nullptr;
+    gguf_context_ptr gguf_src(gguf_init_from_file(src.c_str(), { /*no_alloc =*/ false, /*ctx =*/ &ctx_src_raw }));
+    if (!gguf_src) {
+        throw std::runtime_error("failed to read " + src);
+    }
+    ggml_context_ptr ctx_src(ctx_src_raw);
+    const int64_t n_tensors = gguf_get_n_tensors(gguf_src.get());
+
+    size_t mem = 0;
+    for (int64_t i = 0; i < n_tensors; i++) {
+        const ggml_tensor * t = ggml_get_tensor(ctx_src.get(), gguf_get_tensor_name(gguf_src.get(), i));
+        mem += ggml_nelements(t)*sizeof(float) + ggml_tensor_overhead() + GGML_MEM_ALIGN;
+    }
+    ggml_context_ptr ctx_dst(ggml_init({ mem, nullptr, /*no_alloc =*/ false }));
+    gguf_context_ptr gguf_dst(gguf_init_empty());
+    gguf_set_kv(gguf_dst.get(), gguf_src.get());
+
+    // one sign vector per input width, as the format has it
+    std::map<int64_t, std::vector<int32_t>> signs;
+    std::vector<std::string> names;
+    std::vector<uint32_t>    blocks;
+    int n_done = 0;
+    for (int64_t i = 0; i < n_tensors; i++) {
+        const char * name = gguf_get_tensor_name(gguf_src.get(), i);
+        ggml_tensor * t = ggml_get_tensor(ctx_src.get(), name);
+        int kind = -1;
+        for (size_t k = 0; k < kinds.size(); k++) {
+            if (std::regex_match(name, std::regex("^blk\\.\\d+\\." + kinds[k] + "\\.weight$"))) {
+                kind = (int) k;
+            }
+        }
+        if (kind < 0 || (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_F16)) {
+            gguf_add_tensor(gguf_dst.get(), t);
+            continue;
+        }
+        // a block below the width (several blocks a row): the largest power of two dividing it, at most half of it,
+        // and two sizes in turn over the kinds
+        const int64_t n = t->ne[0];
+        int64_t b = n & -n;
+        b = std::min<int64_t>({ b, n/2, kind % 2 == 0 ? 128 : 32 });
+        if (b < 2) {
+            throw std::runtime_error(std::string("no Hadamard block below the input width of ") + name);
+        }
+        auto it = signs.find(n);
+        if (it == signs.end()) {
+            std::mt19937 gen(seed + (size_t) n);
+            std::vector<int32_t> d(n);
+            for (int32_t & v : d) {
+                v = gen() & 1 ? 1 : -1;
+            }
+            it = signs.emplace(n, d).first;
+        }
+        const std::vector<int32_t> & d = it->second;
+
+        ggml_tensor * w = ggml_new_tensor(ctx_dst.get(), GGML_TYPE_F32, GGML_MAX_DIMS, t->ne);
+        ggml_set_name(w, name);
+        float * wd = (float *) w->data;
+        const int64_t n_rows = ggml_nelements(t)/n;
+        for (int64_t r = 0; r < n_rows; r++) {
+            float * row = wd + r*n;
+            for (int64_t j = 0; j < n; j++) {
+                row[j] = t->type == GGML_TYPE_F32 ? ((const float *) t->data)[r*n + j] :
+                    ggml_fp16_to_fp32(((const ggml_fp16_t *) t->data)[r*n + j]);
+            }
+            if (!rotate) {
+                continue;
+            }
+            // row (D H): the signs, then the transform of each block (H is symmetric)
+            for (int64_t j = 0; j < n; j++) {
+                row[j] *= (float) d[j];
+            }
+            for (int64_t j0 = 0; j0 < n; j0 += b) {
+                for (int64_t h = 1; h < b; h *= 2) {
+                    for (int64_t j = j0; j < j0 + b; j += 2*h) {
+                        for (int64_t k = j; k < j + h; k++) {
+                            const float x = row[k];
+                            const float y = row[k + h];
+                            row[k]     = x + y;
+                            row[k + h] = x - y;
+                        }
+                    }
+                }
+                const float norm = 1.0f/sqrtf((float) b);
+                for (int64_t j = j0; j < j0 + b; j++) {
+                    row[j] *= norm;
+                }
+            }
+        }
+        gguf_add_tensor(gguf_dst.get(), w);
+        if (kinds[kind] != unlisted) {
+            names.push_back(name);
+            blocks.push_back((uint32_t) b);
+        } else if (n_unlisted != nullptr) {
+            (*n_unlisted)++;
+        }
+        n_done++;
+    }
+    if (n_done == 0) {
+        return 0;
+    }
+    if (rotate) {
+        std::vector<int32_t> widths;
+        std::vector<int32_t> values;
+        for (const auto & [n, d] : signs) {
+            widths.push_back((int32_t) n);
+            values.insert(values.end(), d.begin(), d.end());
+        }
+        std::vector<const char *> cnames;
+        for (const std::string & s : names) {
+            cnames.push_back(s.c_str());
+        }
+        gguf_context * g = gguf_dst.get();
+        gguf_set_val_u32(g, "prism.hadamard.version", 3);
+        gguf_set_val_str(g, "prism.hadamard.transform", "normalized-sylvester-walsh-hadamard");
+        gguf_set_val_str(g, "prism.hadamard.axis", "input-last-dimension");
+        gguf_set_val_u32(g, "prism.hadamard.block_size", 32);
+        gguf_set_val_str(g, "prism.hadamard.sign_mode", "explicit");
+        gguf_set_arr_str(g, "prism.hadamard.weight_names", cnames.data(), cnames.size());
+        gguf_set_arr_data(g, "prism.hadamard.block_sizes", GGUF_TYPE_UINT32, blocks.data(), blocks.size());
+        gguf_set_arr_data(g, "prism.hadamard.sign_widths", GGUF_TYPE_INT32, widths.data(), widths.size());
+        gguf_set_arr_data(g, "prism.hadamard.sign_values", GGUF_TYPE_INT32, values.data(), values.size());
+    }
+    if (!gguf_write_to_file(gguf_dst.get(), dst.c_str(), /*only_meta =*/ false)) {
+        throw std::runtime_error("failed to write " + dst);
+    }
+    return n_done;
+}
+
+// the archs whose graph is verified to put every folded weight through build_lora_mm / build_lora_mm_id, with the kinds
+// this check folds (all on one file: experts split into tiers with per-stack scales where the arch has expert stacks)
+static int test_hadamard(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        int verbosity = common_log_get_verbosity(level);
+        if (verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    std::vector<ggml_backend_dev_t> devs;
+    if (target_backend != nullptr) {
+        devs.push_back(ggml_backend_dev_by_name(target_backend));
+    }
+    // F32 weights: the folded model is the unfolded one up to rounding. Tight, as the fixture's attention is nearly
+    // uniform and a q / k projection that missed its transform moves the logits by only ~1e-5
+    const double nmse_max = devs.empty() ? 1e-8 : 1e-6;
+    const std::vector<llama_token> tokens = get_tokens(64, 128, seed);
+
+    const std::vector<std::string> kinds_dense = { "attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down" };
+    const std::vector<std::string> kinds_exps  = {
+        "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_exps_hi", "ffn_up_exps_hi", "ffn_down_exps_hi",
+        "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp" };
+    struct arch_case {
+        llm_arch                 arch;
+        bool                     moe;
+        std::vector<std::string> kinds;
+    };
+    std::vector<std::string> kinds_qwen3moe = { "attn_q", "attn_k", "attn_v", "attn_output" };
+    kinds_qwen3moe.insert(kinds_qwen3moe.end(), kinds_exps.begin(), kinds_exps.end());
+    std::vector<std::string> kinds_deepseek41 = { "attn_q_a", "attn_q_b", "attn_kv", "attn_output_a", "attn_output_b" };
+    kinds_deepseek41.insert(kinds_deepseek41.end(), kinds_exps.begin(), kinds_exps.end());
+    const std::vector<arch_case> cases = {
+        { LLM_ARCH_LLAMA,      false, kinds_dense      },
+        { LLM_ARCH_QWEN3MOE,   true,  kinds_qwen3moe   },
+        { LLM_ARCH_DEEPSEEK41, true,  kinds_deepseek41 },
+    };
+
+    size_t n_tests  = 0;
+    size_t n_failed = 0;
+    common_log_flush(common_log_main());
+    for (const arch_case & c : cases) {
+        if (!arch_matches(arch_filter, c.arch)) {
+            continue;
+        }
+        const std::string path_plain = get_tmp_gguf_path();
+        const std::string path_base  = get_tmp_gguf_path();
+        const std::string path_ref   = get_tmp_gguf_path();
+        const std::string path_rot   = get_tmp_gguf_path();
+        bool ok = true;
+        std::string line;
+        try {
+            {
+                gguf_context_ptr gguf_ctx = get_gguf_ctx(c.arch, c.moe, 0, c.moe ? 8 : 0);
+                llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+                llama_model_save_to_file(model.get(), path_plain.c_str());
+            }
+            // the experts split into tiers with separate maps, every stack with its scale
+            const std::string * base = &path_plain;
+            if (c.moe && write_tiered_gguf(path_plain, path_base, TIER_LAYOUT_SEPARATE, TIER_FAULT_NONE, seed, true) > 0) {
+                base = &path_base;
+            }
+            if (write_rotated_gguf(*base, path_ref, c.kinds, false, "", seed) == 0) {
+                throw std::runtime_error("no weights of the listed kinds");
+            }
+            const std::vector<float> logits_ref = get_file_logits(path_ref, seed, stdev, devs, tokens);
+
+            const int n_rot = write_rotated_gguf(*base, path_rot, c.kinds, true, "", seed);
+            const double d = nmse(logits_ref, get_file_logits(path_rot, seed, stdev, devs, tokens));
+            char buf[64];
+            snprintf(buf, sizeof(buf), "%d weights folded: nmse %.2e", n_rot, d);
+            line = buf;
+            ok = d <= nmse_max;
+
+            // each kind folded but not listed: the logits must change, else the kind does not reach them
+            int    n_controls  = 0;
+            double d_ctrl_min  = INFINITY;
+            for (const std::string & kind : c.kinds) {
+                int n_unlisted = 0;
+                write_rotated_gguf(*base, path_rot, c.kinds, true, kind, seed, &n_unlisted);
+                if (n_unlisted == 0) {
+                    // the arch (or this fixture) has no weight of the kind
+                    continue;
+                }
+                const double dk = nmse(logits_ref, get_file_logits(path_rot, seed, stdev, devs, tokens));
+                n_controls++;
+                d_ctrl_min = std::min(d_ctrl_min, dk);
+                if (!(dk > 100.0*nmse_max)) {
+                    ok = false;
+                    snprintf(buf, sizeof(buf), "; %s unlisted: nmse %.2e", kind.c_str(), dk);
+                    line += buf;
+                }
+            }
+            snprintf(buf, sizeof(buf), "; %d kinds unlisted in turn: nmse >= %.2e", n_controls, d_ctrl_min);
+            line += buf;
+        } catch (const std::runtime_error & err) {
+            ok = false;
+            line += std::string(" error: ") + err.what();
+        }
+        for (const std::string * p : { &path_plain, &path_base, &path_ref, &path_rot }) {
+            std::filesystem::remove(*p);
+        }
+        n_tests++;
+        n_failed += ok ? 0 : 1;
+        LOG("%-12s %s %s\n", llama_arch_name(c.arch), ok ? "\033[1;32mOK\033[0m" : "\033[1;31mFAIL\033[0m", line.c_str());
+    }
+
+    if (n_tests == 0) {
+        LOG("Summary: no tests executed\n");
+    } else if (n_failed == 0) {
+        LOG("Summary: all %zu test(s) passed\n", n_tests);
+    } else {
+        LOG("Summary: %zu test(s) executed, %zu failed\n", n_tests, n_failed);
+    }
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return n_failed == 0 ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     // init the logger at max verbosity. filter with a custom callback respecting the user-configure verbosity
     common_log_set_verbosity_thold(LOG_LEVEL_DEBUG);
@@ -2441,6 +2713,7 @@ int main(int argc, char ** argv) {
     const char * target_backend = nullptr;
     bool kv_shift = false;
     bool tiers = false;
+    bool hadamard = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -2522,6 +2795,8 @@ int main(int argc, char ** argv) {
             kv_shift = true;
         } else if (strcmp(argv[i], "--tiers") == 0) {
             tiers = true;
+        } else if (strcmp(argv[i], "--hadamard") == 0) {
+            hadamard = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -2545,6 +2820,9 @@ int main(int argc, char ** argv) {
         }
         if (tiers) {
             return test_tiers(arch_filter, seed, stdev, verbosity, target_backend);
+        }
+        if (hadamard) {
+            return test_hadamard(arch_filter, seed, stdev, verbosity, target_backend);
         }
         return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
     } catch (const std::exception & err) {

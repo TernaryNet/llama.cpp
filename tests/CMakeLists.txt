@@ -271,6 +271,14 @@ llama_test(
     ARGS --tiers -s 1
 )
 
+# models with Hadamard-folded weights (prism.hadamard), experts tiered with scales, against the unfolded model
+llama_test(
+    test-llama-archs
+    NAME test-llama-archs-hadamard
+    LABEL "main behavior backend"
+    ARGS --hadamard -s 1
+)
+
 # Target model for test-speculative-rejection-sampling
 set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
 file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")
