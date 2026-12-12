@@ -260,13 +260,15 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
+        GGML_TYPE_P5_0    = 60, // fork: five-level, 64-weight blocks (3.0 bpw)
         GGML_TYPE_T3_1    = 63, // fork: ternary, 128-weight blocks in 28 bytes (1.75 bpw)
         GGML_TYPE_P5_1    = 64, // fork: five-level, 128-weight blocks (2.5 bpw)
         GGML_TYPE_U9_1    = 65, // fork: nine-level, 128-weight blocks in 54 bytes (3.375 bpw)
         GGML_TYPE_U27_1   = 66, // fork: 27-level, 128-weight blocks in 80 bytes (5.0 bpw)
         GGML_TYPE_T3_2    = 67, // fork: ternary on a fixed 8-bit scale grid, 512-weight blocks in 108 bytes (1.6875 bpw)
         GGML_TYPE_U81_1   = 68, // fork: 81-level, 128-weight blocks in 108 bytes (6.75 bpw)
-        GGML_TYPE_COUNT   = 69,
+        GGML_TYPE_T3_3    = 69, // fork: ternary, 128-weight blocks with a scale per 64 in 30 bytes (1.875 bpw)
+        GGML_TYPE_COUNT   = 70,
     };
 
     // [TAG_GGML_PREC]

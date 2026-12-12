@@ -47,8 +47,16 @@ void quantize_row_t3_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
     quantize_row_t3_1_ref(x, y, k);
 }
 
+void quantize_row_t3_3(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_t3_3_ref(x, y, k);
+}
+
 void quantize_row_q2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_q2_0_ref(x, y, k);
+}
+
+void quantize_row_p5_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_p5_0_ref(x, y, k);
 }
 
 void quantize_row_p5_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
@@ -255,6 +263,56 @@ void ggml_vec_dot_t3_1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
             sumb += GGML_CPU_FP16_TO_FP32(y[4*i + c].d) * (float) sumi;
         }
         sumf += GGML_CPU_FP16_TO_FP32(x[i].d) * sumb;
+    }
+    *s = sumf;
+}
+
+// T3_3 (fork) x Q8_0, scalar: one T3_3 block (128 weights, a scale per 64) against four Q8_0 blocks.
+static inline void t3_3_unpack_chunk(const block_t3_3 * GGML_RESTRICT x, int c, int8_t * GGML_RESTRICT q) {
+    const uint8_t * w = x->qs + 4*c;
+    const int x0 = x->qs[16 + 2*c];
+    const int x1 = x->qs[17 + 2*c];
+    const int s  = x->qh[c >> 1];
+    const int p  = 2*(c & 1);
+    for (int i = 0; i < 5; i++) {
+        for (int k = 0; k < 4; k++) {
+            q[4*i + k] = (int8_t) (t3_1_digit(w[k], i) - 1);
+        }
+    }
+    for (int k = 0; k < 4; k++) {
+        q[20 + k] = (int8_t) (t3_1_digit(x0, k) - 1);
+        q[24 + k] = (int8_t) (t3_1_digit(x1, k) - 1);
+    }
+    q[28] = (int8_t) (t3_1_digit(x0, 4) - 1);
+    q[29] = (int8_t) (t3_1_digit(x1, 4) - 1);
+    q[30] = (int8_t) (t3_1_digit(s, p) - 1);
+    q[31] = (int8_t) (t3_1_digit(s, p + 1) - 1);
+}
+
+void ggml_vec_dot_t3_3_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    assert(n % QK_T3_3 == 0);
+    const block_t3_3 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_T3_3;
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        float sumb = 0.0f;
+        for (int c = 0; c < 4; c++) {
+            int8_t q[32];
+            t3_3_unpack_chunk(&x[i], c, q);
+            const int8_t * GGML_RESTRICT qy = y[4*i + c].qs;
+            int sumi = 0;
+            for (int r = 0; r < 32; r++) {
+                sumi += q[r] * qy[r];
+            }
+            sumb += GGML_CPU_FP16_TO_FP32(x[i].d[c >> 1]) * GGML_CPU_FP16_TO_FP32(y[4*i + c].d) * (float) sumi;
+        }
+        sumf += sumb;
     }
     *s = sumf;
 }
@@ -1811,6 +1869,34 @@ void ggml_vec_dot_p5_1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
                 sumi += q[c*QK8_0 + j] * y[4*i + c].qs[j];
             }
             sumf += d * GGML_CPU_FP16_TO_FP32(y[4*i + c].d) * sumi;
+        }
+    }
+    *s = sumf;
+}
+
+// P5_0 (fork) x Q8_0: one P5_0 block (64 weights) against two Q8_0 blocks.
+void ggml_vec_dot_p5_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    GGML_UNUSED(nrc);
+    GGML_UNUSED(bx);
+    GGML_UNUSED(by);
+    GGML_UNUSED(bs);
+    assert(n % QK_P5_0 == 0);
+    const block_p5_0 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_P5_0;
+    static const int pw[3] = {1, 5, 25};
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_CPU_FP16_TO_FP32(x[i].d);
+        for (int h = 0; h < 2; h++) {
+            int sumi = 0;
+            for (int j = 0; j < 32; j++) {
+                const uint8_t b = x[i].qs[h*P5_0_HALF_BYTES + j/3];
+                const int v = ((((b * pw[j % 3]) & 0xFF) * 5) >> 8) - 2;
+                sumi += v * y[2*i + h].qs[j];
+            }
+            sumf += d * GGML_CPU_FP16_TO_FP32(y[2*i + h].d) * sumi;
         }
     }
     *s = sumf;

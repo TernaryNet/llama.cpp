@@ -2575,7 +2575,7 @@ static bool ggml_cuda_match_tier_group(const ggml_backend_cuda_context * cuda_ct
             g.up_hi   = cgraph->nodes[up.hi];
             g.dst     = glu;
             g.last    = second.add + 1;
-            if (ggml_cuda_mul_mat_vec_q_tier_supported(g.up_lo, g.up_hi, g.gate_lo, g.gate_hi, glu) &&
+            if (ggml_cuda_mul_mat_vec_q_tier_any_supported(g.up_lo, g.up_hi, g.gate_lo, g.gate_hi, glu) &&
                     reads_ok(first, glu) && reads_ok(second, glu)) {
                 return true;
             }
@@ -2589,7 +2589,7 @@ static bool ggml_cuda_match_tier_group(const ggml_backend_cuda_context * cuda_ct
     g.up_hi   = cgraph->nodes[first.hi];
     g.dst     = cgraph->nodes[first.add];
     g.last    = first.add;
-    return ggml_cuda_mul_mat_vec_q_tier_supported(g.up_lo, g.up_hi, nullptr, nullptr, g.dst) && reads_ok(first, g.dst);
+    return ggml_cuda_mul_mat_vec_q_tier_any_supported(g.up_lo, g.up_hi, nullptr, nullptr, g.dst) && reads_ok(first, g.dst);
 }
 
 static int ggml_cuda_try_fuse_tier_stacks(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -2597,7 +2597,7 @@ static int ggml_cuda_try_fuse_tier_stacks(ggml_backend_cuda_context * cuda_ctx, 
     if (!ggml_cuda_match_tier_group(cuda_ctx, cgraph, i, true, g)) {
         return 0;
     }
-    ggml_cuda_mul_mat_vec_q_tier(*cuda_ctx, g.up_lo, g.up_hi, g.gate_lo, g.gate_hi, g.dst);
+    ggml_cuda_mul_mat_vec_q_tier_any(*cuda_ctx, g.up_lo, g.up_hi, g.gate_lo, g.gate_hi, g.dst);
     return g.last - i;
 }
 
@@ -2637,7 +2637,7 @@ static int ggml_cuda_try_fuse_tier_lookup_stacks(ggml_backend_cuda_context * cud
         }
     }
 
-    ggml_cuda_mul_mat_vec_q_tier(*cuda_ctx, g.up_lo, g.up_hi, g.gate_lo, g.gate_hi, g.dst, rows_lo, rows_hi);
+    ggml_cuda_mul_mat_vec_q_tier_any(*cuda_ctx, g.up_lo, g.up_hi, g.gate_lo, g.gate_hi, g.dst, rows_lo, rows_hi);
     return g.last - i;
 }
 
