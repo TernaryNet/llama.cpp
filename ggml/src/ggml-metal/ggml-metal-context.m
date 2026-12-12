@@ -890,7 +890,8 @@ void ggml_metal_set_n_cb(ggml_metal_t ctx, int n_cb) {
 
         for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
             if (per_node_cb) {
-                id<MTLCommandBuffer> next = [ggml_metal_device_get_queue(ctx->dev) commandBufferWithUnretainedReferences];
+                id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
+                id<MTLCommandBuffer> next = [queue commandBufferWithUnretainedReferences];
                 ggml_metal_op_set_cmd_buf(ctx_op, next);
                 if (node_cb) {
                     [node_cb commit];
