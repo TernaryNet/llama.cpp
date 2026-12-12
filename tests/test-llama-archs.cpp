@@ -2605,8 +2605,12 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
     if (target_backend != nullptr) {
         devs.push_back(ggml_backend_dev_by_name(target_backend));
     }
-    // F32 weights: the folded model is the unfolded one up to rounding. Tight, as the fixture's attention is nearly
-    // uniform and a q / k projection that missed its transform moves the logits by only ~1e-5
+    // F32 weights: the folded model is the unfolded one up to rounding. On the CPU that is ~1e-11, so the bound is tight
+    // (the fixture's attention is nearly uniform: a q / k projection that missed its transform moves the logits by only
+    // ~1e-5) and every unlisted kind must stand 1000x above the folded run. A device's own floor is far higher (CUDA's
+    // F32 products: ~3e-7 to 3e-6 against the CPU), so there the folded run is measured against the unfolded model's
+    // device-vs-CPU difference, and the unlisted kinds against that; the CPU run is what proves each kind reaches the
+    // logits.
     const double nmse_max = devs.empty() ? 1e-8 : 1e-6;
     const std::vector<llama_token> tokens = get_tokens(64, 128, seed);
 
@@ -2657,13 +2661,20 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
                 throw std::runtime_error("no weights of the listed kinds");
             }
             const std::vector<float> logits_ref = get_file_logits(path_ref, seed, stdev, devs, tokens);
+            // the device's floor: the unfolded model on the device against the same model on the CPU
+            const double floor_dev = devs.empty() ? 0.0 : nmse(get_file_logits(path_ref, seed, stdev, {}, tokens), logits_ref);
+            const double pass_max  = std::max(nmse_max, 4.0*floor_dev);
 
             const int n_rot = write_rotated_gguf(*base, path_rot, c.kinds, true, "", seed);
             const double d = nmse(logits_ref, get_file_logits(path_rot, seed, stdev, devs, tokens));
             char buf[64];
             snprintf(buf, sizeof(buf), "%d weights folded: nmse %.2e", n_rot, d);
             line = buf;
-            ok = d <= nmse_max;
+            if (!devs.empty()) {
+                snprintf(buf, sizeof(buf), " (device floor %.2e)", floor_dev);
+                line += buf;
+            }
+            ok = d <= pass_max;
 
             // each kind folded but not listed: the logits must change, else the kind does not reach them
             int    n_controls  = 0;
@@ -2678,7 +2689,8 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
                 const double dk = nmse(logits_ref, get_file_logits(path_rot, seed, stdev, devs, tokens));
                 n_controls++;
                 d_ctrl_min = std::min(d_ctrl_min, dk);
-                if (!(dk > std::max(1e3*d, 1e-12))) {
+                const double ctrl_min = devs.empty() ? std::max(1e3*d, 1e-12) : 4.0*std::max(d, floor_dev);
+                if (!(dk > ctrl_min)) {
                     ok = false;
                     snprintf(buf, sizeof(buf), "; %s unlisted: nmse %.2e", kind.c_str(), dk);
                     line += buf;

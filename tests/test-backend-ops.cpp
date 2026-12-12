@@ -15398,7 +15398,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
         for (int n : {1, 2, 3, 5, 8, 9, 17, 33, 129}) {
-            for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{1, 256}, {7, 2304}, {48, 5120}, {1001, 2304}, {1024, 4096}}) {
+            // at least 7 outputs a case: the error of a single dot product is its relative error, large when it cancels
+            for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{16, 256}, {7, 2304}, {48, 5120}, {1001, 2304}, {1024, 4096}}) {
                 test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
             }
         }
