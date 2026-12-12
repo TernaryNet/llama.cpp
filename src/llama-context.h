@@ -482,6 +482,14 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    // The graph result whose graph the backend samplers were last built into, or nullptr. A backend sampler keeps the
+    // input tensors of the graph it was last applied to (the uniform draws of the dist sampler, the token ids of the
+    // penalties) and sets those at every step, and every graph build applies all samplers anew. So a graph with
+    // samplers can be reused only while it is this one: reused after another graph was built, it would read inputs
+    // that are no longer set (the same draw at every step). With one scheduler the last built graph is the only one
+    // that can be reused; with a scheduler per graph kind (sched_slots) it is not.
+    llm_graph_result * gf_res_samplers = nullptr;
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
