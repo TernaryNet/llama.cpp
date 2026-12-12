@@ -2963,7 +2963,8 @@ void ggml_cuda_mul_mat_vec_q_tier(ggml_backend_cuda_context & ctx, const ggml_te
 }
 
 // ---- fork: with GGML_CUDA_TIER_STATS set, how often each fused tier path ran, by its token count (host calls: a
-// call that a CUDA graph captured counts once), printed to stderr at exit once a path has run or an MMQ check declined
+// call that a CUDA graph captured counts once; the MMQ declines count support checks, and a group is checked more than
+// once), printed to stderr at exit once a path has run or an MMQ check declined
 // for a split tile, so that a run that checks a path's exactness shows the path ran. Off (nothing counted or printed) otherwise.
 static bool ggml_cuda_tier_stats_enabled() {
     static const bool enabled = getenv("GGML_CUDA_TIER_STATS") != nullptr;
@@ -3303,10 +3304,13 @@ static const ggml_tensor * ggml_cuda_tier_map_of(const ggml_tensor * ids) {
 }
 
 // The tier kernels run a slot's expert from ONE stack, while the graph adds both
-// stacks' products: they are exact only when the two maps give no expert a row in both stacks. Read once a map pair (a
-// synchronous copy of the two small maps, model weights), cached by the maps' addresses and size; the entries of a CUDA
-// buffer are dropped when it is freed (ggml_cuda_tier_maps_forget), so another model loaded at the same addresses is
-// read afresh. Unknown maps or a failed copy: false, the paths decline.
+// stacks' products: they are exact only when the two maps give no expert a row in both stacks. Maps in device memory
+// are read once a pair (a synchronous copy of the two small maps, model weights) and cached by their addresses and
+// size; the entries of a CUDA buffer are dropped when it is freed (ggml_cuda_tier_maps_forget), so another model loaded
+// at the same addresses is read afresh. Maps in host memory are read on every check and never cached (nothing tells
+// when a host buffer is freed; the read is a small memcpy). Unknown maps or a failed copy: false, the paths decline.
+// The device copy can be reached from a fusion check during a CUDA graph capture: if it fails there, the paths decline
+// for that graph.
 // (never destroyed: a buffer can be freed during exit, after file-scope statics are gone)
 static std::mutex & ggml_cuda_tier_maps_mutex() {
     static std::mutex * mutex = new std::mutex();
@@ -3339,12 +3343,17 @@ bool ggml_cuda_tier_maps_exclusive(const ggml_tensor * ids_lo, const ggml_tensor
     if (map_lo == nullptr || map_hi == nullptr || ggml_nelements(map_lo) != ggml_nelements(map_hi)) {
         return false;
     }
-    std::lock_guard<std::mutex> lock(ggml_cuda_tier_maps_mutex());
+    // device maps: the cached verdict; host maps: no cache
+    const bool cached = !ggml_backend_buffer_is_host(map_lo->buffer) && !ggml_backend_buffer_is_host(map_hi->buffer);
+    std::unique_lock<std::mutex> lock(ggml_cuda_tier_maps_mutex(), std::defer_lock);
     auto & known = ggml_cuda_tier_maps_known();
     const std::tuple<const void *, const void *, int64_t> key(map_lo->data, map_hi->data, ggml_nelements(map_lo));
-    const auto it = known.find(key);
-    if (it != known.end()) {
-        return it->second;
+    if (cached) {
+        lock.lock();
+        const auto it = known.find(key);
+        if (it != known.end()) {
+            return it->second;
+        }
     }
     const int64_t n = ggml_nelements(map_lo);
     std::vector<float> lo(n);
@@ -3368,11 +3377,15 @@ bool ggml_cuda_tier_maps_exclusive(const ggml_tensor * ids_lo, const ggml_tensor
     for (int64_t e = 0; e < n && exclusive; ++e) {
         exclusive = !(lo[e] >= 0.0f && hi[e] >= 0.0f);
     }
-    if (!exclusive) {
+    // (host maps are checked on every call: warn once for them)
+    static std::atomic<bool> host_warned{false};
+    if (!exclusive && (cached || !host_warned.exchange(true))) {
         GGML_LOG_WARN("%s: the tier maps %s / %s give an expert a row in both stacks: the fused tier paths decline them\n",
             __func__, map_lo->name, map_hi->name);
     }
-    known[key] = exclusive;
+    if (cached) {
+        known[key] = exclusive;
+    }
     return exclusive;
 }
 

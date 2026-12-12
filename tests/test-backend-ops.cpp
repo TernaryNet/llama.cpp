@@ -5736,6 +5736,44 @@ struct test_tier_down_slots : public test_qwen4_tier_glu {
     }
 };
 
+// fork: tier maps that give one expert a row in both stacks (expert 1, a plain-stack expert, also gets the rich
+// stack's row 0) and route it in the first token: the graph adds both stacks' products, so the fused tier paths (one
+// stack a slot) must decline and the separate launches run; were it taken, the slot would lose a product
+struct test_tier_overlap : public test_qwen4_tier_glu {
+    test_tier_overlap(ggml_type type_lo, ggml_type type_hi, int n_exp, int n_used, int64_t m, int64_t n, int64_t k, bool glu)
+        : test_qwen4_tier_glu(type_lo, type_hi, n_exp, n_used, m, n, k, glu) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "TIER_OVERLAP";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_qwen4_tier_glu::initialize_tensors(ctx);
+        ggml_tensor * map_hi = ggml_get_tensor(ctx, "map_hi");
+        std::vector<float> map(n_exp);
+        ggml_backend_tensor_get(map_hi, map.data(), 0, map.size() * sizeof(float));
+        map[1] = map[0];
+        ggml_backend_tensor_set(map_hi, map.data(), 0, map.size() * sizeof(float));
+        // expert 1 in the first token's first slot (the routed experts of a token stay distinct)
+        ggml_tensor * ids = ggml_get_tensor(ctx, "ids");
+        std::vector<int32_t> id(n_used * n);
+        ggml_backend_tensor_get(ids, id.data(), 0, id.size() * sizeof(int32_t));
+        int at = 0;
+        for (int s = 0; s < n_used; ++s) {
+            if (id[s] == 1) {
+                at = s;
+            }
+        }
+        if (id[at] == 1) {
+            std::swap(id[0], id[at]);
+        } else {
+            id[0] = 1;
+        }
+        ggml_backend_tensor_set(ids, id.data(), 0, id.size() * sizeof(int32_t));
+    }
+};
+
 // qwen4exp block tail: the shared expert's output times the sigmoid of its per-token gate, added to the MoE output,
 // then the hyper-connection post with its own 2*sigmoid gate (identity comb). The injection is in the graph before
 // the tail, as the model builds it.
@@ -15531,6 +15569,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n_tok : {1, 4, 16, 257}) {
         test_cases.emplace_back(new test_tier_down_slots(GGML_TYPE_T3_3, GGML_TYPE_P5_0, 512, 16, 2560, n_tok, 640));
         test_cases.emplace_back(new test_tier_down_slots(GGML_TYPE_Q2_0, GGML_TYPE_P5_0, 512, 16, 2560, n_tok, 640));
+    }
+    // fork: maps that give an expert a row in both stacks, at each token range: the fused tier paths decline
+    for (int64_t n_tok : {1, 4, 16}) {
+        test_cases.emplace_back(new test_tier_overlap(GGML_TYPE_T3_3, GGML_TYPE_P5_0, 512, 16,  640, n_tok, 2560, true));
+        test_cases.emplace_back(new test_tier_overlap(GGML_TYPE_T3_3, GGML_TYPE_P5_0, 512, 16, 2560, n_tok,  640, false));
     }
     for (ggml_type type_a : {GGML_TYPE_T3_2, GGML_TYPE_U27_1, GGML_TYPE_P5_1, GGML_TYPE_U9_1}) {
         for (int pattern = 0; pattern < 5; ++pattern) {

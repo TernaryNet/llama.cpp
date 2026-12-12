@@ -245,8 +245,10 @@ void quantize_row_t3_3_ref(const float * GGML_RESTRICT x, block_t3_3 * GGML_REST
             const float id = amax > 0.0f ? 1.0f/amax : 0.0f;
             y[i].d[h] = GGML_FP32_TO_FP16(amax);
             for (int j = 64*h; j < 64*h + 64; j++) {
-                int q = (int) roundf(xb[j]*id);
-                q = q < -1 ? -1 : (q > 1 ? 1 : q);
+                // clamped before the conversion (the same code for finite inputs; Inf is +-1, NaN 0)
+                float v = xb[j]*id;
+                v = v < -1.0f ? -1.0f : (v > 1.0f ? 1.0f : v);
+                const int q = v == v ? (int) roundf(v) : 0;
                 t[j] = q + 1;
             }
         }
