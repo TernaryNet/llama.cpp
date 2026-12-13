@@ -1275,6 +1275,14 @@ struct ggml_cuda_type_traits<GGML_TYPE_P5_1> {
     static constexpr int bs = sizeof(block_p5_1);
 };
 
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_P5_2> {
+    static constexpr int qk = QK_P5_2;
+    static constexpr int qr = QR_P5_2;
+    static constexpr int qi = QI_P5_2;
+    static constexpr int bs = sizeof(block_p5_2);
+};
+
 // P5_1 (fork): the high bytes of the four 16-bit lanes of te, to as [te.b1, to.b1, te.b3, to.b3] (one PRMT on CUDA;
 // HIP / MUSA, untested, get the equivalent shift-and-mask, as stock code keeps __byte_perm off those builds).
 static __device__ __forceinline__ uint32_t p5_1_hi_bytes(const uint32_t te, const uint32_t to) {
@@ -1352,6 +1360,49 @@ static __device__ __forceinline__ int p5_1_code(const block_p5_1 * __restrict__ 
         f = (5*f) & 0xFF;
     }
     return ((5*f) >> 8) - 2;
+}
+
+// P5_2 (fork): P5_1's chunk unpack (the 32 codes of chunk c as 8 ints of 4 digits u = code + 2) on a 42-byte block,
+// 2-byte aligned: P5_1's code words read as two 16-bit halves (qs at byte 0, d[0..1] at bytes 38..41). The pair field's
+// top 16 bits (bytes 36, 37) are b16[18]; P5_1's h1 >> 16 (its scale) is never read by the pair decode.
+static __device__ __forceinline__ void p5_2_unpack_chunk(const block_p5_2 * __restrict__ bp, const int c, int * __restrict__ out) {
+    const uint16_t * b16 = (const uint16_t *) bp;
+    const uint32_t ga = b16[4*c + 0] | ((uint32_t) b16[4*c + 1] << 16);
+    const uint32_t gb = b16[4*c + 2] | ((uint32_t) b16[4*c + 3] << 16);
+    const uint32_t h0 = b16[16] | ((uint32_t) b16[17] << 16);
+    const uint32_t h1 = b16[18];
+
+    uint32_t e = ga & 0x00FE00FEu;
+    uint32_t o = (ga >> 8) & 0x00FE00FEu;
+#pragma unroll
+    for (int n = 0; n < 3; ++n) {
+        const uint32_t te = 5u*e;
+        const uint32_t to = 5u*o;
+        out[n] = (int) p5_1_hi_bytes(te, to);
+        e = te & 0x00FF00FFu;
+        o = to & 0x00FF00FFu;
+    }
+    e = gb & 0x00FE00FEu;
+    o = (gb >> 8) & 0x00FE00FEu;
+#pragma unroll
+    for (int n = 0; n < 3; ++n) {
+        const uint32_t te = 5u*e;
+        const uint32_t to = 5u*o;
+        out[3 + n] = (int) p5_1_hi_bytes(te, to);
+        e = te & 0x00FF00FFu;
+        o = to & 0x00FF00FFu;
+    }
+    const uint32_t hc = (uint32_t) ((((uint64_t) h1 << 32) | h0) >> (12*c));
+    e = (((hc & 0x1C7u)*0x8020u) & 0x00E000E0u) | ((ga & 0x00010001u) << 3) | ((gb & 0x00010001u) << 4);
+    o = (((hc & 0xE38u)*0x1004u) & 0x00E000E0u) | (((ga >> 8) & 0x00010001u) << 3) | (((gb >> 8) & 0x00010001u) << 4);
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        const uint32_t te = 5u*e;
+        const uint32_t to = 5u*o;
+        out[6 + n] = (int) p5_1_hi_bytes(te, to);
+        e = te & 0x00FF00FFu;
+        o = to & 0x00FF00FFu;
+    }
 }
 
 template<>

@@ -1591,6 +1591,45 @@ size_t quantize_p5_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
     return nrow * ggml_row_size(GGML_TYPE_P5_0, n_per_row);
 }
 
+// P5_2 (fork): P5_1's code bytes with a scale per 64 (see ggml-common.h). The reference quantizer is P5_0's on each
+// half, so a P5_2 block holds exactly the codes and scales the two P5_0 blocks of the same 128 weights would.
+void quantize_row_p5_2_ref(const float * GGML_RESTRICT x, block_p5_2 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_P5_2 == 0);
+    const int nb = k / QK_P5_2;
+    for (int i = 0; i < nb; i++) {
+        block_p5_0 h[2];
+        quantize_row_p5_0_ref(x + (int64_t) i*QK_P5_2, h, QK_P5_2);
+        int8_t codes[QK_P5_2];
+        for (int b = 0; b < 2; b++) {
+            for (int hh = 0; hh < 2; hh++) {
+                for (int j = 0; j < 32; j++) {
+                    codes[64*b + 32*hh + j] = (int8_t) (p5_0_digit(h[b].qs[hh*P5_0_HALF_BYTES + j/3], j % 3) - 2);
+                }
+            }
+            y[i].d[b] = h[b].d;
+        }
+        p5_1_encode(codes, y[i].qs);
+    }
+}
+
+void dequantize_row_p5_2(const block_p5_2 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_P5_2 == 0);
+    const int nb = k / QK_P5_2;
+    for (int i = 0; i < nb; i++) {
+        int8_t q[QK_P5_2];
+        p5_1_decode(x[i].qs, q);
+        for (int j = 0; j < QK_P5_2; j++) {
+            y[(int64_t) i*QK_P5_2 + j] = q[j] * GGML_FP16_TO_FP32(x[i].d[j >> 6]);
+        }
+    }
+}
+
+size_t quantize_p5_2(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_p5_2_ref(src, dst, (int64_t)nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_P5_2, n_per_row);
+}
+
 void dequantize_row_q4_0(const block_q4_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK4_0;
 
@@ -6795,6 +6834,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_P5_1:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_p5_1, data, nb);
+            } break;
+        case GGML_TYPE_P5_2:
+            {
+                VALIDATE_ROW_DATA_DVEC_F16_IMPL(block_p5_2, data, nb, 2);
             } break;
         case GGML_TYPE_Q4_0:
             {

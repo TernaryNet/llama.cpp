@@ -1361,6 +1361,28 @@ class P5_1(__Quant, qtype=GGMLQuantizationType.P5_1):
             f = t & 0xFF
         return d * (u.reshape((n, 128)) - 2).astype(np.float32)
 
+class P5_2(__Quant, qtype=GGMLQuantizationType.P5_2):
+    # fork (id 74): 128 five-level weights with a scale per 64 in 42 bytes: P5_1's 38 code bytes (P5_1._pack), then
+    # d[0], d[1] (f16); weights 0..63 take d[0], 64..127 d[1]. quantize: P5_0's on each half (the C reference does the
+    # same), so a block holds the codes and scales of the two P5_0 blocks of the same weights.
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n = blocks.shape[0]
+        p0 = P5_0.quantize_blocks(blocks.reshape((2 * n, 64)))
+        d, qs = np.hsplit(p0, [2])
+        b = qs.reshape((2 * n, 2, 11, 1)).astype(np.uint16)
+        t = (((b * P5_0._PW) & 0xFF) * 5) >> 8
+        codes = (t.reshape((2 * n, 2, 33))[..., :32].reshape((n, 128)).astype(np.int64) - 2).astype(np.int8)
+        return np.concatenate([P5_1._pack(codes), d.reshape((n, 4))], axis=-1)
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n = blocks.shape[0]
+        qs, d = np.hsplit(blocks, [38])
+        one = np.repeat(np.array([1.0], dtype=np.float16).view(np.uint8).reshape((1, 2)), n, axis=0)
+        codes = P5_1.dequantize_blocks(np.concatenate([qs, one], axis=-1))
+        return np.repeat(d.view(np.float16).astype(np.float32), 64, axis=-1) * codes
+
 
 class MXFP4(__Quant, qtype=GGMLQuantizationType.MXFP4):
     # e2m1 values (doubled)

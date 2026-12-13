@@ -134,6 +134,9 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
 #define VDR_P5_0_Q8_1_MMVQ 1  // fork: one 32-weight half at a time
 #define VDR_P5_0_Q8_1_MMQ  2  // fork: two halves a block
 
+#define VDR_P5_2_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time, as P5_0
+#define VDR_P5_2_Q8_1_MMQ  2  // fork: P5_0's (the dp4a MMQ path's float partial sums as P5_0's)
+
 #define VDR_Q4_0_Q8_1_MMVQ 2
 #define VDR_Q4_0_Q8_1_MMQ  4
 
@@ -1257,6 +1260,30 @@ static __device__ __forceinline__ float vec_dot_p5_1_q8_1(
         suma = ggml_cuda_dp4a(0x01010101, u, suma);
     }
     const float d = bp->d;
+    return d * __low2float(bq8_1_chunk->ds) * (sumi - 2*suma);
+}
+
+static __device__ __forceinline__ float vec_dot_p5_2_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    // P5_2 (fork, a scale per 64): iqs selects the 32-weight chunk (0..3), against one Q8_1 block, with chunk iqs's scale
+    // d[iqs / 2]. The exact signed sum (P5_1's digits: sum(u*a) - 2*sum(a)) times d * d8, as P5_0's: a P5_2 row gives
+    // the same float as a P5_0 row holding the same codes and scales.
+    const block_p5_2 * bp = (const block_p5_2 *) vbq + kbx;
+    const block_q8_1 * bq8_1_chunk = bq8_1 + iqs;
+
+    int v[8];
+    p5_2_unpack_chunk(bp, iqs, v);
+
+    int sumi = 0;
+    int suma = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int u = get_int_b4(bq8_1_chunk->qs, k);
+        sumi = ggml_cuda_dp4a(v[k], u, sumi);
+        suma = ggml_cuda_dp4a(0x01010101, u, suma);
+    }
+    const float d = bp->d[iqs >> 1];
     return d * __low2float(bq8_1_chunk->ds) * (sumi - 2*suma);
 }
 
