@@ -1277,6 +1277,21 @@ struct llm_graph_context {
     mutable bool          moe_in_rot_fwht    = false;
     mutable bool          moe_down_rot_fwht  = false;
 
+    // tiered expert stacks (t: 0 gate, 1 up): when moe_tier_hi[t] is set, build_lora_mm_id on the plain stack
+    // moe_tier_lo[t] runs it and the rich stack, each on the routed ids mapped to its rows (-1: the slot is skipped), and
+    // adds the two products; the model sets these around build_moe_ffn and clears them after
+    mutable ggml_tensor * moe_tier_lo[2]     = {nullptr, nullptr};
+    mutable ggml_tensor * moe_tier_hi[2]     = {nullptr, nullptr};
+    mutable ggml_tensor * moe_tier_map_lo[2] = {nullptr, nullptr};
+    mutable ggml_tensor * moe_tier_map_hi[2] = {nullptr, nullptr};
+    // the routed ids mapped by one map, kept for the layer (gate and up share their maps)
+    struct moe_tier_ids_entry {
+        const ggml_tensor * map;
+        const ggml_tensor * ids;
+        ggml_tensor       * mapped;
+    };
+    mutable std::vector<moe_tier_ids_entry> moe_tier_ids_cache;
+
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
              ggml_tensor * gate_inp,

@@ -371,6 +371,11 @@ struct llama_layer {
     struct ggml_tensor * ffn_down_exps     = nullptr;
     struct ggml_tensor * ffn_up_exps       = nullptr;
     struct ggml_tensor * ffn_gate_up_exps  = nullptr;
+    // tiered expert stacks: the rich gate / up stacks and the routed-id maps (F32, routed id -> row, -1 in the other stack)
+    struct ggml_tensor * ffn_gate_exps_hi  = nullptr;
+    struct ggml_tensor * ffn_up_exps_hi    = nullptr;
+    struct ggml_tensor * ffn_gu_map_lo     = nullptr;
+    struct ggml_tensor * ffn_gu_map_hi     = nullptr;
     // Rotated experts: x -> H (D x) before the expert matmuls; D = signs, H = block Hadamard
     struct ggml_tensor * ffn_rot_lat_signs = nullptr;
     struct ggml_tensor * ffn_rot_lat_had   = nullptr;
