@@ -2998,7 +2998,7 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
 
             const int n_rot = write_rotated_gguf(*base, path_rot, c.kinds, true, "", seed);
             const double d = nmse(logits_ref, get_file_logits(path_rot, seed, stdev, devs, tokens));
-            char buf[64];
+            char buf[256];
             snprintf(buf, sizeof(buf), "%d weights folded: nmse %.2e", n_rot, d);
             line = buf;
             if (!devs.empty()) {
