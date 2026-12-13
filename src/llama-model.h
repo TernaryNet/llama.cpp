@@ -805,6 +805,9 @@ struct llama_tier_stack {
 };
 struct llama_tier_stacks {
     std::unordered_map<const ggml_tensor *, llama_tier_stack> map;
+    // the maps made so far, by name: a shared pair (ffn_gu_map_*) is made once, also in a skipped layer, where the made
+    // tensor is a nullptr the loader has already counted
+    std::unordered_set<std::string> maps_made;
 
     const llama_tier_stack * find(const ggml_tensor * w) const {
         const auto it = map.find(w);

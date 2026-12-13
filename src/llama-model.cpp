@@ -2668,14 +2668,15 @@ ggml_tensor * llama_model_base::create_tensor_tiered(llama_model_loader & ml, co
             map_hi = &layer.ffn_gu_map_hi;  t_map_hi = LLM_TENSOR_FFN_GU_MAP_HI;
         }
     }
-    // a shared pair is made once, by the first of gate / up
+    // a shared pair is made once, by the first of gate / up: by its name, not by its pointer, which stays a nullptr in a
+    // skipped layer although the loader has counted the map
     // the maps follow the stack in being skipped, nothing else: they are required, whole and read at load
     const int map_flags = (flags & (TENSOR_SKIP | TENSOR_SKIP_IF_VIRTUAL)) | TENSOR_NO_SCALE;
-    if (*map_lo == nullptr) {
-        *map_lo = create_tensor_one(ml, LLM_TN_IMPL(tn.arch, t_map_lo, "weight", tn.bid, tn.xid), {1, n_expert_}, map_flags);
-    }
-    if (*map_hi == nullptr) {
-        *map_hi = create_tensor_one(ml, LLM_TN_IMPL(tn.arch, t_map_hi, "weight", tn.bid, tn.xid), {1, n_expert_}, map_flags);
+    for (const auto & [map, t_map] : { std::make_pair(map_lo, t_map_lo), std::make_pair(map_hi, t_map_hi) }) {
+        const LLM_TN_IMPL tn_map(tn.arch, t_map, "weight", tn.bid, tn.xid);
+        if (tiers.maps_made.insert(tn_map.str()).second) {
+            *map = create_tensor_one(ml, tn_map, {1, n_expert_}, map_flags);
+        }
     }
     for (const ggml_tensor * m : {*map_lo, *map_hi}) {
         if (m != nullptr && m->type != GGML_TYPE_F32) {
