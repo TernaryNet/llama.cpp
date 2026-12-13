@@ -16,6 +16,7 @@
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <map>
 #include <numeric>
@@ -2059,8 +2060,31 @@ enum tier_layout {
 enum tier_fault {
     TIER_FAULT_NONE,
     TIER_FAULT_SWAP,  // every map names two experts' rows the other way round: valid maps, the wrong weights
-    TIER_FAULT_RANGE, // the map of the first split stack names a row past the end of its stack: the load must refuse it
+    // the rest change the first split stack only, and the load must refuse each
+    TIER_FAULT_RANGE,       // its map names a row past the end of its stack
+    TIER_FAULT_BOTH,        // an expert in both stacks (and so another in neither, the lower-numbered one in both)
+    TIER_FAULT_NEITHER,     // an expert in neither stack
+    TIER_FAULT_DUP,         // a row of a stack named twice
+    TIER_FAULT_MAP_TYPE,    // the maps stored as F16
+    TIER_FAULT_MAP_SHAPE,   // the plain stack's map one entry too long
+    TIER_FAULT_HI_ONLY,     // the rich stack without its plain stack
+    TIER_FAULT_INPUT_SCALE, // an input scale on the plain stack
 };
+
+// what the load must say when it refuses a fault
+static const char * tier_fault_refusal(const tier_fault fault) {
+    switch (fault) {
+        case TIER_FAULT_RANGE:       return "has row";
+        case TIER_FAULT_BOTH:        return "is in 2 of the stacks";
+        case TIER_FAULT_NEITHER:     return "is in 0 of the stacks";
+        case TIER_FAULT_DUP:         return "is named twice";
+        case TIER_FAULT_MAP_TYPE:    return "must be F32";
+        case TIER_FAULT_MAP_SHAPE:   return "_map_lo.weight' has wrong shape";
+        case TIER_FAULT_HI_ONLY:     return "but not";
+        case TIER_FAULT_INPUT_SCALE: return "an input scale on a tiered expert stack";
+        default:                     return nullptr;
+    }
+}
 
 struct tier_partition {
     std::vector<int32_t> order[2]; // order[s][r]: the expert in row r of stack s (0 plain, 1 rich)
@@ -2116,7 +2140,7 @@ static int write_tiered_gguf(const std::string & src, const std::string & dst, c
     for (int64_t i = 0; i < n_tensors; i++) {
         const ggml_tensor * t = ggml_get_tensor(ctx_src.get(), gguf_get_tensor_name(gguf_src.get(), i));
         // a split stack's two parts, up to two maps, and the scales of the two parts
-        mem += ggml_nbytes(t) + 6*(ggml_tensor_overhead() + GGML_MEM_ALIGN) + (2*t->ne[2] + 2*t->ne[1]*t->ne[2])*sizeof(float);
+        mem += ggml_nbytes(t) + 7*(ggml_tensor_overhead() + GGML_MEM_ALIGN) + (2*t->ne[2] + 2 + 2*t->ne[1]*t->ne[2])*sizeof(float);
     }
     ggml_context_ptr ctx_dst(ggml_init({ mem, nullptr, /*no_alloc =*/ false }));
     gguf_context_ptr gguf_dst(gguf_init_empty());
@@ -2175,6 +2199,9 @@ static int write_tiered_gguf(const std::string & src, const std::string & dst, c
             it = partitions.emplace(prefix, make_tier_partition(t->ne[2], gen, n_hi)).first;
         }
         const tier_partition & p = it->second;
+        // a fault of one stack goes to the first split stack, which also makes the first maps
+        const bool fault_here = fault != TIER_FAULT_NONE && fault != TIER_FAULT_SWAP && !fault_done;
+        GGML_ASSERT(!fault_here || new_maps);
 
         // the two parts hold the experts' weights in the partition's row order
         ggml_tensor * parts[2];
@@ -2184,33 +2211,67 @@ static int write_tiered_gguf(const std::string & src, const std::string & dst, c
             for (size_t r = 0; r < p.order[s].size(); r++) {
                 memcpy((char *) parts[s]->data + r*parts[s]->nb[2], (const char *) t->data + p.order[s][r]*t->nb[2], t->nb[2]);
             }
+            if (s == 0 && fault_here && fault == TIER_FAULT_HI_ONLY) {
+                continue;
+            }
             gguf_add_tensor(gguf_dst.get(), parts[s]);
             if (add_scales) {
                 add_scale(t, ggml_get_name(parts[s]), p.order[s]);
             }
         }
+        if (fault_here && fault == TIER_FAULT_INPUT_SCALE) {
+            ggml_tensor * xs = ggml_new_tensor_1d(ctx_dst.get(), GGML_TYPE_F32, 1);
+            ggml_set_name(xs, (std::string(name).substr(0, strlen(name) - strlen(".weight")) + ".input_scale").c_str());
+            ((float *) xs->data)[0] = 1.0f;
+            gguf_add_tensor(gguf_dst.get(), xs);
+        }
         n_changed++;
 
         if (new_maps) {
             std::vector<int32_t> rows[2] = { p.rows[0], p.rows[1] };
-            if (fault == TIER_FAULT_SWAP || (fault == TIER_FAULT_RANGE && !fault_done)) {
-                // a stack with two rows
-                const int s = p.order[0].size() >= 2 ? 0 : 1;
-                GGML_ASSERT(p.order[s].size() >= 2);
-                const int32_t e0 = p.order[s][0];
-                const int32_t e1 = p.order[s][1];
-                if (fault == TIER_FAULT_SWAP) {
-                    std::swap(rows[s][e0], rows[s][e1]);
-                } else {
-                    rows[s][e0] = (int32_t) p.order[s].size();
+            // a stack with two rows, and the first expert of the other stack
+            const int s2 = p.order[0].size() >= 2 ? 0 : 1;
+            GGML_ASSERT(p.order[s2].size() >= 2);
+            const int32_t e0 = p.order[s2][0];
+            const int32_t e1 = p.order[s2][1];
+            const int32_t eo = p.order[1 - s2][0];
+            if (fault == TIER_FAULT_SWAP) {
+                std::swap(rows[s2][e0], rows[s2][e1]);
+            } else if (fault_here) {
+                switch (fault) {
+                    case TIER_FAULT_RANGE:   rows[s2][e0] = (int32_t) p.order[s2].size(); break;
+                    case TIER_FAULT_NEITHER: rows[s2][e0] = -1;                           break;
+                    case TIER_FAULT_DUP:     rows[s2][e1] = rows[s2][e0];                 break;
+                    case TIER_FAULT_BOTH:
+                        // the lower-numbered of e0 / eo takes the other's row too, the other loses its row: the load
+                        // meets the expert in both stacks first
+                        if (e0 < eo) {
+                            rows[1 - s2][e0] = rows[1 - s2][eo];
+                            rows[1 - s2][eo] = -1;
+                        } else {
+                            rows[s2][eo] = rows[s2][e0];
+                            rows[s2][e0] = -1;
+                        }
+                        break;
+                    default: break;
                 }
+            }
+            if (fault_here) {
                 fault_done = true;
             }
             for (int s = 0; s < 2; s++) {
-                ggml_tensor * m = ggml_new_tensor_2d(ctx_dst.get(), GGML_TYPE_F32, 1, t->ne[2]);
+                const bool f16  = fault_here && fault == TIER_FAULT_MAP_TYPE;
+                const bool long_map = fault_here && fault == TIER_FAULT_MAP_SHAPE && s == 0;
+                const int64_t n = t->ne[2] + (long_map ? 1 : 0);
+                ggml_tensor * m = ggml_new_tensor_2d(ctx_dst.get(), f16 ? GGML_TYPE_F16 : GGML_TYPE_F32, 1, n);
                 ggml_set_name(m, (prefix + (s == 0 ? "_map_lo.weight" : "_map_hi.weight")).c_str());
-                for (int64_t e = 0; e < t->ne[2]; e++) {
-                    ((float *) m->data)[e] = (float) rows[s][e];
+                for (int64_t e = 0; e < n; e++) {
+                    const float v = e < t->ne[2] ? (float) rows[s][e] : -1.0f;
+                    if (f16) {
+                        ((ggml_fp16_t *) m->data)[e] = ggml_fp32_to_fp16(v);
+                    } else {
+                        ((float *) m->data)[e] = v;
+                    }
                 }
                 gguf_add_tensor(gguf_dst.get(), m);
             }
@@ -2241,9 +2302,162 @@ static std::vector<float> get_file_logits(const std::string & path, const size_t
     return logits;
 }
 
+// the model file src with a draft layer added: blk.<n> a copy of the last layer, block_count n + 1 and
+// nextn_predict_layers 1. An arch that loads a draft layer without its head (nextn_flags) skips that layer. Returns
+// false if src already has a draft layer.
+static bool write_draft_layer_gguf(const std::string & src, const std::string & dst, const llm_arch arch) {
+    ggml_context * ctx_src_raw = nullptr;
+    gguf_context_ptr gguf_src(gguf_init_from_file(src.c_str(), { /*no_alloc =*/ false, /*ctx =*/ &ctx_src_raw }));
+    if (!gguf_src) {
+        throw std::runtime_error("failed to read " + src);
+    }
+    ggml_context_ptr ctx_src(ctx_src_raw);
+    const std::string a = llama_arch_name(arch);
+    const int64_t kid_nextn = gguf_find_key(gguf_src.get(), (a + ".nextn_predict_layers").c_str());
+    if (kid_nextn >= 0 && gguf_get_val_u32(gguf_src.get(), kid_nextn) > 0) {
+        return false;
+    }
+    const int64_t kid = gguf_find_key(gguf_src.get(), (a + ".block_count").c_str());
+    if (kid < 0) {
+        throw std::runtime_error("no block_count in " + src);
+    }
+    const uint32_t n_layer = gguf_get_val_u32(gguf_src.get(), kid);
+    const std::string last = "blk." + std::to_string(n_layer - 1) + ".";
+    const std::string next = "blk." + std::to_string(n_layer) + ".";
+
+    const int64_t n_tensors = gguf_get_n_tensors(gguf_src.get());
+    size_t mem = 0;
+    for (int64_t i = 0; i < n_tensors; i++) {
+        const ggml_tensor * t = ggml_get_tensor(ctx_src.get(), gguf_get_tensor_name(gguf_src.get(), i));
+        mem += ggml_nbytes(t) + ggml_tensor_overhead() + GGML_MEM_ALIGN;
+    }
+    ggml_context_ptr ctx_dst(ggml_init({ mem, nullptr, /*no_alloc =*/ false }));
+    gguf_context_ptr gguf_dst(gguf_init_empty());
+    gguf_set_kv(gguf_dst.get(), gguf_src.get());
+    gguf_set_val_u32(gguf_dst.get(), (a + ".block_count").c_str(), n_layer + 1);
+    gguf_set_val_u32(gguf_dst.get(), (a + ".nextn_predict_layers").c_str(), 1);
+    std::vector<ggml_tensor *> copies;
+    for (int64_t i = 0; i < n_tensors; i++) {
+        const char * name = gguf_get_tensor_name(gguf_src.get(), i);
+        ggml_tensor * t = ggml_get_tensor(ctx_src.get(), name);
+        gguf_add_tensor(gguf_dst.get(), t);
+        if (strncmp(name, last.c_str(), last.size()) == 0) {
+            ggml_tensor * c = ggml_dup_tensor(ctx_dst.get(), t);
+            ggml_set_name(c, (next + (name + last.size())).c_str());
+            memcpy(c->data, t->data, ggml_nbytes(t));
+            copies.push_back(c);
+        }
+    }
+    for (ggml_tensor * c : copies) {
+        gguf_add_tensor(gguf_dst.get(), c);
+    }
+    if (!gguf_write_to_file(gguf_dst.get(), dst.c_str(), /*only_meta =*/ false)) {
+        throw std::runtime_error("failed to write " + dst);
+    }
+    return true;
+}
+
+// a LoRA adapter for arch with a rank-2 delta on each named weight ({ne0, ne1} or {ne0, ne1, n_expert}); alpha = rank,
+// so the delta is scaled by the adapter scale alone
+static void write_lora_gguf(const std::string & dst, const llm_arch arch, const std::vector<std::pair<std::string, std::vector<int64_t>>> & weights,
+        const size_t seed) {
+    const int64_t rank = 2;
+    size_t mem = 0;
+    for (const auto & w : weights) {
+        int64_t n = rank;
+        for (const int64_t ne : w.second) {
+            n *= ne;
+        }
+        mem += 2*(n*sizeof(float) + ggml_tensor_overhead() + GGML_MEM_ALIGN);
+    }
+    ggml_context_ptr ctx(ggml_init({ mem, nullptr, /*no_alloc =*/ false }));
+    gguf_context_ptr gguf(gguf_init_empty());
+    gguf_set_val_str(gguf.get(), "general.type", "adapter");
+    gguf_set_val_str(gguf.get(), "general.architecture", llama_arch_name(arch));
+    gguf_set_val_str(gguf.get(), "adapter.type", "lora");
+    gguf_set_val_f32(gguf.get(), "adapter.lora.alpha", (float) rank);
+    std::mt19937 gen(seed);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+    for (const auto & [name, ne] : weights) {
+        const int64_t n_exp = ne.size() > 2 ? ne[2] : 1;
+        // a: [ne0, rank(, n_expert)] reads the input, b: [rank, ne1(, n_expert)] writes the output
+        ggml_tensor * ta = ne.size() > 2 ? ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, ne[0], rank, n_exp) :
+                                           ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, ne[0], rank);
+        ggml_tensor * tb = ne.size() > 2 ? ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, rank, ne[1], n_exp) :
+                                           ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, rank, ne[1]);
+        ggml_set_name(ta, (name + ".lora_a").c_str());
+        ggml_set_name(tb, (name + ".lora_b").c_str());
+        for (ggml_tensor * t : {ta, tb}) {
+            for (int64_t i = 0; i < ggml_nelements(t); i++) {
+                ((float *) t->data)[i] = dist(gen);
+            }
+            gguf_add_tensor(gguf.get(), t);
+        }
+    }
+    if (!gguf_write_to_file(gguf.get(), dst.c_str(), /*only_meta =*/ false)) {
+        throw std::runtime_error("failed to write " + dst);
+    }
+}
+
+// the logits of a model file on the CPU alone or on devs, with a LoRA adapter at scale 1 (refused: throws), or with the
+// MoE cache (moe_cache_size > 0)
+static std::vector<float> get_file_logits_with(const std::string & path, const size_t seed, const float stdev,
+        const std::vector<ggml_backend_dev_t> & devs, const std::vector<llama_token> & tokens, const std::string & lora_path,
+        const size_t moe_cache_size = 0) {
+    FILE * file = fopen(path.c_str(), "rb");
+    if (file == nullptr) {
+        throw std::runtime_error("failed to open " + path);
+    }
+    std::vector<float> logits;
+    try {
+        auto model_and_ctx = get_model_and_ctx(nullptr, file, seed, stdev, devs, LLAMA_SPLIT_MODE_LAYER, false, nullptr, moe_cache_size);
+        if (!lora_path.empty()) {
+            llama_adapter_lora * adapter = llama_adapter_lora_init(model_and_ctx.first.get(), lora_path.c_str());
+            if (adapter == nullptr) {
+                throw std::runtime_error("the LoRA adapter was refused");
+            }
+            float scale = 1.0f;
+            if (llama_set_adapters_lora(model_and_ctx.second.get(), &adapter, 1, &scale) != 0) {
+                throw std::runtime_error("failed to set the LoRA adapter");
+            }
+        }
+        logits = get_logits(model_and_ctx.first.get(), model_and_ctx.second.get(), tokens, false);
+    } catch (const std::runtime_error &) {
+        fclose(file);
+        throw;
+    }
+    fclose(file);
+    return logits;
+}
+
+// the 2-D weights of a model file whose names match re, with their shapes, in file order
+static std::vector<std::pair<std::string, std::vector<int64_t>>> gguf_weights_matching(const std::string & path, const std::regex & re) {
+    gguf_init_params params = { /*no_alloc =*/ true, /*ctx =*/ nullptr };
+    gguf_context_ptr g(gguf_init_from_file(path.c_str(), params));
+    if (!g) {
+        throw std::runtime_error("failed to read " + path);
+    }
+    std::vector<std::pair<std::string, std::vector<int64_t>>> ret;
+    for (int64_t i = 0; i < gguf_get_n_tensors(g.get()); i++) {
+        const char * name = gguf_get_tensor_name(g.get(), i);
+        if (!std::regex_match(name, re)) {
+            continue;
+        }
+        const int64_t * ne = gguf_get_tensor_ne(g.get(), i);
+        std::vector<int64_t> shape = { ne[0], ne[1] };
+        if (ne[2] > 1) {
+            shape.push_back(ne[2]);
+        }
+        ret.push_back({ name, shape });
+    }
+    return ret;
+}
+
 // each MoE arch with its expert stacks split into plain and rich stacks: the same weights, so the logits must match the
 // unsplit model's (bit for bit on the CPU, where a skipped slot is an exact zero); a map naming the wrong rows must change
-// them, and a map naming a row past its stack must be refused at load
+// them; every malformed file (tier_fault), the MoE cache and a LoRA delta on a tiered stack must be refused with their
+// own message; a skipped draft layer tiered with the shared gate / up maps must load; and a LoRA adapter on another
+// weight must give the tiered model the same logits as the unsplit one
 static int test_tiers(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
     struct user_data_t {
         struct {
@@ -2252,7 +2466,7 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
         } log_old;
 
         int verbosity;
-        bool map_refused = false; // the loader logged its refusal of a tier map
+        std::string errors; // the error log since the last clear
 
         user_data_t(int verbosity) : verbosity(verbosity) {
             llama_log_get(&log_old.callback, &log_old.user_data);
@@ -2262,8 +2476,8 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
 
     llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
         user_data_t * ud = (user_data_t *) user_data;
-        if (level == GGML_LOG_LEVEL_ERROR && strstr(text, "tier map") != nullptr) {
-            ud->map_refused = true;
+        if (level == GGML_LOG_LEVEL_ERROR) {
+            ud->errors += text;
         }
         int verbosity = common_log_get_verbosity(level);
         if (verbosity <= ud->verbosity) {
@@ -2279,19 +2493,39 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
     const double nmse_max = devs.empty() ? 0.0 : 1e-6;
     const std::vector<llama_token> tokens = get_tokens(64, 128, seed);
 
+    // fn must fail and leave `refusal` in the error log; the expected error log is muted
+    const auto refused = [&](const std::function<void()> & fn, const char * refusal) {
+        ud.verbosity = LOG_LEVEL_OUTPUT;
+        ud.errors.clear();
+        bool ok = false;
+        try {
+            fn();
+        } catch (const std::runtime_error &) {
+            ok = ud.errors.find(refusal) != std::string::npos;
+        }
+        ud.verbosity = verbosity;
+        return ok;
+    };
+
     size_t max_arch_name_length = 0;
     for (const llm_arch & arch : llama_arch_all()) {
         max_arch_name_length = std::max(max_arch_name_length, strlen(llama_arch_name(arch)));
     }
-    const std::string template_row = "|%" + std::to_string(max_arch_name_length) + "s|%10s|%10s|%10s|%10s|%10s|%10s|%10s|%s\n";
+    const std::string template_row = "|%" + std::to_string(max_arch_name_length) + "s|%10s|%10s|%10s|%10s|%10s|%10s|%10s|%10s|%10s|%s\n";
+
+    const tier_fault faults[] = {
+        TIER_FAULT_RANGE, TIER_FAULT_BOTH, TIER_FAULT_NEITHER, TIER_FAULT_DUP, TIER_FAULT_MAP_TYPE, TIER_FAULT_MAP_SHAPE,
+        TIER_FAULT_HI_ONLY, TIER_FAULT_INPUT_SCALE };
 
     size_t n_tests  = 0;
     size_t n_failed = 0;
     common_log_flush(common_log_main());
-    LOG(template_row.c_str(), "Model arch.", "gu + down", "separate", "down", "mixed", "scaled", "swap", "bad row", "Status");
+    LOG(template_row.c_str(), "Model arch.", "gu + down", "separate", "down", "mixed", "scaled", "swap", "refused", "draft", "lora", "Status");
 
     for (const llm_arch & arch : llama_arch_all()) {
-        if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !arch_supported(arch) || !moe_implemented(arch)) {
+        // nemotron_h_moe: MoE in this fixture, though the generic MoE tests leave it out
+        const bool moe = moe_implemented(arch) || arch == LLM_ARCH_NEMOTRON_H_MOE;
+        if (arch == LLM_ARCH_UNKNOWN || !arch_matches(arch_filter, arch) || !arch_supported(arch) || !moe) {
             continue;
         }
         if (arch == LLM_ARCH_EAGLE3 || arch == LLM_ARCH_DFLASH || arch == LLM_ARCH_GEMMA4_ASSISTANT || !llama_arch_supports_save(arch)) {
@@ -2302,17 +2536,21 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
             continue;
         }
 
-        const std::string path_plain = get_tmp_gguf_path();
-        const std::string path_tier  = get_tmp_gguf_path();
+        const std::string path_plain  = get_tmp_gguf_path();
+        const std::string path_tier   = get_tmp_gguf_path();
         const std::string path_scaled = get_tmp_gguf_path();
-        // gu + down, separate, down, mixed, scaled, swap, bad row
-        std::string res[7] = { "-", "-", "-", "-", "-", "-", "-" };
+        const std::string path_draft  = get_tmp_gguf_path();
+        const std::string path_lora   = get_tmp_gguf_path();
+        // gu + down, separate, down, mixed, scaled, swap, refused, draft, lora
+        std::string res[9] = { "-", "-", "-", "-", "-", "-", "-", "-", "-" };
         // the largest difference of a split model that must match: a control must stand well above it
         double d_pass_max = 0.0;
         std::string status = "OK";
         bool ok = true;
-        // the archs with tiered releases: the controls must bite, and their stacks must take scales
-        const bool must_tier = arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_DEEPSEEK41;
+        // the archs with tiered releases: the controls must bite, and their stacks must take scales and LoRA adapters
+        // on their other weights; glm4moe: the arch the draft-layer check must reach
+        const bool must_tier  = arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_DEEPSEEK41;
+        const bool must_draft = arch == LLM_ARCH_GLM4_MOE;
         try {
             {
                 gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, /*moe =*/ true, 0, /*n_expert =*/ 8);
@@ -2341,34 +2579,124 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
             if (!any_split) {
                 status = "no expert stacks";
             } else {
+                char buf[32];
                 // the swapped maps must change the logits; if they do not, the swap does not reach the logits in this
                 // fixture and the matches above prove nothing. The archs with tiered releases must be sensitive to it.
                 write_tiered_gguf(path_plain, path_tier, TIER_LAYOUT_SEPARATE, TIER_FAULT_SWAP, seed + 7);
                 const double d_swap = nmse(logits_ref, get_file_logits(path_tier, seed, stdev, devs, tokens));
-                char buf[16];
                 snprintf(buf, sizeof(buf), "%.2e", d_swap);
                 res[5] = buf;
-                const bool must_reach = must_tier;
-                if (d_swap == 0.0 && !must_reach) {
+                if (d_swap == 0.0 && !must_tier) {
                     status = "swap has no effect";
                 } else if (!(d_swap > std::max(1e3*d_pass_max, 1e-12))) {
                     ok = false;
                 }
 
-                // the out-of-range row must be refused at load; mute the expected error log
-                write_tiered_gguf(path_plain, path_tier, TIER_LAYOUT_SEPARATE, TIER_FAULT_RANGE, seed + 8);
-                bool refused = false;
-                ud.verbosity = LOG_LEVEL_OUTPUT;
-                ud.map_refused = false;
-                try {
-                    get_file_logits(path_tier, seed, stdev, devs, tokens);
-                } catch (const std::runtime_error &) {
-                    // refused for its map, not for anything else
-                    refused = ud.map_refused;
+                // the refusals: each malformed file at load, the MoE cache at context creation, a LoRA delta on either
+                // stack of a tiered projection at adapter load
+                int n_refusals = 0;
+                int n_refused  = 0;
+                std::string not_refused;
+                const auto count = [&](const bool r, const std::string & what) {
+                    n_refusals++;
+                    n_refused += r ? 1 : 0;
+                    if (!r) {
+                        not_refused += " " + what;
+                    }
+                };
+                for (const tier_fault fault : faults) {
+                    write_tiered_gguf(path_plain, path_tier, TIER_LAYOUT_SEPARATE, fault, seed + 8 + (int) fault);
+                    count(refused([&] { get_file_logits(path_tier, seed, stdev, devs, tokens); }, tier_fault_refusal(fault)),
+                        "fault" + std::to_string((int) fault));
                 }
-                ud.verbosity = verbosity;
-                res[6] = refused ? "refused" : "NOT REFUSED";
-                ok = ok && refused;
+                write_tiered_gguf(path_plain, path_tier, TIER_LAYOUT_SEPARATE, TIER_FAULT_NONE, seed + 20);
+                count(refused([&] { get_file_logits_with(path_tier, seed, stdev, devs, tokens, "", 2); },
+                    "the MoE cache does not support tiered expert stacks"), "moe-cache");
+                for (const char * re : { R"(^blk\.\d+\.ffn_(gate|up|down)_exps\.weight$)", R"(^blk\.\d+\.ffn_(gate|up|down)_exps_hi\.weight$)" }) {
+                    const auto stacks = gguf_weights_matching(path_tier, std::regex(re));
+                    if (stacks.empty()) {
+                        continue;
+                    }
+                    write_lora_gguf(path_lora, arch, { stacks.front() }, seed);
+                    count(refused([&] { get_file_logits_with(path_tier, seed, stdev, devs, tokens, path_lora); },
+                        "targets a tiered expert stack"), std::string("lora-") + (strstr(re, "_hi") ? "hi" : "lo"));
+                }
+                snprintf(buf, sizeof(buf), "%d/%d", n_refused, n_refusals);
+                res[6] = buf;
+                if (n_refused != n_refusals) {
+                    ok = false;
+                    status = "not refused:" + not_refused;
+                }
+
+                // a skipped draft layer tiered with the shared gu maps: the draft-layer file must first load and match
+                // unsplit (the arch skips such a layer), then split
+                if (write_draft_layer_gguf(path_plain, path_draft, arch)) {
+                    double d0 = INFINITY;
+                    ud.verbosity = LOG_LEVEL_OUTPUT;
+                    try {
+                        d0 = nmse(logits_ref, get_file_logits(path_draft, seed, stdev, devs, tokens));
+                    } catch (const std::runtime_error &) {
+                        // the arch does not load a draft layer this way
+                    }
+                    ud.verbosity = verbosity;
+                    if (d0 <= nmse_max) {
+                        write_tiered_gguf(path_draft, path_tier, TIER_LAYOUT_GU_DOWN, TIER_FAULT_NONE, seed + 21);
+                        try {
+                            const double d = nmse(logits_ref, get_file_logits(path_tier, seed, stdev, devs, tokens));
+                            snprintf(buf, sizeof(buf), "%.2e", d);
+                            res[7] = buf;
+                            d_pass_max = d > d_pass_max || std::isnan(d) ? d : d_pass_max;
+                            ok = ok && d <= nmse_max;
+                        } catch (const std::runtime_error & err) {
+                            res[7] = "LOAD FAIL";
+                            status = std::string("draft layer: ") + err.what();
+                            ok = false;
+                        }
+                    }
+                }
+                if (must_draft && res[7] == "-") {
+                    ok = false;
+                    status = "the draft-layer check did not run";
+                }
+
+                // a LoRA adapter on an attention weight: the tiered model with it must match the unsplit model with
+                // it, and it must reach the logits (the first such weight that does, of up to three)
+                const auto attn = gguf_weights_matching(path_plain, std::regex(R"(^blk\.\d+\.attn_[a-z0-9_]+\.weight$)"));
+                int n_tried = 0;
+                for (const auto & w : attn) {
+                    if (w.second.size() != 2 || w.first.find("norm") != std::string::npos || n_tried >= 3) {
+                        continue;
+                    }
+                    n_tried++;
+                    write_lora_gguf(path_lora, arch, { w }, seed + 22);
+                    std::vector<float> logits_lora;
+                    ud.verbosity = LOG_LEVEL_OUTPUT;
+                    try {
+                        logits_lora = get_file_logits_with(path_plain, seed, stdev, devs, tokens, path_lora);
+                    } catch (const std::runtime_error &) {
+                        // not an adapter target in this arch
+                    }
+                    ud.verbosity = verbosity;
+                    if (logits_lora.empty() || !(nmse(logits_ref, logits_lora) > std::max(1e3*d_pass_max, 1e-12))) {
+                        continue;
+                    }
+                    write_tiered_gguf(path_plain, path_tier, TIER_LAYOUT_GU_DOWN, TIER_FAULT_NONE, seed + 23);
+                    double d = INFINITY;
+                    try {
+                        d = nmse(logits_lora, get_file_logits_with(path_tier, seed, stdev, devs, tokens, path_lora));
+                        snprintf(buf, sizeof(buf), "%.2e", d);
+                        res[8] = buf;
+                    } catch (const std::runtime_error & err) {
+                        res[8] = "FAIL";
+                        status = std::string("lora: ") + err.what();
+                    }
+                    ok = ok && d <= nmse_max;
+                    break;
+                }
+                if (must_tier && res[8] == "-") {
+                    ok = false;
+                    status = "the LoRA check did not run";
+                }
 
                 // every stack with a per-channel per-expert weight scale, split with the stack: the scaled unsplit model's
                 // logits. The scales must reach the logits, else the comparison proves nothing.
@@ -2409,13 +2737,13 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
             ok = false;
             status = std::string("error: ") + err.what();
         }
-        std::filesystem::remove(path_plain);
-        std::filesystem::remove(path_tier);
-        std::filesystem::remove(path_scaled);
+        for (const std::string * p : { &path_plain, &path_tier, &path_scaled, &path_draft, &path_lora }) {
+            std::filesystem::remove(*p);
+        }
 
         if (status == "no expert stacks" || (ok && status == "swap has no effect")) {
             LOG(template_row.c_str(), llama_arch_name(arch), res[0].c_str(), res[1].c_str(), res[2].c_str(), res[3].c_str(), res[4].c_str(),
-                res[5].c_str(), res[6].c_str(), status.c_str());
+                res[5].c_str(), res[6].c_str(), res[7].c_str(), res[8].c_str(), status.c_str());
             continue;
         }
         n_tests++;
@@ -2426,7 +2754,7 @@ static int test_tiers(const std::string & arch_filter, const size_t seed, const 
             }
         }
         LOG(template_row.c_str(), llama_arch_name(arch), res[0].c_str(), res[1].c_str(), res[2].c_str(), res[3].c_str(), res[4].c_str(),
-            res[5].c_str(), res[6].c_str(), ok ? "\033[1;32mOK\033[0m" : ("\033[1;31m" + status + "\033[0m").c_str());
+            res[5].c_str(), res[6].c_str(), res[7].c_str(), res[8].c_str(), ok ? "\033[1;32mOK\033[0m" : ("\033[1;31m" + status + "\033[0m").c_str());
     }
 
     if (n_tests == 0) {
@@ -2615,18 +2943,21 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
     const std::vector<llama_token> tokens = get_tokens(64, 128, seed);
 
     const std::vector<std::string> kinds_dense = { "attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down" };
+    // every listed kind must name a weight of the fixture, and each is a control in turn
     const std::vector<std::string> kinds_exps  = {
-        "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_exps_hi", "ffn_up_exps_hi", "ffn_down_exps_hi",
-        "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp" };
+        "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps", "ffn_gate_exps_hi", "ffn_up_exps_hi", "ffn_down_exps_hi" };
+    const std::vector<std::string> kinds_shexp = { "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp" };
     struct arch_case {
         llm_arch                 arch;
         bool                     moe;
         std::vector<std::string> kinds;
     };
+    // qwen3moe has no shared expert
     std::vector<std::string> kinds_qwen3moe = { "attn_q", "attn_k", "attn_v", "attn_output" };
     kinds_qwen3moe.insert(kinds_qwen3moe.end(), kinds_exps.begin(), kinds_exps.end());
     std::vector<std::string> kinds_deepseek41 = { "attn_q_a", "attn_q_b", "attn_kv", "attn_output_a", "attn_output_b" };
     kinds_deepseek41.insert(kinds_deepseek41.end(), kinds_exps.begin(), kinds_exps.end());
+    kinds_deepseek41.insert(kinds_deepseek41.end(), kinds_shexp.begin(), kinds_shexp.end());
     const std::vector<arch_case> cases = {
         { LLM_ARCH_LLAMA,      false, kinds_dense      },
         { LLM_ARCH_QWEN3MOE,   true,  kinds_qwen3moe   },
@@ -2683,7 +3014,10 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
                 int n_unlisted = 0;
                 write_rotated_gguf(*base, path_rot, c.kinds, true, kind, seed, &n_unlisted);
                 if (n_unlisted == 0) {
-                    // the arch (or this fixture) has no weight of the kind
+                    // a listed kind the fixture does not have would check nothing
+                    ok = false;
+                    snprintf(buf, sizeof(buf), "; %s names no weight", kind.c_str());
+                    line += buf;
                     continue;
                 }
                 const double dk = nmse(logits_ref, get_file_logits(path_rot, seed, stdev, devs, tokens));
@@ -2698,8 +3032,11 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
                     line += buf;
                 }
             }
-            snprintf(buf, sizeof(buf), "; %d kinds unlisted in turn: nmse >= %.2e", n_controls, d_ctrl_min);
+            snprintf(buf, sizeof(buf), "; %d of %zu kinds unlisted in turn: nmse >= %.2e", n_controls, c.kinds.size(), d_ctrl_min);
             line += buf;
+            if (n_controls != (int) c.kinds.size()) {
+                ok = false;
+            }
         } catch (const std::runtime_error & err) {
             ok = false;
             line += std::string(" error: ") + err.what();

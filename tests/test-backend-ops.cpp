@@ -15426,7 +15426,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_get_rows(t, 2304, 5, 4, b, 1, v, false));
             }
         }
-        test_cases.emplace_back(new test_cpy(t, GGML_TYPE_F32, {2304, 2, 3, 4}));
+        // no CPY to F32: no backend has one for these types, so the case would compare nothing (dequantization is
+        // compared through GET_ROWS above)
     }
 
     // fork: GGML_TYPE_T3_2 (512-weight blocks) has its own cases: the shared type lists feed loops with K = 256

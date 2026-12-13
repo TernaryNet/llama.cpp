@@ -263,7 +263,9 @@ set_tests_properties(test-generate-models PROPERTIES
     FIXTURES_SETUP generate-models
 )
 
-# every MoE arch with its expert stacks split into plain and rich stacks with maps, against the unsplit model
+# every MoE arch of the fixture (moe_implemented, and nemotron_h_moe) with its expert stacks split into plain and rich
+# stacks with maps, against the unsplit model; malformed files, the MoE cache and LoRA deltas on a stack refused; a
+# skipped draft layer; a LoRA adapter on another weight
 llama_test(
     test-llama-archs
     NAME test-llama-archs-tiers
