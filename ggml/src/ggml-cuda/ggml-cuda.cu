@@ -1044,6 +1044,8 @@ struct ggml_backend_cuda_buffer_context {
 
 static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
+    // fork: the tier paths' cached map checks of tensors in this buffer
+    ggml_cuda_tier_maps_forget(ctx->dev_ptr, buffer->size);
     delete ctx;
 }
 
@@ -4482,7 +4484,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_U81_1:
                     case GGML_TYPE_U9_1:
                     case GGML_TYPE_T3_1:
+                    case GGML_TYPE_T3_3:
                     case GGML_TYPE_Q2_0:
+                    case GGML_TYPE_P5_0:
                     case GGML_TYPE_P5_1:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:
@@ -4528,7 +4532,9 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_U81_1:
                     case GGML_TYPE_U9_1:
                     case GGML_TYPE_T3_1:
+                    case GGML_TYPE_T3_3:
                     case GGML_TYPE_Q2_0:
+                    case GGML_TYPE_P5_0:
                     case GGML_TYPE_P5_1:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:

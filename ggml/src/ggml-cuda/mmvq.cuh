@@ -22,6 +22,38 @@ void ggml_cuda_mul_mat_vec_q_tier(ggml_backend_cuda_context & ctx, const ggml_te
     const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, ggml_tensor * dst,
     const ggml_tensor * lookup_lo = nullptr, const ggml_tensor * lookup_hi = nullptr);
 
+// fork: the same group at one token in the generic layout of mul_mat_vec_q (rows of any length), for a T3_3 or Q2_0 plain
+// stack beside a P5_0 rich one: the sums of the separate launches. GGML_CUDA_NO_TIER_GEN=1 turns it off.
+bool ggml_cuda_mul_mat_vec_q_tier_gen_supported(const ggml_tensor * up_lo, const ggml_tensor * up_hi,
+    const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, const ggml_tensor * dst);
+void ggml_cuda_mul_mat_vec_q_tier_gen(ggml_backend_cuda_context & ctx, const ggml_tensor * up_lo, const ggml_tensor * up_hi,
+    const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, ggml_tensor * dst,
+    const ggml_tensor * lookup_lo = nullptr, const ggml_tensor * lookup_hi = nullptr);
+// either tier kernel: the fork's where it applies, else the generic-layout one
+bool ggml_cuda_mul_mat_vec_q_tier_any_supported(const ggml_tensor * up_lo, const ggml_tensor * up_hi,
+    const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, const ggml_tensor * dst);
+void ggml_cuda_mul_mat_vec_q_tier_any(ggml_backend_cuda_context & ctx, const ggml_tensor * up_lo, const ggml_tensor * up_hi,
+    const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, ggml_tensor * dst,
+    const ggml_tensor * lookup_lo = nullptr, const ggml_tensor * lookup_hi = nullptr);
+
+// fork: the tier paths at 2-8 tokens (mul_mat_vec_q_tier_moe) and in MMQ (mul_mat_q_tier, one pair, 9 tokens and
+// more; defined in mmq.cu), the shapes both take, and the call counters (printed at exit with GGML_CUDA_TIER_STATS set).
+// GGML_CUDA_NO_TIER_GEN=1 turns the paths off.
+bool ggml_cuda_tier_group_shapes_ok(const ggml_tensor * up_lo, const ggml_tensor * up_hi,
+    const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, const ggml_tensor * dst);
+bool ggml_cuda_tier_maps_exclusive(const ggml_tensor * ids_lo, const ggml_tensor * ids_hi);
+void ggml_cuda_tier_maps_forget(const void * base, size_t size); // a freed CUDA buffer's map entries
+void ggml_cuda_tier_count(int64_t n_tokens);
+void ggml_cuda_tier_count_mmq_split();
+bool ggml_cuda_mul_mat_vec_q_tier_moe_supported(const ggml_tensor * up_lo, const ggml_tensor * up_hi,
+    const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, const ggml_tensor * dst);
+void ggml_cuda_mul_mat_vec_q_tier_moe(ggml_backend_cuda_context & ctx, const ggml_tensor * up_lo, const ggml_tensor * up_hi,
+    const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, ggml_tensor * dst,
+    const ggml_tensor * lookup_lo = nullptr, const ggml_tensor * lookup_hi = nullptr);
+bool ggml_cuda_mul_mat_q_tier_supported(const ggml_tensor * mm_lo, const ggml_tensor * mm_hi, const ggml_tensor * dst);
+void ggml_cuda_mul_mat_q_tier(ggml_backend_cuda_context & ctx, const ggml_tensor * mm_lo, const ggml_tensor * mm_hi,
+    ggml_tensor * dst, const ggml_tensor * lookup_lo = nullptr, const ggml_tensor * lookup_hi = nullptr);
+
 // fork: the mixer of a hyper-connection block at one token in one kernel: scale (SCALE of the down projection), silu
 // (SiLU of the first rows of scale), up (MUL_MAT of the up weights and silu) and hc_pre (DSV4_HC_PRE, gated, of the
 // normed streams and up). Writes scale and hc_pre, with hc_pre_q8_1 the q8_1 form of hc_pre as well, with write_gate

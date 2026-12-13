@@ -5691,6 +5691,89 @@ struct test_qwen4_tier_glu : public test_case {
     }
 };
 
+// fork: a tiered down projection as the model builds it, the input one row a slot (the experts' SwiGLU outputs):
+// x is [k, n_used, n]
+struct test_tier_down_slots : public test_qwen4_tier_glu {
+    test_tier_down_slots(ggml_type type_lo, ggml_type type_hi, int n_exp, int n_used, int64_t m, int64_t n, int64_t k)
+        : test_qwen4_tier_glu(type_lo, type_hi, n_exp, n_used, m, n, k, false) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "TIER_DOWN_SLOTS";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n_used, n);
+        ggml_set_name(x, "x");
+
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, n);
+        ggml_set_name(ids, "ids");
+
+        ggml_tensor * map_lo = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_exp);
+        ggml_set_name(map_lo, "map_lo");
+        ggml_tensor * map_hi = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, n_exp);
+        ggml_set_name(map_hi, "map_hi");
+
+        ggml_tensor * ids_flat = ggml_reshape_1d(ctx, ids, n_used * n);
+        auto lookup = [&](ggml_tensor * map) {
+            ggml_tensor * r = ggml_reshape_2d(ctx, ggml_get_rows(ctx, map, ids_flat), n_used, n);
+            r = ggml_cast(ctx, r, GGML_TYPE_I32);
+            if (gf) {
+                ggml_build_forward_expand(gf, r);
+            }
+            return r;
+        };
+        ggml_tensor * ids_lo = lookup(map_lo);
+        ggml_tensor * ids_hi = lookup(map_hi);
+
+        ggml_tensor * lo = ggml_new_tensor_3d(ctx, type_lo, k, m, n_lo());
+        ggml_set_name(lo, "down_lo");
+        ggml_tensor * hi = ggml_new_tensor_3d(ctx, type_hi, k, m, n_hi());
+        ggml_set_name(hi, "down_hi");
+        ggml_tensor * out = ggml_add(ctx, ggml_mul_mat_id(ctx, lo, x, ids_lo), ggml_mul_mat_id(ctx, hi, x, ids_hi));
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// fork: tier maps that give one expert a row in both stacks (expert 1, a plain-stack expert, also gets the rich
+// stack's row 0) and route it in the first token: the graph adds both stacks' products, so the fused tier paths (one
+// stack a slot) must decline and the separate launches run; were it taken, the slot would lose a product
+struct test_tier_overlap : public test_qwen4_tier_glu {
+    test_tier_overlap(ggml_type type_lo, ggml_type type_hi, int n_exp, int n_used, int64_t m, int64_t n, int64_t k, bool glu)
+        : test_qwen4_tier_glu(type_lo, type_hi, n_exp, n_used, m, n, k, glu) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "TIER_OVERLAP";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_qwen4_tier_glu::initialize_tensors(ctx);
+        ggml_tensor * map_hi = ggml_get_tensor(ctx, "map_hi");
+        std::vector<float> map(n_exp);
+        ggml_backend_tensor_get(map_hi, map.data(), 0, map.size() * sizeof(float));
+        map[1] = map[0];
+        ggml_backend_tensor_set(map_hi, map.data(), 0, map.size() * sizeof(float));
+        // expert 1 in the first token's first slot (the routed experts of a token stay distinct)
+        ggml_tensor * ids = ggml_get_tensor(ctx, "ids");
+        std::vector<int32_t> id(n_used * n);
+        ggml_backend_tensor_get(ids, id.data(), 0, id.size() * sizeof(int32_t));
+        int at = 0;
+        for (int s = 0; s < n_used; ++s) {
+            if (id[s] == 1) {
+                at = s;
+            }
+        }
+        if (id[at] == 1) {
+            std::swap(id[0], id[at]);
+        } else {
+            id[0] = 1;
+        }
+        ggml_backend_tensor_set(ids, id.data(), 0, id.size() * sizeof(int32_t));
+    }
+};
+
 // qwen4exp block tail: the shared expert's output times the sigmoid of its per-token gate, added to the MoE output,
 // then the hyper-connection post with its own 2*sigmoid gate (identity comb). The injection is in the graph before
 // the tail, as the model builds it.
@@ -12942,7 +13025,9 @@ static const ggml_type all_types[] = {
     GGML_TYPE_U81_1,
     GGML_TYPE_U9_1,
     GGML_TYPE_T3_1,
+    GGML_TYPE_T3_3,
     GGML_TYPE_Q2_0,
+    GGML_TYPE_P5_0,
     GGML_TYPE_P5_1,
     GGML_TYPE_MXFP4, GGML_TYPE_NVFP4,
     GGML_TYPE_F8_E4M3,
@@ -12964,7 +13049,9 @@ static const ggml_type base_types[] = {
     GGML_TYPE_U81_1,
     GGML_TYPE_U9_1,
     GGML_TYPE_T3_1,
+    GGML_TYPE_T3_3,
     GGML_TYPE_Q2_0,
+    GGML_TYPE_P5_0,
     GGML_TYPE_P5_1,
     GGML_TYPE_Q4_0,
     GGML_TYPE_Q4_1, // for I8MM tests
@@ -12983,7 +13070,9 @@ static const ggml_type other_types[] = {
     GGML_TYPE_U81_1,
     GGML_TYPE_U9_1,
     GGML_TYPE_T3_1,
+    GGML_TYPE_T3_3,
     GGML_TYPE_Q2_0,
+    GGML_TYPE_P5_0,
     GGML_TYPE_P5_1,
     GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
     GGML_TYPE_Q5_K,
@@ -15394,7 +15483,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // MMVQ row tails: row counts that are not a multiple of the rows of an MMVQ block (one token: 4 rows at K < 4096 for the
     // 128-weight blocks and Q1_0, 8 for P5_1, 2 for the two-row types at larger K; 2 rows at 2-8 tokens). The tail rows of
     // the last block must not be loaded past the matrix nor written into the next expert slot (MUL_MAT_ID) or past dst.
-    for (ggml_type type_a : {GGML_TYPE_T3_1, GGML_TYPE_P5_1, GGML_TYPE_U9_1, GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0}) {
+    for (ggml_type type_a : {GGML_TYPE_T3_1, GGML_TYPE_T3_3, GGML_TYPE_P5_0, GGML_TYPE_P5_1, GGML_TYPE_U9_1, GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0}) {
         // m = 5 instead of 1 (2 Dec): a single output value made the relative-error check flaky against the CPU
         // reference (8-bit activations there); 5 still leaves a 1-row tail for 4-row blocks and 3 unused rows for 8-row ones
         for (int64_t m : {5, 7, 9, 1001}) {
@@ -15418,7 +15507,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // skipped slots (id -1) and repeated ids in fixed patterns on every MUL_MAT_ID path: 1 token (MMVQ), 4 (MMVQ, several
     // tokens), 16, 64, 257 (MMQ; MMF for F16 at 256 rows, the generic path for F16 at 1001 rows)
-    for (ggml_type type_a : {GGML_TYPE_T3_1, GGML_TYPE_P5_1, GGML_TYPE_U9_1, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+    for (ggml_type type_a : {GGML_TYPE_T3_1, GGML_TYPE_T3_3, GGML_TYPE_P5_0, GGML_TYPE_P5_1, GGML_TYPE_U9_1, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
         for (int pattern = 0; pattern < 5; ++pattern) {
             for (int64_t n : {1, 4, 16, 64, 257}) {
                 for (int64_t m : {256, 1001}) {
@@ -15432,6 +15521,60 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // other negative ids than -1
     // Qwen4 expert shapes (tiered stacks send -1 to the stack that does not hold an expert): T3_2 (K % 512 == 0) and
     // U27_1 beside P5_1 / U9_1, gate / up K = 2048, down K = 512, 8 of 32 experts per token, every -1 pattern
+    // fork: tiered experts with a Q2_0 plain stack beside a P5_0 rich stack, gate / up 640 x 2560,
+    // down 2560 x 640, 16 experts a token, every -1 pattern (each stack sees -1 for the experts the other holds); 128
+    // stacks, and 512 at one pattern
+    for (ggml_type type_a : {GGML_TYPE_Q2_0, GGML_TYPE_P5_0}) {
+        for (int pattern = 0; pattern < 5; ++pattern) {
+            for (int64_t n : {1, 4, 16, 64, 257}) {
+                test_cases.emplace_back(new test_mul_mat_id_skip(type_a, 128, 16, false,  640, n, 2560, pattern));
+                test_cases.emplace_back(new test_mul_mat_id_skip(type_a, 128, 16, false, 2560, n,  640, pattern));
+            }
+        }
+        for (int64_t n : {1, 16, 257}) {
+            test_cases.emplace_back(new test_mul_mat_id_skip(type_a, 512, 16, false,  640, n, 2560, 0));
+            test_cases.emplace_back(new test_mul_mat_id_skip(type_a, 512, 16, false, 2560, n,  640, 0));
+        }
+    }
+    // the whole tiered group with these two stacks at these expert shapes (the T3_2 / P5_1 tier kernel takes only
+    // T3_2 / P5_1; the generic tier paths take these, MMQ only for T3_3 and only where both
+    // stacks' own launches run whole tiles, which depends on the card's SM count; against the CPU at NMSE 5e-4, so not
+    // the bitwise equality with the separate launches, which a whole-model run checks)
+    for (int64_t n_tok : {1, 3, 16, 40}) {
+        test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_Q2_0, GGML_TYPE_P5_0, 512, 16,  640, n_tok, 2560, true));
+        test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_Q2_0, GGML_TYPE_P5_0, 512, 16, 2560, n_tok,  640, false));
+    }
+    // fork (T3_3): tiered experts with a T3_3 plain stack beside the P5_0 rich one, gate / up 640 x 2560,
+    // down 2560 x 640, 16 experts a token, every -1 pattern, and the whole tiered group (see above)
+    for (int pattern = 0; pattern < 5; ++pattern) {
+        for (int64_t n : {1, 4, 16, 64, 257}) {
+            test_cases.emplace_back(new test_mul_mat_id_skip(GGML_TYPE_T3_3, 128, 16, false,  640, n, 2560, pattern));
+            test_cases.emplace_back(new test_mul_mat_id_skip(GGML_TYPE_T3_3, 128, 16, false, 2560, n,  640, pattern));
+        }
+    }
+    for (int64_t n : {1, 16, 257}) {
+        test_cases.emplace_back(new test_mul_mat_id_skip(GGML_TYPE_T3_3, 512, 16, false,  640, n, 2560, 0));
+        test_cases.emplace_back(new test_mul_mat_id_skip(GGML_TYPE_T3_3, 512, 16, false, 2560, n,  640, 0));
+    }
+    for (int64_t n_tok : {1, 3, 16, 40}) {
+        test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_T3_3, GGML_TYPE_P5_0, 512, 16,  640, n_tok, 2560, true));
+        test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_T3_3, GGML_TYPE_P5_0, 512, 16, 2560, n_tok,  640, false));
+    }
+    // fork: the fused tier paths at each token range (one token, 2-8 tokens, MMQ) and the down projection with
+    // one input row a slot
+    for (int64_t n_tok : {2, 8, 9, 257}) {
+        test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_T3_3, GGML_TYPE_P5_0, 512, 16,  640, n_tok, 2560, true));
+        test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_T3_3, GGML_TYPE_P5_0, 512, 16, 2560, n_tok,  640, false));
+    }
+    for (int64_t n_tok : {1, 4, 16, 257}) {
+        test_cases.emplace_back(new test_tier_down_slots(GGML_TYPE_T3_3, GGML_TYPE_P5_0, 512, 16, 2560, n_tok, 640));
+        test_cases.emplace_back(new test_tier_down_slots(GGML_TYPE_Q2_0, GGML_TYPE_P5_0, 512, 16, 2560, n_tok, 640));
+    }
+    // fork: maps that give an expert a row in both stacks, at each token range: the fused tier paths decline
+    for (int64_t n_tok : {1, 4, 16}) {
+        test_cases.emplace_back(new test_tier_overlap(GGML_TYPE_T3_3, GGML_TYPE_P5_0, 512, 16,  640, n_tok, 2560, true));
+        test_cases.emplace_back(new test_tier_overlap(GGML_TYPE_T3_3, GGML_TYPE_P5_0, 512, 16, 2560, n_tok,  640, false));
+    }
     for (ggml_type type_a : {GGML_TYPE_T3_2, GGML_TYPE_U27_1, GGML_TYPE_P5_1, GGML_TYPE_U9_1}) {
         for (int pattern = 0; pattern < 5; ++pattern) {
             for (int64_t n : {1, 4, 16, 64, 257}) {
@@ -15440,7 +15583,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
-    for (ggml_type type_a : {GGML_TYPE_T3_1, GGML_TYPE_P5_1, GGML_TYPE_U9_1, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+    for (ggml_type type_a : {GGML_TYPE_T3_1, GGML_TYPE_T3_3, GGML_TYPE_P5_0, GGML_TYPE_P5_1, GGML_TYPE_U9_1, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
         for (int64_t n : {1, 4, 16, 64}) {
             test_cases.emplace_back(new test_mul_mat_id_skip(type_a, 8, 2, false, 1001, n, 2304, 5));
             test_cases.emplace_back(new test_mul_mat_id_skip(type_a, 128, 8, false, 256, n, 2304, 5));
@@ -15480,7 +15623,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     // fused gate/up/GLU (and ADD_ID biases) with skipped slots: MMVQ at 1 and 4 tokens, MMQ at 64
-    for (ggml_type type : {GGML_TYPE_T3_1, GGML_TYPE_P5_1, GGML_TYPE_U9_1, GGML_TYPE_Q4_0}) {
+    for (ggml_type type : {GGML_TYPE_T3_1, GGML_TYPE_T3_3, GGML_TYPE_P5_0, GGML_TYPE_P5_1, GGML_TYPE_U9_1, GGML_TYPE_Q4_0}) {
         for (int64_t n_tok : {1, 4, 64}) {
             for (int64_t rows : {1001, 1024}) {
                 for (bool with_bias : {false, true}) {
@@ -16947,7 +17090,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
 
     // MUL_MAT_ID at the Inkling-2-Mini expert shapes (128 experts, top-8; gate/up 2304 -> 1152, down 1152 -> 2304) and the
     // 200058-row head, for the row-tail fix; pattern 0 skips about 2/3 of the slots
-    for (ggml_type type_a : {GGML_TYPE_T3_1, GGML_TYPE_P5_1, GGML_TYPE_U9_1, GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+    for (ggml_type type_a : {GGML_TYPE_T3_1, GGML_TYPE_T3_3, GGML_TYPE_P5_0, GGML_TYPE_P5_1, GGML_TYPE_U9_1, GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
         for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{1152, 2304}, {2304, 1152}}) {
             for (int64_t n : {1, 4, 16, 512}) {
                 test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, m, n, k));
@@ -16957,6 +17100,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             }
         }
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 200058, 1, 1152, {1, 1}, {1, 1}));
+    }
+
+    // fork: tiered experts, 512 stacks, top-16, 640 x 2560 and 2560 x 640; pattern 0 skips about 2/3
+    // of the slots (the tiered stacks)
+    for (ggml_type type_a : {GGML_TYPE_Q2_0, GGML_TYPE_T3_3, GGML_TYPE_P5_0, GGML_TYPE_Q8_0}) {
+        for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{640, 2560}, {2560, 640}}) {
+            for (int64_t n : {1, 16}) {
+                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 512, 16, false, m, n, k));
+                test_cases.emplace_back(new test_mul_mat_id_skip(type_a, 512, 16, false, m, n, k, 0));
+            }
+        }
     }
 
     // qwen4exp (Qwen4-35B-A3B) decode shapes, rows x columns. Hyper-connection mixer: down_inject 260 x 8192, up 8192 x 256.
