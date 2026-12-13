@@ -688,7 +688,10 @@ static void add_rms_norm_cat_shape_cases(std::vector<fuse_case> & cases) {
         {128, 128}, {512, 512}, {1024, 1024}, {2048, 2048}, {8192, 8192}, {20480, 20480}, {1002, 1002}, {2050, 2050},
         {2304, 8192}, {8192, 2304}, {1002, 2304}, {128, 2050},
     };
-    for (const auto & [da, db] : dims) {
+    for (const auto & dim : dims) {
+        // plain copies: a lambda cannot capture a structured binding before C++20
+        const int64_t da = dim.first;
+        const int64_t db = dim.second;
         const int64_t T = 3;
         fuse_case c;
         c.name = "rms_norm_cat " + std::to_string(da) + " + " + std::to_string(db) + ", T=3";
@@ -1131,7 +1134,13 @@ int main(int argc, char ** argv) {
 
     // FWHT_QUANT checks a CUDA fusion that was off by default (GGML_CUDA_FWHT_QUANT_FUSE, now on): on for this process unless
     // the environment says otherwise
+#ifdef _WIN32
+    if (getenv("GGML_CUDA_FWHT_QUANT_FUSE") == nullptr) {
+        _putenv_s("GGML_CUDA_FWHT_QUANT_FUSE", "1");
+    }
+#else
     setenv("GGML_CUDA_FWHT_QUANT_FUSE", "1", 0);
+#endif
 
     ggml_backend_load_all();
     ggml_backend_dev_t dev = ggml_backend_dev_by_name(backend_name.c_str());

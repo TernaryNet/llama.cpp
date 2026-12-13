@@ -79,7 +79,11 @@ struct src_file {
         }
         const size_t n = gguf_get_tensor_size(gguf, id);
         buf.resize(n);
+#ifdef _WIN32
+        if (_fseeki64(f, (__int64) (data_offset + gguf_get_tensor_offset(gguf, id)), SEEK_SET) != 0) {
+#else
         if (fseeko(f, (off_t) (data_offset + gguf_get_tensor_offset(gguf, id)), SEEK_SET) != 0) {
+#endif
             return false;
         }
         return fread(buf.data(), 1, n, f) == n;

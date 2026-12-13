@@ -2402,8 +2402,19 @@ ggml_tensor * llama_model_base::stack_weights(llama_model_loader & ml, const std
     // the context of the stacked weights of this buffer type, allocated in load_tensors after pre_alloc_tensors
     auto it = pimpl->stack_ctxs.find(buft);
     if (it == pimpl->stack_ctxs.end()) {
+        // room for one stacked weight a model tensor: the file's count, or the tensors made so far for a model that
+        // comes from no file (llama_model_init_from_user), where the count is 0
+        size_t n_max = ml.n_tensors;
+        if (n_max == 0) {
+            for (const auto & [key, ctx_ptr] : ml.ctx_map) {
+                for (ggml_tensor * cur = ctx_ptr ? ggml_get_first_tensor(ctx_ptr.get()) : nullptr; cur != nullptr;
+                        cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
+                    n_max++;
+                }
+            }
+        }
         ggml_init_params params = {
-            /*.mem_size   =*/ ggml_tensor_overhead()*std::max<size_t>(ml.n_tensors, 1),
+            /*.mem_size   =*/ ggml_tensor_overhead()*std::max<size_t>(n_max, 1),
             /*.mem_buffer =*/ NULL,
             /*.no_alloc   =*/ true,
         };
@@ -2412,6 +2423,10 @@ ggml_tensor * llama_model_base::stack_weights(llama_model_loader & ml, const std
             return nullptr;
         }
         it = pimpl->stack_ctxs.emplace(buft, std::move(ctx)).first;
+    }
+    // a full context leaves the parts separate (ggml_new_tensor would abort)
+    if (ggml_get_mem_size(it->second.get()) - ggml_used_mem(it->second.get()) < ggml_tensor_overhead()) {
+        return nullptr;
     }
 
     ggml_tensor * t = ggml_new_tensor_2d(it->second.get(), p0->type, p0->ne[0], ne1);

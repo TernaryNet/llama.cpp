@@ -35,7 +35,11 @@ static size_t gguf_scalar_size(enum gguf_type t) {
 static ggml_type parse_type(const char * s) {
     for (int t = 0; t < GGML_TYPE_COUNT; ++t) {
         const char * n = ggml_type_name((ggml_type) t);
+#ifdef _WIN32
+        if (n && _stricmp(n, s) == 0) {
+#else
         if (n && strcasecmp(n, s) == 0) {
+#endif
             return (ggml_type) t;
         }
     }
