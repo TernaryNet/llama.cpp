@@ -234,6 +234,11 @@ decodes about a third slower at 113,000 tokens of context than on a short prompt
   the draft head. For a given set-up the result is repeatable.
 - **A warning at load is harmless.** The server prints `special_eos_id is not in special_eog_ids`;
   generation stops correctly.
+- **Backend sampling on the tag `inkling-v1-036fa84`:** serving with backend sampling (`-bs`) and several
+  requests at a time (more than one slot in use) could reuse a stale random draw, which made long answers
+  more likely to fall into repetition. It is fixed after that tag. On the tag itself, set
+  `LLAMA_SCHED_SLOTS=0` in the server's environment. Commands without `-bs`, as on this page, were not
+  affected.
 - **Not yet checked:** the prompt cache across turns together with the draft head, and image input.
 
 ## Switches
@@ -244,7 +249,7 @@ previous behaviour.
 | Variable | Effect |
 |---|---|
 | `LLAMA_DSPARK_CONF_MIN` | Draft cut-off: stop a draft when the drafter's cumulative confidence falls below this value. Default 0.3 with a CUDA device and off otherwise; `0` turns it off. `0.6` is a good setting on Metal |
-| `LLAMA_SCHED_SLOTS=1` | One graph scheduler for all decode batch sizes, as before |
+| `LLAMA_SCHED_SLOTS=0` | One graph scheduler for all batch sizes, as before (`1`: a second one only for a draft model's input) |
 | `LLAMA_LOOP_CTRL_BATCH_TOKENS=1` | Loop controls computed per token for 2 to 8 token batches, as before |
 | `LLAMA_STACKED_ATTN_KV_PAIR=0` | K and V as two mat-vecs, as before |
 | `LLAMA_SAMPLER_GREEDY_FAST` | Vectorised host argmax for greedy sampling |

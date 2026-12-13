@@ -986,6 +986,9 @@ void llama_context::sched_select(int kind) {
 void llama_context::sched_slots_free() {
     sched_select(0);
 
+    // the results are freed below
+    gf_res_samplers = nullptr;
+
     for (auto & slot : sched_slots) {
         slot.gf_res_prev_active = nullptr;
         for (auto & res : slot.gf_res_prev) {
@@ -2088,7 +2091,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
+    // see gf_res_samplers
+    const bool samplers_bound = gparams.samplers.empty() || gf_res_samplers == res;
+
+    if (!graph_reuse_disable && gf_res_prev_active == res && samplers_bound && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         // with pipeline parallelism, the previous graph_compute_async may still be running
@@ -2108,6 +2114,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //const auto t_start_us = ggml_time_us();
 
+        // the build applies the samplers to this graph
+        if (!gparams.samplers.empty()) {
+            gf_res_samplers = nullptr;
+        }
+
         gf = model.build_graph(gparams);
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
@@ -2125,6 +2136,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         gf_res_prev_active = res;
+        if (!gparams.samplers.empty()) {
+            gf_res_samplers = res;
+        }
     }
 
     // set the input data for the input tensors
@@ -3286,6 +3300,9 @@ ggml_cgraph * llama_context::graph_reserve(
     const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
 
     res->reset();
+
+    // the reserve graph takes the samplers
+    gf_res_samplers = nullptr;
 
     auto * gf = model.build_graph(gparams);
 
@@ -4573,6 +4590,7 @@ void llama_context::opt_epoch_iter(
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
             gf_res_prev_active = nullptr;
+            gf_res_samplers    = nullptr;
             res->reset();
 
             auto * gf = model.build_graph(gparams);
