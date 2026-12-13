@@ -53,7 +53,7 @@ static __device__ __forceinline__ void dequantize_t3_1(const void * vx, const in
     v.y = (float) t3_1_code(x, iqs + 1) * d;
 }
 
-// U9_1 (fork): trit (0..2) of weight j (0..127) in one plane (qs: its 24 five-trit bytes, qh: its 2 four-trit bytes)
+// U9_1 (fork): trit (0..2) of weight j (0..127) in one part (qs: its 24 five-trit bytes, qh: its 2 four-trit bytes)
 static __device__ __forceinline__ int u9_1_trit(const uint8_t * qs, const uint8_t * qh, const int j) {
     const int c = j >> 5;
     const int i = (j >> 2) & 7;

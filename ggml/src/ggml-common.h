@@ -202,19 +202,19 @@ typedef struct {
 } block_q1_0;
 static_assert(sizeof(block_q1_0) == sizeof(ggml_half) + QK1_0 / 8, "wrong q1_0 block size/padding");
 
-// U9_1 (fork, id 65): 128 weights in {-4..4} * d, 54 bytes (3.375 bpw): two trit planes sharing d, code = 3a + b
-// (a, b in {-1, 0, 1}); plane a in qha / qsa, plane b in qsb / qhb, each laid out as qh / qs of the 28-byte ternary type (id 63). A byte of n trits
+// U9_1 (fork, id 65): 128 weights in {-4..4} * d, 54 bytes (3.375 bpw): two trit parts sharing d, code = 3a + b
+// (a, b in {-1, 0, 1}); part a in qha / qsa, part b in qsb / qhb, each laid out as qh / qs of the 28-byte ternary type (id 63). A byte of n trits
 // t = trit + 1 (digit 0 most significant) stores ceil(256 q / 3^n), q = sum t_j 3^(n-1-j); digit j =
-// ((b * 3^j) & 255) * 3 >> 8. Weight 32c + 4i + k (chunk c, int i, lane k), in each plane: i <= 4: qs[4c+k] digit i;
+// ((b * 3^j) & 255) * 3 >> 8. Weight 32c + 4i + k (chunk c, int i, lane k), in each part: i <= 4: qs[4c+k] digit i;
 // i = 5, 6: qs[16+2c], qs[17+2c] digit k; i = 7: k = 0, 1: qs[16+2c+k] digit 4; k = 2, 3: qh[c/2] digit 2(c%2)+k-2.
-// The first 28 bytes are an id-63 ternary block of plane a. sizeof 54 = 2 x 27: blocks are 2-byte aligned.
+// The first 28 bytes are an id-63 ternary block of part a. sizeof 54 = 2 x 27: blocks are 2-byte aligned.
 #define QK_U9_1 128
 typedef struct {
     ggml_half d;      // scale
-    uint8_t qha[2];   // plane a (weight 3): 4-trit bytes, qha[h] shared by chunks 2h and 2h+1
-    uint8_t qsa[24];  // plane a: 5-trit bytes
-    uint8_t qsb[24];  // plane b (weight 1): 5-trit bytes
-    uint8_t qhb[2];   // plane b: 4-trit bytes
+    uint8_t qha[2];   // part a (weight 3): 4-trit bytes, qha[h] shared by chunks 2h and 2h+1
+    uint8_t qsa[24];  // part a: 5-trit bytes
+    uint8_t qsb[24];  // part b (weight 1): 5-trit bytes
+    uint8_t qhb[2];   // part b: 4-trit bytes
 } block_u9_1;
 static_assert(sizeof(block_u9_1) == sizeof(ggml_half) + 52, "wrong u9_1 block size/padding");
 

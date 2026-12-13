@@ -196,7 +196,7 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     GGML_UNUSED(x_gate);
 
     // fork: as Q1_0 (Q8_0-layout int8 tiles, one scale per 32: the block's scale four times), each thread decoding one
-    // 32-weight chunk of both planes into signed codes
+    // 32-weight chunk of both parts into signed codes
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);

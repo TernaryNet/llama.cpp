@@ -3618,7 +3618,7 @@ kernel void kernel_mul_mv_tq2_0_f32(
 //     busy for any block count; NQ = 32, NRG = nr0 is exactly the e928b11b9 mapping.
 // (2) Decode (INK_MV_LUT). 1: a byte -> signed digits table in threadgroup memory (256 entries, built by the
 //     threadgroup at kernel start), so a weight costs one fma plus a share of a table read. 0: the float-floor decode of
-//     e928b11b9 (mv_t3_1_plane_dot verbatim, P5_1's inline sequence moved into mv_p5_1_chunk_dot unchanged).
+//     e928b11b9 (mv_t3_1_part_dot verbatim, P5_1's inline sequence moved into mv_p5_1_chunk_dot unchanged).
 // ---------------------------------------------------------------------------------------------------------------------
 
 #ifndef INK_MV_LUT
@@ -3672,8 +3672,8 @@ inline mv_t3_1_coef mv_t3_1_coef_init(thread const float4 * Y) {
     return cf;
 }
 
-// sum of trit (0..2) times y over one plane chunk; es = 3^p / 256
-inline float mv_t3_1_plane_dot(uchar4 w, uchar2 x, uchar s, float es, thread const mv_t3_1_coef & cf) {
+// sum of trit (0..2) times y over one part chunk; es = 3^p / 256
+inline float mv_t3_1_part_dot(uchar4 w, uchar2 x, uchar s, float es, thread const mv_t3_1_coef & cf) {
     const float4 fw = float4(w);
     const float2 fx = float2(x);
 
@@ -3748,7 +3748,7 @@ inline float mv_p5_1_chunk_dot(uint a, uint b, uint h, thread const mv_p5_1_coef
 #define INK_T3_LUT_BYTES (256*sizeof(ink_l4_t) + 256*sizeof(ink_l1_t))
 #define INK_P5_LUT_BYTES (256*sizeof(ink_l4_t) +  32*sizeof(ink_l2_t))
 
-// Trit bytes (T3_1 and each U9_1 plane): entry b holds digit n - 1 (-1..1) of b, digit n = ((b 3^n) & 255) 3 >> 8, the
+// Trit bytes (T3_1 and each U9_1 part): entry b holds digit n - 1 (-1..1) of b, digit n = ((b 3^n) & 255) 3 >> 8, the
 // CPU's t3_1_digit. That formula does not depend on the byte's trit count, so the four-trit qh bytes read digits 0..3
 // of the same table. All 256 entries are filled, so every byte pattern decodes as on the CPU.
 // P5_1: l7[b] holds the three digits - 2 (-2..2) of the triple byte b (fraction b & 0xFE, so bit 0 never matters; per
@@ -3889,11 +3889,11 @@ static inline void ink_p5_lut_init(threadgroup ink_l4_t * l7, threadgroup ink_l2
     }
 }
 
-// Sum of code * y over one trit-plane chunk c (code = trit - 1). w = qs[4c..4c+3] as a little-endian word, x = qs[16+2c]
+// Sum of code * y over one trit-part chunk c (code = trit - 1). w = qs[4c..4c+3] as a little-endian word, x = qs[16+2c]
 // | qs[17+2c] << 8, s = qh[c >> 1], p = 2 (c & 1); Y[i][k] is the src1 value of weight 32c + 4i + k. Weight 4i + k is
 // digit i of w byte k (i <= 4), digit k of x0 (i = 5) / x1 (i = 6), and for i = 7: digit 4 of x0, of x1, digits p, p+1
 // of s. 13 table reads and 8 float4 fma, no src1 preprocessing.
-static inline float ink_t3_plane_dot_lut(uint w, uint x, uint s, uint p,
+static inline float ink_t3_part_dot_lut(uint w, uint x, uint s, uint p,
         threadgroup const ink_l4_t * l4, threadgroup const ink_l1_t * l1, thread const float4 * Y) {
     const ink_l4_t a0 = l4[ w        & 0xFFu];
     const ink_l4_t a1 = l4[(w >>  8) & 0xFFu];
@@ -4014,9 +4014,9 @@ static inline void ink_mv_lane_t3_1(device const char * x0, device const float *
             const uint x = *((device const ushort *) (xb.qs + 16 + 2*c));
             const uint s = xb.qh[c >> 1];
 #if INK_MV_LUT
-            sumf[r] += float(xb.d)*ink_t3_plane_dot_lut(w, x, s, p, l4, l1, Y);
+            sumf[r] += float(xb.d)*ink_t3_part_dot_lut(w, x, s, p, l4, l1, Y);
 #else
-            sumf[r] += float(xb.d)*(mv_t3_1_plane_dot(as_type<uchar4>(w), as_type<uchar2>(ushort(x)), uchar(s), es, cf) - sumy);
+            sumf[r] += float(xb.d)*(mv_t3_1_part_dot(as_type<uchar4>(w), as_type<uchar2>(ushort(x)), uchar(s), es, cf) - sumy);
 #endif
         }
 
@@ -4070,14 +4070,14 @@ static inline void ink_mv_lane_u9_1(device const char * x0, device const float *
             const uint xa = *((device const ushort *) (xb.qsa + 16 + 2*c));
             const uint xc = *((device const ushort *) (xb.qsb + 16 + 2*c));
 #if INK_MV_LUT
-            const float sa = ink_t3_plane_dot_lut(wa, xa, xb.qha[c >> 1], p, l4, l1, Y);
-            const float sb = ink_t3_plane_dot_lut(wb, xc, xb.qhb[c >> 1], p, l4, l1, Y);
+            const float sa = ink_t3_part_dot_lut(wa, xa, xb.qha[c >> 1], p, l4, l1, Y);
+            const float sb = ink_t3_part_dot_lut(wb, xc, xb.qhb[c >> 1], p, l4, l1, Y);
 
-            // code = 3 a + b with a, b the signed trits of the planes
+            // code = 3 a + b with a, b the signed trits of the parts
             sumf[r] += float(xb.d)*(3.0f*sa + sb);
 #else
-            const float sa = mv_t3_1_plane_dot(as_type<uchar4>(wa), as_type<uchar2>(ushort(xa)), xb.qha[c >> 1], es, cf);
-            const float sb = mv_t3_1_plane_dot(as_type<uchar4>(wb), as_type<uchar2>(ushort(xc)), xb.qhb[c >> 1], es, cf);
+            const float sa = mv_t3_1_part_dot(as_type<uchar4>(wa), as_type<uchar2>(ushort(xa)), xb.qha[c >> 1], es, cf);
+            const float sb = mv_t3_1_part_dot(as_type<uchar4>(wb), as_type<uchar2>(ushort(xc)), xb.qhb[c >> 1], es, cf);
 
             sumf[r] += float(xb.d)*((3.0f*sa + sb) - 4.0f*sumy);
 #endif
@@ -4242,7 +4242,7 @@ INK_MV_KERNEL(p5_1, ink_mv_lane_p5_1, ink_l2_t, ink_p5_lut_init)
 // layout decodes on its own, so a simdgroup covers 8 blocks a pass. Y[i][k] below is the src1 value of weight
 // 32 c + 4 i + k of the chunk.
 
-// src1 coefficients of one T3_1 trit plane chunk (T3_1 itself and each U9_1 plane share them). With w_k = qs[4c + k],
+// src1 coefficients of one T3_1 trit part chunk (T3_1 itself and each U9_1 part share them). With w_k = qs[4c + k],
 // x0 = qs[16 + 2c], x1 = qs[17 + 2c], s = qh[c >> 1]:
 //   w[k - 1]: F_k of w_0..w_3 (lanes), digit i of w_k at weight 4i + k (i = 0..4)
 //   x[k - 1]: F_k of x0, x1 (lanes), digit j < 4 at weight 20 + j (x0) / 24 + j (x1), digit 4 at weight 28 / 29
@@ -4278,8 +4278,8 @@ inline mv0_t3_1_coef mv0_t3_1_coef_init(thread const float4 * Y) {
     return cf;
 }
 
-// sum of trit (0..2) times y over one plane chunk; es = 3^p / 256
-inline float mv0_t3_1_plane_dot(uchar4 w, uchar2 x, uchar s, float es, thread const mv0_t3_1_coef & cf) {
+// sum of trit (0..2) times y over one part chunk; es = 3^p / 256
+inline float mv0_t3_1_part_dot(uchar4 w, uchar2 x, uchar s, float es, thread const mv0_t3_1_coef & cf) {
     const float4 fw = float4(w);
     const float2 fx = float2(x);
 
@@ -4363,7 +4363,7 @@ void kernel_mul_mv0_t3_1_f32_impl(
             const uchar4 w = *((device const uchar4 *) (xb.qs + 4*c));
             const uchar2 x = *((device const uchar2 *) (xb.qs + 16 + 2*c));
 
-            sumf[row] += float(xb.d)*(mv0_t3_1_plane_dot(w, x, xb.qh[c >> 1], es, cf) - sumy);
+            sumf[row] += float(xb.d)*(mv0_t3_1_part_dot(w, x, xb.qh[c >> 1], es, cf) - sumy);
         }
 
         yb += QK_T3_1*(N_SIMDWIDTH/4)/4;
@@ -4392,7 +4392,7 @@ kernel void kernel_mul_mv0_t3_1_f32(
     kernel_mul_mv0_t3_1_f32_impl<N_R0_T3_1_V0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
 }
 
-// U9_1: two T3_1 planes sharing d and the src1 coefficients, code = 3 ta + tb - 4 for trits ta, tb in 0..2
+// U9_1: two T3_1 parts sharing d and the src1 coefficients, code = 3 ta + tb - 4 for trits ta, tb in 0..2
 template<int nr0, typename args_t>
 void kernel_mul_mv0_u9_1_f32_impl(
         args_t args,
@@ -4459,8 +4459,8 @@ void kernel_mul_mv0_u9_1_f32_impl(
             const uchar2 xa = as_type<uchar2>(*((device const ushort *) (xb.qsa + 16 + 2*c)));
             const uchar2 xc = as_type<uchar2>(*((device const ushort *) (xb.qsb + 16 + 2*c)));
 
-            const float sa = mv0_t3_1_plane_dot(wa, xa, xb.qha[c >> 1], es, cf);
-            const float sb = mv0_t3_1_plane_dot(wb, xc, xb.qhb[c >> 1], es, cf);
+            const float sa = mv0_t3_1_part_dot(wa, xa, xb.qha[c >> 1], es, cf);
+            const float sb = mv0_t3_1_part_dot(wb, xc, xb.qhb[c >> 1], es, cf);
 
             sumf[row] += float(xb.d)*((3.0f*sa + sb) - 4.0f*sumy);
         }
