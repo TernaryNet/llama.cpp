@@ -2044,9 +2044,20 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         ggml_tensor * ids_lo = tier_ids(tier->map_lo);
         ggml_tensor * ids_hi = tier_ids(tier->map_hi);
         // each stack has its own weight scale (<stack>.scale), in its own row order: the mapped ids select it
-        ggml_tensor * sum = ggml_add(ctx0,
-                ggml_mul_mat_id_ext(ctx0, w,        cur_mm, ids_lo, w_s, nullptr),
-                ggml_mul_mat_id_ext(ctx0, tier->hi, cur_hi, ids_hi, get_weight_scale(tier->hi), nullptr));
+        ggml_tensor * res_lo = ggml_mul_mat_id_ext(ctx0, w,        cur_mm, ids_lo, w_s, nullptr);
+        ggml_tensor * res_hi = ggml_mul_mat_id_ext(ctx0, tier->hi, cur_hi, ids_hi, get_weight_scale(tier->hi), nullptr);
+        // the precision of the untiered product, on each: the NVFP4 default, then the policy of the projection (keyed by
+        // its plain stack, the tensor the arch holds) unless the rich stack has its own
+        for (ggml_tensor * r : {res_lo, res_hi}) {
+            if (r->src[0]->type == GGML_TYPE_NVFP4) {
+                ggml_prec_set_acc(r, GGML_PREC_BF16);
+            }
+        }
+        prec_policy.apply(res_lo, w);
+        if (!prec_policy.apply(res_hi, tier->hi)) {
+            prec_policy.apply(res_hi, w);
+        }
+        ggml_tensor * sum = ggml_add(ctx0, res_lo, res_hi);
         ggml_build_forward_expand(gf, sum);
         return sum;
     }
