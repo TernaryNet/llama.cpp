@@ -1826,17 +1826,47 @@ ggml_tensor * llm_graph_context::build_cvec(
     return cvec->apply_to(ctx0, cur, il);
 }
 
+static const llama_hadamard_transform * llama_hadamard_find(const llama_hadamard_rotations & m, const ggml_tensor * w) {
+    const auto it = m.find(w);
+    return it == m.end() ? nullptr : &it->second;
+}
+
+const llama_hadamard_transform * llm_graph_context::get_hadamard_rot(const ggml_tensor * w) const {
+    const llama_hadamard_transform * t = hdmd ? llama_hadamard_find(hdmd->rot, w) : nullptr;
+    // weights shared from the target model, as in get_weight_scale
+    if (t == nullptr && cparams.ctx_other) {
+        t = llama_hadamard_find(llama_get_model(cparams.ctx_other)->hdmd.rot, w);
+    }
+    return t;
+}
+
+const llama_hadamard_transform * llm_graph_context::get_hadamard_inv(const ggml_tensor * table) const {
+    const llama_hadamard_transform * t = hdmd ? llama_hadamard_find(hdmd->inv, table) : nullptr;
+    if (t == nullptr && cparams.ctx_other) {
+        t = llama_hadamard_find(llama_get_model(cparams.ctx_other)->hdmd.inv, table);
+    }
+    return t;
+}
+
+ggml_tensor * llm_graph_context::build_hadamard_latent_rows(const ggml_tensor * table, ggml_tensor * rows) const {
+    // a Hadamard-latent table stores rotated rows: restore the primal basis, h = s * (H z)
+    if (const llama_hadamard_transform * t = get_hadamard_inv(table)) {
+        rows = llama_mul_mat_hadamard(ctx0, rows, t->rot);
+        if (t->signs) {
+            rows = ggml_mul(ctx0, rows, t->signs);
+        }
+    }
+    return rows;
+}
+
 ggml_tensor * llm_graph_context::build_hadamard_input(
           ggml_tensor * w,
           ggml_tensor * cur) const {
-    if (!hdmd) {
+    const llama_hadamard_transform * tp = get_hadamard_rot(w);
+    if (tp == nullptr) {
         return cur;
     }
-    const auto it = hdmd->rot.find(w);
-    if (it == hdmd->rot.end()) {
-        return cur;
-    }
-    const auto & t = it->second;
+    const auto & t = *tp;
     if (ggml_tensor * x = res->get_hdmd_input(cur, t.rot)) {
         return x;
     }
@@ -2960,15 +2990,7 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
     // TODO: when lora is active, this is likely going to cause issues similar to https://github.com/ggml-org/llama.cpp/pull/30160
     //       need to add lora tests and refactor the logic to make the lora GET_ROWS go at the front of the graph
     auto build_tok = [&](ggml_tensor * cur, ggml_tensor * ids) {
-        // a Hadamard-latent table stores rotated rows: restore the primal basis, h = s * (H z)
-        if (hdmd) {
-            if (const auto it = hdmd->inv.find(tok_embd); it != hdmd->inv.end()) {
-                cur = llama_mul_mat_hadamard(ctx0, cur, it->second.rot);
-                if (it->second.signs) {
-                    cur = ggml_mul(ctx0, cur, it->second.signs);
-                }
-            }
-        }
+        cur = build_hadamard_latent_rows(tok_embd, cur);
 
         // apply lora for embedding tokens if needed
         for (const auto & lora : *loras) {

@@ -22,6 +22,7 @@ struct llama_layer;
 struct llama_model;
 struct llama_prec_policy;
 struct llama_hadamard;
+struct llama_hadamard_transform;
 struct llama_tier_stacks;
 
 class llama_moe_cache;
@@ -1226,6 +1227,16 @@ struct llm_graph_context {
     ggml_tensor * build_hadamard_input(
               ggml_tensor * w,
               ggml_tensor * cur) const;
+
+    // rows looked up in a Hadamard-latent table (stored rotated) back in the primal basis; the rows as they are otherwise
+    ggml_tensor * build_hadamard_latent_rows(
+        const ggml_tensor * table,
+              ggml_tensor * rows) const;
+
+    // the transform of a folded weight / of a latent table, also for one shared from the target model (ctx_other, as a
+    // draft shares the target's token_embd / output), nullptr if it has none
+    const llama_hadamard_transform * get_hadamard_rot(const ggml_tensor * w) const;
+    const llama_hadamard_transform * get_hadamard_inv(const ggml_tensor * table) const;
 
     // scale tensor of a weight, nullptr if it has none
     ggml_tensor * get_weight_scale(const ggml_tensor * w) const;
