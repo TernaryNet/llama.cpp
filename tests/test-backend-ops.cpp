@@ -15410,6 +15410,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                 test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 8, 2, false, mk.first, n, mk.second, 0, false, true, 2));
             }
         }
+        // the skip patterns of test_mul_mat_id_skip (pattern 4: every slot of every token skipped, as a rich stack sees
+        // when no token routes to it) at one token, 2-8 and 9+, and many experts with 6 used, skipped slots and a
+        // per-channel per-expert scale
+        for (int pattern = 0; pattern <= 5; ++pattern) {
+            for (int n : {1, 5, 16}) {
+                test_cases.emplace_back(new test_mul_mat_id_skip(t, 16, 6, false, 256, n, 2304, pattern));
+            }
+        }
+        for (int n : {1, 5, 16}) {
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 64, 6, false, 256, n, 2304, 0, false, true, 2));
+        }
         for (int b : {1, 7}) {
             for (bool v : {false, true}) {
                 test_cases.emplace_back(new test_get_rows(t, 2304, 5, 4, b, 1, v, false));
