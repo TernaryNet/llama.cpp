@@ -822,11 +822,13 @@ class U9_1(__Quant, qtype=GGMLQuantizationType.U9_1):
             bq = np.zeros(xr.shape, dtype=np.float32)
             for kc in (4.0, 4.5, 5.0, 5.5, 6.0, 6.5):
                 qk = np_roundf(xr * (np.float32(kc) / ar)[:, None]).clip(-4, 4).astype(np.float32)
-                sxq = (xr * qk).sum(axis=-1, dtype=np.float32)
-                sqq = (qk * qk).sum(axis=-1, dtype=np.float32)
+                # summed in order, as the C loop does (ndarray.sum adds pairwise)
+                sxq = np.cumsum(xr * qk, axis=-1, dtype=np.float32)[:, -1]
+                sqq = np.cumsum(qk * qk, axis=-1, dtype=np.float32)[:, -1]
                 with np.errstate(divide="ignore", invalid="ignore"):
                     dc = np.where(sqq > 0, sxq / sqq, np.float32(0)).astype(np.float32)
-                err = ((xr - dc[:, None] * qk) ** 2).sum(axis=-1, dtype=np.float32)
+                e = (xr - dc[:, None] * qk).astype(np.float32)
+                err = np.cumsum(e * e, axis=-1, dtype=np.float32)[:, -1]
                 better = err < best
                 best[better], bd[better], bq[better] = err[better], dc[better], qk[better]
             q[rest], d[rest] = bq, bd
@@ -918,11 +920,13 @@ class U27_1(__Quant, qtype=GGMLQuantizationType.U27_1):
             bq = np.zeros(xr.shape, dtype=np.float32)
             for kc in (13.0, 13.5, 14.0, 14.5, 15.0, 16.0):
                 qk = np_roundf(xr * (np.float32(kc) / ar)[:, None]).clip(-13, 13).astype(np.float32)
-                sxq = (xr * qk).sum(axis=-1, dtype=np.float32)
-                sqq = (qk * qk).sum(axis=-1, dtype=np.float32)
+                # summed in order, as the C loop does (ndarray.sum adds pairwise)
+                sxq = np.cumsum(xr * qk, axis=-1, dtype=np.float32)[:, -1]
+                sqq = np.cumsum(qk * qk, axis=-1, dtype=np.float32)[:, -1]
                 with np.errstate(divide="ignore", invalid="ignore"):
                     dc = np.where(sqq > 0, sxq / sqq, np.float32(0)).astype(np.float32)
-                err = ((xr - dc[:, None] * qk) ** 2).sum(axis=-1, dtype=np.float32)
+                e = (xr - dc[:, None] * qk).astype(np.float32)
+                err = np.cumsum(e * e, axis=-1, dtype=np.float32)[:, -1]
                 better = err < best
                 best[better], bd[better], bq[better] = err[better], dc[better], qk[better]
             q[rest], d[rest] = bq, bd
