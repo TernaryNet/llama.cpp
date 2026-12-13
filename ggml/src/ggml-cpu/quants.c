@@ -1879,7 +1879,9 @@ void ggml_vec_dot_p5_1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
 }
 
 // P5_2 (fork) x Q8_0, scalar: one P5_2 block (128 weights, a scale per 64) against four Q8_0 blocks, P5_1's decode,
-// the chunks summed as P5_0's halves are (chunk c takes d[c / 2]): the float order of the P5_0 file with the same codes.
+// the chunks summed as P5_0's halves are (chunk c takes d[c / 2]), in P5_0's order. The bit-for-bit equality with the
+// P5_0 file is CUDA's; here it holds where P5_0's loop compiles without a multiply-add (seen on x86-64 with GCC), and a
+// vector form would change the order again.
 void ggml_vec_dot_p5_2_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     GGML_UNUSED(nrc);
@@ -1900,8 +1902,8 @@ void ggml_vec_dot_p5_2_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
             for (int j = 0; j < QK8_0; j++) {
                 sumi += q[c*QK8_0 + j] * y[4*i + c].qs[j];
             }
-            // the product rounded on its own, then the add, as P5_0's loop compiles (this unrolled loop would otherwise
-            // contract them into a multiply-add and round differently)
+            // the product rounded on its own, then the add (this unrolled loop would otherwise contract them into a
+            // multiply-add and round differently from P5_0's loop where that one compiles without one)
             volatile float t = d * GGML_CPU_FP16_TO_FP32(y[4*i + c].d) * sumi;
             sumf += t;
         }

@@ -2477,8 +2477,15 @@ static __global__ void mul_mat_vec_q_tier_gen(
 static bool mmvq_tier_gen_small_k(const ggml_type type, const int64_t ncols_x, const mmvq_parameter_table_id table_id,
         const int warp_size) {
     const int qk  = ggml_blck_size(type);
-    const int qi  = type == GGML_TYPE_P5_0 ? QI_P5_0 : type == GGML_TYPE_T3_3 ? QI_T3_3 : QI2_0;
-    const int vdr = type == GGML_TYPE_P5_0 ? VDR_P5_0_Q8_1_MMVQ : type == GGML_TYPE_T3_3 ? VDR_T3_3_Q8_1_MMVQ : VDR_Q2_0_Q8_1_MMVQ;
+    int qi  = 0;
+    int vdr = 0;
+    switch (type) {
+        case GGML_TYPE_Q2_0: qi = QI2_0;   vdr = VDR_Q2_0_Q8_1_MMVQ; break;
+        case GGML_TYPE_T3_3: qi = QI_T3_3; vdr = VDR_T3_3_Q8_1_MMVQ; break;
+        case GGML_TYPE_P5_0: qi = QI_P5_0; vdr = VDR_P5_0_Q8_1_MMVQ; break;
+        case GGML_TYPE_P5_2: qi = QI_P5_2; vdr = VDR_P5_2_Q8_1_MMVQ; break;
+        default: GGML_ABORT("mmvq_tier_gen_small_k: type %s is not a tier path type", ggml_type_name(type));
+    }
     const int nwarps = calc_nwarps(type, 1, table_id);
     return nwarps > 1 && ncols_x / qk < nwarps * (vdr * warp_size / qi);
 }

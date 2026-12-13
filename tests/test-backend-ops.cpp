@@ -15545,7 +15545,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // the bitwise equality with the separate launches, which a whole-model run checks)
     for (int64_t n_tok : {1, 3, 16, 40}) {
         test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_Q2_0, GGML_TYPE_P5_0, 512, 16,  640, n_tok, 2560, true));
+        test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_Q2_0, GGML_TYPE_P5_2, 512, 16,  640, n_tok, 2560, true));
         test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_Q2_0, GGML_TYPE_P5_0, 512, 16, 2560, n_tok,  640, false));
+        test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_Q2_0, GGML_TYPE_P5_2, 512, 16, 2560, n_tok,  640, false));
     }
     // fork (T3_3): tiered experts with a T3_3 plain stack beside the P5_0 rich one, gate / up 640 x 2560,
     // down 2560 x 640, 16 experts a token, every -1 pattern, and the whole tiered group (see above)
@@ -15577,6 +15579,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_tier_down_slots(GGML_TYPE_T3_3, GGML_TYPE_P5_0, 512, 16, 2560, n_tok, 640));
         test_cases.emplace_back(new test_tier_down_slots(GGML_TYPE_T3_3, GGML_TYPE_P5_2, 512, 16, 2560, n_tok, 640));
         test_cases.emplace_back(new test_tier_down_slots(GGML_TYPE_Q2_0, GGML_TYPE_P5_0, 512, 16, 2560, n_tok, 640));
+        test_cases.emplace_back(new test_tier_down_slots(GGML_TYPE_Q2_0, GGML_TYPE_P5_2, 512, 16, 2560, n_tok, 640));
     }
     // fork: maps that give an expert a row in both stacks, at each token range: the fused tier paths decline
     for (int64_t n_tok : {1, 4, 16}) {
