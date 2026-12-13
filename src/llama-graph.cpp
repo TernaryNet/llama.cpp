@@ -2007,10 +2007,14 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
     // tiered expert stacks: each routed id -> its row in the plain stack and in the rich stack, -1
     // (a skipped slot, a zero row) in the stack that does not hold it; the expert's product is the sum of the two
     if (const llama_tier_stack * tier = tiers ? tiers->find(w) : nullptr) {
+        // refused before any graph: the MoE cache at context creation, an input scale at load, a LoRA delta on either
+        // stack at adapter load (adapters on the model's other weights apply as usual)
         GGML_ASSERT(slots == nullptr && "tiered expert stacks and the MoE cache do not mix");
-        // the fused tier kernels take a weight scale into account (they decline), not an input scale
-        GGML_ASSERT(loras->empty() && x_s == nullptr && get_input_scale(tier->hi) == nullptr &&
-                "tiered expert stacks: no LoRA, no input scale");
+        GGML_ASSERT(x_s == nullptr && get_input_scale(tier->hi) == nullptr && "tiered expert stacks: no input scale");
+        for (const auto & lora : *loras) {
+            GGML_ASSERT(lora.first->get_weight(w) == nullptr && lora.first->get_weight(tier->hi) == nullptr &&
+                    "tiered expert stacks: no LoRA delta");
+        }
         const int64_t n_used = ids->ne[0];
         const int64_t n_tok  = ids->ne[1];
         ggml_tensor * ids_flat = nullptr;

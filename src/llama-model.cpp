@@ -2644,6 +2644,12 @@ ggml_tensor * llama_model_base::create_tensor_tiered(llama_model_loader & ml, co
     }
     ggml_tensor * lo = create_tensor_one(ml, tn,    {ne0, ne1, n_lo}, flags);
     ggml_tensor * hi = create_tensor_one(ml, tn_hi, {ne0, ne1, n_hi}, flags);
+    // the two products take a weight scale per stack, not an input scale: refuse one here rather than at graph build
+    for (const ggml_tensor * t : {lo, hi}) {
+        if (t != nullptr && w_scales.input_scale.count(t)) {
+            throw std::runtime_error(format("%s: an input scale on a tiered expert stack is not supported", t->name));
+        }
+    }
 
     // the maps: down has its pair; gate and up each have their own pair, or share the gu pair
     llama_layer & layer = layers[tn.bid];

@@ -813,6 +813,22 @@ struct llama_tier_stacks {
         const auto it = map.find(w);
         return it == map.end() ? nullptr : &it->second;
     }
+
+    // either stack of a tiered projection (the plain stack is the key, the rich stack a value)
+    bool is_stack(const ggml_tensor * w) const {
+        if (w == nullptr) {
+            return false;
+        }
+        if (map.count(w)) {
+            return true;
+        }
+        for (const auto & [lo, tier] : map) {
+            if (tier.hi == w) {
+                return true;
+            }
+        }
+        return false;
+    }
 };
 
 struct llama_hadamard {
