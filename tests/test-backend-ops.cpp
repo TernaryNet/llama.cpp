@@ -110,7 +110,16 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
         }
     }
 
-    if (tensor->type == GGML_TYPE_F32 || tensor->type == GGML_TYPE_I32) {
+    if (tensor->type == GGML_TYPE_T3_4 || tensor->type == GGML_TYPE_U9_2) {
+        // fork: blocks of random bytes. Quantized uniform data would clamp every sub-block to the top of the scale grid,
+        // so a kernel that swapped or misread the grid codes would pass; every byte pattern is a valid block.
+        std::vector<uint8_t> bytes(ggml_nbytes(tensor));
+        std::mt19937 gen(std::random_device{}());
+        for (uint8_t & b : bytes) {
+            b = (uint8_t) (gen() & 0xFF);
+        }
+        ggml_backend_tensor_set(tensor, bytes.data(), 0, bytes.size());
+    } else if (tensor->type == GGML_TYPE_F32 || tensor->type == GGML_TYPE_I32) {
         ggml_backend_tensor_set(tensor, data.data(), 0, nels * sizeof(float));
     } else if (ggml_is_quantized(tensor->type) || ggml_needs_scale(tensor->type) || tensor->type == GGML_TYPE_F16 || tensor->type == GGML_TYPE_BF16) {
         GGML_ASSERT(nels % ggml_blck_size(tensor->type) == 0);
@@ -14684,6 +14693,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 4096, 1, 4096));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 8192, 1, 8192));
     test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F16, 1024, 7, 1024));  // many rows
+    // the block counts of rotated inputs of a token and of 16 (DeepSeek-V4.1: 5120 / 1024, 2304 / 256, 1280 / 256,
+    // 4096 / 1024 a group x 8 groups, 8192 / 1024)
+    for (int64_t n_tok : {1, 16}) {
+        for (auto [b, n_blk] : std::vector<std::pair<int64_t, int64_t>>{{1024, 5}, {256, 9}, {256, 5}, {1024, 32}, {1024, 8}}) {
+            test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, b, n_blk*n_tok, b));
+        }
+    }
+    // a grouped low-rank output projection (DeepSeek-V4.1 attn_output_a): one matrix a group, the groups in dim 2
+    for (int64_t n : {1, 4, 32}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_U27_1, GGML_TYPE_F32, 1024, n, 4096, {8, 1}, {1, 1}));
+    }
 
     // src1 precision: few-row paths, aligned tiles, partial tiles (K and output), broadcast batches
     for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
@@ -15364,6 +15384,50 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     for (ggml_type type_a : all_types) {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 2, false, 64, 16, 3*ggml_blck_size(type_a)));
+    }
+
+    // fork: T3_4 / U9_2 (256-weight blocks on T3_2's grid): blocks of random bytes (any grid code in either sub-block, see
+    // init_tensor_uniform); the input widths 2304 and 5120 (rows starting at 2 mod 4 bytes), mat-vec and MMQ batch sizes,
+    // and experts with skipped slots and per-channel per-expert weight scales
+    for (ggml_type t : {GGML_TYPE_T3_4, GGML_TYPE_U9_2}) {
+        for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+            for (int n : {1, 4, 16}) {
+                test_cases.emplace_back(new test_mul_mat(t, type_b, 16, n, 512, {1, 1}, {1, 1}));
+                test_cases.emplace_back(new test_mul_mat(t, type_b, 16, n, 512, {3, 2}, {2, 2}));
+                test_cases.emplace_back(new test_mul_mat(t, type_b, 16, n, 512, {2, 3}, {1, 1}, {0, 2, 1, 3}));
+            }
+        }
+        for (int n : {1, 2, 3, 5, 8, 9, 17, 33, 129}) {
+            // at least 7 outputs a case: the error of a single dot product is its relative error, large when it cancels
+            for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{16, 256}, {7, 2304}, {48, 5120}, {1001, 2304}, {1024, 4096}}) {
+                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+            }
+        }
+        for (int n : {1, 4, 9, 33}) {
+            for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{256, 2304}, {512, 5120}}) {
+                // plain, then with skipped slots and a per-channel per-expert scale [m, n_mats]
+                test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 8, 2, false, mk.first, n, mk.second));
+                test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 8, 2, false, mk.first, n, mk.second, 0, false, true, 2));
+            }
+        }
+        // the skip patterns of test_mul_mat_id_skip (pattern 4: every slot of every token skipped, as a rich stack sees
+        // when no token routes to it) at one token, 2-8 and 9+, and many experts with 6 used, skipped slots and a
+        // per-channel per-expert scale
+        for (int pattern = 0; pattern <= 5; ++pattern) {
+            for (int n : {1, 5, 16}) {
+                test_cases.emplace_back(new test_mul_mat_id_skip(t, 16, 6, false, 256, n, 2304, pattern));
+            }
+        }
+        for (int n : {1, 5, 16}) {
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 64, 6, false, 256, n, 2304, 0, false, true, 2));
+        }
+        for (int b : {1, 7}) {
+            for (bool v : {false, true}) {
+                test_cases.emplace_back(new test_get_rows(t, 2304, 5, 4, b, 1, v, false));
+            }
+        }
+        // no CPY to F32: no backend has one for these types, so the case would compare nothing (dequantization is
+        // compared through GET_ROWS above)
     }
 
     // fork: GGML_TYPE_T3_2 (512-weight blocks) has its own cases: the shared type lists feed loops with K = 256

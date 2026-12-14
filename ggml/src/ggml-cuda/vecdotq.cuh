@@ -124,6 +124,10 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
 #define VDR_T3_3_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
 #define VDR_T3_1_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
 #define VDR_T3_3_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
+#define VDR_T3_4_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
+#define VDR_T3_4_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
+#define VDR_U9_2_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
+#define VDR_U9_2_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
 
 #define VDR_Q2_0_Q8_1_MMVQ 1  // Process one 32-element chunk at a time for parallelism
 #define VDR_Q2_0_Q8_1_MMQ  2  // Q2_0 group 64: 128 bits (4 ints) per block, 2 32-element chunks
@@ -1189,6 +1193,89 @@ static __device__ __forceinline__ float vec_dot_t3_2_q8_1(
     }
     const float2 ds8f = __half22float2(by->ds);
     return d * (sumi * ds8f.x - ds8f.y);
+}
+
+// T3_4 (fork): the 8 dp4a operands of chunk c (0..3) of sub-block s (0..1) of a block, 4 byte lanes each: digits
+// t = code + 1 (signed_codes = false) or the codes -1..1 as int8 (signed_codes = true). A sub-block's trit bytes are laid
+// out as a U9_1 part's, decoded as U9_1 decodes one part. The block is 54 bytes (2-byte aligned): qs[s] starts at byte
+// 6 + 24 s, so every 32-bit word is two 16-bit loads.
+template <bool signed_codes>
+static __device__ __forceinline__ void t3_4_decode_chunk(const block_t3_4 * __restrict__ bx, const int s, const int c, int * __restrict__ v) {
+    const uint16_t * q16 = (const uint16_t *) bx->qs[s];
+    const uint32_t W  = q16[2*c] | ((uint32_t) q16[2*c + 1] << 16);  // qs[s][4c .. 4c+3]
+    const uint32_t V  = q16[8 + c];                                   // qs[s][16+2c] | qs[s][17+2c] << 8
+    const uint32_t sh = bx->qh[s][c >> 1];
+    uint32_t P[9];
+    u9_1_part_p(W, V, sh, c, P);
+    uint32_t dw[8];
+    uint32_t prev = 0;
+#pragma unroll
+    for (int i = 0; i < 5; ++i) {
+        dw[i] = P[i] - 3u*prev;
+        prev = P[i];
+    }
+    dw[5] = P[5] * 0xFFFFFD01u;
+    dw[6] = P[6] * 0xFFFFFD01u;
+    dw[7] = P[7] - 3u*P[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        // lanes 0..2 -> int8 -1..1
+        v[i] = signed_codes ? (int) ((dw[i] + 0x7F7F7F7Fu) ^ 0x80808080u) : (int) dw[i];
+    }
+}
+
+static __device__ __forceinline__ float vec_dot_t3_4_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    // T3_4 (fork, 256-weight blocks): iqs selects the 32-weight chunk (0..7: sub-block iqs / 4, chunk iqs % 4), against
+    // one q8_1 block; as T3_2: dp4a on the digits t = code + 1, the q8_1 block's own d8 * sum(q8) (ds.y) takes the offset
+    // off, and the scale is the grid entry D[k[s]].
+    const block_t3_4 * bx = (const block_t3_4 *) vbq + kbx;
+    const block_q8_1 * by = bq8_1 + iqs;
+    const int s = iqs >> 2;
+
+    const float d = t3_2_grid[bx->k[s]];
+    int v[8];
+    t3_4_decode_chunk<false>(bx, s, iqs & 3, v);
+
+    int sumi = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        sumi = ggml_cuda_dp4a(v[i], get_int_b4(by->qs, i), sumi);
+    }
+    const float2 ds8f = __half22float2(by->ds);
+    return d * (sumi * ds8f.x - ds8f.y);
+}
+
+// U9_2 (fork): sub-block s of a block holds U9_1's two parts at byte 2 + 52 s, which is where a U9_1 block's parts start
+// after its d: the sub-block decodes as a U9_1 block based two bytes before it (u9_1_decode_chunk reads those two bytes
+// only as the low half of a word it shifts away), with 16-bit loads.
+template <bool signed_codes>
+static __device__ __forceinline__ void u9_2_decode_chunk(const block_u9_2 * __restrict__ bx, const int s, const int c, int * __restrict__ v) {
+    u9_1_decode_chunk<signed_codes>((const block_u9_1 *) ((const uint16_t *) bx + 26*s), c, v);
+}
+
+static __device__ __forceinline__ float vec_dot_u9_2_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    // U9_2 (fork, 256-weight blocks): iqs selects the 32-weight chunk (0..7: sub-block iqs / 4, chunk iqs % 4), against
+    // one q8_1 block; as U9_1: dp4a on code + 4, the q8_1 block's own d8 * sum(q8) (ds.y) takes 4 sum(q8) off, and the
+    // scale is the grid entry D[k[s]].
+    const block_u9_2 * bx = (const block_u9_2 *) vbq + kbx;
+    const block_q8_1 * by = bq8_1 + iqs;
+    const int s = iqs >> 2;
+
+    const float d = t3_2_grid[bx->k[s]];
+    int v[8];
+    u9_2_decode_chunk<false>(bx, s, iqs & 3, v);
+
+    int sumi = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        sumi = ggml_cuda_dp4a(v[i], get_int_b4(by->qs, i), sumi);
+    }
+    const float2 ds8f = __half22float2(by->ds);
+    return d * (sumi * ds8f.x - 4.0f * ds8f.y);
 }
 
 static __device__ __forceinline__ float vec_dot_q2_0_q8_1(

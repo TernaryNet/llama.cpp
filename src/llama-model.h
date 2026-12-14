@@ -374,6 +374,10 @@ struct llama_layer {
     struct ggml_tensor * ffn_gu_map_hi     = nullptr;
     struct ggml_tensor * ffn_down_map_lo   = nullptr;
     struct ggml_tensor * ffn_down_map_hi   = nullptr;
+    struct ggml_tensor * ffn_gate_map_lo   = nullptr; // separate gate / up maps (else ffn_gu_map_*)
+    struct ggml_tensor * ffn_gate_map_hi   = nullptr;
+    struct ggml_tensor * ffn_up_map_lo     = nullptr;
+    struct ggml_tensor * ffn_up_map_hi     = nullptr;
     struct ggml_tensor * ffn_up_exps       = nullptr;
     struct ggml_tensor * ffn_gate_up_exps  = nullptr;
     struct ggml_tensor * ffn_gate_inp_b    = nullptr;
@@ -791,6 +795,42 @@ struct llama_weight_scales {
     }
 };
 
+// tiered expert stacks, keyed by the plain stack: a projection whose file holds a _hi stack is split over the plain stack
+// and the rich stack; map_lo / map_hi (F32 [1, n_expert]) give each expert's row in that stack, or -1. create_tensor fills
+// this for any arch, so build_lora_mm_id needs no arch code.
+struct llama_tier_stack {
+    ggml_tensor * hi     = nullptr;
+    ggml_tensor * map_lo = nullptr;
+    ggml_tensor * map_hi = nullptr;
+};
+struct llama_tier_stacks {
+    std::unordered_map<const ggml_tensor *, llama_tier_stack> map;
+    // the maps made so far, by name: a shared pair (ffn_gu_map_*) is made once, also in a skipped layer, where the made
+    // tensor is a nullptr the loader has already counted
+    std::unordered_set<std::string> maps_made;
+
+    const llama_tier_stack * find(const ggml_tensor * w) const {
+        const auto it = map.find(w);
+        return it == map.end() ? nullptr : &it->second;
+    }
+
+    // either stack of a tiered projection (the plain stack is the key, the rich stack a value)
+    bool is_stack(const ggml_tensor * w) const {
+        if (w == nullptr) {
+            return false;
+        }
+        if (map.count(w)) {
+            return true;
+        }
+        for (const auto & [lo, tier] : map) {
+            if (tier.hi == w) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
 struct llama_hadamard {
     // names and sign data come from the GGUF metadata in load_hparams, the transforms are made in load_tensors
     std::unordered_map<std::string, uint32_t> weight_blocks;
@@ -835,6 +875,8 @@ struct llama_model {
     llama_prec_policy prec_policy;
 
     llama_hadamard hdmd;
+
+    llama_tier_stacks tiers;
 
     llama_weight_scales w_scales;
 
@@ -1130,6 +1172,12 @@ struct llama_model_base : public llama_model {
 
     ggml_tensor * create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
 
+    // create_tensor without the tier step (the weight and its .scale / .input_scale side tensors)
+    ggml_tensor * create_tensor_one(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
+
+    // helper: a plain expert stack whose file also holds the _hi stack: both stacks and the two maps (any arch)
+    ggml_tensor * create_tensor_tiered(llama_model_loader & ml, const LLM_TN_IMPL & tn, int64_t ne0, int64_t ne1, int64_t n_expert_, int flags);
+
     // convenience overload of create_tensor that doesn't require llama_model_loader
     ggml_tensor * create_tensor(const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags);
 
@@ -1154,6 +1202,8 @@ struct llama_model_base : public llama_model {
 
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
+    // after the data is loaded: the tier maps name each expert once, inside its stack
+    void validate_tier_maps() const;
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

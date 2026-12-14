@@ -123,6 +123,12 @@ typedef sycl::half2 ggml_half2;
 #define QI_P5_1 (QK_P5_1 / 32)
 #define QR_P5_1 1
 
+#define QI_T3_4 (QK_T3_4 / 32)
+#define QR_T3_4 1
+
+#define QI_U9_2 (QK_U9_2 / 32)
+#define QR_U9_2 1
+
 
 #define QI4_0 (QK4_0 / (4 * QR4_0))
 #define QR4_0 2
@@ -304,6 +310,35 @@ typedef struct {
     uint8_t qs[24];  // 5-trit bytes, as T3_1's
 } block_t3_3;
 static_assert(sizeof(block_t3_3) == 2*sizeof(ggml_half) + 26, "wrong t3_3 block size/padding");
+
+// T3_4 (fork, id 72): 256 weights in {-1, 0, 1} * D[k], 54 bytes (1.6875 bpw), on T3_2's grid D. Two sub-blocks of 128
+// weights; sub-block s has the scale D[k[s]] and its trits in qh[s] / qs[s] exactly as a T3_2 sub-block (and so as a T3_1
+// block's qh / qs). sizeof 54 = 2 x 27: blocks are 2-byte aligned only; the two bytes before each qs[s] are in the block.
+#define QK_T3_4 256
+typedef struct {
+    uint8_t k[2];       // grid codes: sub-block s (weights 128 s .. 128 s + 127) has the scale D[k[s]]
+    uint8_t qh[2][2];   // 4-trit bytes, qh[s][h] shared by chunks 2h and 2h+1 of sub-block s
+    uint8_t qs[2][24];  // 5-trit bytes of sub-block s
+} block_t3_4;
+static_assert(sizeof(block_t3_4) == 2 + 4 + 48, "wrong t3_4 block size/padding");
+
+// U9_2 (fork, id 73): 256 weights in {-4..4} * D[k], 106 bytes (3.3125 bpw), on T3_2's grid D. Two sub-blocks of 128
+// weights; sub-block s has the scale D[k[s]] and the two parts of a U9_1 block (code = 3a + b; part a in qha / qsa, part b
+// in qsb / qhb, the same bytes, chunks and weight order as U9_1's). sizeof 106 = 2 x 53: blocks are 2-byte aligned only;
+// the two bytes before each part's qh are in the block (k for sub-block 0's part a, the previous qsb / qhb otherwise).
+#define QK_U9_2 256
+typedef struct {
+    uint8_t qha[2];   // part a (weight 3): 4-trit bytes, qha[h] shared by chunks 2h and 2h+1
+    uint8_t qsa[24];  // part a: 5-trit bytes
+    uint8_t qsb[24];  // part b (weight 1): 5-trit bytes
+    uint8_t qhb[2];   // part b: 4-trit bytes
+} block_u9_2_sub;
+typedef struct {
+    uint8_t        k[2];  // grid codes: sub-block s (weights 128 s .. 128 s + 127) has the scale D[k[s]]
+    block_u9_2_sub s[2];  // the parts of sub-block s
+} block_u9_2;
+static_assert(sizeof(block_u9_2_sub) == 52, "wrong u9_2 sub-block size/padding");
+static_assert(sizeof(block_u9_2) == 2 + 2*52, "wrong u9_2 block size/padding");
 
 #define QK2_0 64
 typedef struct {

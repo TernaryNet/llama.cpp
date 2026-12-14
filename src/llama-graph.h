@@ -22,6 +22,8 @@ struct llama_layer;
 struct llama_model;
 struct llama_prec_policy;
 struct llama_hadamard;
+struct llama_hadamard_transform;
+struct llama_tier_stacks;
 
 class llama_moe_cache;
 struct llama_weight_scales;
@@ -1171,15 +1173,11 @@ struct llm_graph_context {
 
     const llama_hadamard * hdmd;
 
-    // tiered expert stacks: when moe_tier_hi[t] is set, build_lora_mm_id on the plain stack
-    // moe_tier_lo[t] runs it and the rich stack, each on the routed ids mapped to its rows (-1: the slot is skipped),
-    // and adds the two
-    ggml_tensor * moe_tier_lo[3]     = {nullptr, nullptr, nullptr};
-    ggml_tensor * moe_tier_hi[3]     = {nullptr, nullptr, nullptr};
-    ggml_tensor * moe_tier_map_lo[3] = {nullptr, nullptr, nullptr};
-    ggml_tensor * moe_tier_map_hi[3] = {nullptr, nullptr, nullptr};
-    // the routed ids mapped by one tier map, kept for the layer: gate and up share their maps (qwen4exp clears it
-    // with the stacks)
+    // tiered expert stacks (the model's table, any arch): build_lora_mm_id on a plain stack listed there runs it and its
+    // rich stack, each on the routed ids mapped to its rows (-1: the slot is skipped), and adds the two products
+    const llama_tier_stacks * tiers;
+    // the routed ids mapped by one tier map, kept for the graph: gate and up may share their maps (a map and an id
+    // tensor are one layer's, so entries of different layers never match)
     struct moe_tier_ids_entry {
         const ggml_tensor * map;
         const ggml_tensor * ids;
@@ -1229,6 +1227,16 @@ struct llm_graph_context {
     ggml_tensor * build_hadamard_input(
               ggml_tensor * w,
               ggml_tensor * cur) const;
+
+    // rows looked up in a Hadamard-latent table (stored rotated) back in the primal basis; the rows as they are otherwise
+    ggml_tensor * build_hadamard_latent_rows(
+        const ggml_tensor * table,
+              ggml_tensor * rows) const;
+
+    // the transform of a folded weight / of a latent table, also for one shared from the target model (ctx_other, as a
+    // draft shares the target's token_embd / output), nullptr if it has none
+    const llama_hadamard_transform * get_hadamard_rot(const ggml_tensor * w) const;
+    const llama_hadamard_transform * get_hadamard_inv(const ggml_tensor * table) const;
 
     // scale tensor of a weight, nullptr if it has none
     ggml_tensor * get_weight_scale(const ggml_tensor * w) const;

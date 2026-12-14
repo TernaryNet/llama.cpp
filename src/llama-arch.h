@@ -624,6 +624,11 @@ enum llm_tensor {
     LLM_TENSOR_FFN_GU_MAP_HI,
     LLM_TENSOR_FFN_DOWN_MAP_LO,
     LLM_TENSOR_FFN_DOWN_MAP_HI,
+    // separate gate / up maps (a file has either these or the shared gu pair for a layer)
+    LLM_TENSOR_FFN_GATE_MAP_LO,
+    LLM_TENSOR_FFN_GATE_MAP_HI,
+    LLM_TENSOR_FFN_UP_MAP_LO,
+    LLM_TENSOR_FFN_UP_MAP_HI,
     LLM_TENSOR_FFN_GATE_EXPS,
     LLM_TENSOR_FFN_UP_EXPS,
     LLM_TENSOR_FFN_GATE_UP_EXPS,
