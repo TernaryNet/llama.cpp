@@ -682,6 +682,8 @@ void ggml_compute_forward_add(
         case GGML_TYPE_T3_3:
         case GGML_TYPE_T3_4:
         case GGML_TYPE_U9_2:
+        case GGML_TYPE_T3_5:
+        case GGML_TYPE_P5_3:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_P5_0:
         case GGML_TYPE_P5_1:
@@ -1149,6 +1151,8 @@ void ggml_compute_forward_add1(
         case GGML_TYPE_T3_3:
         case GGML_TYPE_T3_4:
         case GGML_TYPE_U9_2:
+        case GGML_TYPE_T3_5:
+        case GGML_TYPE_P5_3:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_P5_0:
         case GGML_TYPE_P5_1:
@@ -1291,6 +1295,8 @@ void ggml_compute_forward_acc(
         case GGML_TYPE_T3_3:
         case GGML_TYPE_T3_4:
         case GGML_TYPE_U9_2:
+        case GGML_TYPE_T3_5:
+        case GGML_TYPE_P5_3:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_P5_0:
         case GGML_TYPE_P5_1:
@@ -5042,6 +5048,8 @@ void ggml_compute_forward_out_prod(
         case GGML_TYPE_T3_3:
         case GGML_TYPE_T3_4:
         case GGML_TYPE_U9_2:
+        case GGML_TYPE_T3_5:
+        case GGML_TYPE_P5_3:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_P5_0:
         case GGML_TYPE_P5_1:
@@ -5382,6 +5390,8 @@ void ggml_compute_forward_set(
         case GGML_TYPE_T3_3:
         case GGML_TYPE_T3_4:
         case GGML_TYPE_U9_2:
+        case GGML_TYPE_T3_5:
+        case GGML_TYPE_P5_3:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_P5_0:
         case GGML_TYPE_P5_1:
@@ -5618,6 +5628,8 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_T3_3:
         case GGML_TYPE_T3_4:
         case GGML_TYPE_U9_2:
+        case GGML_TYPE_T3_5:
+        case GGML_TYPE_P5_3:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_P5_0:
         case GGML_TYPE_P5_1:
@@ -6335,6 +6347,8 @@ void ggml_compute_forward_clamp(
         case GGML_TYPE_T3_3:
         case GGML_TYPE_T3_4:
         case GGML_TYPE_U9_2:
+        case GGML_TYPE_T3_5:
+        case GGML_TYPE_P5_3:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_P5_0:
         case GGML_TYPE_P5_1:

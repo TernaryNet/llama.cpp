@@ -110,7 +110,7 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
         }
     }
 
-    if (tensor->type == GGML_TYPE_T3_4 || tensor->type == GGML_TYPE_U9_2) {
+    if (tensor->type == GGML_TYPE_T3_4 || tensor->type == GGML_TYPE_U9_2 || tensor->type == GGML_TYPE_T3_5 || tensor->type == GGML_TYPE_P5_3) {
         // fork: blocks of random bytes. Quantized uniform data would clamp every sub-block to the top of the scale grid,
         // so a kernel that swapped or misread the grid codes would pass; every byte pattern is a valid block.
         std::vector<uint8_t> bytes(ggml_nbytes(tensor));
@@ -15389,7 +15389,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // fork: T3_4 / U9_2 (256-weight blocks on T3_2's grid): blocks of random bytes (any grid code in either sub-block, see
     // init_tensor_uniform); the input widths 2304 and 5120 (rows starting at 2 mod 4 bytes), mat-vec and MMQ batch sizes,
     // and experts with skipped slots and per-channel per-expert weight scales
-    for (ggml_type t : {GGML_TYPE_T3_4, GGML_TYPE_U9_2}) {
+    for (ggml_type t : {GGML_TYPE_T3_4, GGML_TYPE_U9_2, GGML_TYPE_P5_3}) {
         for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_F16}) {
             for (int n : {1, 4, 16}) {
                 test_cases.emplace_back(new test_mul_mat(t, type_b, 16, n, 512, {1, 1}, {1, 1}));
@@ -15428,6 +15428,39 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         // no CPY to F32: no backend has one for these types, so the case would compare nothing (dequantization is
         // compared through GET_ROWS above)
+    }
+
+    // fork: T3_5 (1280-weight blocks, digit-major, a grid code per 256): the widths 1280 / 2560 / 5120 (5120: gate / up),
+    // blocks of random bytes, mat-vec and MMQ batch sizes, MUL_MAT_ID with skipped slots and per-channel scales
+    {
+        const ggml_type t = GGML_TYPE_T3_5;
+        for (int n : {1, 4, 16}) {
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 16, n, 1280, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 16, n, 1280, {3, 2}, {2, 2}));
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 16, n, 2560, {2, 3}, {1, 1}, {0, 2, 1, 3}));
+        }
+        for (int n : {1, 2, 3, 5, 8, 9, 17, 33, 129}) {
+            for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{16, 1280}, {7, 2560}, {48, 5120}, {1001, 5120}, {2304, 5120}}) {
+                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+            }
+        }
+        for (int n : {1, 4, 9, 33}) {
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 8, 2, false, 768, n, 5120));
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 8, 2, false, 768, n, 5120, 0, false, true, 2));
+        }
+        for (int pattern = 0; pattern <= 5; ++pattern) {
+            for (int n : {1, 5, 16}) {
+                test_cases.emplace_back(new test_mul_mat_id_skip(t, 16, 6, false, 256, n, 5120, pattern));
+            }
+        }
+        for (int n : {1, 5, 16}) {
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 64, 6, false, 256, n, 5120, 0, false, true, 2));
+        }
+        for (int b : {1, 7}) {
+            for (bool v : {false, true}) {
+                test_cases.emplace_back(new test_get_rows(t, 5120, 5, 4, b, 1, v, false));
+            }
+        }
     }
 
     // fork: GGML_TYPE_T3_2 (512-weight blocks) has its own cases: the shared type lists feed loops with K = 256

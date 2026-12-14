@@ -59,6 +59,14 @@ void quantize_row_u9_2(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
     quantize_row_u9_2_ref(x, y, k);
 }
 
+void quantize_row_t3_5(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_t3_5_ref(x, y, k);
+}
+
+void quantize_row_p5_3(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_p5_3_ref(x, y, k);
+}
+
 void quantize_row_q2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_q2_0_ref(x, y, k);
 }
@@ -679,6 +687,38 @@ void ggml_vec_dot_u9_2_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
                 sumb += GGML_CPU_FP16_TO_FP32(y[8*i + 4*j + c].d) * (float) sumi;
             }
             sumf += ggml_cpu_t3_2_grid[x[i].k[j]] * sumb;
+        }
+    }
+    *s = sumf;
+}
+
+// T3_5 (fork) x Q8_0, scalar: one T3_5 block (1280 weights) against forty Q8_0 blocks, in T3_2's order: per 256-weight
+// group n (digit n of the 256 bytes), the sum over its 8 chunks of d8 * sumi, times the group's scale.
+void ggml_vec_dot_t3_5_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    static const int pw[5] = {1, 3, 9, 27, 81};
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    assert(n % QK_T3_5 == 0);
+    const block_t3_5 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_T3_5;
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        for (int g = 0; g < 5; g++) {
+            float sumb = 0.0f;
+            for (int c = 0; c < 8; c++) {
+                const uint8_t * GGML_RESTRICT b = x[i].qs + 32*c;
+                const int8_t  * GGML_RESTRICT qy = y[40*i + 8*g + c].qs;
+                int sumi = 0;
+                for (int r = 0; r < 32; r++) {
+                    sumi += (((((int) b[r] * pw[g]) & 0xFF) * 3 >> 8) - 1) * qy[r];
+                }
+                sumb += GGML_CPU_FP16_TO_FP32(y[40*i + 8*g + c].d) * (float) sumi;
+            }
+            sumf += ggml_cpu_t3_2_grid[x[i].k[g]] * sumb;
         }
     }
     *s = sumf;
@@ -1945,6 +1985,37 @@ void ggml_vec_dot_p5_1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
                 sumi += q[c*QK8_0 + j] * y[4*i + c].qs[j];
             }
             sumf += d * GGML_CPU_FP16_TO_FP32(y[4*i + c].d) * sumi;
+        }
+    }
+    *s = sumf;
+}
+
+// P5_3 (fork) x Q8_0, scalar: one P5_3 block (256 weights, two P5_1 bodies) against eight Q8_0 blocks; per body the sum
+// over its 4 chunks of d8 * sumi, times the body's grid scale (T3_2's order).
+void ggml_vec_dot_p5_3_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    GGML_UNUSED(nrc);
+    GGML_UNUSED(bx);
+    GGML_UNUSED(by);
+    GGML_UNUSED(bs);
+    assert(n % QK_P5_3 == 0);
+    const block_p5_3 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_P5_3;
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        for (int h = 0; h < 2; h++) {
+            int8_t q[128];
+            p5_1_cpu_decode(h == 0 ? x[i].qs0 : x[i].qs1, q);
+            float sumb = 0.0f;
+            for (int c = 0; c < 4; c++) {
+                int sumi = 0;
+                for (int j = 0; j < QK8_0; j++) {
+                    sumi += q[c*QK8_0 + j] * y[8*i + 4*h + c].qs[j];
+                }
+                sumb += GGML_CPU_FP16_TO_FP32(y[8*i + 4*h + c].d) * (float) sumi;
+            }
+            sumf += ggml_cpu_t3_2_grid[x[i].k[h]] * sumb;
         }
     }
     *s = sumf;

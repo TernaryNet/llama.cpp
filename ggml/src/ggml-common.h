@@ -129,6 +129,13 @@ typedef sycl::half2 ggml_half2;
 #define QI_U9_2 (QK_U9_2 / 32)
 #define QR_U9_2 1
 
+// T3_5: the mat-vec work item is a byte column (32 bytes, all five digits), 8 a block (see block_t3_5)
+#define QI_T3_5 8
+#define QR_T3_5 1
+
+#define QI_P5_3 (QK_P5_3 / 32)
+#define QR_P5_3 1
+
 
 #define QI4_0 (QK4_0 / (4 * QR4_0))
 #define QR4_0 2
@@ -340,6 +347,20 @@ typedef struct {
 static_assert(sizeof(block_u9_2_sub) == 52, "wrong u9_2 sub-block size/padding");
 static_assert(sizeof(block_u9_2) == 2 + 2*52, "wrong u9_2 block size/padding");
 
+// T3_5 (fork, id 75): 1280 weights in {-1, 0, 1} * D[k], 261 bytes (1.63125 bpw), on T3_2's grid D, one grid code per
+// 256 weights. qs holds 256 bytes of five trits each, digit-major: weight 256 n + i is digit n of qs[i] (n = 0..4,
+// i = 0..255), so the weights 256 n .. 256 n + 255 (one digit of every byte) share the scale D[k[n]]. A byte of five
+// trits t = code + 1 (digit 0 most significant) stores ceil(256 q / 243), q = sum t_j 3^(4-j); digit j =
+// ((b * 3^j) & 255) * 3 >> 8, as in the 28-byte ternary type (id 63). A 32-weight chunk 32 c .. 32 c + 31 of group n is
+// digit n of bytes 32 (c % 8) .. 32 (c % 8) + 31. sizeof 261 = 1 mod 4: blocks are byte aligned only (a 5120-weight row,
+// 1044 bytes, is 4-byte aligned).
+#define QK_T3_5 1280
+typedef struct {
+    uint8_t k[5];      // grid codes: weights 256 n .. 256 n + 255 have the scale D[k[n]]
+    uint8_t qs[256];   // 5-trit bytes, digit-major
+} block_t3_5;
+static_assert(sizeof(block_t3_5) == 5 + 256, "wrong t3_5 block size/padding");
+
 #define QK2_0 64
 typedef struct {
     ggml_half d;              // delta (scale)
@@ -370,6 +391,20 @@ typedef struct {
     ggml_half d;                 // scale (last, so the code words are 4-byte aligned)
 } block_p5_1;
 static_assert(sizeof(block_p5_1) == P5_1_QS_BYTES + sizeof(ggml_half), "wrong p5_1 block size/padding");
+
+// P5_3 (fork, id 76): 256 weights in {-2..2} * D[k], 80 bytes (2.5 bpw), on T3_2's grid D. Two P5_1 bodies of 128 weights
+// (qs0 for weights 0..127, qs1 for 128..255: the same code bytes, words and weight order as P5_1's qs), body s with the
+// scale D[k[s]]. pad is written as zero and never read. The bodies sit at bytes 0 and 40 of a 4-byte aligned block, so
+// each body's code words are 4-byte aligned as P5_1's; P5_1's decoders, which read the 2 bytes after a body's 38 (P5_1's
+// d), read k (body 0) or pad (body 1) there, inside the block.
+#define QK_P5_3 256
+typedef struct {
+    uint8_t qs0[P5_1_QS_BYTES];  // body 0: P5_1's code words and pair-bit field
+    uint8_t k[2];                // grid codes: weights 128 s .. 128 s + 127 have the scale D[k[s]]
+    uint8_t qs1[P5_1_QS_BYTES];  // body 1
+    uint8_t pad[2];              // zero
+} block_p5_3;
+static_assert(sizeof(block_p5_3) == 2*P5_1_QS_BYTES + 4, "wrong p5_3 block size/padding");
 
 #define QK4_0 32
 typedef struct {
