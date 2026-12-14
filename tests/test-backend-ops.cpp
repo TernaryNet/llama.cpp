@@ -17185,6 +17185,28 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
 
+    // fork: DeepSeek-V4.1's expert shapes for the T3_2-grid types (gate / up: K = 5120 -> 2304 rows, down: K = 2304 ->
+    // 5120 rows), T3_5 against T3_2 / T3_4 and P5_3 against P5_1 / U9_2: one matrix at one token, and 64 experts with 6
+    // used at 1, 8 and 64 tokens
+    for (ggml_type type_a : {GGML_TYPE_T3_5, GGML_TYPE_T3_2, GGML_TYPE_T3_4, GGML_TYPE_P5_3, GGML_TYPE_P5_1, GGML_TYPE_U9_2}) {
+        const int64_t k = type_a == GGML_TYPE_T3_4 || type_a == GGML_TYPE_U9_2 || type_a == GGML_TYPE_P5_3 ? 2304 : 5120;
+        const int64_t m = k == 5120 ? 2304 : 5120;
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, 1, k, {1, 1}, {1, 1}));
+        for (int n : {1, 8, 64}) {
+            test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 64, 6, false, m, n, k));
+        }
+        if (k == 5120 && type_a != GGML_TYPE_T3_5) {
+            // the same type at the down shape too where it fits, for a like-for-like row against T3_4 / U9_2 / P5_3
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 5120, 1, 2304 - 2304 % ggml_blck_size(type_a), {1, 1}, {1, 1}));
+        }
+        if (type_a == GGML_TYPE_P5_3) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 2304, 1, 5120, {1, 1}, {1, 1}));
+            for (int n : {1, 8, 64}) {
+                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 64, 6, false, 2304, n, 5120));
+            }
+        }
+    }
+
     // MUL_MAT_ID at the Inkling-2-Mini expert shapes (128 experts, top-8; gate/up 2304 -> 1152, down 1152 -> 2304) and the
     // 200058-row head, for the row-tail fix; pattern 0 skips about 2/3 of the slots
     for (ggml_type type_a : {GGML_TYPE_T3_1, GGML_TYPE_T3_3, GGML_TYPE_P5_0, GGML_TYPE_P5_1, GGML_TYPE_U9_1, GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
