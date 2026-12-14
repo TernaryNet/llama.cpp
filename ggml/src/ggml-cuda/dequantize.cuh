@@ -198,6 +198,17 @@ static __device__ __forceinline__ void dequantize_t3_4(const void * vx, const in
     v.y = (float) (u9_1_trit(x->qs[s], x->qh[s], j + 1) - 1) * d;
 }
 
+// T3_5 (fork): weights iqs and iqs + 1 (iqs even: the same 256-weight group, digits n of two bytes) of a block, byte reads
+static __device__ __forceinline__ void dequantize_t3_5(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const uint8_t * x = (const uint8_t *) vx + ib*(int64_t) sizeof(block_t3_5);
+    const int n = iqs >> 8;
+    const int i = iqs & 255;
+    const int m = n == 0 ? 1 : (n == 1 ? 3 : (n == 2 ? 9 : (n == 3 ? 27 : 81)));
+    const float d = t3_2_grid[x[n]];
+    v.x = (float) (((((x[5 + i + 0] * m) & 0xFF) * 3) >> 8) - 1) * d;
+    v.y = (float) (((((x[5 + i + 1] * m) & 0xFF) * 3) >> 8) - 1) * d;
+}
+
 // U9_2 (fork): weights iqs and iqs + 1 (iqs even: the same sub-block) of a block: code = 3 t_a + t_b - 4 of the
 // sub-block's U9_1 parts, times D[k]. Byte reads only: the blocks are 2-byte aligned.
 static __device__ __forceinline__ void dequantize_u9_2(const void * vx, const int64_t ib, const int iqs, float2 & v){
@@ -236,6 +247,16 @@ static __device__ __forceinline__ void dequantize_p5_1(const void * vx, const in
     // weights iqs and iqs + 1 of the block
     v.x = p5_1_code(x, iqs + 0) * d;
     v.y = p5_1_code(x, iqs + 1) * d;
+}
+
+// P5_3 (fork): weights iqs and iqs + 1 (iqs even: the same body) of a block; body s is a P5_1 body at byte 40 s
+static __device__ __forceinline__ void dequantize_p5_3(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_p5_3 * x = (const block_p5_3 *) vx + ib;
+    const int s = iqs >> 7;
+    const block_p5_1 * body = (const block_p5_1 *) ((const uint8_t *) x + 40*s);
+    const float d = t3_2_grid[x->k[s]];
+    v.x = p5_1_code(body, (iqs & 127) + 0) * d;
+    v.y = p5_1_code(body, (iqs & 127) + 1) * d;
 }
 
 static __device__ __forceinline__ void dequantize_p5_0(const void * vx, const int64_t ib, const int iqs, float2 & v){

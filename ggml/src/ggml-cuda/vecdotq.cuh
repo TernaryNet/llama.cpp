@@ -128,6 +128,10 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
 #define VDR_T3_4_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
 #define VDR_U9_2_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
 #define VDR_U9_2_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
+#define VDR_T3_5_Q8_1_MMVQ 1  // fork: one byte column (32 bytes, 5 digits) at a time
+#define VDR_T3_5_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
+#define VDR_P5_3_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
+#define VDR_P5_3_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
 
 #define VDR_Q2_0_Q8_1_MMVQ 1  // Process one 32-element chunk at a time for parallelism
 #define VDR_Q2_0_Q8_1_MMQ  2  // Q2_0 group 64: 128 bits (4 ints) per block, 2 32-element chunks
@@ -1276,6 +1280,88 @@ static __device__ __forceinline__ float vec_dot_u9_2_q8_1(
     }
     const float2 ds8f = __half22float2(by->ds);
     return d * (sumi * ds8f.x - 4.0f * ds8f.y);
+}
+
+// T3_5 (fork): the 32-bit word of 4 consecutive bytes at p, which sits at any byte offset (261-byte blocks): aligned loads
+// and a shift. The second load is skipped when p is aligned, so the last word of a row (a row is 4-byte aligned) never
+// reads past it.
+static __device__ __forceinline__ uint32_t t3_5_word(const uint8_t * p) {
+    const uintptr_t a = (uintptr_t) p;
+    const uint32_t * w = (const uint32_t *) (a & ~(uintptr_t) 3);
+    const int sh = 8*(int) (a & 3);
+    const uint32_t lo = w[0];
+    if (sh == 0) {
+        return lo;
+    }
+    return (uint32_t) ((((uint64_t) w[1] << 32) | lo) >> sh);
+}
+
+// T3_5 (fork): the five digit words (digits t = code + 1 of four byte lanes, digit n in dw[n]) of the word W, as T3_2's
+// chunk decode forms its ints 0..4: P_n = floor(b * 3^(n+1) / 256) per byte lane, digit n = P_n - 3 P_(n-1).
+static __device__ __forceinline__ void t3_5_digits(const uint32_t W, uint32_t * __restrict__ dw) {
+    const uint32_t e = W & 0x00FF00FFu;
+    const uint32_t o = (W >> 8) & 0x00FF00FFu;
+    uint32_t prev = 0;
+#pragma unroll
+    for (int n = 0; n < 5; ++n) {
+        const uint32_t m = n == 0 ? 3u : (n == 1 ? 9u : (n == 2 ? 27u : (n == 3 ? 81u : 243u)));
+        const uint32_t p = __byte_perm(e*m, o*m, 0x7351);
+        dw[n] = p - 3u*prev;
+        prev = p;
+    }
+}
+
+static __device__ __forceinline__ float vec_dot_t3_5_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    // T3_5 (fork, 1280-weight blocks, digit-major): iqs selects the byte column (0..7): bytes 32 iqs .. 32 iqs + 31 of qs,
+    // whose digit n holds the weights 256 n + 32 iqs .. + 31, against the q8_1 block 8 n + iqs. Every byte is loaded once
+    // and gives all five digits. As T3_2: dp4a on the digits t = code + 1, each q8_1 block's d8 * sum(q8) (ds.y) takes
+    // the offset off, and the group's scale is D[k[n]].
+    const uint8_t * bx = (const uint8_t *) vbq + kbx*(int64_t) sizeof(block_t3_5);
+    const uint8_t * qs = bx + 5 + 32*iqs;
+
+    int sumi[5] = {0, 0, 0, 0, 0};
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        uint32_t dw[5];
+        t3_5_digits(t3_5_word(qs + 4*w), dw);
+#pragma unroll
+        for (int n = 0; n < 5; ++n) {
+            sumi[n] = ggml_cuda_dp4a((int) dw[n], get_int_b4(bq8_1[8*n + iqs].qs, w), sumi[n]);
+        }
+    }
+    float sum = 0.0f;
+#pragma unroll
+    for (int n = 0; n < 5; ++n) {
+        const float2 ds8f = __half22float2(bq8_1[8*n + iqs].ds);
+        sum += t3_2_grid[bx[n]] * (sumi[n] * ds8f.x - ds8f.y);
+    }
+    return sum;
+}
+
+static __device__ __forceinline__ float vec_dot_p5_3_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    // P5_3 (fork, 256-weight blocks): iqs selects the 32-weight chunk (0..7: body iqs / 4, chunk iqs % 4), against one
+    // q8_1 block; as P5_1 on the body at byte 40 s (4-byte aligned), with the grid scale D[k[s]].
+    const block_p5_3 * bx = (const block_p5_3 *) vbq + kbx;
+    const int s = iqs >> 2;
+    const block_p5_1 * body = (const block_p5_1 *) ((const uint8_t *) bx + 40*s);
+    const block_q8_1 * by = bq8_1 + iqs;
+
+    int v[8];
+    p5_1_unpack_chunk(body, iqs & 3, v);
+
+    int sumi = 0;
+    int suma = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int u = get_int_b4(by->qs, k);
+        sumi = ggml_cuda_dp4a(v[k], u, sumi);
+        suma = ggml_cuda_dp4a(0x01010101, u, suma);
+    }
+    return t3_2_grid[bx->k[s]] * __low2float(by->ds) * (sumi - 2*suma);
 }
 
 static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
