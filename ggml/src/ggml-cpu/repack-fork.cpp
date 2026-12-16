@@ -1,0 +1,556 @@
+// fork: CPU_REPACK for the base-3 grid types T3_2, T3_4, U9_2 and U27_1.
+//
+// Layout. Rows are taken 16 at a time. A 16-row group holds, for each 128-weight sub-block of its rows in order, the
+// 16 rows' scales (T3_2 / T3_4 / U9_2: the grid codes k, 16 bytes; U27_1: the fp16 d, 32 bytes) and then each base-3
+// part of the sub-block (T3: one, U9_2: a, b, U27_1: a, b, c) as 416 bytes:
+//   qh   32 bytes  row r at 2r: the part's eight qh trits, re-encoded chunk-major as two 4-trit bytes; digit c of the
+//                  first byte is weight 32c + 30, of the second weight 32c + 31
+//   then for each chunk c = 0..3 of 32 weights:
+//   quad 64 bytes  row r at 4r: qs[4c..4c+3], whose digit n is weight 32c + 4n + i (i the byte)
+//   pair 32 bytes  row r at 2r: qs[16+2c], qs[17+2c], digit n < 4 is weight 32c + 20 + n / 32c + 24 + n, digit 4 is
+//                  32c + 28 / 32c + 29
+// A group is 16 times the bytes of a row and every row keeps its scale and trits, so the tensor keeps its size and
+// strides (an expert of a 3-d tensor starts where it did).
+//
+// Kernels. The activations are the Q8_0 blocks the vec_dot path uses (same quantize_row_q8_0), rearranged per 32-chunk
+// (fork_act_chunk); every integer chunk sum equals the vec_dot's. A digit of byte b is d_n = ((3^n b mod 256) * 3) >> 8.
+//   quads: with x_n = 3^n b mod 256, 256 d_n = 3 x_n - x_{n+1}, so sum_n d_n y_n = (3 sum_{n<5} x_n y_n -
+//          sum_{n=1..5} x_n y_{n-1}) / 256: x_{n+1} is two byte adds, and both sums are vpdpbusd of the bytes against
+//          4 contiguous activation bytes, 16 rows a lane
+//   pairs, qh: 16-bit lanes, x << 8 times 3 per digit, the digit by vpmulhuw(x, 3), vpdpwssd against two activations
+// The float part: per chunk the integer sum times the Q8_0 scale, summed over the sub-block's chunks, times the row's
+// sub-block scale (the generic's order, as vec_dot).
+
+#define GGML_COMMON_DECL_CPP
+#include "ggml-common.h"
+#include "ggml-backend-impl.h"
+
+#include "ggml-impl.h"
+#include "ggml-cpu.h"
+#include "ggml-cpu-impl.h"
+#include "simd-mappings.h"
+#include "traits.h"
+#include "repack.h"
+#include "repack-fork.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <algorithm>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+#define GGML_FORK_REPACK 1
+#include <immintrin.h>
+#endif
+
+#if defined(GGML_FORK_REPACK)
+
+extern "C" {
+void quantize_row_q8_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k);
+extern const float ggml_cpu_t3_2_grid[256];
+}
+
+namespace ggml::cpu::repack_fork {
+
+static constexpr int ROWS       = 16;
+static constexpr int SUB        = 128;  // weights of a sub-block
+static constexpr int PART_BYTES = 416;  // one base-3 part of a sub-block, 16 rows
+
+// a 32-weight chunk of one activation column, from its Q8_0 block
+struct act_chunk {
+    int32_t y4[5];    // y[4n .. 4n+3] (the quads' activations), n = 0..4
+    int32_t p[6];     // int16 pairs: the pair slot's digits 0..4 ((y[20+n], y[24+n]), then (y[28], y[29])), qh (y[30], y[31])
+    int32_t ysum;     // sum of y[0..31]
+    float   d;        // the Q8_0 scale
+    int32_t pad[3];
+};
+static_assert(sizeof(act_chunk) == 64, "act_chunk is a cache line");
+
+static inline int32_t pk16(int lo, int hi) {
+    return (int32_t) ((uint32_t) (uint16_t) (int16_t) lo | ((uint32_t) (uint16_t) (int16_t) hi << 16));
+}
+
+static void act_row(const float * x, act_chunk * a, int64_t K) {
+    for (int64_t g = 0; g < K/QK8_0; g++) {
+        block_q8_0 b;
+        quantize_row_q8_0(x + g*QK8_0, &b, QK8_0);
+        act_chunk & c = a[g];
+        const int8_t * y = b.qs;
+        memcpy(c.y4, y, sizeof(c.y4));
+        for (int n = 0; n < 4; n++) {
+            c.p[n] = pk16(y[20 + n], y[24 + n]);
+        }
+        c.p[4] = pk16(y[28], y[29]);
+        c.p[5] = pk16(y[30], y[31]);
+        int s = 0;
+        for (int i = 0; i < QK8_0; i++) {
+            s += y[i];
+        }
+        c.ysum = s;
+        c.d    = GGML_CPU_FP16_TO_FP32(b.d);
+        memset(c.pad, 0, sizeof(c.pad));
+    }
+}
+
+// ----------------------------------------------------------------------------------------------------------------------
+// the source layout of a sub-block
+
+struct type_desc {
+    ggml_type type;
+    int       nparts;
+    bool      fp16_scale;
+};
+
+struct sub_src {
+    const uint8_t * qs[3];
+    const uint8_t * qh[3];
+    const uint8_t * scale;  // the k byte, or the fp16 d
+};
+
+static void get_sub(ggml_type type, const uint8_t * row, int64_t s, sub_src & o) {
+    switch (type) {
+        case GGML_TYPE_T3_2: {
+            const uint8_t * blk = row + (s/4)*sizeof(block_t3_2);
+            const int j = (int) (s % 4);
+            o.scale = blk + offsetof(block_t3_2, k) + j;
+            o.qh[0] = blk + offsetof(block_t3_2, qh) + 2*j;
+            o.qs[0] = blk + offsetof(block_t3_2, qs) + 24*j;
+        } break;
+        case GGML_TYPE_T3_4: {
+            const uint8_t * blk = row + (s/2)*sizeof(block_t3_4);
+            const int j = (int) (s % 2);
+            o.scale = blk + offsetof(block_t3_4, k) + j;
+            o.qh[0] = blk + offsetof(block_t3_4, qh) + 2*j;
+            o.qs[0] = blk + offsetof(block_t3_4, qs) + 24*j;
+        } break;
+        case GGML_TYPE_U9_2: {
+            const uint8_t * blk = row + (s/2)*sizeof(block_u9_2);
+            const int j = (int) (s % 2);
+            const uint8_t * sub = blk + offsetof(block_u9_2, s) + j*sizeof(block_u9_2_sub);
+            o.scale = blk + offsetof(block_u9_2, k) + j;
+            o.qh[0] = sub + offsetof(block_u9_2_sub, qha);
+            o.qs[0] = sub + offsetof(block_u9_2_sub, qsa);
+            o.qh[1] = sub + offsetof(block_u9_2_sub, qhb);
+            o.qs[1] = sub + offsetof(block_u9_2_sub, qsb);
+        } break;
+        case GGML_TYPE_U27_1: {
+            const uint8_t * blk = row + s*sizeof(block_u27_1);
+            o.scale = blk + offsetof(block_u27_1, d);
+            o.qh[0] = blk + offsetof(block_u27_1, qha);
+            o.qs[0] = blk + offsetof(block_u27_1, qsa);
+            o.qh[1] = blk + offsetof(block_u27_1, qhb);
+            o.qs[1] = blk + offsetof(block_u27_1, qsb);
+            o.qh[2] = blk + offsetof(block_u27_1, qhc);
+            o.qs[2] = blk + offsetof(block_u27_1, qsc);
+        } break;
+        default:
+            GGML_ABORT("fork repack: unexpected type");
+    }
+}
+
+static int trit_digit(int b, int n) {
+    static const int pw[5] = {1, 3, 9, 27, 81};
+    return (((b * pw[n]) & 0xFF) * 3) >> 8;
+}
+
+// a 4-trit byte holding digits t[0..3] (digit 0 most significant), as the format stores it
+static uint8_t trit_enc4(const int t[4]) {
+    const int q = t[0]*27 + t[1]*9 + t[2]*3 + t[3];
+    return (uint8_t) ((256*q + 80) / 81);
+}
+
+// (qh[0] | qh[1] << 8) -> the chunk-major pair (first | second << 8); every byte value decodes as the kernels decode it
+static const uint16_t * qh_lut() {
+    static const std::vector<uint16_t> lut = [] {
+        std::vector<uint16_t> l(65536);
+        for (int v = 0; v < 65536; v++) {
+            int t[4][2];
+            for (int h = 0; h < 2; h++) {
+                const int b = (v >> (8*h)) & 0xFF;
+                for (int d = 0; d < 4; d++) {
+                    t[2*h + d/2][d % 2] = trit_digit(b, d);
+                }
+            }
+            const int a[4] = {t[0][0], t[1][0], t[2][0], t[3][0]};
+            const int e[4] = {t[0][1], t[1][1], t[2][1], t[3][1]};
+            l[v] = (uint16_t) (trit_enc4(a) | (trit_enc4(e) << 8));
+        }
+        // the re-encoding keeps every digit
+        for (int q = 0; q < 81; q++) {
+            const int t[4] = {q/27, (q/9) % 3, (q/3) % 3, q % 3};
+            const uint8_t b = trit_enc4(t);
+            for (int d = 0; d < 4; d++) {
+                GGML_ASSERT(trit_digit(b, d) == t[d]);
+            }
+        }
+        return l;
+    }();
+    return lut.data();
+}
+
+static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * data, size_t data_size) {
+    GGML_ASSERT(data_size == ggml_nbytes(t));
+    const int64_t K     = t->ne[0];
+    const int64_t nrows = ggml_nrows(t);
+    const int64_t nsub  = K / SUB;
+    const size_t  rsz   = ggml_row_size(t->type, K);
+    const size_t  scale_bytes = td.fp16_scale ? 2*ROWS : ROWS;
+    const size_t  sb_bytes    = scale_bytes + td.nparts*PART_BYTES;
+    GGML_ASSERT(K % SUB == 0 && nrows % ROWS == 0);
+    GGML_ASSERT((size_t) nsub*sb_bytes == ROWS*rsz);
+
+    const uint16_t * lut = qh_lut();
+    const uint8_t * src = (const uint8_t *) data;
+    uint8_t * dst = (uint8_t *) t->data;
+    const int64_t ngroup = nrows/ROWS;
+    // groups are independent: split them over threads (an expert tensor is ~1 GB; one thread does ~1.5 GB/s)
+    const int64_t nth = std::max<int64_t>(1, std::min<int64_t>({ (int64_t) std::thread::hardware_concurrency()/2,
+                                                                  (int64_t) 16, ngroup/64 }));
+    auto work = [&](int64_t g0, int64_t g1) {
+        std::vector<uint8_t> tmp(ROWS*rsz);
+        for (int64_t g = g0; g < g1; g++) {
+            // the group's rows may alias its destination (data == t->data is allowed): work from a copy
+            memcpy(tmp.data(), src + g*ROWS*rsz, ROWS*rsz);
+            uint8_t * gd = dst + g*ROWS*rsz;
+            for (int64_t s = 0; s < nsub; s++) {
+                uint8_t * sb = gd + s*sb_bytes;
+                for (int r = 0; r < ROWS; r++) {
+                    sub_src ss;
+                    get_sub(t->type, tmp.data() + r*rsz, s, ss);
+                    if (td.fp16_scale) {
+                        memcpy(sb + 2*r, ss.scale, 2);
+                    } else {
+                        sb[r] = ss.scale[0];
+                    }
+                    for (int p = 0; p < td.nparts; p++) {
+                        uint8_t * pd = sb + scale_bytes + p*PART_BYTES;
+                        const uint8_t * qs = ss.qs[p];
+                        const uint16_t qh = lut[ss.qh[p][0] | (ss.qh[p][1] << 8)];
+                        pd[2*r]     = (uint8_t) (qh & 0xFF);
+                        pd[2*r + 1] = (uint8_t) (qh >> 8);
+                        for (int c = 0; c < 4; c++) {
+                            uint8_t * quad = pd + 32 + 96*c;
+                            uint8_t * pair = quad + 64;
+                            memcpy(quad + 4*r, qs + 4*c, 4);
+                            pair[2*r]     = qs[16 + 2*c];
+                            pair[2*r + 1] = qs[17 + 2*c];
+                        }
+                    }
+                }
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    for (int64_t i = 1; i < nth; i++) {
+        threads.emplace_back(work, (i*ngroup)/nth, ((i + 1)*ngroup)/nth);
+    }
+    work(0, ngroup/nth);
+    for (auto & th : threads) {
+        th.join();
+    }
+    return 0;
+}
+
+// ----------------------------------------------------------------------------------------------------------------------
+// kernels: NC activation columns against one 16-row group
+
+// 3^c << 8: digit c of a qh byte
+static const int16_t k_qh_mul[4] = {256, 768, 2304, 6912};
+
+// out[j][0..15] = the 16 rows' dot products with column j
+template <int NPARTS, bool FP16_SCALE, int NC>
+static void group_dot(const uint8_t * grp, int64_t nsub, const act_chunk * const * act, float * const * out) {
+    constexpr size_t SCALE_BYTES = FP16_SCALE ? 2*ROWS : ROWS;
+    constexpr size_t SB_BYTES    = SCALE_BYTES + NPARTS*PART_BYTES;
+    // code = sum_p mult[p] digit_p - offset
+    constexpr int mult[3] = { NPARTS == 1 ? 1 : NPARTS == 2 ? 3 : 9, NPARTS == 2 ? 1 : 3, 1 };
+    constexpr int offset  = NPARTS == 1 ? 1 : NPARTS == 2 ? 4 : 13;
+
+    const __m512i three16 = _mm512_set1_epi16(3);
+    __m512 rowacc[NC];
+    for (int j = 0; j < NC; j++) {
+        rowacc[j] = _mm512_setzero_ps();
+    }
+    for (int64_t s = 0; s < nsub; s++) {
+        const uint8_t * sb = grp + s*SB_BYTES;
+        __m512 D;
+        if constexpr (FP16_SCALE) {
+            D = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) sb));
+        } else {
+            D = _mm512_i32gather_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *) sb)), ggml_cpu_t3_2_grid, 4);
+        }
+        __m512 fsum[NC];
+        for (int j = 0; j < NC; j++) {
+            fsum[j] = _mm512_setzero_ps();
+        }
+        for (int c = 0; c < 4; c++) {
+            __m512i tot[NC];
+            for (int j = 0; j < NC; j++) {
+                tot[j] = _mm512_set1_epi32(-offset*act[j][4*s + c].ysum);
+            }
+            for (int p = 0; p < NPARTS; p++) {
+                const uint8_t * pd = sb + SCALE_BYTES + p*PART_BYTES;
+                const uint8_t * quad = pd + 32 + 96*c;
+                // quads: x_n = 3^n b (mod 256), n = 0..5
+                __m512i x[6];
+                x[0] = _mm512_loadu_si512((const void *) quad);
+                for (int n = 1; n < 6; n++) {
+                    x[n] = _mm512_add_epi8(x[n - 1], _mm512_add_epi8(x[n - 1], x[n - 1]));
+                }
+                // pairs: digits 0..4; qh: digit c
+                __m512i dp[5];
+                __m512i xp = _mm512_slli_epi16(_mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *) (quad + 64))), 8);
+                for (int n = 0; n < 5; n++) {
+                    dp[n] = _mm512_mulhi_epu16(xp, three16);
+                    if (n < 4) {
+                        xp = _mm512_add_epi16(xp, _mm512_add_epi16(xp, xp));
+                    }
+                }
+                const __m512i bqh = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *) pd));
+                const __m512i dq  = _mm512_mulhi_epu16(_mm512_mullo_epi16(bqh, _mm512_set1_epi16(k_qh_mul[c])), three16);
+                for (int j = 0; j < NC; j++) {
+                    const act_chunk & a = act[j][4*s + c];
+                    __m512i A = _mm512_dpbusd_epi32(_mm512_setzero_si512(), x[0], _mm512_set1_epi32(a.y4[0]));
+                    __m512i B = _mm512_dpbusd_epi32(_mm512_setzero_si512(), x[1], _mm512_set1_epi32(a.y4[0]));
+                    __m512i P = _mm512_dpwssd_epi32(_mm512_setzero_si512(), dq, _mm512_set1_epi32(a.p[5]));
+                    for (int n = 1; n < 5; n++) {
+                        A = _mm512_dpbusd_epi32(A, x[n], _mm512_set1_epi32(a.y4[n]));
+                        B = _mm512_dpbusd_epi32(B, x[n + 1], _mm512_set1_epi32(a.y4[n]));
+                    }
+                    for (int n = 0; n < 5; n++) {
+                        P = _mm512_dpwssd_epi32(P, dp[n], _mm512_set1_epi32(a.p[n]));
+                    }
+                    // (3 A - B) is a multiple of 256: the quads' digit sum
+                    __m512i S = _mm512_add_epi32(_mm512_srai_epi32(_mm512_sub_epi32(_mm512_add_epi32(A, _mm512_add_epi32(A, A)), B), 8), P);
+                    if (mult[p] == 3) {
+                        S = _mm512_add_epi32(S, _mm512_add_epi32(S, S));
+                    } else if (mult[p] == 9) {
+                        S = _mm512_add_epi32(S, _mm512_slli_epi32(S, 3));
+                    }
+                    tot[j] = _mm512_add_epi32(tot[j], S);
+                }
+            }
+            for (int j = 0; j < NC; j++) {
+                fsum[j] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(tot[j]), _mm512_set1_ps(act[j][4*s + c].d), fsum[j]);
+            }
+        }
+        for (int j = 0; j < NC; j++) {
+            rowacc[j] = _mm512_fmadd_ps(fsum[j], D, rowacc[j]);
+        }
+    }
+    for (int j = 0; j < NC; j++) {
+        _mm512_storeu_ps(out[j], rowacc[j]);
+    }
+}
+
+typedef void (*group_dot_fn)(const uint8_t *, int64_t, const act_chunk * const *, float * const *);
+
+template <int NPARTS, bool FP16_SCALE>
+static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chunk * const * act, float * const * out) {
+    static const group_dot_fn fns[4] = {
+        group_dot<NPARTS, FP16_SCALE, 1>, group_dot<NPARTS, FP16_SCALE, 2>,
+        group_dot<NPARTS, FP16_SCALE, 3>, group_dot<NPARTS, FP16_SCALE, 4>,
+    };
+    for (int j0 = 0; j0 < nc; j0 += 4) {
+        const int n = nc - j0 < 4 ? nc - j0 : 4;
+        fns[n - 1](grp, nsub, act + j0, out + j0);
+    }
+}
+
+// ----------------------------------------------------------------------------------------------------------------------
+
+template <int NPARTS, bool FP16_SCALE>
+class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
+    const type_desc td;
+
+  public:
+    explicit tensor_traits(ggml_type type) : td{type, NPARTS, FP16_SCALE} {}
+
+    static size_t act_row_size(int64_t K) { return (size_t) (K/QK8_0)*sizeof(act_chunk); }
+
+    bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
+        const ggml_tensor * src1 = op->src[1];
+        const size_t act = act_row_size(src1->ne[0])*ggml_nrows(src1) + 64;
+        switch (op->op) {
+            case GGML_OP_MUL_MAT:
+                size = act;
+                return true;
+            case GGML_OP_MUL_MAT_ID: {
+                const int64_t n_as = op->src[0]->ne[2];
+                const int64_t ne12 = src1->ne[2];
+                const int64_t n_ids = op->src[2]->ne[0];
+                // per expert: a count, then (id, token) of each routed slot
+                size = act + sizeof(int64_t)*n_as + sizeof(int32_t)*2*n_as*ne12*n_ids + 64;
+                return true;
+            }
+            default:
+                break;
+        }
+        return false;
+    }
+
+    bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+        switch (op->op) {
+            case GGML_OP_MUL_MAT:
+                forward_mul_mat(params, op);
+                return true;
+            case GGML_OP_MUL_MAT_ID:
+                forward_mul_mat_id(params, op);
+                return true;
+            default:
+                break;
+        }
+        return false;
+    }
+
+    int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
+        GGML_LOG_DEBUG("%s: repack tensor %s with %s_16rows\n", __func__, t->name, ggml_type_name(t->type));
+        return repack_tensor(td, t, data, data_size);
+    }
+
+  private:
+    // the activations of every column of src1 (contiguous rows of floats), by the threads
+    static act_chunk * convert_src1(ggml_compute_params * params, const ggml_tensor * src1) {
+        act_chunk * act = (act_chunk *) GGML_PAD((uintptr_t) params->wdata, 64);
+        const int64_t K = src1->ne[0];
+        const int64_t ncols = ggml_nrows(src1);
+        const int64_t nchunk = K/QK8_0;
+        for (int64_t col = params->ith; col < ncols; col += params->nth) {
+            const int64_t i11 = col % src1->ne[1];
+            const int64_t i12 = (col / src1->ne[1]) % src1->ne[2];
+            const int64_t i13 = col / (src1->ne[1]*src1->ne[2]);
+            const float * x = (const float *) ((const char *) src1->data + i11*src1->nb[1] + i12*src1->nb[2] + i13*src1->nb[3]);
+            act_row(x, act + col*nchunk, K);
+        }
+        return act;
+    }
+
+    void forward_mul_mat(ggml_compute_params * params, ggml_tensor * op) {
+        const ggml_tensor * src0 = op->src[0];
+        const ggml_tensor * src1 = op->src[1];
+        ggml_tensor *       dst  = op;
+        GGML_TENSOR_BINARY_OP_LOCALS
+
+        GGML_ASSERT(src1->type == GGML_TYPE_F32 && nb10 == sizeof(float));
+        GGML_ASSERT(nb0 == sizeof(float));
+        GGML_ASSERT(ne03 == 1 && ne13 == 1 && ne12 % ne02 == 0);
+
+        act_chunk * act = convert_src1(params, src1);
+        ggml_barrier(params->threadpool);
+
+        const int64_t nchunk = ne00/QK8_0;
+        const int64_t nsub   = ne00/SUB;
+        const int64_t ngroup = ne01/ROWS;
+        const int64_t r2     = ne12/ne02;
+        const int64_t g0 = (params->ith*ngroup)/params->nth;
+        const int64_t g1 = ((params->ith + 1)*ngroup)/params->nth;
+        std::vector<const act_chunk *> acols(ne11);
+        std::vector<float *> outs(ne11);
+        for (int64_t i12 = 0; i12 < ne12; i12++) {
+            const uint8_t * w = (const uint8_t *) src0->data + (i12/r2)*nb02;
+            for (int64_t g = g0; g < g1; g++) {
+                for (int64_t i11 = 0; i11 < ne11; i11++) {
+                    acols[i11] = act + (i11 + i12*ne11)*nchunk;
+                    outs[i11]  = (float *) ((char *) dst->data + i11*nb1 + i12*nb2) + g*ROWS;
+                }
+                group_dot_n<NPARTS, FP16_SCALE>((int) ne11, w + g*ROWS*nb01, nsub, acols.data(), outs.data());
+            }
+        }
+    }
+
+    void forward_mul_mat_id(ggml_compute_params * params, ggml_tensor * op) {
+        const ggml_tensor * src0 = op->src[0];
+        const ggml_tensor * src1 = op->src[1];
+        const ggml_tensor * ids  = op->src[2];
+        ggml_tensor *       dst  = op;
+        GGML_TENSOR_BINARY_OP_LOCALS
+
+        GGML_ASSERT(src1->type == GGML_TYPE_F32 && nb10 == sizeof(float));
+        GGML_ASSERT(nb0 == sizeof(float));
+        GGML_ASSERT(ne03 == 1 && ne13 == 1);
+
+        const int64_t n_ids  = ids->ne[0];
+        const int64_t n_as   = ne02;
+        const int64_t nchunk = ne00/QK8_0;
+        const int64_t nsub   = ne00/SUB;
+        const int64_t ngroup = ne01/ROWS;
+
+        act_chunk * act = convert_src1(params, src1);
+        int64_t * counts = (int64_t *) GGML_PAD((uintptr_t) (act + ggml_nrows(src1)*nchunk), 64);
+        int32_t * slots  = (int32_t *) (counts + n_as);  // [n_as][ne12*n_ids] of (id, token)
+        const int64_t cap = ne12*n_ids;
+
+        if (params->ith == 0) {
+            memset(counts, 0, n_as*sizeof(int64_t));
+            for (int64_t t = 0; t < ids->ne[1]; t++) {
+                for (int64_t id = 0; id < n_ids; id++) {
+                    const int32_t e = *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + id*ids->nb[0]);
+                    GGML_ASSERT(e == -1 || (e >= 0 && e < n_as));
+                    if (e == -1) {
+                        memset((char *) dst->data + id*nb1 + t*nb2, 0, ne0*sizeof(float));
+                        continue;
+                    }
+                    int32_t * sl = slots + 2*(e*cap + counts[e]);
+                    sl[0] = (int32_t) id;
+                    sl[1] = (int32_t) t;
+                    counts[e]++;
+                }
+            }
+        }
+        ggml_barrier(params->threadpool);
+
+        const int64_t g0 = (params->ith*ngroup)/params->nth;
+        const int64_t g1 = ((params->ith + 1)*ngroup)/params->nth;
+        std::vector<const act_chunk *> acols;
+        std::vector<float *> outs;
+        for (int64_t e = 0; e < n_as; e++) {
+            const int64_t cnt = counts[e];
+            if (cnt == 0 || g0 >= g1) {
+                continue;
+            }
+            acols.resize(cnt);
+            outs.resize(cnt);
+            const uint8_t * w = (const uint8_t *) src0->data + e*nb02;
+            for (int64_t g = g0; g < g1; g++) {
+                for (int64_t k = 0; k < cnt; k++) {
+                    const int32_t * sl = slots + 2*(e*cap + k);
+                    const int64_t id = sl[0], t = sl[1];
+                    acols[k] = act + ((id % ne11) + t*ne11)*nchunk;
+                    outs[k]  = (float *) ((char *) dst->data + id*nb1 + t*nb2) + g*ROWS;
+                }
+                group_dot_n<NPARTS, FP16_SCALE>((int) cnt, w + g*ROWS*nb01, nsub, acols.data(), outs.data());
+            }
+        }
+    }
+};
+
+}  // namespace ggml::cpu::repack_fork
+
+const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_tensor * cur) {
+    using namespace ggml::cpu::repack_fork;
+    static const tensor_traits<1, false> t3_2(GGML_TYPE_T3_2);
+    static const tensor_traits<1, false> t3_4(GGML_TYPE_T3_4);
+    static const tensor_traits<2, false> u9_2(GGML_TYPE_U9_2);
+    static const tensor_traits<3, true>  u27_1(GGML_TYPE_U27_1);
+    if (cur->ne[0] % SUB != 0 || cur->ne[1] % ROWS != 0) {
+        return nullptr;
+    }
+    switch (cur->type) {
+        case GGML_TYPE_T3_2:  return &t3_2;
+        case GGML_TYPE_T3_4:  return &t3_4;
+        case GGML_TYPE_U9_2:  return &u9_2;
+        case GGML_TYPE_U27_1: return &u27_1;
+        default:              return nullptr;
+    }
+}
+
+#else
+
+const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_tensor * cur) {
+    GGML_UNUSED(cur);
+    return nullptr;
+}
+
+#endif
