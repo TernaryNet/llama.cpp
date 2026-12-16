@@ -66,7 +66,7 @@ struct act_chunk {
     int32_t p[6];     // int16 pairs: the pair slot's digits 0..4 ((y[20+n], y[24+n]), then (y[28], y[29])), qh (y[30], y[31])
     int32_t ysum;     // sum of y[0..31]
     float   d;        // the Q8_0 scale
-    int32_t yh[3];    // y[20 .. 31] (the digit form's activations past y4)
+    int32_t yh[3];    // the digit form's weights 20 .. 31: (20, 24, 21, 25), (22, 26, 23, 27), (28 .. 31)
 };
 static_assert(sizeof(act_chunk) == 64, "act_chunk is a cache line");
 
@@ -92,7 +92,12 @@ static void act_row(const float * x, act_chunk * a, int64_t K) {
         }
         c.ysum = s;
         c.d    = GGML_CPU_FP16_TO_FP32(b.d);
-        memcpy(c.yh, y + 20, sizeof(c.yh));
+        static constexpr int yh_order[12] = {20, 24, 21, 25, 22, 26, 23, 27, 28, 29, 30, 31};
+        int8_t yh[12];
+        for (int i = 0; i < 12; i++) {
+            yh[i] = y[yh_order[i]];
+        }
+        memcpy(c.yh, yh, sizeof(c.yh));
     }
 }
 
@@ -349,64 +354,90 @@ static void group_dot(const uint8_t * grp, int64_t nsub, const act_chunk * const
 
 // ----------------------------------------------------------------------------------------------------------------------
 // digit form, for many columns: a sub-block is decoded once to its codes plus the offset as bytes, then every column is
-// 8 vpdpbusd a chunk. W[c][q] lane r holds row r's weights 32c + 4q .. 32c + 4q + 3. Quad digits by two unsigned
-// compares (d = (x >= 86) + (x >= 171) is (3 x) >> 8); pair and qh digits as in group_dot, in 16-bit lanes, gathered
-// into bytes. The integer chunk sums and the float order are group_dot's.
+// 8 vpdpbusd a chunk. W[c][q] lane r holds row r's weights 32c + 4q .. 32c + 4q + 3 for q < 5, then (20, 24, 21, 25),
+// (22, 26, 23, 27), (28 .. 31) (act_chunk::yh). Every digit is (x >= 86) + (x >= 171) = (3 x) >> 8 of x = 3^n b mod 256
+// in bytes, added in times the part's multiplier; pair and qh bytes of two chunks share a vector, and their (digit,
+// digit) words are put side by side with vpermt2w. The integer chunk sums and the float order are group_dot's.
+
+// acc += m * digit 0 of every byte of x
+static inline __m512i add_digit(__m512i acc, __m512i x, __m512i m) {
+    acc = _mm512_mask_add_epi8(acc, _mm512_cmpge_epu8_mask(x, _mm512_set1_epi8((char) 86)), acc, m);
+    return _mm512_mask_add_epi8(acc, _mm512_cmpge_epu8_mask(x, _mm512_set1_epi8((char) 171)), acc, m);
+}
+
+static inline __m512i times3(__m512i x) {
+    return _mm512_add_epi8(x, _mm512_add_epi8(x, x));
+}
+
+// dword r of chunk h of a two-chunk vector pair: word 16h + r of the first source, then of the second
+struct pair_gather_idx {
+    alignas(64) uint16_t v[2][32];
+    constexpr pair_gather_idx() : v{} {
+        for (int h = 0; h < 2; h++) {
+            for (int r = 0; r < 16; r++) {
+                v[h][2*r]     = (uint16_t) (16*h + r);
+                v[h][2*r + 1] = (uint16_t) (32 + 16*h + r);
+            }
+        }
+    }
+};
+static constexpr pair_gather_idx k_pair_gather;
 
 template <int NPARTS, bool FP16_SCALE>
 static void decode_sub(const uint8_t * sb, __m512i W[4][8]) {
     constexpr size_t SCALE_BYTES = FP16_SCALE ? 2*ROWS : ROWS;
     constexpr int mult[3] = { NPARTS == 1 ? 1 : NPARTS == 2 ? 3 : 9, NPARTS == 2 ? 1 : 3, 1 };
+    const __mmask64 upper = 0xFFFFFFFF00000000ull;
 
-    const __m512i three16 = _mm512_set1_epi16(3);
-    const __m512i k86     = _mm512_set1_epi8((char) 86);
-    const __m512i k171    = _mm512_set1_epi8((char) 171);
-    const __m512i lo16    = _mm512_set1_epi32(0x0000FFFF);
-    const __m512i hi16    = _mm512_set1_epi32((int) 0xFFFF0000);
-    // every dword's bytes (0, 2, 1, 3) (vpshufb indexes the 128-bit lane)
-    const __m512i swap12  = _mm512_set4_epi32(0x0F0D0E0C, 0x0B090A08, 0x07050604, 0x03010200);
+    // D[k][n]: digit n of the pair bytes of chunks 2k (low 32 bytes) and 2k+1; DQ[k]: their qh digits
+    __m512i D[2][5];
+    __m512i DQ[2];
+    for (int k = 0; k < 2; k++) {
+        DQ[k] = _mm512_setzero_si512();
+        for (int n = 0; n < 5; n++) {
+            D[k][n] = _mm512_setzero_si512();
+        }
+    }
     for (int c = 0; c < 4; c++) {
-        __m512i q[5];
-        __m512i dp[5];
-        __m512i dq = _mm512_setzero_si512();
         for (int n = 0; n < 5; n++) {
-            q[n]  = _mm512_setzero_si512();
-            dp[n] = _mm512_setzero_si512();
+            W[c][n] = _mm512_setzero_si512();
         }
-        for (int p = 0; p < NPARTS; p++) {
-            const uint8_t * pd   = sb + SCALE_BYTES + p*PART_BYTES;
-            const uint8_t * quad = pd + 32 + 96*c;
-            const __m512i   m    = _mm512_set1_epi8((char) mult[p]);
-            __m512i x = _mm512_loadu_si512((const void *) quad);
+    }
+    for (int p = 0; p < NPARTS; p++) {
+        const uint8_t * pd = sb + SCALE_BYTES + p*PART_BYTES;
+        const __m512i   m  = _mm512_set1_epi8((char) mult[p]);
+        for (int c = 0; c < 4; c++) {
+            __m512i x = _mm512_loadu_si512((const void *) (pd + 32 + 96*c));
             for (int n = 0; n < 5; n++) {
-                q[n] = _mm512_mask_add_epi8(q[n], _mm512_cmpge_epu8_mask(x, k86), q[n], m);
-                q[n] = _mm512_mask_add_epi8(q[n], _mm512_cmpge_epu8_mask(x, k171), q[n], m);
+                W[c][n] = add_digit(W[c][n], x, m);
                 if (n < 4) {
-                    x = _mm512_add_epi8(x, _mm512_add_epi8(x, x));
+                    x = times3(x);
                 }
             }
-            // pairs and qh: Horner over the parts (each part's multiplier is three times the next one's)
-            __m512i xp = _mm512_slli_epi16(_mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *) (quad + 64))), 8);
+        }
+        for (int k = 0; k < 2; k++) {
+            __m512i x = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) (pd + 32 + 96*(2*k) + 64))),
+                                           _mm256_loadu_si256((const __m256i *) (pd + 32 + 96*(2*k + 1) + 64)), 1);
             for (int n = 0; n < 5; n++) {
-                dp[n] = _mm512_add_epi16(_mm512_add_epi16(dp[n], _mm512_add_epi16(dp[n], dp[n])), _mm512_mulhi_epu16(xp, three16));
+                D[k][n] = add_digit(D[k][n], x, m);
                 if (n < 4) {
-                    xp = _mm512_add_epi16(xp, _mm512_add_epi16(xp, xp));
+                    x = times3(x);
                 }
             }
-            const __m512i bqh = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *) pd));
-            dq = _mm512_add_epi16(_mm512_add_epi16(dq, _mm512_add_epi16(dq, dq)),
-                                  _mm512_mulhi_epu16(_mm512_mullo_epi16(bqh, _mm512_set1_epi16(k_qh_mul[c])), three16));
         }
-        for (int n = 0; n < 5; n++) {
-            W[c][n] = q[n];
-        }
-        // dp[n] word 2r + k: digit n of row r's pair byte k (weight 20 + n + 4k for n < 4, 28 + k for n = 4)
-        const __m512i w01 = _mm512_or_si512(dp[0], _mm512_slli_epi16(dp[1], 8));
-        const __m512i w23 = _mm512_or_si512(dp[2], _mm512_slli_epi16(dp[3], 8));
-        // (a & c) | b
-        W[c][5] = _mm512_ternarylogic_epi32(w01, _mm512_slli_epi32(w23, 16), lo16, 0xEC);
-        W[c][6] = _mm512_ternarylogic_epi32(w23, _mm512_srli_epi32(w01, 16), hi16, 0xEC);
-        W[c][7] = _mm512_shuffle_epi8(_mm512_or_si512(dp[4], _mm512_slli_epi16(dq, 8)), swap12);
+        // qh (one 4-trit pair a row for all chunks): digit c for chunk c, so (qh, 3 qh), then (9 qh, 27 qh)
+        const __m256i q = _mm256_loadu_si256((const __m256i *) pd);
+        __m512i x = _mm512_inserti64x4(_mm512_castsi256_si512(q), q, 1);
+        x = _mm512_mask_add_epi8(x, upper, x, _mm512_add_epi8(x, x));
+        DQ[0] = add_digit(DQ[0], x, m);
+        DQ[1] = add_digit(DQ[1], times3(times3(x)), m);
+    }
+    for (int c = 0; c < 4; c++) {
+        const int     k  = c >> 1;
+        const __m512i ix = _mm512_load_si512((const void *) k_pair_gather.v[c & 1]);
+        W[c][5] = _mm512_permutex2var_epi16(D[k][0], ix, D[k][1]);
+        W[c][6] = _mm512_permutex2var_epi16(D[k][2], ix, D[k][3]);
+        W[c][7] = _mm512_permutex2var_epi16(D[k][4], ix, DQ[k]);
     }
 }
 
