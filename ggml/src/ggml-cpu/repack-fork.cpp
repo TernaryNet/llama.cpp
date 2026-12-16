@@ -20,6 +20,8 @@
 //   pairs, qh: 16-bit lanes, x << 8 times 3 per digit, the digit by vpmulhuw(x, 3), vpdpwssd against two activations
 // The float part: per chunk the integer sum times the Q8_0 scale, summed over the sub-block's chunks, times the row's
 // sub-block scale (the generic's order, as vec_dot).
+// From a few columns on (DIGIT_MIN) a sub-block is instead decoded once to code bytes, 16 rows by 4 weights a vector,
+// and each column costs 8 vpdpbusd a chunk (group_dot_digits): the same integer sums and float order.
 
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
@@ -64,7 +66,7 @@ struct act_chunk {
     int32_t p[6];     // int16 pairs: the pair slot's digits 0..4 ((y[20+n], y[24+n]), then (y[28], y[29])), qh (y[30], y[31])
     int32_t ysum;     // sum of y[0..31]
     float   d;        // the Q8_0 scale
-    int32_t pad[3];
+    int32_t yh[3];    // y[20 .. 31] (the digit form's activations past y4)
 };
 static_assert(sizeof(act_chunk) == 64, "act_chunk is a cache line");
 
@@ -90,7 +92,7 @@ static void act_row(const float * x, act_chunk * a, int64_t K) {
         }
         c.ysum = s;
         c.d    = GGML_CPU_FP16_TO_FP32(b.d);
-        memset(c.pad, 0, sizeof(c.pad));
+        memcpy(c.yh, y + 20, sizeof(c.yh));
     }
 }
 
@@ -345,7 +347,139 @@ static void group_dot(const uint8_t * grp, int64_t nsub, const act_chunk * const
     }
 }
 
+// ----------------------------------------------------------------------------------------------------------------------
+// digit form, for many columns: a sub-block is decoded once to its codes plus the offset as bytes, then every column is
+// 8 vpdpbusd a chunk. W[c][q] lane r holds row r's weights 32c + 4q .. 32c + 4q + 3. Quad digits by two unsigned
+// compares (d = (x >= 86) + (x >= 171) is (3 x) >> 8); pair and qh digits as in group_dot, in 16-bit lanes, gathered
+// into bytes. The integer chunk sums and the float order are group_dot's.
+
+template <int NPARTS, bool FP16_SCALE>
+static void decode_sub(const uint8_t * sb, __m512i W[4][8]) {
+    constexpr size_t SCALE_BYTES = FP16_SCALE ? 2*ROWS : ROWS;
+    constexpr int mult[3] = { NPARTS == 1 ? 1 : NPARTS == 2 ? 3 : 9, NPARTS == 2 ? 1 : 3, 1 };
+
+    const __m512i three16 = _mm512_set1_epi16(3);
+    const __m512i k86     = _mm512_set1_epi8((char) 86);
+    const __m512i k171    = _mm512_set1_epi8((char) 171);
+    const __m512i lo16    = _mm512_set1_epi32(0x0000FFFF);
+    const __m512i hi16    = _mm512_set1_epi32((int) 0xFFFF0000);
+    // every dword's bytes (0, 2, 1, 3) (vpshufb indexes the 128-bit lane)
+    const __m512i swap12  = _mm512_set4_epi32(0x0F0D0E0C, 0x0B090A08, 0x07050604, 0x03010200);
+    for (int c = 0; c < 4; c++) {
+        __m512i q[5];
+        __m512i dp[5];
+        __m512i dq = _mm512_setzero_si512();
+        for (int n = 0; n < 5; n++) {
+            q[n]  = _mm512_setzero_si512();
+            dp[n] = _mm512_setzero_si512();
+        }
+        for (int p = 0; p < NPARTS; p++) {
+            const uint8_t * pd   = sb + SCALE_BYTES + p*PART_BYTES;
+            const uint8_t * quad = pd + 32 + 96*c;
+            const __m512i   m    = _mm512_set1_epi8((char) mult[p]);
+            __m512i x = _mm512_loadu_si512((const void *) quad);
+            for (int n = 0; n < 5; n++) {
+                q[n] = _mm512_mask_add_epi8(q[n], _mm512_cmpge_epu8_mask(x, k86), q[n], m);
+                q[n] = _mm512_mask_add_epi8(q[n], _mm512_cmpge_epu8_mask(x, k171), q[n], m);
+                if (n < 4) {
+                    x = _mm512_add_epi8(x, _mm512_add_epi8(x, x));
+                }
+            }
+            // pairs and qh: Horner over the parts (each part's multiplier is three times the next one's)
+            __m512i xp = _mm512_slli_epi16(_mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *) (quad + 64))), 8);
+            for (int n = 0; n < 5; n++) {
+                dp[n] = _mm512_add_epi16(_mm512_add_epi16(dp[n], _mm512_add_epi16(dp[n], dp[n])), _mm512_mulhi_epu16(xp, three16));
+                if (n < 4) {
+                    xp = _mm512_add_epi16(xp, _mm512_add_epi16(xp, xp));
+                }
+            }
+            const __m512i bqh = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *) pd));
+            dq = _mm512_add_epi16(_mm512_add_epi16(dq, _mm512_add_epi16(dq, dq)),
+                                  _mm512_mulhi_epu16(_mm512_mullo_epi16(bqh, _mm512_set1_epi16(k_qh_mul[c])), three16));
+        }
+        for (int n = 0; n < 5; n++) {
+            W[c][n] = q[n];
+        }
+        // dp[n] word 2r + k: digit n of row r's pair byte k (weight 20 + n + 4k for n < 4, 28 + k for n = 4)
+        const __m512i w01 = _mm512_or_si512(dp[0], _mm512_slli_epi16(dp[1], 8));
+        const __m512i w23 = _mm512_or_si512(dp[2], _mm512_slli_epi16(dp[3], 8));
+        // (a & c) | b
+        W[c][5] = _mm512_ternarylogic_epi32(w01, _mm512_slli_epi32(w23, 16), lo16, 0xEC);
+        W[c][6] = _mm512_ternarylogic_epi32(w23, _mm512_srli_epi32(w01, 16), hi16, 0xEC);
+        W[c][7] = _mm512_shuffle_epi8(_mm512_or_si512(dp[4], _mm512_slli_epi16(dq, 8)), swap12);
+    }
+}
+
+// NT columns against a decoded sub-block s: out[j] += (sum over chunks of sumi * d8) * D
+template <int NT>
+static void digit_tile(const __m512i W[4][8], int offset, const act_chunk * const * act, int64_t s, __m512 D, float * const * out) {
+    __m512 fsum[NT];
+    for (int j = 0; j < NT; j++) {
+        fsum[j] = _mm512_setzero_ps();
+    }
+    for (int c = 0; c < 4; c++) {
+        __m512i tot[NT];
+        for (int j = 0; j < NT; j++) {
+            tot[j] = _mm512_set1_epi32(-offset*act[j][4*s + c].ysum);
+        }
+        for (int q = 0; q < 8; q++) {
+            const __m512i w = W[c][q];
+            for (int j = 0; j < NT; j++) {
+                const act_chunk & a = act[j][4*s + c];
+                tot[j] = _mm512_dpbusd_epi32(tot[j], w, _mm512_set1_epi32(q < 5 ? a.y4[q] : a.yh[q - 5]));
+            }
+        }
+        for (int j = 0; j < NT; j++) {
+            fsum[j] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(tot[j]), _mm512_set1_ps(act[j][4*s + c].d), fsum[j]);
+        }
+    }
+    for (int j = 0; j < NT; j++) {
+        _mm512_storeu_ps(out[j], _mm512_fmadd_ps(fsum[j], D, _mm512_loadu_ps(out[j])));
+    }
+}
+
+typedef void (*digit_tile_fn)(const __m512i W[4][8], int, const act_chunk * const *, int64_t, __m512, float * const *);
+
+static constexpr int DIGIT_TILE  = 8;
+static constexpr int DIGIT_BLOCK = 64;  // columns sharing one decode of the group (their activations stay in L2)
+
+template <int NPARTS, bool FP16_SCALE>
+static void group_dot_digits(int nc, const uint8_t * grp, int64_t nsub, const act_chunk * const * act, float * const * out) {
+    constexpr size_t SCALE_BYTES = FP16_SCALE ? 2*ROWS : ROWS;
+    constexpr size_t SB_BYTES    = SCALE_BYTES + NPARTS*PART_BYTES;
+    constexpr int offset = NPARTS == 1 ? 1 : NPARTS == 2 ? 4 : 13;
+    static const digit_tile_fn fns[DIGIT_TILE] = {
+        digit_tile<1>, digit_tile<2>, digit_tile<3>, digit_tile<4>,
+        digit_tile<5>, digit_tile<6>, digit_tile<7>, digit_tile<8>,
+    };
+    alignas(64) __m512i W[4][8];
+    for (int j = 0; j < nc; j++) {
+        _mm512_storeu_ps(out[j], _mm512_setzero_ps());
+    }
+    for (int jb = 0; jb < nc; jb += DIGIT_BLOCK) {
+        const int je = std::min(nc, jb + DIGIT_BLOCK);
+        for (int64_t s = 0; s < nsub; s++) {
+            const uint8_t * sb = grp + s*SB_BYTES;
+            __m512 D;
+            if constexpr (FP16_SCALE) {
+                D = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) sb));
+            } else {
+                D = _mm512_i32gather_ps(_mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *) sb)), ggml_cpu_t3_2_grid, 4);
+            }
+            decode_sub<NPARTS, FP16_SCALE>(sb, W);
+            for (int j0 = jb; j0 < je; j0 += DIGIT_TILE) {
+                const int n = std::min(DIGIT_TILE, je - j0);
+                fns[n - 1](W, offset, act + j0, s, D, out + j0);
+            }
+        }
+    }
+}
+
 typedef void (*group_dot_fn)(const uint8_t *, int64_t, const act_chunk * const *, float * const *);
+
+// columns at which the digit form takes over (measured: the decode costs about one column of group_dot, a digit
+// column about half of one for T3, a quarter for U9_2)
+static constexpr int DIGIT_MIN[3] = {4, 3, 3};
 
 template <int NPARTS, bool FP16_SCALE>
 static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chunk * const * act, float * const * out) {
@@ -353,6 +487,10 @@ static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chu
         group_dot<NPARTS, FP16_SCALE, 1>, group_dot<NPARTS, FP16_SCALE, 2>,
         group_dot<NPARTS, FP16_SCALE, 3>, group_dot<NPARTS, FP16_SCALE, 4>,
     };
+    if (nc >= DIGIT_MIN[NPARTS - 1]) {
+        group_dot_digits<NPARTS, FP16_SCALE>(nc, grp, nsub, act, out);
+        return;
+    }
     for (int j0 = 0; j0 < nc; j0 += 4) {
         const int n = nc - j0 < 4 ? nc - j0 : 4;
         fns[n - 1](grp, nsub, act + j0, out + j0);

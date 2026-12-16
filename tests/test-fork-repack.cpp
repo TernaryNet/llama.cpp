@@ -180,10 +180,10 @@ int main() {
                 printf("  %s K=%lld %s: nmse %.3g FAIL\n", ggml_type_name(tc.type), (long long) tc.K, what, r.nmse);
             }
         };
-        for (int64_t n : {1, 2, 3, 4, 5, 7}) {
+        for (int64_t n : {1, 2, 3, 4, 5, 7, 8, 9, 16, 70}) {
             record(("MUL_MAT n=" + std::to_string(n)).c_str(), run_case(backend, repack_buft, tc.type, tc.K, 48, 0, 0, 0, n, false, rng));
         }
-        for (int64_t ntok : {1, 5, 9}) {
+        for (int64_t ntok : {1, 5, 9, 33}) {
             for (int64_t ne11 : {(int64_t) 1, (int64_t) 4}) {
                 for (bool scale : {false, true}) {
                     const std::string what = "MUL_MAT_ID tok=" + std::to_string(ntok) + " ne11=" + std::to_string(ne11) + (scale ? " scaled" : "");
