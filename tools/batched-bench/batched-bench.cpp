@@ -45,7 +45,8 @@ int llama_batched_bench(int argc, char ** argv) {
 
     llama_model_params model_params = common_model_params_to_llama(params);
 
-    llama_model * model = llama_model_load_from_file(params.model.path.c_str(), model_params);
+    // through common, so that extra shards (--shard / --ple) are loaded with the model
+    llama_model * model = common_model_load(params.model.get_paths(), model_params);
 
     if (model == NULL) {
         fprintf(stderr , "%s: error: unable to load model\n" , __func__);
