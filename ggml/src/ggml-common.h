@@ -123,6 +123,9 @@ typedef sycl::half2 ggml_half2;
 #define QI_P5_1 (QK_P5_1 / 32)
 #define QR_P5_1 1
 
+#define QI_P5_2 (QK_P5_2 / 32)
+#define QR_P5_2 1
+
 
 #define QI4_0 (QK4_0 / (4 * QR4_0))
 #define QR4_0 2
@@ -335,6 +338,16 @@ typedef struct {
     ggml_half d;                 // scale (last, so the code words are 4-byte aligned)
 } block_p5_1;
 static_assert(sizeof(block_p5_1) == P5_1_QS_BYTES + sizeof(ggml_half), "wrong p5_1 block size/padding");
+
+// P5_2 (fork, id 74): 128 weights in {-2..2}, a scale per 64 (weights 0..63 take d[0], 64..127 d[1]), 42 bytes
+// (2.625 bpw). qs is P5_1's (the same 38 code bytes, chunks and weight order); chunk c takes d[c / 2]. The blocks are
+// 2-byte aligned only: CUDA reads P5_1's 32-bit code words as two 16-bit halves.
+#define QK_P5_2 128
+typedef struct {
+    uint8_t   qs[P5_1_QS_BYTES]; // P5_1's code words and pair-bit field
+    ggml_half d[2];              // scales of weights 0..63 and 64..127
+} block_p5_2;
+static_assert(sizeof(block_p5_2) == P5_1_QS_BYTES + 2*sizeof(ggml_half), "wrong p5_2 block size/padding");
 
 #define QK4_0 32
 typedef struct {

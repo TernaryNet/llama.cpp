@@ -207,6 +207,14 @@ static __device__ __forceinline__ void dequantize_q2_0(const void * vx, const in
     v.y = (c1 - 1) * d;
 }
 
+// P5_2 (fork): P5_1's scalar code (the code bytes are at the same offsets) with weight iqs's scale d[iqs / 64]
+static __device__ __forceinline__ void dequantize_p5_2(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_p5_2 * x = (const block_p5_2 *) vx + ib;
+    const float d = x->d[iqs >> 6];
+    v.x = p5_1_code((const block_p5_1 *) x, iqs + 0) * d;
+    v.y = p5_1_code((const block_p5_1 *) x, iqs + 1) * d;
+}
+
 static __device__ __forceinline__ void dequantize_p5_1(const void * vx, const int64_t ib, const int iqs, float2 & v){
     const block_p5_1 * x = (const block_p5_1 *) vx + ib;
     const float d = x->d;

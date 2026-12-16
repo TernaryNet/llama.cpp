@@ -13029,6 +13029,7 @@ static const ggml_type all_types[] = {
     GGML_TYPE_Q2_0,
     GGML_TYPE_P5_0,
     GGML_TYPE_P5_1,
+    GGML_TYPE_P5_2,
     GGML_TYPE_MXFP4, GGML_TYPE_NVFP4,
     GGML_TYPE_F8_E4M3,
     GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
@@ -13053,6 +13054,7 @@ static const ggml_type base_types[] = {
     GGML_TYPE_Q2_0,
     GGML_TYPE_P5_0,
     GGML_TYPE_P5_1,
+    GGML_TYPE_P5_2,
     GGML_TYPE_Q4_0,
     GGML_TYPE_Q4_1, // for I8MM tests
     GGML_TYPE_Q4_K,
@@ -13074,6 +13076,7 @@ static const ggml_type other_types[] = {
     GGML_TYPE_Q2_0,
     GGML_TYPE_P5_0,
     GGML_TYPE_P5_1,
+    GGML_TYPE_P5_2,
     GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
     GGML_TYPE_Q5_K,
     GGML_TYPE_Q6_K,
@@ -15483,7 +15486,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // MMVQ row tails: row counts that are not a multiple of the rows of an MMVQ block (one token: 4 rows at K < 4096 for the
     // 128-weight blocks and Q1_0, 8 for P5_1, 2 for the two-row types at larger K; 2 rows at 2-8 tokens). The tail rows of
     // the last block must not be loaded past the matrix nor written into the next expert slot (MUL_MAT_ID) or past dst.
-    for (ggml_type type_a : {GGML_TYPE_T3_1, GGML_TYPE_T3_3, GGML_TYPE_P5_0, GGML_TYPE_P5_1, GGML_TYPE_U9_1, GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0}) {
+    for (ggml_type type_a : {GGML_TYPE_T3_1, GGML_TYPE_T3_3, GGML_TYPE_P5_0, GGML_TYPE_P5_1, GGML_TYPE_P5_2, GGML_TYPE_U9_1, GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0}) {
         // m = 5 instead of 1 (2 Dec): a single output value made the relative-error check flaky against the CPU
         // reference (8-bit activations there); 5 still leaves a 1-row tail for 4-row blocks and 3 unused rows for 8-row ones
         for (int64_t m : {5, 7, 9, 1001}) {
@@ -15507,7 +15510,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // skipped slots (id -1) and repeated ids in fixed patterns on every MUL_MAT_ID path: 1 token (MMVQ), 4 (MMVQ, several
     // tokens), 16, 64, 257 (MMQ; MMF for F16 at 256 rows, the generic path for F16 at 1001 rows)
-    for (ggml_type type_a : {GGML_TYPE_T3_1, GGML_TYPE_T3_3, GGML_TYPE_P5_0, GGML_TYPE_P5_1, GGML_TYPE_U9_1, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+    for (ggml_type type_a : {GGML_TYPE_T3_1, GGML_TYPE_T3_3, GGML_TYPE_P5_0, GGML_TYPE_P5_1, GGML_TYPE_P5_2, GGML_TYPE_U9_1, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
         for (int pattern = 0; pattern < 5; ++pattern) {
             for (int64_t n : {1, 4, 16, 64, 257}) {
                 for (int64_t m : {256, 1001}) {
@@ -15542,7 +15545,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // the bitwise equality with the separate launches, which a whole-model run checks)
     for (int64_t n_tok : {1, 3, 16, 40}) {
         test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_Q2_0, GGML_TYPE_P5_0, 512, 16,  640, n_tok, 2560, true));
+        test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_Q2_0, GGML_TYPE_P5_2, 512, 16,  640, n_tok, 2560, true));
         test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_Q2_0, GGML_TYPE_P5_0, 512, 16, 2560, n_tok,  640, false));
+        test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_Q2_0, GGML_TYPE_P5_2, 512, 16, 2560, n_tok,  640, false));
     }
     // fork (T3_3): tiered experts with a T3_3 plain stack beside the P5_0 rich one, gate / up 640 x 2560,
     // down 2560 x 640, 16 experts a token, every -1 pattern, and the whole tiered group (see above)
@@ -15558,22 +15563,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     for (int64_t n_tok : {1, 3, 16, 40}) {
         test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_T3_3, GGML_TYPE_P5_0, 512, 16,  640, n_tok, 2560, true));
+        test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_T3_3, GGML_TYPE_P5_2, 512, 16,  640, n_tok, 2560, true));
         test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_T3_3, GGML_TYPE_P5_0, 512, 16, 2560, n_tok,  640, false));
+        test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_T3_3, GGML_TYPE_P5_2, 512, 16, 2560, n_tok,  640, false));
     }
     // fork: the fused tier paths at each token range (one token, 2-8 tokens, MMQ) and the down projection with
     // one input row a slot
     for (int64_t n_tok : {2, 8, 9, 257}) {
         test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_T3_3, GGML_TYPE_P5_0, 512, 16,  640, n_tok, 2560, true));
+        test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_T3_3, GGML_TYPE_P5_2, 512, 16,  640, n_tok, 2560, true));
         test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_T3_3, GGML_TYPE_P5_0, 512, 16, 2560, n_tok,  640, false));
+        test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_T3_3, GGML_TYPE_P5_2, 512, 16, 2560, n_tok,  640, false));
     }
     for (int64_t n_tok : {1, 4, 16, 257}) {
         test_cases.emplace_back(new test_tier_down_slots(GGML_TYPE_T3_3, GGML_TYPE_P5_0, 512, 16, 2560, n_tok, 640));
+        test_cases.emplace_back(new test_tier_down_slots(GGML_TYPE_T3_3, GGML_TYPE_P5_2, 512, 16, 2560, n_tok, 640));
         test_cases.emplace_back(new test_tier_down_slots(GGML_TYPE_Q2_0, GGML_TYPE_P5_0, 512, 16, 2560, n_tok, 640));
+        test_cases.emplace_back(new test_tier_down_slots(GGML_TYPE_Q2_0, GGML_TYPE_P5_2, 512, 16, 2560, n_tok, 640));
     }
     // fork: maps that give an expert a row in both stacks, at each token range: the fused tier paths decline
     for (int64_t n_tok : {1, 4, 16}) {
         test_cases.emplace_back(new test_tier_overlap(GGML_TYPE_T3_3, GGML_TYPE_P5_0, 512, 16,  640, n_tok, 2560, true));
+        test_cases.emplace_back(new test_tier_overlap(GGML_TYPE_T3_3, GGML_TYPE_P5_2, 512, 16,  640, n_tok, 2560, true));
         test_cases.emplace_back(new test_tier_overlap(GGML_TYPE_T3_3, GGML_TYPE_P5_0, 512, 16, 2560, n_tok,  640, false));
+        test_cases.emplace_back(new test_tier_overlap(GGML_TYPE_T3_3, GGML_TYPE_P5_2, 512, 16, 2560, n_tok,  640, false));
     }
     for (ggml_type type_a : {GGML_TYPE_T3_2, GGML_TYPE_U27_1, GGML_TYPE_P5_1, GGML_TYPE_U9_1}) {
         for (int pattern = 0; pattern < 5; ++pattern) {
@@ -15583,7 +15596,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
-    for (ggml_type type_a : {GGML_TYPE_T3_1, GGML_TYPE_T3_3, GGML_TYPE_P5_0, GGML_TYPE_P5_1, GGML_TYPE_U9_1, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+    for (ggml_type type_a : {GGML_TYPE_T3_1, GGML_TYPE_T3_3, GGML_TYPE_P5_0, GGML_TYPE_P5_1, GGML_TYPE_P5_2, GGML_TYPE_U9_1, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
         for (int64_t n : {1, 4, 16, 64}) {
             test_cases.emplace_back(new test_mul_mat_id_skip(type_a, 8, 2, false, 1001, n, 2304, 5));
             test_cases.emplace_back(new test_mul_mat_id_skip(type_a, 128, 8, false, 256, n, 2304, 5));
@@ -15623,7 +15636,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
     // fused gate/up/GLU (and ADD_ID biases) with skipped slots: MMVQ at 1 and 4 tokens, MMQ at 64
-    for (ggml_type type : {GGML_TYPE_T3_1, GGML_TYPE_T3_3, GGML_TYPE_P5_0, GGML_TYPE_P5_1, GGML_TYPE_U9_1, GGML_TYPE_Q4_0}) {
+    for (ggml_type type : {GGML_TYPE_T3_1, GGML_TYPE_T3_3, GGML_TYPE_P5_0, GGML_TYPE_P5_1, GGML_TYPE_P5_2, GGML_TYPE_U9_1, GGML_TYPE_Q4_0}) {
         for (int64_t n_tok : {1, 4, 64}) {
             for (int64_t rows : {1001, 1024}) {
                 for (bool with_bias : {false, true}) {
@@ -17090,7 +17103,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
 
     // MUL_MAT_ID at the Inkling-2-Mini expert shapes (128 experts, top-8; gate/up 2304 -> 1152, down 1152 -> 2304) and the
     // 200058-row head, for the row-tail fix; pattern 0 skips about 2/3 of the slots
-    for (ggml_type type_a : {GGML_TYPE_T3_1, GGML_TYPE_T3_3, GGML_TYPE_P5_0, GGML_TYPE_P5_1, GGML_TYPE_U9_1, GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
+    for (ggml_type type_a : {GGML_TYPE_T3_1, GGML_TYPE_T3_3, GGML_TYPE_P5_0, GGML_TYPE_P5_1, GGML_TYPE_P5_2, GGML_TYPE_U9_1, GGML_TYPE_Q1_0, GGML_TYPE_Q2_0, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
         for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{1152, 2304}, {2304, 1152}}) {
             for (int64_t n : {1, 4, 16, 512}) {
                 test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, m, n, k));

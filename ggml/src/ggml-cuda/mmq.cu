@@ -38,6 +38,9 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
         case GGML_TYPE_P5_0:
             mul_mat_q_case<GGML_TYPE_P5_0, GGML_PREC_Q8>(ctx, args, stream);
             break;
+        case GGML_TYPE_P5_2:
+            mul_mat_q_case<GGML_TYPE_P5_2, GGML_PREC_Q8>(ctx, args, stream);
+            break;
         case GGML_TYPE_P5_1:
             mul_mat_q_case<GGML_TYPE_P5_1, GGML_PREC_Q8>(ctx, args, stream);
             break;
@@ -445,6 +448,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         case GGML_TYPE_T3_3:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_P5_0:
+        case GGML_TYPE_P5_2:
         case GGML_TYPE_P5_1:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
@@ -857,7 +861,7 @@ bool ggml_cuda_mul_mat_q_tier_supported(const ggml_tensor * mm_lo, const ggml_te
     const ggml_tensor * w_lo = mm_lo->src[0];
     const ggml_tensor * w_hi = mm_hi->src[0];
     // MMQ: T3_3 plain stacks (the instances compiled)
-    if (w_lo->type != GGML_TYPE_T3_3 || w_hi->type != GGML_TYPE_P5_0) {
+    if (w_lo->type != GGML_TYPE_T3_3 || (w_hi->type != GGML_TYPE_P5_0 && w_hi->type != GGML_TYPE_P5_2)) {
         return false;
     }
     const int    device = ggml_cuda_get_device();
@@ -882,15 +886,15 @@ bool ggml_cuda_mul_mat_q_tier_supported(const ggml_tensor * mm_lo, const ggml_te
     // the launch over both stacks: the two types' configs the same at its J, the same src1 layout, the grid and offsets
     const int64_t n_slots = dst->ne[1]*dst->ne[2];
     const int64_t n_exp   = w_lo->ne[2] + w_hi->ne[2];
-    const int J = ggml_cuda_mmq_get_J_best(GGML_TYPE_P5_0, (n_slots + n_exp - 1) / n_exp, false, cc, smpbo, GGML_PREC_Q8);
+    const int J = ggml_cuda_mmq_get_J_best(w_hi->type, (n_slots + n_exp - 1) / n_exp, false, cc, smpbo, GGML_PREC_Q8);
     if (J == 0 || !mmq_tier_J_instanced(J)) {
         return false;
     }
     const ggml_cuda_mmq_config c_lo = ggml_cuda_mmq_get_config(GGML_TYPE_T3_3, J, false, cc, GGML_PREC_Q8);
-    const ggml_cuda_mmq_config c_hi = ggml_cuda_mmq_get_config(GGML_TYPE_P5_0, J, false, cc, GGML_PREC_Q8);
+    const ggml_cuda_mmq_config c_hi = ggml_cuda_mmq_get_config(w_hi->type, J, false, cc, GGML_PREC_Q8);
     if (c_lo.type == GGML_TYPE_COUNT || c_hi.type == GGML_TYPE_COUNT || c_lo.nthreads != c_hi.nthreads ||
             c_lo.occupancy != c_hi.occupancy || c_lo.I != c_hi.I || c_lo.J != c_hi.J || c_lo.sram_layout != c_hi.sram_layout ||
-            c_lo.K_vram != c_hi.K_vram || mmq_get_q8_1_ds_layout(GGML_TYPE_T3_3) != mmq_get_q8_1_ds_layout(GGML_TYPE_P5_0) ||
+            c_lo.K_vram != c_hi.K_vram || mmq_get_q8_1_ds_layout(GGML_TYPE_T3_3) != mmq_get_q8_1_ds_layout(w_hi->type) ||
             mmq_get_nbytes_shared(c_hi, cc) > smpbo) {
         return false;
     }
@@ -950,7 +954,7 @@ void ggml_cuda_mul_mat_q_tier(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     // ggml_cuda_mul_mat_q's ids path over the n_exp virtual experts
     int nthreads_best = 0;
-    const int J = ggml_cuda_mmq_get_J_best(GGML_TYPE_P5_0, (n_slots + n_exp - 1) / n_exp, false, cc, smpbo, GGML_PREC_Q8, &nthreads_best);
+    const int J = ggml_cuda_mmq_get_J_best(w_hi->type, (n_slots + n_exp - 1) / n_exp, false, cc, smpbo, GGML_PREC_Q8, &nthreads_best);
     GGML_ASSERT(J > 0);
     const size_t src1_load_chunk_size = nthreads_best * sizeof(int);
     const size_t src1_q8_1_padding    = ((J * sizeof(block_q8_1_mmq) + src1_load_chunk_size - 1) / src1_load_chunk_size)
@@ -977,10 +981,10 @@ void ggml_cuda_mul_mat_q_tier(ggml_backend_cuda_context & ctx, const ggml_tensor
         const int64_t s13 = x->nb[3] / sizeof(float);
         // the src1 layout of both types (checked the same)
         if (dedup_bcast) {
-            quantize_scatter_mmq_q8_1_cuda(x->data, x->type, ids_src1.get(), src1_q8_1.get(), GGML_TYPE_P5_0, ne10,
+            quantize_scatter_mmq_q8_1_cuda(x->data, x->type, ids_src1.get(), src1_q8_1.get(), w_hi->type, ne10,
                 /*stride_token=*/ s12, ne10_padded, n_tok, n_slots, n_used, stream);
         } else {
-            quantize_mmq_q8_1_cuda(x->data, x->type, ids_src1.get(), src1_q8_1.get(), GGML_TYPE_P5_0, ne10, s11, s12, s13,
+            quantize_mmq_q8_1_cuda(x->data, x->type, ids_src1.get(), src1_q8_1.get(), w_hi->type, ne10, s11, s12, s13,
                 ne10_padded, n_slots, 1, 1, stream);
         }
         CUDA_CHECK(cudaGetLastError());
@@ -1014,5 +1018,9 @@ void ggml_cuda_mul_mat_q_tier(ggml_backend_cuda_context & ctx, const ggml_tensor
     a.stride_channel_hi  = w_hi->nb[2] / ts_hi;
     a.blocks_per_ne00_hi = ne10 / qk_hi;
     a.ntj                = ntj;
-    mul_mat_q_tier_switch_J<GGML_TYPE_T3_3, GGML_TYPE_P5_0>(J, a, cc, stream);
+    if (w_hi->type == GGML_TYPE_P5_2) {
+        mul_mat_q_tier_switch_J<GGML_TYPE_T3_3, GGML_TYPE_P5_2>(J, a, cc, stream);
+    } else {
+        mul_mat_q_tier_switch_J<GGML_TYPE_T3_3, GGML_TYPE_P5_0>(J, a, cc, stream);
+    }
 }
