@@ -1214,8 +1214,9 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
             for (int64_t t = 0; t < ids->ne[1]; t++) {
                 for (int64_t id = 0; id < n_ids; id++) {
                     const int32_t e = *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + id*ids->nb[0]);
-                    GGML_ASSERT(e == -1 || (e >= 0 && e < n_as));
-                    if (e == -1) {
+                    // every id < 0 skips the slot, as in the plain CPU product
+                    GGML_ASSERT(e < n_as);
+                    if (e < 0) {
                         memset((char *) dst->data + id*nb1 + t*nb2, 0, ne0*sizeof(float));
                         continue;
                     }

@@ -5213,13 +5213,10 @@ static size_t ggml_backend_cpu_repack_buffer_type_get_alignment(ggml_backend_buf
 namespace ggml::cpu::repack {
 class extra_buffer_type : ggml::cpu::extra_buffer_type {
     bool supports_op(ggml_backend_dev_t, const struct ggml_tensor * op) override {
-        // fork: the 16-row repack takes the weight scale (applied after the product, as for every type) but not the
-        // activation scale (MUL_MAT src[3], MUL_MAT_ID src[4])
-        if ((op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) && op->src[0] &&
-                ggml_repack_fork_get_traits(op->src[0]) != nullptr &&
-                op->src[op->op == GGML_OP_MUL_MAT ? 3 : 4] != nullptr) {
-            return false;
-        }
+        // fork: the 16-row repack applies the weight scale after the product, as for every type. An activation scale
+        // (MUL_MAT src[3], MUL_MAT_ID src[4]) only says how b is quantized (divided by it before, the product multiplied
+        // by it after), so with b quantized per block here it leaves the product as it is: the plain CPU product
+        // ignores it and so does the repack, and the loader's placement probe (built without it) agrees with the op
         if (    op->op == GGML_OP_MUL_MAT &&
                 op->src[0]->buffer &&
                 (ggml_n_dims(op->src[0]) == 2) &&
