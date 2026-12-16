@@ -1,8 +1,8 @@
-// Fork block types (T3_2, T3_3, U27_1) in the CPU_REPACK buffer against the same weights in a plain CPU buffer
+// Fork block types (T3_2, T3_3, U27_1, P5_2) in the CPU_REPACK buffer against the same weights in a plain CPU buffer
 // (the vec_dot path): MUL_MAT at 1..7 columns (the kernel's 4-column tiles and their remainders) and MUL_MAT_ID with
 // skipped slots (id -1), a broadcast or per-slot input, several tokens per expert and a per-channel per-expert weight
 // scale. Both use the same Q8_0 activations, so the integer sums agree exactly; only the float order may differ.
-// The weights are random bytes (every byte value at every trit position, any grid code) with random fp16 scales.
+// The weights are random bytes (every byte value at every digit position, any grid code) with random fp16 scales.
 // Builds without the fork repack (neither AVX-512 VNNI nor AVX2 + FMA + F16C) report SKIP.
 
 #include "ggml.h"
@@ -44,6 +44,8 @@ static void fill_weights(std::vector<uint8_t> & w, ggml_type type, std::mt19937 
         so = {0};
     } else if (type == GGML_TYPE_T3_3) {
         so = {0, 2};
+    } else if (type == GGML_TYPE_P5_2) {
+        so = {38, 40};
     }
     std::uniform_real_distribution<float> ud(-8.0f, -2.0f);
     for (size_t off = 0; off < w.size(); off += ggml_type_size(type)) {
@@ -169,6 +171,7 @@ int main() {
         { GGML_TYPE_T3_2, 1024 }, { GGML_TYPE_T3_2, 5120 },
         { GGML_TYPE_T3_3, 2560 }, { GGML_TYPE_T3_3, 640 }, { GGML_TYPE_T3_3, 128 },
         { GGML_TYPE_U27_1, 1024 }, { GGML_TYPE_U27_1, 128 },
+        { GGML_TYPE_P5_2, 2560 }, { GGML_TYPE_P5_2, 640 }, { GGML_TYPE_P5_2, 128 },
     };
     int fails = 0, cases = 0, skips = 0;
     for (const auto & tc : types) {
