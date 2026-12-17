@@ -618,7 +618,7 @@ void ggml_vec_dot_t3_2_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
 
 // T3_4 (fork) x Q8_0, scalar: one T3_4 block (256 weights) against eight Q8_0 blocks, in T3_2's order: per 128-weight
 // sub-block the sum over its 4 chunks of d8 * sumi, times the sub-block scale.
-void ggml_vec_dot_t3_4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+void ggml_vec_dot_t3_4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);
     UNUSED(bx);
@@ -651,7 +651,7 @@ void ggml_vec_dot_t3_4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
 // U9_2 (fork) x Q8_0, scalar: one U9_2 block (256 weights) against eight Q8_0 blocks; per 128-weight sub-block the sum
 // over its 4 chunks of d8 * sumi, times the sub-block scale.
-void ggml_vec_dot_u9_2_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+void ggml_vec_dot_u9_2_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);
     UNUSED(bx);

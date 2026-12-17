@@ -4539,6 +4539,69 @@ void ggml_vec_dot_t3_2_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
 }
 
+void ggml_vec_dot_t3_4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__AVX2__)
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    assert(n % QK_T3_4 == 0);
+    const block_t3_4 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_T3_4;
+    fork_acc acc = fork_acc_zero();
+    for (int i = 0; i < nb; i++) {
+        for (int j = 0; j < 2; j++) {
+            fork_acc accb = fork_acc_zero();
+            for (int c = 0; c < 4; c++) {
+                const block_q8_0 * GGML_RESTRICT yc = &y[8*i + 4*j + c];
+                // the code -1..1; sub-block j is laid out as a T3_2 sub-block (the two bytes before qh[j] are k or qh[0])
+                const fork_v32 q = fork_v32_addk(part3_chunk((const uint8_t *) &x[i], offsetof(block_t3_4, qs) + sizeof(x[i].qs[0])*j, offsetof(block_t3_4, qh) + sizeof(x[i].qh[0])*j, c), -1);
+                accb = fork_v32_dot_acc(q, yc, accb);
+            }
+            acc = fork_acc_fmadd(accb, ggml_cpu_t3_2_grid[x[i].k[j]], acc);
+        }
+    }
+    *s = fork_acc_sum(acc);
+#else
+    ggml_vec_dot_t3_4_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_u9_2_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__AVX2__)
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    assert(n % QK_U9_2 == 0);
+    const block_u9_2 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_U9_2;
+    fork_acc acc = fork_acc_zero();
+    for (int i = 0; i < nb; i++) {
+        for (int j = 0; j < 2; j++) {
+            // sub-block j is a U9_1 block's parts; the two bytes before its qha (k, or sub-block 0's qhb) are in the block
+            const block_u9_2_sub * GGML_RESTRICT xs = &x[i].s[j];
+            fork_acc accb = fork_acc_zero();
+            for (int c = 0; c < 4; c++) {
+                const block_q8_0 * GGML_RESTRICT yc = &y[8*i + 4*j + c];
+                // the code -4..4: 3 a + b - 4
+                const fork_v32 q = fork_v32_addk(fork_v32_add(fork_v32_mulk(FORK_PART3(block_u9_2_sub, xs, qsa, qha, c), 3),
+                                                              FORK_PART3(block_u9_2_sub, xs, qsb, qhb, c)), -4);
+                accb = fork_v32_dot_acc(q, yc, accb);
+            }
+            acc = fork_acc_fmadd(accb, ggml_cpu_t3_2_grid[x[i].k[j]], acc);
+        }
+    }
+    *s = fork_acc_sum(acc);
+#else
+    ggml_vec_dot_u9_2_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
 void ggml_vec_dot_p5_1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
 #if defined(__AVX2__)
     assert(nrc == 1);
