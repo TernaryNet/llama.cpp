@@ -293,7 +293,7 @@ static inline void t3_3_unpack_chunk(const block_t3_3 * GGML_RESTRICT x, int c, 
     q[31] = (int8_t) (t3_1_digit(s, p + 1) - 1);
 }
 
-void ggml_vec_dot_t3_3_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+void ggml_vec_dot_t3_3_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);
     UNUSED(bx);
@@ -1879,9 +1879,10 @@ void ggml_vec_dot_p5_1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
 }
 
 // P5_2 (fork) x Q8_0, scalar: one P5_2 block (128 weights, a scale per 64) against four Q8_0 blocks, P5_1's decode,
-// the chunks summed as P5_0's halves are (chunk c takes d[c / 2]), in P5_0's order. The bit-for-bit equality with the
-// P5_0 file is CUDA's; here it holds where P5_0's loop compiles without a multiply-add (seen on x86-64 with GCC), and a
-// vector form would change the order again.
+// the chunks summed as P5_0's halves are (chunk c takes d[c / 2]), in P5_0's order. It serves the architectures without
+// a P5_2 kernel. The x86 (AVX2 / AVX-512) and ARM (NEON dotprod) kernels and the CPU repack sum in their own order, so
+// there the P5_2 file matches the P5_0 file to rounding, not bit for bit. The bit-for-bit equality with the P5_0 file
+// is CUDA's, and this scalar form's only where P5_0's loop compiles without a multiply-add.
 void ggml_vec_dot_p5_2_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     GGML_UNUSED(nrc);
