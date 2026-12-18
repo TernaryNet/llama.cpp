@@ -26,7 +26,8 @@ json.dump({'prompts':[{'id':'a','ids':ids[:6]},{'id':'b','ids':ids[:21]},{'id':'
 "$bin/llama-readback" -m "$d/f32.gguf" --readback "$d/ids.json" -o "$d/readback.json" -t 8 \
     --dump "$d/fork" --dump-names "$names" "$@" > "$d/readback.log" 2>&1
 "$py" "$here/ref_forward.py" "$d/ckpt" "$d/ids.json" "$d/ref" > "$d/ref.log"
-"$py" "$here/check_tiny.py" "$d/fork" "$d/ref" ${TOL:+--tol $TOL} > "$d/check.txt"; rc=$?
+# shellcheck disable=SC2086
+"$py" "$here/check_tiny.py" "$d/fork" "$d/ref" ${TOL:+--tol $TOL} ${TOL_FOR:-} > "$d/check.txt"; rc=$?
 tail -1 "$d/check.txt"
 # the negative controls, one a mixer: each wrong variant of the PyTorch side must fail
 for neg in decay_every_step attention_scale; do

@@ -209,18 +209,20 @@ tail -1 "$out/logs/experts.log" > "$out/experts.json" 2>/dev/null
 step kv_diff 300 env PYTHONPATH="$fork/gguf-py" "$py" "$here/kv_diff.py" "$model/params.json" "$gguf"
 step backend_ops 1200 "$A/test-backend-ops" -b CUDA0 -o FP8_ROUND,GATED_DELTA_NET,LIGHTNING_INDEXER,TOP_K_MASK,TOP_K,SSM_CONV,MUL_MAT_ID,SOFTPLUS,PAD,CONCAT,RMS_NORM,NORM,SET_ROWS,GET_ROWS
 step archs 300 "$A/test-llama-archs" -a mistral-large5
-# the same with the delta rule on its step-by-step F32 kernel: separates the chunked MMA kernel's error from the graph's
-step archs_nomma 300 env GGML_CUDA_NO_GDN_MMA=1 "$A/test-llama-archs" -a mistral-large5
+# the same with the F32 products in F32 and the delta rule on its step-by-step F32 kernel: separates the card's TF32 and
+# MMA arithmetic from the graph's
+step archs_f32 300 env GGML_CUDA_NO_TF32=1 GGML_CUDA_NO_GDN_MMA=1 "$A/test-llama-archs" -a mistral-large5
 # every expert active and a top-k over the whole sequence, so that the card's arithmetic is compared and not a router's
-# or an indexer's near tie (the selection itself is held on the CPU to 1e-5); the delta rule by its step-by-step F32
-# kernel (GGML_CUDA_NO_GDN_MMA), so that the card is held to F32 as the CPU is
-step tiny_blocks_cuda 600 env PYTHON="$py" TOL=3e-4 GGML_CUDA_NO_GDN_MMA=1 TINY_ARGS="--all-experts --topk 64" "$here/run_tiny.sh" "$work/tiny_f32" "$model/tekken.json" "$A" nano nofp8 -ngl 99 -ctk f32 -ctv f32 -fa off
+# or an indexer's near tie (the selection itself is held on the CPU to 1e-5); the F32 products in F32
+# (GGML_CUDA_NO_TF32: ggml-cuda's cuBLAS handle is otherwise in TF32 tensor-op mode, and its F32 MMA kernel is TF32),
+# so that the card is held to F32 as the CPU is; the indexer's scores alone at 3e-3, as the CUDA lightning indexer
+# multiplies q and k in F16
+step tiny_blocks_cuda 600 env PYTHON="$py" TOL=3e-4 GGML_CUDA_NO_TF32=1 TOL_FOR="--tol-for indexer_score=3e-3" TINY_ARGS="--all-experts --topk 64" "$here/run_tiny.sh" "$work/tiny_f32" "$model/tekken.json" "$A" nano nofp8 -ngl 99 -ctk f32 -ctv f32 -fa off
 # its own logs, kept
 mkdir -p "$out/logs/tiny_blocks_cuda" && cp "$work"/tiny_f32/nano-nofp8/*.log "$work"/tiny_f32/nano-nofp8/*.txt "$out/logs/tiny_blocks_cuda/" 2>/dev/null
-# the same with the chunked MMA kernel of the delta rule, which the read-backs use: its error is measured, the bound is
-# no claim (its operands are split BF16 pairs)
-step tiny_blocks_cuda_mma 600 env PYTHON="$py" TOL=3e-2 TINY_ARGS="--all-experts --topk 64" "$here/run_tiny.sh" "$work/tiny_mma" "$model/tekken.json" "$A" nano nofp8 -ngl 99 -ctk f32 -ctv f32 -fa off
-mkdir -p "$out/logs/tiny_blocks_cuda_mma" && cp "$work"/tiny_mma/nano-nofp8/*.log "$work"/tiny_mma/nano-nofp8/*.txt "$out/logs/tiny_blocks_cuda_mma/" 2>/dev/null
+# the same with the card's default arithmetic (TF32 products): its error is measured, the bound is no claim
+step tiny_blocks_cuda_tf32 600 env PYTHON="$py" TOL=3e-2 TINY_ARGS="--all-experts --topk 64" "$here/run_tiny.sh" "$work/tiny_tf32" "$model/tekken.json" "$A" nano nofp8 -ngl 99 -ctk f32 -ctv f32 -fa off
+mkdir -p "$out/logs/tiny_blocks_cuda_tf32" && cp "$work"/tiny_tf32/nano-nofp8/*.log "$work"/tiny_tf32/nano-nofp8/*.txt "$out/logs/tiny_blocks_cuda_tf32/" 2>/dev/null
 
 # --- the other read-backs: how the result moves with the indexer, the batch, flash attention ----------------------
 step readback_cublas_dense  600 rb "$B" "$out/readback_cublas_dense.json" --override-kv mistral-large5.attention.indexer.top_k=int:0

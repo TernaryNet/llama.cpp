@@ -1927,11 +1927,21 @@ struct ggml_backend_cuda_context {
 
     ggml_cuda_stream_context & stream_context() { return *concurrent_stream_context; }
 
+    // GGML_CUDA_NO_TF32: F32 products in F32 (cuBLAS without TF32 tensor ops, no F32 MMA kernel), for checks held to F32
+    static bool no_tf32() {
+        static const bool v = getenv("GGML_CUDA_NO_TF32") != nullptr;
+        return v;
+    }
+
+    static cublasMath_t cublas_math_mode() {
+        return no_tf32() ? CUBLAS_DEFAULT_MATH : CUBLAS_TF32_TENSOR_OP_MATH;
+    }
+
     cublasHandle_t cublas_handle() {
         if (cublas_handles[device][curr_stream_no] == nullptr) {
             ggml_cuda_set_device(device);
             CUBLAS_CHECK(cublasCreate(&cublas_handles[device][curr_stream_no]));
-            CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device][curr_stream_no], CUBLAS_TF32_TENSOR_OP_MATH));
+            CUBLAS_CHECK(cublasSetMathMode(cublas_handles[device][curr_stream_no], cublas_math_mode()));
             CUBLAS_CHECK(cublasSetStream(cublas_handles[device][curr_stream_no], stream()));
 #if (defined(GGML_USE_HIP) && HIP_VERSION >= 70000000) || (!defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && (CUBLAS_VER_MAJOR > 11 || (CUBLAS_VER_MAJOR == 11 && CUBLAS_VER_MINOR >= 2)))
             if (cublas_workspace_sizes[device] == 0) {

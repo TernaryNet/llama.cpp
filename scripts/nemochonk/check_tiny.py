@@ -2,7 +2,7 @@
 """Every block's intermediates of the fork (llama-readback --dump) against the PyTorch forward (ref_forward.py), on
 a tiny random model in F32.
 
-    check_tiny.py FORK_DUMP_DIR REF_DIR [--tol 1e-5] [--expect-fail]
+    check_tiny.py FORK_DUMP_DIR REF_DIR [--tol 1e-5] [--tol-for PREFIX=TOL ...] [--expect-fail]
 
 For each prompt and each name both sides wrote, the largest absolute difference over the largest absolute value
 of the reference (the error relative to the tensor's scale), and the count of elements whose difference is over
@@ -32,8 +32,16 @@ def main() -> int:
     ap.add_argument("ref", type=pathlib.Path)
     ap.add_argument("--tol", type=float, default=1e-5)
     ap.add_argument("--expect-fail", action="store_true")
+    ap.add_argument(
+        "--tol-for",
+        action="append",
+        default=[],
+        metavar="PREFIX=TOL",
+        help="the tolerance for the tensors whose name starts with PREFIX (a kernel of known lower precision)",
+    )
     a = ap.parse_args()
 
+    tol_for = [(k, float(v)) for k, v in (x.split("=", 1) for x in a.tol_for)]
     worst = 0.0
     n_cmp = 0
     n_bad = 0
@@ -65,10 +73,11 @@ def main() -> int:
             scale = max(np.abs(ref).max(), 1e-30)
             diff = np.abs(got - ref)
             rel = diff.max() / scale
-            over = int((diff > a.tol * scale).sum())
+            tol = next((t for k, t in tol_for if name.startswith(k)), a.tol)
+            over = int((diff > tol * scale).sum())
             worst = max(worst, rel)
             n_cmp += 1
-            bad = rel > a.tol
+            bad = rel > tol
             n_bad += int(bad)
             print(f"{pdir.name:4s} {name:22s} {str(ref.shape):18s} max|d|/max|ref| {rel:.2e}  over tol {over:5d}  {'FAIL' if bad else 'ok'}")
     print(f"{n_cmp} tensors compared, {n_bad} over {a.tol:g} relative to their scale, worst {worst:.2e}")
