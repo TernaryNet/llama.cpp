@@ -451,6 +451,13 @@ static ggml_cuda_device_info ggml_cuda_init() {
         GGML_LOG_INFO("  Device %d: %s, compute capability %d.%d, VMM: %s, VRAM: %zu MiB\n",
                       id, prop.name, prop.major, prop.minor, device_vmm ? "yes" : "no",
                       device_vram_mib);
+        {
+            // the arithmetic of the products that go through cuBLAS, so that a record can say what a number ran on
+            const char * ct = getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
+            GGML_LOG_INFO("  Device %d: cuBLAS: quantized weights as %s, compute type %s, TF32 %s\n", id,
+                          info.devices[id].prefer_fp32_acc ? "BF16 (F32 sums)" : "F16 (F16 sums)",
+                          ct ? ct : "by weight type", getenv("GGML_CUDA_NO_TF32") ? "off" : "on");
+        }
         std::string device_name(prop.name);
         if (device_name == "NVIDIA GeForce MX450") {
             turing_devices_without_mma.push_back({ id, device_name });

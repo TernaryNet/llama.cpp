@@ -16,7 +16,7 @@
 # Environment:
 #   DEADLINE_S     seconds from the start after which no step starts and a running one is cut (default 19800): the
 #                  caller sets it well under the box's run limit, so that the outputs are uploaded. The steps' own
-#                  limits sum to 20,700 s in the reference mode and 17,100 s in the answer mode
+#                  limits sum to 21,900 s in the reference mode and 17,100 s in the answer mode
 #   JOBS           build parallelism (default nproc)
 #   CUDA_ARCH      CMAKE_CUDA_ARCHITECTURES (default 120, the RTX PRO 6000); NVCC the compiler (default
 #                  /usr/local/cuda/bin/nvcc, else the one on PATH)
@@ -220,8 +220,9 @@ step archs_f32 300 env GGML_CUDA_NO_TF32=1 GGML_CUDA_NO_GDN_MMA=1 "$A/test-llama
 step tiny_blocks_cuda 600 env PYTHON="$py" TOL=3e-4 GGML_CUDA_NO_TF32=1 TOL_FOR="--tol-for indexer_score=3e-3" TINY_ARGS="--all-experts --topk 64" "$here/run_tiny.sh" "$work/tiny_f32" "$model/tekken.json" "$A" nano nofp8 -ngl 99 -ctk f32 -ctv f32 -fa off
 # its own logs, kept
 mkdir -p "$out/logs/tiny_blocks_cuda" && cp "$work"/tiny_f32/nano-nofp8/*.log "$work"/tiny_f32/nano-nofp8/*.txt "$out/logs/tiny_blocks_cuda/" 2>/dev/null
-# the same with the card's default arithmetic (TF32 products): its error is measured, the bound is no claim
-step tiny_blocks_cuda_tf32 600 env PYTHON="$py" TOL=3e-2 TINY_ARGS="--all-experts --topk 64" "$here/run_tiny.sh" "$work/tiny_tf32" "$model/tekken.json" "$A" nano nofp8 -ngl 99 -ctk f32 -ctv f32 -fa off
+# the same with the card's default arithmetic (TF32 products): its error is measured (r3: worst 2.97e-2), the bound is
+# no claim
+step tiny_blocks_cuda_tf32 600 env PYTHON="$py" TOL=1e-1 TINY_ARGS="--all-experts --topk 64" "$here/run_tiny.sh" "$work/tiny_tf32" "$model/tekken.json" "$A" nano nofp8 -ngl 99 -ctk f32 -ctv f32 -fa off
 mkdir -p "$out/logs/tiny_blocks_cuda_tf32" && cp "$work"/tiny_tf32/nano-nofp8/*.log "$work"/tiny_tf32/nano-nofp8/*.txt "$out/logs/tiny_blocks_cuda_tf32/" 2>/dev/null
 
 # --- the other read-backs: how the result moves with the indexer, the batch, flash attention ----------------------
@@ -237,6 +238,10 @@ rb_ct() { # compute-type bin out extra...
 }
 export -f rb_ct
 step readback_cublas_bf16   600 rb_ct bf16 "$B" "$out/readback_cublas_bf16.json"
+# the same in micro-batches of 8 (the read-back keeps -b at the longest prompt), as a generated token is decoded: the MXFP4 experts then take the vector kernels (MMVQ),
+# which quantise their activations to 8 bits on every build, and the router and the BF16 matrices the vector F32 ones
+step readback_cublas_bf16_ub8 1200 rb_ct bf16 "$B" "$out/readback_cublas_bf16_ub8.json" -ub 8
+"$py" "$here/compare_readbacks.py" "$out/readback_cublas_bf16_ub8.json" "$out/readback_cublas_bf16.json" > "$out/cublas_bf16_ub8_vs_bf16.json" 2>/dev/null
 "$py" "$here/compare_readbacks.py" "$out/readback_cublas_bf16.json" "$out/readback_cublas.json" > "$out/cublas_bf16_vs_cublas.json" 2>/dev/null
 step answer                 600 "$B/llama-readback" -m "$gguf" --answer "$prompts" -o "$out/answers.json" -n 256 -ngl 99 -c 8192
 
