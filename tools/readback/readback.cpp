@@ -1,6 +1,6 @@
-// llama-readback: a model's reading of given token ids, position by position, in the form of the ternariser's
-// read-backs (ternariser/tools/reference_compare.py), and the token ids of prompts as the model's chat template
-// and tokenizer make them.
+// llama-readback: a model's reading of given token ids, position by position, as a read-back file (the likeliest
+// tokens of every position with their log-probabilities, for comparing two engines on the same ids), and the token
+// ids of prompts as the model's chat template and tokenizer make them.
 //
 //   llama-readback -m MODEL --readback IN.json -o OUT.json [--top 20] [-ub N] [-ngl N] ...
 //       IN is {"prompts": [{"id", "ids", ...}, ...]} (a read-back: only "id" and "ids" are read). Each sequence is

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from pathlib import Path
 from typing import Callable, Iterable, TYPE_CHECKING, cast
 
 import numpy as np
@@ -94,11 +95,11 @@ class MistralLarge5Model(MistralModel):
         "shared_experts.w2.weight": gguf.MODEL_TENSOR.FFN_DOWN_SHEXP,
     }
     LEFT_OUT = (
-        ("mtp_", "the draft layers: serving with them is a later step (order section 9)"),
-        ("vision_encoder.", "the vision encoder: the text path only (order section 9)"),
-        ("vision_language_adapter.", "the vision adapter: the text path only (order section 9)"),
-        ("patch_merger.", "the vision patch merger: the text path only (order section 9)"),
-        ("pre_mm_projector_norm.", "the vision projector norm: the text path only (order section 9)"),
+        ("mtp_", "the draft layers: serving with them is a later step"),
+        ("vision_encoder.", "the vision encoder: the text path only"),
+        ("vision_language_adapter.", "the vision adapter: the text path only"),
+        ("patch_merger.", "the vision patch merger: the text path only"),
+        ("pre_mm_projector_norm.", "the vision projector norm: the text path only"),
     )
 
     def __init__(self, *args, **kwargs):
@@ -292,7 +293,8 @@ class MistralLarge5Model(MistralModel):
 
         if rest.endswith(".weight"):
             scale_name = name.removesuffix(".weight") + ".qscale_weight"
-            if scale_name in self.model_tensors:
+            if scale_name in self.model_tensors and os.environ.get("NEMOCHONK_NO_MXFP8", "0") != "1":
+                # NEMOCHONK_NO_MXFP8=1 keeps the weights as stored, for a comparison with the rounded ones
                 scale = LazyTorchTensor.to_eager(self.model_tensors[scale_name]())
                 weight = LazyTorchTensor.to_eager(data_torch)
                 data_torch = self.e4m3_block_round(weight, scale)
@@ -382,7 +384,7 @@ class MistralLarge5Model(MistralModel):
             counts[why] = counts.get(why, 0) + 1
         for why, n in counts.items():
             logger.info(f"left out {n} tensors: {why}")
-        report = self.dir_model / "nemochonk_convert_report.json"
+        report = Path(os.environ.get("NEMOCHONK_REPORT", str(self.dir_model / "nemochonk_convert_report.json")))
         try:
             report.write_text(json.dumps({"mxfp8_tensors": self.n_mxfp8, "mxfp8_values_changed": self.n_mxfp8_changed,
                                           "left_out": self.left_out}, indent=1))

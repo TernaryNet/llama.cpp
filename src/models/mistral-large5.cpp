@@ -154,7 +154,9 @@ void llama_model_mistral_large5::load_arch_tensors(llama_model_loader &) {
             layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), {n_embd, n_head_kv_i * n_embd_head_v}, 0);
             layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_head * n_embd_head_v, n_embd}, 0);
 
-            if (hparams.indexer_top_k > 0 && hparams.is_indexer_full(i)) {
+            // the indexer's tensors are loaded whenever the GGUF has an indexer; an override of the top-k to 0 serves
+            // the sparse blocks dense
+            if (hparams.indexer_head_size > 0 && hparams.is_indexer_full(i)) {
                 const int64_t n_idx_head = hparams.indexer_n_head;
                 const int64_t n_idx_dim  = hparams.indexer_head_size;
                 layer.indexer_q_norm   = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM,   "weight", i), {n_embd}, 0);
@@ -462,10 +464,10 @@ ggml_tensor * llama_model_mistral_large5::graph::build_sparse(ggml_tensor * x, c
     ggml_tensor * kk = mctx_cur->get_k(ctx0, il);
     ggml_tensor * vv = mctx_cur->get_v(ctx0, il);
 
+    // the selection is made from the KQ mask, so it is split into the cache's streams as the mask is
     ggml_tensor * mask = sel;
     if (mask != nullptr) {
-        const int64_t n_stream = kk->ne[3];
-        mask = ggml_reshape_4d(ctx0, mask, mask->ne[0], mask->ne[1]/n_stream, 1, n_stream);
+        GGML_ASSERT(mask->ne[3] == kk->ne[3]);
         n_sel = std::min<int64_t>(mctx_cur->get_n_kv(), hparams.indexer_top_k);
     } else {
         mask = inp_attn->self_attn_mask.raw;
