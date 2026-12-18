@@ -21,6 +21,10 @@ void llama_model_mistral_large5::load_arch_hparams(llama_model_loader & ml) {
 
     std::string pattern;
     ml.get_key(LLM_KV_ML5_LAYER_PATTERN, pattern);
+    if (pattern.size() >= sizeof(hparams.ml5_layer_pattern)) {
+        throw std::runtime_error("the layer pattern is too long");
+    }
+    snprintf(hparams.ml5_layer_pattern, sizeof(hparams.ml5_layer_pattern), "%s", pattern.c_str());
 
     // a block is a mixer (M or *) and the FFN symbol after it, if any (layer_pattern.py)
     std::vector<char> mixer;

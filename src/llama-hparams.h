@@ -234,6 +234,7 @@ struct llama_hparams {
     float    kda_gate_lower_bound = -INFINITY;
 
     // mistral-large5 (NemoChonk): wide residual streams, gated DeltaProduct, clamped squared ReLU
+    char     ml5_layer_pattern[2*LLAMA_MAX_LAYERS + 1] = {}; // hybrid_layer_pattern, kept for the model saver
     uint32_t ml5_n_wres            = 0;         // residual streams (0 = not ML5)
     float    ml5_wres_max_forget   = 0.0f;
     uint32_t ml5_n_householder     = 1;         // delta-rule steps a token

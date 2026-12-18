@@ -341,6 +341,8 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         n_ff   = 192;
     } else if (arch == LLM_ARCH_NEMOTRON_H || arch == LLM_ARCH_NEMOTRON_H_MOE) {
         n_layer = 3;
+    } else if (arch == LLM_ARCH_MISTRAL_LARGE5) {
+        n_layer = 4; // the four kinds of block, see the pattern below
     } else if (arch == LLM_ARCH_METIS16) {
         n_layer = 4; // 2 passes over 2 physical layers, one attention and one Mamba-2
     } else if (arch == LLM_ARCH_CHAMELEON) {
@@ -947,6 +949,40 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
     ms.add_kv(LLM_KV_ACTIVATION_SITU_LINEAR_BETA, 25.0f);
     ms.add_kv(LLM_KV_KDA_GATE_LOWER_BOUND,        -5.0f);
 
+    if (arch == LLM_ARCH_MISTRAL_LARGE5) {
+        // gated DeltaProduct + dense FFN, sparse MQA + latent MoE, gated DeltaProduct + latent MoE, sparse MQA with the
+        // previous block's indexer + dense FFN; key and value heads of the delta rule differ, as in the NemoChonk previews
+        GGML_ASSERT(n_layer == 4);
+        ms.add_kv(LLM_KV_ML5_LAYER_PATTERN,            "M-*EME*-");
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT,         n_head);
+        ms.add_kv(LLM_KV_ATTENTION_HEAD_COUNT_KV,      std::vector<uint32_t>{0, 1, 0, 1});
+        ms.add_kv(LLM_KV_FEED_FORWARD_LENGTH,          std::vector<uint32_t>{n_ff, 64, 64, n_ff});
+        ms.add_kv(LLM_KV_ATTENTION_KEY_LENGTH,         uint32_t(128));
+        ms.add_kv(LLM_KV_ATTENTION_VALUE_LENGTH,       uint32_t(128));
+        ms.add_kv(LLM_KV_ML5_WIDE_RES_COUNT,           uint32_t(3));
+        ms.add_kv(LLM_KV_ML5_WIDE_RES_FORGET,          0.1f);
+        ms.add_kv(LLM_KV_ML5_ACT_TANH_CLAMP,           4.0f);
+        ms.add_kv(LLM_KV_SSM_CONV_KERNEL,              uint32_t(4));
+        ms.add_kv(LLM_KV_SSM_STATE_SIZE,               uint32_t(32));
+        ms.add_kv(LLM_KV_SSM_GROUP_COUNT,              uint32_t(4));
+        ms.add_kv(LLM_KV_SSM_TIME_STEP_RANK,           uint32_t(4));
+        ms.add_kv(LLM_KV_SSM_INNER_SIZE,               uint32_t(64));
+        ms.add_kv(LLM_KV_ML5_HOUSEHOLDER_COUNT,        uint32_t(3));
+        ms.add_kv(LLM_KV_ML5_DECAY_LOWER_BOUND,        -20.0f);
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(4));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(128));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      uint32_t(16));
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TYPES,      std::vector<uint32_t>{1, 1, 1, 0});
+        ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,   uint32_t(64));
+        ms.add_kv(LLM_KV_EXPERT_SHARED_COUNT,          uint32_t(1));
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_SCALE,         2.5f);
+        ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,          true);
+        ms.add_kv(LLM_KV_EXPERT_GATING_FUNC,           uint32_t(2)); // sigmoid
+        ms.add_kv(LLM_KV_EXPERT_LATENT_LENGTH,         uint32_t(64));
+        ms.add_kv(LLM_KV_ML5_FP8_KV_CACHE,             true);
+        ms.add_kv(LLM_KV_ML5_FP8_INDEXER,              true);
+    }
+
     for (uint32_t il = 0; il < n_layer; il++) {
         ggml_tensor t;
         memset(&t, 0, sizeof(ggml_tensor));
@@ -1198,6 +1234,7 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
 
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
+        case LLM_ARCH_MISTRAL_LARGE5:
         case LLM_ARCH_FLINT:
         case LLM_ARCH_ZAYA1:
         case LLM_ARCH_LLAMA4:
