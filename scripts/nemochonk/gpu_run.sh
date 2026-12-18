@@ -16,7 +16,7 @@
 # Environment:
 #   DEADLINE_S     seconds from the start after which no step starts and a running one is cut (default 19800): the
 #                  caller sets it well under the box's run limit, so that the outputs are uploaded. The steps' own
-#                  limits sum to 20,100 s in the reference mode and 17,100 s in the answer mode
+#                  limits sum to 20,700 s in the reference mode and 17,100 s in the answer mode
 #   JOBS           build parallelism (default nproc)
 #   CUDA_ARCH      CMAKE_CUDA_ARCHITECTURES (default 120, the RTX PRO 6000); NVCC the compiler (default
 #                  /usr/local/cuda/bin/nvcc, else the one on PATH)
@@ -228,6 +228,16 @@ mkdir -p "$out/logs/tiny_blocks_cuda_tf32" && cp "$work"/tiny_tf32/nano-nofp8/*.
 step readback_cublas_dense  600 rb "$B" "$out/readback_cublas_dense.json" --override-kv mistral-large5.attention.indexer.top_k=int:0
 step readback_cublas_ub8192 600 rb "$B" "$out/readback_cublas_ub8192.json" -ub 8192
 step readback_cublas_nofa   600 rb "$B" "$out/readback_cublas_nofa.json" -fa off
+# the cuBLAS path takes BF16 activations with F32 accumulation for the experts on cards ggml-cuda marks prefer_fp32_acc
+# (a Quadro / RTX brand by NVML), F16 with F16 accumulation on others; the compute type named, to see which the first
+# read-back had (the same values: BF16)
+rb_ct() { # compute-type bin out extra...
+    local ct=$1; shift
+    GGML_CUDA_CUBLAS_COMPUTE_TYPE=$ct rb "$@"
+}
+export -f rb_ct
+step readback_cublas_bf16   600 rb_ct bf16 "$B" "$out/readback_cublas_bf16.json"
+"$py" "$here/compare_readbacks.py" "$out/readback_cublas_bf16.json" "$out/readback_cublas.json" > "$out/cublas_bf16_vs_cublas.json" 2>/dev/null
 step answer                 600 "$B/llama-readback" -m "$gguf" --answer "$prompts" -o "$out/answers.json" -n 256 -ngl 99 -c 8192
 
 # the weights as stored, without the lab's MXFP8 rounding: only where the rounding changed a weight
