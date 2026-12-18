@@ -94,7 +94,12 @@ ids=[1]+[(i*7919)%5000+1000 for i in range(60)]
 json.dump({'prompts':[{'id':'a','ids':ids[:9]},{'id':'b','ids':ids}]}, open('$tiny/ids.json','w'))" &&
     "$A/llama-readback" -m "$tiny/bf16.gguf" --readback "$tiny/ids.json" -o "$out/tiny_cuda.json" -ngl 99 &&
     "$A/llama-readback" -m "$tiny/bf16.gguf" --readback "$tiny/ids.json" -o "$out/tiny_cpu.json" -ngl 0 --device none &&
-    "$B/llama-readback" -m "$tiny/bf16.gguf" --readback "$tiny/ids.json" -o "$out/tiny_cuda_cublas.json" -ngl 99
+    "$B/llama-readback" -m "$tiny/bf16.gguf" --readback "$tiny/ids.json" -o "$out/tiny_cuda_cublas.json" -ngl 99 &&
+    "$A/llama-readback" -m "$tiny/bf16.gguf" --readback "$tiny/ids.json" -o "$out/tiny_cuda_c8192.json" -ngl 99 -c 8192 &&
+    "$A/llama-readback" -m "$tiny/bf16.gguf" --readback "$tiny/ids.json" -o "$out/tiny_cuda_nofa.json" -ngl 99 -fa off &&
+    for v in cuda cuda_cublas cuda_c8192 cuda_nofa; do
+        "$py" "$here/compare_readbacks.py" "$out/tiny_cpu.json" "$out/tiny_$v.json" > "$out/tiny_cpu_vs_$v.json"
+    done
 }
 step tiny tiny_run
 step tiny_f32_blocks env PYTHON="$py" TOL=3e-3 "$here/run_tiny.sh" "$work/tiny_f32" "$model/tekken.json" "$A" nano fp8 -ngl 99
@@ -148,6 +153,7 @@ step readback_cublas         rb "$B" "$out/readback_cublas.json"
 step readback_default        rb "$A" "$out/readback_default.json"
 step readback_cublas_dense   rb "$B" "$out/readback_cublas_dense.json" --override-kv mistral-large5.attention.indexer.top_k=int:0
 step readback_cublas_ub8192  rb "$B" "$out/readback_cublas_ub8192.json" -ub 8192
+step readback_cublas_nofa    rb "$B" "$out/readback_cublas_nofa.json" -fa off
 
 # the weights as stored, without the lab's MXFP8 rounding: only where the rounding changed a weight
 changed=$("$py" -c "import json; print(json.load(open('$out/convert_report.json'))['mxfp8_values_changed'])" 2>/dev/null || echo unknown)
