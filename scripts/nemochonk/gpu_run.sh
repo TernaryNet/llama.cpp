@@ -136,10 +136,13 @@ if [ "$mode" = answer ]; then
     exit 0
 fi
 
-step python 600 setup_py
-step build_default 1800 build "$work/build-default" "llama-readback test-backend-ops test-llama-archs"
-step build_cublas  1500 build "$work/build-cublas" "llama-readback" -DGGML_CUDA_FORCE_CUBLAS=ON
+step python 600 setup_py || { note done '"no python"'; cat "$summary"; exit 0; }
+step build_default 1800 build "$work/build-default" "llama-readback test-backend-ops test-llama-archs" ||
+    { note done '"no build"'; cat "$summary"; exit 0; }
 A="$work/build-default/bin"; B="$work/build-cublas/bin"
+# without the cuBLAS build the read-backs it would make are made by the default one, and summary.json says so
+step build_cublas  1500 build "$work/build-cublas" "llama-readback" -DGGML_CUDA_FORCE_CUBLAS=ON ||
+    { B=$A; note cublas_build_missing true; }
 export A B
 
 # --- the tiny random model: the card against the CPU, several batches against one, the MXFP4 experts -------------
