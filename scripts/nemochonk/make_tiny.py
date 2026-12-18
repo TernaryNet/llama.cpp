@@ -26,7 +26,7 @@ PATTERN = "M-M*EMEM*E*-M"
 SHARING = ["off", "off", "off", "full", "off", "off", "off", "off", "shared", "off", "full", "off", "off"]
 
 
-def params(variant: str, fp8: bool = True) -> dict:
+def params(variant: str, fp8: bool = True, all_experts: bool = False, topk: int | None = None) -> dict:
     p = {
         "dim": 64,
         "n_layers": len(PATTERN),
@@ -112,6 +112,11 @@ def params(variant: str, fp8: bool = True) -> dict:
         },
         "converted": {"PackMxfp4RoutedExperts": True},
     }
+    if all_experts:
+        # every expert active, so that no near tie of the router picks another expert on another backend
+        p["moe"]["num_experts_per_tok"] = p["moe"]["num_experts"]
+    if topk is not None:
+        p["dsa"]["topk"] = topk
     if not fp8:
         p["dsa"]["fp8_indexer"] = False
         p["dsa"]["fp8_kv_cache"] = False
@@ -124,9 +129,10 @@ def params(variant: str, fp8: bool = True) -> dict:
     return p
 
 
-def make(out: pathlib.Path, tekken: pathlib.Path, variant: str, seed: int, fp8: bool) -> None:
+def make(out: pathlib.Path, tekken: pathlib.Path, variant: str, seed: int, fp8: bool, all_experts: bool = False,
+         topk: int | None = None) -> None:
     g = torch.Generator().manual_seed(seed)
-    p = params(variant, fp8)
+    p = params(variant, fp8, all_experts, topk)
     d, hd, nh, nkv = p["dim"], p["head_dim"], p["n_heads"], p["n_kv_heads"]
     gdp, moe, dsa = p["gdp"], p["moe"], p["dsa"]
     quantized = "quantization" in p
@@ -242,9 +248,11 @@ def main() -> None:
     ap.add_argument("--variant", choices=("nano", "flash"), default="nano")
     ap.add_argument("--seed", type=int, default=20261218)
     ap.add_argument("--no-fp8", action="store_true", help="dsa.fp8_kv_cache and dsa.fp8_indexer false")
+    ap.add_argument("--all-experts", action="store_true", help="every expert active (no router near ties)")
+    ap.add_argument("--topk", type=int, default=None, help="the indexer's top-k (default 8)")
     a = ap.parse_args()
     np.random.seed(a.seed)
-    make(a.out, a.tekken, a.variant, a.seed, not a.no_fp8)
+    make(a.out, a.tekken, a.variant, a.seed, not a.no_fp8, a.all_experts, a.topk)
 
 
 if __name__ == "__main__":

@@ -973,7 +973,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         // of tied keys at the top-k's edge differs between backends
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(16));
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(128));
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      uint32_t(16));
+        // a top-k as large as the context: a backend's last-bit difference in a score would otherwise pick another key
+        // at the top-k's edge; the selection itself is held by the tiny model's checks against PyTorch
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      uint32_t(256));
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_TYPES,      std::vector<uint32_t>{1, 1, 1, 0});
         ms.add_kv(LLM_KV_EXPERT_FEED_FORWARD_LENGTH,   uint32_t(64));
         ms.add_kv(LLM_KV_EXPERT_SHARED_COUNT,          uint32_t(1));

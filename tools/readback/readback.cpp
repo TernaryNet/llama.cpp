@@ -265,13 +265,18 @@ int main(int argc, char ** argv) {
             const std::string id = p.at("id").get<std::string>();
             const auto ids = ids_of_prompt(vocab, tmpls.get(), p);
             llama_memory_clear(mem, true);
+            // the prompt in pieces of the context's batch, the last position's logits kept
             common_batch batch(ctx);
             for (size_t i = 0; i < ids.size(); ++i) {
                 batch.add(ids[i], (llama_pos) i, 0, i + 1 == ids.size());
             }
-            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
-                LOG_ERR("%s: decoding the prompt failed\n", id.c_str());
-                return 1;
+            const int32_t n_batch = (int32_t) llama_n_batch(ctx);
+            for (int32_t off = 0; off < (int32_t) ids.size(); off += n_batch) {
+                const int32_t n = std::min<int32_t>(n_batch, (int32_t) ids.size() - off);
+                if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get_sub_batch(off, n)) != 0) {
+                    LOG_ERR("%s: decoding the prompt failed\n", id.c_str());
+                    return 1;
+                }
             }
             std::vector<llama_token> written;
             std::string text;

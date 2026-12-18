@@ -14,7 +14,8 @@ d="$work/$variant-$fp8"
 rm -rf "$d"; mkdir -p "$d"
 # on a failure, the last lines of every log of this run
 trap 'for f in "$d"/*.log; do echo "== $f"; tail -20 "$f"; done' ERR
-"$py" "$here/make_tiny.py" "$d/ckpt" --tekken "$tekken" --variant "$variant" $([ "$fp8" = nofp8 ] && echo --no-fp8)
+# shellcheck disable=SC2086
+"$py" "$here/make_tiny.py" "$d/ckpt" --tekken "$tekken" --variant "$variant" $([ "$fp8" = nofp8 ] && echo --no-fp8) ${TINY_ARGS:-}
 NEMOCHONK_EXPERTS_F32=1 PYTHONPATH="$root/gguf-py" "$py" "$root/convert_hf_to_gguf.py" --mistral-format --outtype f32 \
     --outfile "$d/f32.gguf" "$d/ckpt" > "$d/convert.log" 2>&1
 "$py" -c "

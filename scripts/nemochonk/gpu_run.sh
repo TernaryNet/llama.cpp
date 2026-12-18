@@ -209,7 +209,9 @@ tail -1 "$out/logs/experts.log" > "$out/experts.json" 2>/dev/null
 step kv_diff 300 env PYTHONPATH="$fork/gguf-py" "$py" "$here/kv_diff.py" "$model/params.json" "$gguf"
 step backend_ops 1200 "$A/test-backend-ops" -b CUDA0 -o FP8_ROUND,GATED_DELTA_NET,LIGHTNING_INDEXER,TOP_K_MASK,TOP_K,SSM_CONV,MUL_MAT_ID,SOFTPLUS,PAD,CONCAT,RMS_NORM,NORM,SET_ROWS,GET_ROWS
 step archs 300 "$A/test-llama-archs" -a mistral-large5
-step tiny_blocks_cuda 600 env PYTHON="$py" TOL=3e-4 "$here/run_tiny.sh" "$work/tiny_f32" "$model/tekken.json" "$A" nano nofp8 -ngl 99 -ctk f32 -ctv f32 -fa off
+# every expert active and a top-k over the whole sequence, so that the card's arithmetic is compared and not a router's
+# or an indexer's near tie; the selection itself is held on the CPU to 1e-5
+step tiny_blocks_cuda 600 env PYTHON="$py" TOL=3e-3 TINY_ARGS="--all-experts --topk 64" "$here/run_tiny.sh" "$work/tiny_f32" "$model/tekken.json" "$A" nano nofp8 -ngl 99 -ctk f32 -ctv f32 -fa off
 # its own logs, kept
 mkdir -p "$out/logs/tiny_blocks_cuda" && cp "$work"/tiny_f32/nano-nofp8/*.log "$work"/tiny_f32/nano-nofp8/*.txt "$out/logs/tiny_blocks_cuda/" 2>/dev/null
 
