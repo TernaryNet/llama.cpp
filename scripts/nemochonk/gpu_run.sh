@@ -16,7 +16,7 @@
 # Environment:
 #   DEADLINE_S     seconds from the start after which no step starts and a running one is cut (default 19800): the
 #                  caller sets it well under the box's run limit, so that the outputs are uploaded. The steps' own
-#                  limits sum to 19,800 s in the reference mode and 17,100 s in the answer mode
+#                  limits sum to 20,100 s in the reference mode and 17,100 s in the answer mode
 #   JOBS           build parallelism (default nproc)
 #   CUDA_ARCH      CMAKE_CUDA_ARCHITECTURES (default 120, the RTX PRO 6000); NVCC the compiler (default
 #                  /usr/local/cuda/bin/nvcc, else the one on PATH)
@@ -209,6 +209,8 @@ tail -1 "$out/logs/experts.log" > "$out/experts.json" 2>/dev/null
 step kv_diff 300 env PYTHONPATH="$fork/gguf-py" "$py" "$here/kv_diff.py" "$model/params.json" "$gguf"
 step backend_ops 1200 "$A/test-backend-ops" -b CUDA0 -o FP8_ROUND,GATED_DELTA_NET,LIGHTNING_INDEXER,TOP_K_MASK,TOP_K,SSM_CONV,MUL_MAT_ID,SOFTPLUS,PAD,CONCAT,RMS_NORM,NORM,SET_ROWS,GET_ROWS
 step archs 300 "$A/test-llama-archs" -a mistral-large5
+# the same with the delta rule on its step-by-step F32 kernel: separates the chunked MMA kernel's error from the graph's
+step archs_nomma 300 env GGML_CUDA_NO_GDN_MMA=1 "$A/test-llama-archs" -a mistral-large5
 # every expert active and a top-k over the whole sequence, so that the card's arithmetic is compared and not a router's
 # or an indexer's near tie (the selection itself is held on the CPU to 1e-5); the delta rule by its step-by-step F32
 # kernel (GGML_CUDA_NO_GDN_MMA), so that the card is held to F32 as the CPU is
