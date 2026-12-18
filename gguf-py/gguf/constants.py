@@ -360,6 +360,8 @@ class Keys:
         DECAY_LOWER_BOUND  = "{arch}.ssm.decay_lower_bound"
         ACT_TANH_CLAMP     = "{arch}.activation_tanh_clamp"
         EXPERT_BIAS_LOGITS = "{arch}.expert_bias_on_logits"
+        FP8_KV_CACHE       = "{arch}.fp8_kv_cache"
+        FP8_INDEXER        = "{arch}.fp8_indexer"
 
     class KDA:
         HEAD_DIM         = "{arch}.kda.head_dim"

@@ -21,7 +21,11 @@
 
 #include <nlohmann/json.hpp>
 
+#include "ggml-backend.h"
+
 #include <algorithm>
+#include <cstring>
+#include <filesystem>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -29,6 +33,67 @@
 #include <vector>
 
 using json = nlohmann::ordered_json;
+
+// --dump DIR: every named graph tensor whose name (without the layer suffix) is in --dump-names is written as
+// DIR/<prompt>/<name>.bin: four int64 ne, then the values as float32, ne[0] fastest
+struct dump_state {
+    std::string dir;
+    std::vector<std::string> names;
+    std::vector<uint8_t> buf;
+};
+
+static bool dump_wanted(const dump_state & st, const char * name) {
+    std::string n = name;
+    const size_t dash = n.rfind('-');
+    const std::string base = dash == std::string::npos ? n : n.substr(0, dash);
+    for (const auto & w : st.names) {
+        if (w == n || w == base) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool dump_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    auto * st = (dump_state *) user_data;
+    if (st->dir.empty() || !dump_wanted(*st, t->name)) {
+        return !ask;
+    }
+    if (ask) {
+        return true;
+    }
+    if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_I32) {
+        return true;
+    }
+    const size_t nbytes = ggml_nbytes(t);
+    st->buf.resize(nbytes);
+    ggml_backend_tensor_get(t, st->buf.data(), 0, nbytes);
+    std::vector<float> out;
+    out.reserve(ggml_nelements(t));
+    for (int64_t i3 = 0; i3 < t->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < t->ne[2]; ++i2) {
+            for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
+                for (int64_t i0 = 0; i0 < t->ne[0]; ++i0) {
+                    const size_t off = i0*t->nb[0] + i1*t->nb[1] + i2*t->nb[2] + i3*t->nb[3];
+                    if (t->type == GGML_TYPE_F32) {
+                        float v;
+                        memcpy(&v, st->buf.data() + off, sizeof(v));
+                        out.push_back(v);
+                    } else {
+                        int32_t v;
+                        memcpy(&v, st->buf.data() + off, sizeof(v));
+                        out.push_back((float) v);
+                    }
+                }
+            }
+        }
+    }
+    std::ofstream f(st->dir + "/" + t->name + ".bin", std::ios::binary);
+    const int64_t ne[4] = { t->ne[0], t->ne[1], t->ne[2], t->ne[3] };
+    f.write((const char *) ne, sizeof(ne));
+    f.write((const char *) out.data(), out.size()*sizeof(float));
+    return true;
+}
 
 static json read_json(const std::string & path) {
     std::ifstream f(path);
@@ -83,6 +148,7 @@ int main(int argc, char ** argv) {
     std::string in_tokenize;
     std::string out_path;
     int top = 20;
+    dump_state dump;
 
     // the tool's own arguments, taken out before the common parser sees the rest
     std::vector<char *> rest = { argv[0] };
@@ -96,6 +162,22 @@ int main(int argc, char ** argv) {
             out_path = argv[++i];
         } else if (a == "--top" && i + 1 < argc) {
             top = std::stoi(argv[++i]);
+        } else if (a == "--dump" && i + 1 < argc) {
+            dump.dir = argv[++i];
+        } else if (a == "--dump-names" && i + 1 < argc) {
+            std::string list = argv[++i];
+            size_t at = 0;
+            while (at <= list.size()) {
+                const size_t comma = list.find(',', at);
+                const std::string one = list.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+                if (!one.empty()) {
+                    dump.names.push_back(one);
+                }
+                if (comma == std::string::npos) {
+                    break;
+                }
+                at = comma + 1;
+            }
         } else {
             rest.push_back(argv[i]);
         }
@@ -148,6 +230,13 @@ int main(int argc, char ** argv) {
         return 0;
     }
 
+    const std::string dump_root = dump.dir;
+    if (!dump_root.empty()) {
+        params.cb_eval           = dump_cb;
+        params.cb_eval_user_data = &dump;
+        params.warmup            = false;
+    }
+
     common_init_result_ptr init = common_init_from_params(params);
     llama_model   * model = init->model();
     llama_context * ctx   = init->context();
@@ -177,6 +266,10 @@ int main(int argc, char ** argv) {
         }
 
         llama_memory_clear(mem, true);
+        if (!dump_root.empty()) {
+            dump.dir = dump_root + "/" + id;
+            std::filesystem::create_directories(dump.dir);
+        }
 
         // all the positions in one llama_decode call: the context splits it into ubatches of -ub
         llama_batch batch = llama_batch_init(n, 0, 1);

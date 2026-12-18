@@ -98,6 +98,8 @@ void llama_model_mistral_large5::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_EXPERT_GATING_FUNC,     hparams.expert_gating_func);
     ml.get_key(LLM_KV_EXPERT_LATENT_LENGTH,   hparams.n_expert_latent);
     ml.get_key(LLM_KV_ML5_EXPERT_BIAS_LOGITS, hparams.ml5_bias_on_logits, false);
+    ml.get_key(LLM_KV_ML5_FP8_KV_CACHE,       hparams.ml5_fp8_kv_cache, false);
+    ml.get_key(LLM_KV_ML5_FP8_INDEXER,        hparams.ml5_fp8_indexer, false);
     GGML_ASSERT(hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID);
 
     type = LLM_TYPE_UNKNOWN;
@@ -361,8 +363,12 @@ ggml_tensor * llama_model_mistral_large5::graph::build_sparse(ggml_tensor * x, c
     ggml_tensor * v = build_lora_mm(layer.wv, x);
 
     // the FP8 cache: a power-of-two scale per 128 values of a token's K and of its V
-    k = ggml_fp8_round(ctx0, k, 128, 0.0f);
-    v = ggml_fp8_round(ctx0, v, 128, 0.0f);
+    if (hparams.ml5_fp8_kv_cache) {
+        cb(k, "Kcur_pre_fp8", il);
+        cb(v, "Vcur_pre_fp8", il);
+        k = ggml_fp8_round(ctx0, k, 128, 0.0f);
+        v = ggml_fp8_round(ctx0, v, 128, 0.0f);
+    }
 
     q = ggml_reshape_3d(ctx0, q, n_embd_head_k, n_head,      n_tokens);
     k = ggml_reshape_3d(ctx0, k, n_embd_head_k, n_head_kv_i, n_tokens);
@@ -381,13 +387,19 @@ ggml_tensor * llama_model_mistral_large5::graph::build_sparse(ggml_tensor * x, c
 
         ggml_tensor * iq = build_norm(x, layer.indexer_q_norm, layer.indexer_q_norm_b, LLM_NORM, il);
         iq = build_lora_mm(layer.indexer_attn_q_b, iq);
-        iq = ggml_fp8_round(ctx0, iq, n_idx_dim, 1e-10f);
+        if (hparams.ml5_fp8_indexer) {
+            cb(iq, "indexer_q_pre_fp8", il);
+            iq = ggml_fp8_round(ctx0, iq, n_idx_dim, 1e-10f);
+        }
         iq = ggml_reshape_3d(ctx0, iq, n_idx_dim, n_idx_head, n_tokens);
         cb(iq, "indexer_q", il);
 
         ggml_tensor * ik = build_lora_mm(layer.indexer_attn_k, x);
         ik = build_norm(ik, layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, il);
-        ik = ggml_fp8_round(ctx0, ik, n_idx_dim, 1e-10f);
+        if (hparams.ml5_fp8_indexer) {
+            cb(ik, "indexer_k_pre_fp8", il);
+            ik = ggml_fp8_round(ctx0, ik, n_idx_dim, 1e-10f);
+        }
         ik = ggml_reshape_3d(ctx0, ik, n_idx_dim, 1, n_tokens);
         cb(ik, "indexer_k", il);
 

@@ -240,6 +240,8 @@ struct llama_hparams {
     float    ml5_decay_lower_bound = -INFINITY; // clamp of the log decay
     float    ml5_act_clamp         = 0.0f;      // r(x) = relu(c*tanh(x/c))^2
     bool     ml5_bias_on_logits    = false;     // the router bias is added to the logits (else to the sigmoid scores)
+    bool     ml5_fp8_kv_cache      = false;     // K and V rounded as an e4m3 cache with power-of-two scales keeps them
+    bool     ml5_fp8_indexer       = false;     // the indexer's q and k rounded the same way
     std::array<uint32_t, LLAMA_MAX_LAYERS> ml5_ffn_type; // 0 none, 1 dense, 2 latent MoE
     float    situ_beta            = 1.0f;
     float    situ_linear_beta     = 0.0f;   // 0 = no linear-beta transform on the up branch

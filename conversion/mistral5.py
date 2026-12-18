@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from typing import Callable, Iterable, TYPE_CHECKING, cast
 
@@ -105,6 +106,7 @@ class MistralLarge5Model(MistralModel):
         # MistralModel falls back to the LLAMA arch for params.json without llama_4_scaling
         self.model_arch = gguf.MODEL_ARCH.MISTRAL_LARGE5
         self.gguf_writer.arch = gguf.MODEL_ARCH_NAMES[self.model_arch]
+        self.gguf_writer.add_architecture()
 
         hp = self.hparams
         self.pattern: str = hp["hybrid_layer_pattern"]
@@ -211,9 +213,9 @@ class MistralLarge5Model(MistralModel):
             w.add_indexer_top_k(dsa["topk"])
             w.add_indexer_types(self.block_indexer_full)
             w.add_layer_norm_eps(dsa.get("norm_eps", 1e-6))
-            for key in ("fp8_indexer", "fp8_kv_cache"):
-                if not dsa.get(key, False):
-                    logger.warning(f"dsa.{key} is false: the graph rounds as if it were true")
+            # the lab's engine keeps K and V in an FP8 cache and runs the indexer in FP8 when these say so
+            w.add_bool(gguf.Keys.ML5.FP8_KV_CACHE.format(arch=arch), bool(dsa.get("fp8_kv_cache", False)))
+            w.add_bool(gguf.Keys.ML5.FP8_INDEXER.format(arch=arch), bool(dsa.get("fp8_indexer", True)))
 
         w.add_expert_count(moe["num_experts"])
         w.add_expert_used_count(moe["num_experts_per_tok"])
@@ -257,6 +259,10 @@ class MistralLarge5Model(MistralModel):
             self.left_out[name] = why
             return
 
+        if name.startswith("blk."):
+            # made by generate_extra_tensors
+            yield name, data_torch
+            return
         if name.endswith(".qscale_weight"):
             # used with its weight
             return
@@ -326,8 +332,10 @@ class MistralLarge5Model(MistralModel):
         return super().tensor_force_quant(name, new_name, bid, n_dims)
 
     def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
-        # the experts of each MoE symbol, one MXFP4 tensor a projection, streamed an expert at a time
+        # the experts of each MoE symbol, one MXFP4 tensor a projection, streamed an expert at a time; for tests,
+        # NEMOCHONK_EXPERTS_F32=1 writes their decoded values as F32 instead (lab: dequantize_mxfp4_e8m0)
         n_expert = self.hparams["moe"]["num_experts"]
+        experts_f32 = os.environ.get("NEMOCHONK_EXPERTS_F32", "0") == "1"
         for sub, sym in enumerate(self.pattern):
             if sym != "E":
                 continue
@@ -335,6 +343,18 @@ class MistralLarge5Model(MistralModel):
             for proj, key in (("w1", gguf.MODEL_TENSOR.FFN_UP_EXP), ("w2", gguf.MODEL_TENSOR.FFN_DOWN_EXP)):
                 names = [f"layers.{sub}.experts.{e}.{proj}" for e in range(n_expert)]
                 pairs = [(self.model_tensors[n + ".weight"], self.model_tensors[n + ".weight_scale"]) for n in names]
+                if experts_f32:
+                    lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0])
+                    full = []
+                    for wt, sc in pairs:
+                        raw = LazyTorchTensor.to_eager(wt()).view(torch.uint8)
+                        scale = LazyTorchTensor.to_eager(sc()).view(torch.uint8)
+                        vals = torch.stack((lut[(raw & 0xF).long()], lut[(raw >> 4).long()]), dim=-1).view(*scale.shape, 32)
+                        vals = vals * torch.pow(2.0, scale.float() - 127.0).unsqueeze(-1)
+                        full.append(vals.reshape(raw.shape[0], -1))
+                    self.gguf_writer.add_tensor(self.format_tensor_name(key, blk), torch.stack(full).numpy(),
+                                                raw_dtype=gguf.GGMLQuantizationType.F32)
+                    continue
                 rows, packed_cols = pairs[0][0]().shape
 
                 def chunks(pairs=pairs) -> Iterable[np.ndarray]:

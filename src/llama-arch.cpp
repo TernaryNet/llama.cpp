@@ -439,6 +439,8 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_ML5_DECAY_LOWER_BOUND,  "%s.ssm.decay_lower_bound"  },
     { LLM_KV_ML5_ACT_TANH_CLAMP,     "%s.activation_tanh_clamp"  },
     { LLM_KV_ML5_EXPERT_BIAS_LOGITS, "%s.expert_bias_on_logits"  },
+    { LLM_KV_ML5_FP8_KV_CACHE,       "%s.fp8_kv_cache"           },
+    { LLM_KV_ML5_FP8_INDEXER,        "%s.fp8_indexer"            },
 
     { LLM_KV_WKV_HEAD_SIZE, "%s.wkv.head_size" },
 
