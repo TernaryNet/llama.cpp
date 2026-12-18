@@ -12,7 +12,9 @@
 #   WORK_DIR       scratch: builds, the Python environment, the GGUFs (about 2x the checkpoint's size)
 #
 # Environment: JOBS (build parallelism, default nproc), SKIP_BF16_STORED=1 to skip the read-back of the weights as
-# stored (only made when the MXFP8 rounding changed any weight).
+# stored (only made when the MXFP8 rounding changed any weight), MODE=answer for a model with no reference (Flash):
+# one build, the converter, the GGUF's metadata, the prompts' ids and a greedy answer to each prompt, over every card
+# (READBACK_JSON is then not read), with ANSWER_ARGS for placement (default "-fit on").
 set -uo pipefail
 fork=$(cd "${1:?fork dir}" && pwd); model=$(cd "${2:?model dir}" && pwd); refrb=${3:?readback.json}
 prompts=${4:?prompts.json}; out=${5:?out dir}; work=${6:?work dir}
@@ -63,6 +65,30 @@ setup_py() {
         "transformers==5.27.1" "pyyaml" "tqdm" "requests"
 }
 step python setup_py
+
+mode=${MODE:-reference}
+note mode "\"$mode\""
+
+if [ "$mode" = answer ]; then
+    build() {
+        cmake -S "$fork" -B "$work/build-default" -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native \
+            -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF &&
+        cmake --build "$work/build-default" -j "$jobs" --target llama-readback
+    }
+    step build_default build
+    A="$work/build-default/bin"
+    gguf="$work/model-bf16.gguf"
+    step convert env NEMOCHONK_REPORT="$out/convert_report.json" PYTHONPATH="$fork/gguf-py" \
+        "$py" "$fork/convert_hf_to_gguf.py" --mistral-format --outtype bf16 --outfile "$gguf" "$model"
+    ls -l "$gguf" > "$out/logs/gguf_size.txt" 2>&1
+    step tokenize "$A/llama-readback" -m "$gguf" --tokenize "$prompts" -o "$out/fork_prompt_ids.json"
+    # shellcheck disable=SC2086
+    step answer "$A/llama-readback" -m "$gguf" --answer "$prompts" -o "$out/answers.json" -n 256 -ngl 99 -c 8192 ${ANSWER_ARGS:--fit on}
+    nvidia-smi > "$out/logs/cards_after.txt" 2>&1
+    note done "true"
+    cat "$summary"
+    exit 0
+fi
 
 # --- builds: the default CUDA path, and one that never takes the 8-bit-activation kernels (cuBLAS, F16) ---------
 build() { # dir extra-cmake-args...
@@ -154,6 +180,7 @@ step readback_default        rb "$A" "$out/readback_default.json"
 step readback_cublas_dense   rb "$B" "$out/readback_cublas_dense.json" --override-kv mistral-large5.attention.indexer.top_k=int:0
 step readback_cublas_ub8192  rb "$B" "$out/readback_cublas_ub8192.json" -ub 8192
 step readback_cublas_nofa    rb "$B" "$out/readback_cublas_nofa.json" -fa off
+step answer "$B/llama-readback" -m "$gguf" --answer "$prompts" -o "$out/answers.json" -n 256 -ngl 99 -c 8192
 
 # the weights as stored, without the lab's MXFP8 rounding: only where the rounding changed a weight
 changed=$("$py" -c "import json; print(json.load(open('$out/convert_report.json'))['mxfp8_values_changed'])" 2>/dev/null || echo unknown)

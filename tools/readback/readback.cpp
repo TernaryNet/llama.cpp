@@ -12,6 +12,9 @@
 //       {"id", "text"} (tokenized with the BOS, special tokens not parsed) or {"id", "messages"} (rendered by the
 //       GGUF's chat template with the generation prompt; template text parsed for special tokens, message text
 //       not). OUT is {"prompts": [{"id", "ids"}]}.
+//   llama-readback -m MODEL --answer PROMPTS.json -o OUT.json [-n 128] [common options]
+//       each prompt's ids as --tokenize makes them, then up to -n tokens written greedily after them; OUT is
+//       {"prompts": [{"id", "ids", "answer_ids", "answer"}]}.
 
 #include "arg.h"
 #include "chat.h"
@@ -146,6 +149,7 @@ int main(int argc, char ** argv) {
     common_params params;
     std::string in_readback;
     std::string in_tokenize;
+    std::string in_answer;
     std::string out_path;
     int top = 20;
     dump_state dump;
@@ -158,6 +162,8 @@ int main(int argc, char ** argv) {
             in_readback = argv[++i];
         } else if (a == "--tokenize" && i + 1 < argc) {
             in_tokenize = argv[++i];
+        } else if (a == "--answer" && i + 1 < argc) {
+            in_answer = argv[++i];
         } else if ((a == "-o" || a == "--out") && i + 1 < argc) {
             out_path = argv[++i];
         } else if (a == "--top" && i + 1 < argc) {
@@ -182,8 +188,8 @@ int main(int argc, char ** argv) {
             rest.push_back(argv[i]);
         }
     }
-    if ((in_readback.empty() == in_tokenize.empty()) || out_path.empty()) {
-        fprintf(stderr, "usage: %s -m MODEL (--readback IN.json | --tokenize PROMPTS.json) -o OUT.json [--top N] [common options]\n", argv[0]);
+    if (((int) !in_readback.empty() + (int) !in_tokenize.empty() + (int) !in_answer.empty()) != 1 || out_path.empty()) {
+        fprintf(stderr, "usage: %s -m MODEL (--readback IN.json | --tokenize PROMPTS.json | --answer PROMPTS.json) -o OUT.json [--top N] [-n N] [common options]\n", argv[0]);
         return 2;
     }
 
@@ -195,7 +201,7 @@ int main(int argc, char ** argv) {
     llama_backend_init();
     llama_numa_init(params.numa);
 
-    json in = read_json(in_readback.empty() ? in_tokenize : in_readback);
+    json in = read_json(!in_readback.empty() ? in_readback : (!in_tokenize.empty() ? in_tokenize : in_answer));
     const json prompts = prompts_of(in);
 
     if (!in_readback.empty()) {
@@ -250,6 +256,45 @@ int main(int argc, char ** argv) {
     json out_prompts = json::array();
 
     llama_memory_t mem = llama_get_memory(ctx);
+
+    if (!in_answer.empty()) {
+        common_chat_templates_ptr tmpls = common_chat_templates_init(model, params.chat_template);
+        const int n_write = params.n_predict > 0 ? params.n_predict : 128;
+        for (const auto & p : prompts) {
+            const std::string id = p.at("id").get<std::string>();
+            const auto ids = ids_of_prompt(vocab, tmpls.get(), p);
+            llama_memory_clear(mem, true);
+            common_batch batch(ctx);
+            for (size_t i = 0; i < ids.size(); ++i) {
+                batch.add(ids[i], (llama_pos) i, 0, i + 1 == ids.size());
+            }
+            if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                LOG_ERR("%s: decoding the prompt failed\n", id.c_str());
+                return 1;
+            }
+            std::vector<llama_token> written;
+            std::string text;
+            for (int k = 0; k < n_write; ++k) {
+                const float * logits = llama_get_logits_ith(ctx, -1);
+                const llama_token t = (llama_token) (std::max_element(logits, logits + n_vocab) - logits);
+                written.push_back(t);
+                if (llama_vocab_is_eog(vocab, t)) {
+                    break;
+                }
+                text += common_token_to_piece(ctx, t, true);
+                common_batch next(ctx);
+                next.add(t, (llama_pos) (ids.size() + k), 0, true);
+                if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, next.get()) != 0) {
+                    LOG_ERR("%s: decoding the answer failed\n", id.c_str());
+                    return 1;
+                }
+            }
+            LOG_INF("%s: %zu ids, %zu written: %s\n", id.c_str(), ids.size(), written.size(), text.c_str());
+            out_prompts.push_back({ { "id", id }, { "ids", ids }, { "answer_ids", written }, { "answer", text } });
+        }
+        write_json(out_path, { { "prompts", out_prompts } });
+        return 0;
+    }
     const int n_ubatch = (int) llama_n_ubatch(ctx);
     double sum_own = 0.0;
     size_t n_own = 0;
