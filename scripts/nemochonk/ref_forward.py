@@ -7,7 +7,8 @@ is that form (the function's name and file are given), not a reading of it.
     ref_forward.py CKPT_DIR IDS_JSON OUT_DIR [--variant-negative NAME]
 
 writes OUT_DIR/<prompt id>/<name>-<block>.npy for the intermediates the fork's graph names (see check_tiny.py) and
-the logits. --variant-negative runs a deliberately wrong mixer, for the negative control.
+the logits. --variant-negative runs a deliberately wrong mixer, for the negative control: `decay_every_step` (the
+delta rule's decay at every Householder step) or `attention_scale` (the sparse attention's scores scaled by 1/d).
 """
 
 import argparse
@@ -308,7 +309,8 @@ def forward(ck: Checkpoint, ids: list[int], negative=None):
                 sel.scatter_(1, top, True)
                 prev_sel = sel & causal
             sel = prev_sel if prev_sel is not None else causal
-            att = torch.einsum("thd,sd->ths", q, k) * hd ** -0.5
+            # negative control of the sparse mixer: the scores scaled by the head size, not its square root
+            att = torch.einsum("thd,sd->ths", q, k) * (hd ** -1.0 if negative == "attention_scale" else hd ** -0.5)
             att = att.masked_fill(~sel[:, None, :], float("-inf"))
             o = torch.einsum("ths,sd->thd", torch.softmax(att, -1), v)
             dumps[f"kqv_out-{il}"] = o.reshape(T, nh * hd)
@@ -359,7 +361,7 @@ def main() -> None:
     ap.add_argument("ckpt", type=pathlib.Path)
     ap.add_argument("ids", type=pathlib.Path)
     ap.add_argument("out", type=pathlib.Path)
-    ap.add_argument("--variant-negative", default=None, choices=(None, "decay_every_step"))
+    ap.add_argument("--variant-negative", default=None, choices=(None, "decay_every_step", "attention_scale"))
     a = ap.parse_args()
     ck = Checkpoint(a.ckpt)
     for prompt in json.loads(a.ids.read_text())["prompts"]:

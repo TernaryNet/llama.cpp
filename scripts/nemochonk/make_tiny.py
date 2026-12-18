@@ -116,6 +116,8 @@ def params(variant: str, fp8: bool = True) -> dict:
         p["dsa"]["fp8_indexer"] = False
         p["dsa"]["fp8_kv_cache"] = False
     if variant == "flash":
+        # Flash has 8 indexer heads, which the CUDA indexer takes padded to 16
+        p["dsa"]["n_heads"] = 8
         p["moe"]["router_bias_space"] = "logit"
         p["gdp"]["decay"]["lower_bound"] = -0.5
         del p["quantization"]
