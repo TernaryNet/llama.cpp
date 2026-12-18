@@ -163,6 +163,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_DFLASH,           "dflash"           },
     { LLM_ARCH_MISTRAL4,         "mistral4"         },
     { LLM_ARCH_MISTRAL_LARGE4,   "mistral-large4"   },
+    { LLM_ARCH_MISTRAL_LARGE5,   "mistral-large5"   },
     { LLM_ARCH_PADDLEOCR,        "paddleocr"        },
     { LLM_ARCH_MIMO2,            "mimo2"            },
     { LLM_ARCH_STEP35,           "step35"           },
@@ -431,6 +432,13 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_KDA_HEAD_DIM,         "%s.kda.head_dim"         },
     { LLM_KV_KDA_SAFE_GATE,        "%s.kda.safe_gate"        },
     { LLM_KV_KDA_GATE_LOWER_BOUND, "%s.kda.gate_lower_bound" },
+    { LLM_KV_ML5_LAYER_PATTERN,      "%s.hybrid_layer_pattern"   },
+    { LLM_KV_ML5_WIDE_RES_COUNT,     "%s.wide_residual.count"    },
+    { LLM_KV_ML5_WIDE_RES_FORGET,    "%s.wide_residual.max_forget" },
+    { LLM_KV_ML5_HOUSEHOLDER_COUNT,  "%s.ssm.householder_count"  },
+    { LLM_KV_ML5_DECAY_LOWER_BOUND,  "%s.ssm.decay_lower_bound"  },
+    { LLM_KV_ML5_ACT_TANH_CLAMP,     "%s.activation_tanh_clamp"  },
+    { LLM_KV_ML5_EXPERT_BIAS_LOGITS, "%s.expert_bias_on_logits"  },
 
     { LLM_KV_WKV_HEAD_SIZE, "%s.wkv.head_size" },
 
@@ -736,6 +744,15 @@ static const std::map<llm_tensor, const char *> LLM_TENSOR_NAMES = {
     { LLM_TENSOR_FFN_ROUTED_DOWN,                        "blk.%d.ffn_routed_down" },
     { LLM_TENSOR_FFN_ROUTED_UP,                          "blk.%d.ffn_routed_up" },
     { LLM_TENSOR_FFN_ROUTED_NORM,                        "blk.%d.ffn_routed_norm" },
+    { LLM_TENSOR_WRES_ATTN_READ,                         "blk.%d.wres_attn_read" },
+    { LLM_TENSOR_WRES_ATTN_WRITE,                        "blk.%d.wres_attn_write" },
+    { LLM_TENSOR_WRES_ATTN_RETAIN,                       "blk.%d.wres_attn_retain" },
+    { LLM_TENSOR_WRES_FFN_READ,                          "blk.%d.wres_ffn_read" },
+    { LLM_TENSOR_WRES_FFN_WRITE,                         "blk.%d.wres_ffn_write" },
+    { LLM_TENSOR_WRES_FFN_RETAIN,                        "blk.%d.wres_ffn_retain" },
+    { LLM_TENSOR_WRES_SHORTCUT_READ,                     "blk.%d.wres_shortcut_read" },
+    { LLM_TENSOR_OUTPUT_WRES_READ,                       "output_wres_read" },
+    { LLM_TENSOR_FFN_SHORTCUT_NORM,                      "blk.%d.ffn_shortcut_norm" },
     { LLM_TENSOR_VALUE_EMBD,                             "value_embd" },
     { LLM_TENSOR_ATTN_VE_GATE,                           "blk.%d.attn_ve_gate" },
     { LLM_TENSOR_ATTN_XSA_ALPHA,                         "blk.%d.attn_xsa_alpha" },
@@ -1184,6 +1201,15 @@ static const std::map<llm_tensor, llm_tensor_info> LLM_TENSOR_INFOS = {
     {LLM_TENSOR_FFN_ROUTED_DOWN,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_FFN_ROUTED_UP,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_FFN_ROUTED_NORM,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_WRES_ATTN_READ,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_WRES_ATTN_WRITE,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_WRES_ATTN_RETAIN,           {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_WRES_FFN_READ,              {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_WRES_FFN_WRITE,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_WRES_FFN_RETAIN,            {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_WRES_SHORTCUT_READ,         {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
+    {LLM_TENSOR_OUTPUT_WRES_READ,           {LLM_TENSOR_LAYER_OUTPUT,    GGML_OP_MUL}},
+    {LLM_TENSOR_FFN_SHORTCUT_NORM,          {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
     {LLM_TENSOR_VALUE_EMBD,                 {LLM_TENSOR_LAYER_INPUT,     GGML_OP_GET_ROWS}},
     {LLM_TENSOR_ATTN_VE_GATE,               {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL_MAT}},
     {LLM_TENSOR_ATTN_XSA_ALPHA,             {LLM_TENSOR_LAYER_REPEATING, GGML_OP_MUL}},
@@ -1540,6 +1566,7 @@ bool llm_arch_is_hybrid(const llm_arch & arch) {
         case LLM_ARCH_BAILINGMOE3:
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_KIMI_K31:
+        case LLM_ARCH_MISTRAL_LARGE5:
         case LLM_ARCH_RAON1_MINI:
         case LLM_ARCH_GLM5_NEXT:
         case LLM_ARCH_QWEN35:

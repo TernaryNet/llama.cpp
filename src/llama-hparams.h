@@ -232,6 +232,15 @@ struct llama_hparams {
     uint32_t n_expert_latent      = 0;      // routed_expert_hidden_size (0 = experts run at n_embd)
     uint32_t attn_res_block_size  = 0;      // 0 = no cross-layer attention residuals
     float    kda_gate_lower_bound = -INFINITY;
+
+    // mistral-large5 (NemoChonk): wide residual streams, gated DeltaProduct, clamped squared ReLU
+    uint32_t ml5_n_wres            = 0;         // residual streams (0 = not ML5)
+    float    ml5_wres_max_forget   = 0.0f;
+    uint32_t ml5_n_householder     = 1;         // delta-rule steps a token
+    float    ml5_decay_lower_bound = -INFINITY; // clamp of the log decay
+    float    ml5_act_clamp         = 0.0f;      // r(x) = relu(c*tanh(x/c))^2
+    bool     ml5_bias_on_logits    = false;     // the router bias is added to the logits (else to the sigmoid scores)
+    std::array<uint32_t, LLAMA_MAX_LAYERS> ml5_ffn_type; // 0 none, 1 dense, 2 latent MoE
     float    situ_beta            = 1.0f;
     float    situ_linear_beta     = 0.0f;   // 0 = no linear-beta transform on the up branch
 

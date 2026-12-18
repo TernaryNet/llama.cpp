@@ -2833,6 +2833,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     cur = ggml_sqr(ctx0, cur);
                     cb(cur, "ffn_moe_relu_sqr", il);
                 } break;
+            case LLM_FFN_RELU_SQR_CLAMP:
+                {
+                    GGML_ASSERT(!has_gate);
+                    const float c = hparams.ml5_act_clamp;
+                    cur = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/c)), c);
+                    cur = ggml_sqr(ctx0, ggml_relu(ctx0, cur));
+                    cb(cur, "ffn_moe_relu_sqr_clamp", il);
+                } break;
             default:
                 GGML_ABORT("fatal error");
         }

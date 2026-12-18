@@ -236,6 +236,7 @@ TEXT_MODEL_MAP: dict[str, str] = {
     "Mistral3ForConditionalGeneration": "mistral3",
     "Mistral3Model": "mistral3",
     "MistralLarge4ForConditionalGeneration": "mistral4",
+    "MistralLarge5ForCausalLM": "mistral5",
     "VoxtralRealtimeForConditionalGeneration": "mistral3",
     "MistralForCausalLM": "llama",
     "MixtralForCausalLM": "llama",

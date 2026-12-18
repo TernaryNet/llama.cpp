@@ -352,6 +352,15 @@ class Keys:
         DT_B_C_RMS     = "{arch}.ssm.dt_b_c_rms"
         NORM_EPSILON   = "{arch}.ssm.norm_epsilon"
 
+    class ML5:
+        LAYER_PATTERN      = "{arch}.hybrid_layer_pattern"
+        WIDE_RES_COUNT     = "{arch}.wide_residual.count"
+        WIDE_RES_FORGET    = "{arch}.wide_residual.max_forget"
+        HOUSEHOLDER_COUNT  = "{arch}.ssm.householder_count"
+        DECAY_LOWER_BOUND  = "{arch}.ssm.decay_lower_bound"
+        ACT_TANH_CLAMP     = "{arch}.activation_tanh_clamp"
+        EXPERT_BIAS_LOGITS = "{arch}.expert_bias_on_logits"
+
     class KDA:
         HEAD_DIM         = "{arch}.kda.head_dim"
         SAFE_GATE        = "{arch}.kda.safe_gate"
@@ -771,6 +780,7 @@ class MODEL_ARCH(IntEnum):
     DFLASH           = auto()
     MISTRAL4         = auto()
     MISTRAL_LARGE4   = auto()
+    MISTRAL_LARGE5   = auto()
     PADDLEOCR        = auto()
     MIMO2            = auto()
     STEP35           = auto()
@@ -996,6 +1006,15 @@ class MODEL_TENSOR(IntEnum):
     FFN_ROUTED_DOWN      = auto() # Kimi K3 (latent MoE: hidden -> latent)
     FFN_ROUTED_UP        = auto() # Kimi K3 (latent MoE: latent -> hidden)
     FFN_ROUTED_NORM      = auto() # Kimi K3 (latent MoE: norm on expert output)
+    WRES_ATTN_READ       = auto() # Mistral Large 5 (wide residual: the mixer's read logits)
+    WRES_ATTN_WRITE      = auto() # Mistral Large 5 (wide residual: the mixer's write logits)
+    WRES_ATTN_RETAIN     = auto() # Mistral Large 5 (wide residual: the mixer's retention logits)
+    WRES_FFN_READ        = auto() # Mistral Large 5 (wide residual: the FFN's read logits)
+    WRES_FFN_WRITE       = auto() # Mistral Large 5 (wide residual: the FFN's write logits)
+    WRES_FFN_RETAIN      = auto() # Mistral Large 5 (wide residual: the FFN's retention logits)
+    WRES_SHORTCUT_READ   = auto() # Mistral Large 5 (wide residual: the routed experts' read logits)
+    OUTPUT_WRES_READ     = auto() # Mistral Large 5 (wide residual: the head's read logits)
+    FFN_SHORTCUT_NORM    = auto() # Mistral Large 5 (the norm of the routed experts' read)
     VALUE_EMBD           = auto() # limite
     ATTN_VE_GATE         = auto() # limite
     ATTN_XSA_ALPHA       = auto() # limite
@@ -1806,6 +1825,7 @@ MODEL_ARCH_NAMES: dict[MODEL_ARCH, str] = {
     MODEL_ARCH.DFLASH:           "dflash",
     MODEL_ARCH.MISTRAL4:         "mistral4",
     MODEL_ARCH.MISTRAL_LARGE4:   "mistral-large4",
+    MODEL_ARCH.MISTRAL_LARGE5:   "mistral-large5",
     MODEL_ARCH.PADDLEOCR:        "paddleocr",
     MODEL_ARCH.MIMO2:            "mimo2",
     MODEL_ARCH.STEP35:           "step35",
@@ -2029,6 +2049,15 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.FFN_ROUTED_DOWN:           "blk.{bid}.ffn_routed_down",      # Kimi K3
     MODEL_TENSOR.FFN_ROUTED_UP:             "blk.{bid}.ffn_routed_up",        # Kimi K3
     MODEL_TENSOR.FFN_ROUTED_NORM:           "blk.{bid}.ffn_routed_norm",      # Kimi K3
+    MODEL_TENSOR.WRES_ATTN_READ:            "blk.{bid}.wres_attn_read",       # Mistral Large 5
+    MODEL_TENSOR.WRES_ATTN_WRITE:           "blk.{bid}.wres_attn_write",      # Mistral Large 5
+    MODEL_TENSOR.WRES_ATTN_RETAIN:          "blk.{bid}.wres_attn_retain",     # Mistral Large 5
+    MODEL_TENSOR.WRES_FFN_READ:             "blk.{bid}.wres_ffn_read",        # Mistral Large 5
+    MODEL_TENSOR.WRES_FFN_WRITE:            "blk.{bid}.wres_ffn_write",       # Mistral Large 5
+    MODEL_TENSOR.WRES_FFN_RETAIN:           "blk.{bid}.wres_ffn_retain",      # Mistral Large 5
+    MODEL_TENSOR.WRES_SHORTCUT_READ:        "blk.{bid}.wres_shortcut_read",   # Mistral Large 5
+    MODEL_TENSOR.OUTPUT_WRES_READ:          "output_wres_read",               # Mistral Large 5
+    MODEL_TENSOR.FFN_SHORTCUT_NORM:         "blk.{bid}.ffn_shortcut_norm",    # Mistral Large 5
     MODEL_TENSOR.VALUE_EMBD:                "value_embd",                     # limite
     MODEL_TENSOR.ATTN_VE_GATE:              "blk.{bid}.attn_ve_gate",         # limite
     MODEL_TENSOR.ATTN_XSA_ALPHA:            "blk.{bid}.attn_xsa_alpha",       # limite
@@ -6806,6 +6835,49 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.INDEXER_ATTN_K,
         MODEL_TENSOR.INDEXER_ATTN_Q_B,
         MODEL_TENSOR.INDEXER_SSMAX,
+    ],
+    MODEL_ARCH.MISTRAL_LARGE5: [
+        MODEL_TENSOR.TOKEN_EMBD,
+        MODEL_TENSOR.OUTPUT_NORM,
+        MODEL_TENSOR.OUTPUT,
+        MODEL_TENSOR.OUTPUT_WRES_READ,
+        MODEL_TENSOR.ATTN_NORM,
+        MODEL_TENSOR.ATTN_Q,
+        MODEL_TENSOR.ATTN_K,
+        MODEL_TENSOR.ATTN_V,
+        MODEL_TENSOR.ATTN_OUT,
+        MODEL_TENSOR.ATTN_GATE,
+        MODEL_TENSOR.WRES_ATTN_READ,
+        MODEL_TENSOR.WRES_ATTN_WRITE,
+        MODEL_TENSOR.WRES_ATTN_RETAIN,
+        MODEL_TENSOR.WRES_FFN_READ,
+        MODEL_TENSOR.WRES_FFN_WRITE,
+        MODEL_TENSOR.WRES_FFN_RETAIN,
+        MODEL_TENSOR.WRES_SHORTCUT_READ,
+        MODEL_TENSOR.SSM_CONV1D,
+        MODEL_TENSOR.SSM_DT,
+        MODEL_TENSOR.SSM_A,
+        MODEL_TENSOR.SSM_ALPHA,
+        MODEL_TENSOR.SSM_BETA,
+        MODEL_TENSOR.SSM_NORM,
+        MODEL_TENSOR.INDEXER_Q_NORM,
+        MODEL_TENSOR.INDEXER_K_NORM,
+        MODEL_TENSOR.INDEXER_PROJ,
+        MODEL_TENSOR.INDEXER_ATTN_K,
+        MODEL_TENSOR.INDEXER_ATTN_Q_B,
+        MODEL_TENSOR.FFN_NORM,
+        MODEL_TENSOR.FFN_UP,
+        MODEL_TENSOR.FFN_DOWN,
+        MODEL_TENSOR.FFN_GATE_INP,
+        MODEL_TENSOR.FFN_EXP_PROBS_B,
+        MODEL_TENSOR.FFN_UP_EXP,
+        MODEL_TENSOR.FFN_DOWN_EXP,
+        MODEL_TENSOR.FFN_UP_SHEXP,
+        MODEL_TENSOR.FFN_DOWN_SHEXP,
+        MODEL_TENSOR.FFN_ROUTED_DOWN,
+        MODEL_TENSOR.FFN_ROUTED_UP,
+        MODEL_TENSOR.FFN_ROUTED_NORM,
+        MODEL_TENSOR.FFN_SHORTCUT_NORM,
     ],
     MODEL_ARCH.MIMO2: [
         MODEL_TENSOR.TOKEN_EMBD,

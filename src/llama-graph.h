@@ -71,6 +71,7 @@ enum llm_ffn_op_type : int {
     LLM_FFN_REGLU,
     LLM_FFN_SWIGLU_OAI_MOE,
     LLM_FFN_SITU,           // kimi-k3
+    LLM_FFN_RELU_SQR_CLAMP, // mistral-large5: relu(c*tanh(x/c))^2, c = hparams.ml5_act_clamp
 };
 
 enum llm_ffn_gate_type {

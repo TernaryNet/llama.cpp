@@ -12917,3 +12917,67 @@ void ggml_compute_forward_lightning_indexer(
         }
     }
 }
+
+// ggml_compute_forward_fp8_round
+
+// x is in [-448, 448]: round to the nearest e4m3 value, ties to even (3 mantissa bits, normals from 2^-6, subnormals
+// in steps of 2^-9)
+static inline float ggml_fp8_e4m3_rne(float x) {
+    const float a = fabsf(x);
+    if (a == 0.0f) {
+        return 0.0f;
+    }
+    int e;
+    frexpf(a, &e);
+    const int   ex   = e - 1 < -6 ? -6 : e - 1;
+    const float step = ldexpf(1.0f, ex - 3);
+    return copysignf(nearbyintf(a / step) * step, x);
+}
+
+void ggml_compute_forward_fp8_round(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous_rows(src0) && ggml_is_contiguous(dst));
+
+    const int   group      = ggml_get_op_params_i32(dst, 0);
+    const float amax_floor = ggml_get_op_params_f32(dst, 1);
+
+    GGML_TENSOR_UNARY_OP_LOCALS
+
+    const int64_t nr  = ne01*ne02*ne03;
+    const int64_t dr  = (nr + params->nth - 1)/params->nth;
+    const int64_t ir0 = dr*params->ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
+        const int64_t i3 = ir/(ne02*ne01);
+        const int64_t i2 = (ir - i3*ne02*ne01)/ne01;
+        const int64_t i1 = ir - i3*ne02*ne01 - i2*ne01;
+
+        const float * x = (const float *) ((const char *) src0->data + i1*nb01 + i2*nb02 + i3*nb03);
+        float       * y = (float       *) ((char       *) dst->data  + i1*nb1  + i2*nb2  + i3*nb3);
+
+        for (int64_t g0 = 0; g0 < ne00; g0 += group) {
+            float amax = 0.0f;
+            for (int64_t i = g0; i < g0 + group; ++i) {
+                amax = fmaxf(amax, fabsf(x[i]));
+            }
+            amax = fmaxf(amax, amax_floor);
+
+            // the scale rounded up to a power of two on its bits, as the lab's kernels do
+            float scale = amax / 448.0f;
+            uint32_t bits;
+            memcpy(&bits, &scale, sizeof(bits));
+            bits = (bits + 0x007FFFFFu) & 0x7F800000u;
+            memcpy(&scale, &bits, sizeof(bits));
+            const float inv = scale == 0.0f ? 0.0f : 1.0f/scale;
+
+            for (int64_t i = g0; i < g0 + group; ++i) {
+                float q = x[i]*inv;
+                q = q < -448.0f ? -448.0f : (q > 448.0f ? 448.0f : q);
+                y[i] = ggml_fp8_e4m3_rne(q)*scale;
+            }
+        }
+    }
+}

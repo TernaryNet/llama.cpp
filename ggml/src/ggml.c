@@ -1180,6 +1180,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_POST",
     "TOP_K_MASK",
     "CONCAT_GATHER0",
+    "FP8_ROUND",
 
     "UNARY",
 
@@ -1201,7 +1202,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1298,6 +1299,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
     "concat_gather0(a, b, rows)",
+    "fp8_round(x)",
 
     "unary(x)",
 
@@ -1319,7 +1321,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6935,6 +6937,28 @@ struct ggml_tensor * ggml_dsv4_hc_post(
     result->src[1] = residual;
     result->src[2] = post;
     result->src[3] = comb;
+
+    return result;
+}
+
+// ggml_fp8_round
+
+struct ggml_tensor * ggml_fp8_round(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * a,
+        int                   group,
+        float                 amax_floor) {
+    GGML_ASSERT(a->type == GGML_TYPE_F32);
+    GGML_ASSERT(group > 0 && a->ne[0] % group == 0);
+    GGML_ASSERT(amax_floor >= 0.0f);
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, a->ne);
+
+    ggml_set_op_params_i32(result, 0, group);
+    ggml_set_op_params_f32(result, 1, amax_floor);
+
+    result->op     = GGML_OP_FP8_ROUND;
+    result->src[0] = a;
 
     return result;
 }

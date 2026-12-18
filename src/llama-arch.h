@@ -171,6 +171,7 @@ enum llm_arch {
     LLM_ARCH_KIMI_LINEAR,
     LLM_ARCH_KIMI_K3,
     LLM_ARCH_KIMI_K31,
+    LLM_ARCH_MISTRAL_LARGE5,
     LLM_ARCH_RAON1_MINI,
     LLM_ARCH_GLM5_NEXT,
     LLM_ARCH_TALKIE,
@@ -435,6 +436,13 @@ enum llm_kv {
     LLM_KV_KDA_HEAD_DIM,
     LLM_KV_KDA_SAFE_GATE,
     LLM_KV_KDA_GATE_LOWER_BOUND,
+    LLM_KV_ML5_LAYER_PATTERN,
+    LLM_KV_ML5_WIDE_RES_COUNT,
+    LLM_KV_ML5_WIDE_RES_FORGET,
+    LLM_KV_ML5_HOUSEHOLDER_COUNT,
+    LLM_KV_ML5_DECAY_LOWER_BOUND,
+    LLM_KV_ML5_ACT_TANH_CLAMP,
+    LLM_KV_ML5_EXPERT_BIAS_LOGITS,
 
     LLM_KV_WKV_HEAD_SIZE,
 
@@ -744,6 +752,15 @@ enum llm_tensor {
     LLM_TENSOR_FFN_ROUTED_DOWN,     // kimi-k3: latent MoE down
     LLM_TENSOR_FFN_ROUTED_UP,       // kimi-k3: latent MoE up
     LLM_TENSOR_FFN_ROUTED_NORM,     // kimi-k3: latent MoE norm
+    LLM_TENSOR_WRES_ATTN_READ,      // mistral-large5: wide residual, the mixer's read logits
+    LLM_TENSOR_WRES_ATTN_WRITE,     // mistral-large5: wide residual, the mixer's write logits
+    LLM_TENSOR_WRES_ATTN_RETAIN,    // mistral-large5: wide residual, the mixer's retention logits
+    LLM_TENSOR_WRES_FFN_READ,       // mistral-large5: wide residual, the FFN's read logits
+    LLM_TENSOR_WRES_FFN_WRITE,      // mistral-large5: wide residual, the FFN's write logits
+    LLM_TENSOR_WRES_FFN_RETAIN,     // mistral-large5: wide residual, the FFN's retention logits
+    LLM_TENSOR_WRES_SHORTCUT_READ,  // mistral-large5: wide residual, the routed experts' read logits
+    LLM_TENSOR_OUTPUT_WRES_READ,    // mistral-large5: wide residual, the head's read logits
+    LLM_TENSOR_FFN_SHORTCUT_NORM,   // mistral-large5: the norm of the routed experts' read
     LLM_TENSOR_VALUE_EMBD,          // limite: value embeddings
     LLM_TENSOR_ATTN_VE_GATE,        // limite: value embedding gate
     LLM_TENSOR_ATTN_XSA_ALPHA,      // limite: exclusive self attention

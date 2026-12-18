@@ -12256,6 +12256,69 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+// GGML_OP_FP8_ROUND
+// every value is a product of an e4m3 value and a power of two, so the backends must agree exactly
+struct test_fp8_round : public test_case {
+    const std::array<int64_t, 4> ne;
+    const int   group;
+    const float amax_floor;
+    const bool  view; // a view with padded rows
+
+    std::string vars() override {
+        return VARS_TO_STR4(ne, group, amax_floor, view);
+    }
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double result = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            result = std::max(result, (double) fabsf(a[i] - b[i]));
+        }
+        return result;
+    }
+
+    test_fp8_round(std::array<int64_t, 4> ne = {256, 7, 3, 1}, int group = 128, float amax_floor = 0.0f, bool view = false)
+        : ne(ne), group(group), amax_floor(amax_floor), view(view) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, ne[0] + (view ? 32 : 0), ne[1], ne[2], ne[3]);
+        ggml_set_name(a, "a");
+        if (view) {
+            a = ggml_view_4d(ctx, a, ne[0], ne[1], ne[2], ne[3], a->nb[1], a->nb[2], a->nb[3], 0);
+            ggml_set_name(a, "view_of_a");
+        }
+        ggml_tensor * out = ggml_fp8_round(ctx, a, group, amax_floor);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    // each group at its own magnitude, with values small enough to reach the e4m3 subnormals and groups of zeros
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(1234);
+        std::uniform_real_distribution<float> uni(-1.0f, 1.0f);
+        std::uniform_int_distribution<int> mag(-30, 20);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type != GGML_TYPE_F32 || strcmp(t->name, "a") != 0) {
+                continue;
+            }
+            std::vector<float> data(ggml_nelements(t));
+            for (size_t i = 0; i < data.size(); i += group) {
+                const int   m     = mag(rng);
+                const bool  zeros = m == -30;
+                const float s     = ldexpf(1.0f, m);
+                for (size_t j = i; j < std::min(data.size(), i + group); ++j) {
+                    const float u = uni(rng);
+                    data[j] = zeros ? 0.0f : s*u*u*u*u*u;
+                }
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+        }
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -13358,6 +13421,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, false, false));
         }
     }
+
+    test_cases.emplace_back(new test_fp8_round());
+    test_cases.emplace_back(new test_fp8_round({256, 16, 1, 1}, 128, 1e-10f));
+    test_cases.emplace_back(new test_fp8_round({128, 33, 4, 2}, 128, 0.0f, true));
+    test_cases.emplace_back(new test_fp8_round({512, 5, 1, 1}, 32, 0.0f));
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         // blocks with extra cells and scores (k-pool)

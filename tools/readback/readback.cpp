@@ -1,0 +1,239 @@
+// llama-readback: a model's reading of given token ids, position by position, in the form of the ternariser's
+// read-backs (ternariser/tools/reference_compare.py), and the token ids of prompts as the model's chat template
+// and tokenizer make them.
+//
+//   llama-readback -m MODEL --readback IN.json -o OUT.json [--top 20] [-ub N] [-ngl N] ...
+//       IN is {"prompts": [{"id", "ids", ...}, ...]} (a read-back: only "id" and "ids" are read). Each sequence is
+//       evaluated alone, from an empty memory, with the logits of every position; OUT is
+//       {"prompts": [{"id", "ids", "top"}]} in IN's order, top[0] null and top[i] the `top` likeliest tokens of
+//       position i (given ids[0..i-1]) as [id, log-probability], the likeliest first, ties by id.
+//   llama-readback -m MODEL --tokenize PROMPTS.json -o OUT.json
+//       PROMPTS is {"prompts": [...]} or a recipe with "original_reference": {"prompts": [...]}; each prompt is
+//       {"id", "text"} (tokenized with the BOS, special tokens not parsed) or {"id", "messages"} (rendered by the
+//       GGUF's chat template with the generation prompt; template text parsed for special tokens, message text
+//       not). OUT is {"prompts": [{"id", "ids"}]}.
+
+#include "arg.h"
+#include "chat.h"
+#include "common.h"
+#include "log.h"
+#include "llama.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <string>
+#include <vector>
+
+using json = nlohmann::ordered_json;
+
+static json read_json(const std::string & path) {
+    std::ifstream f(path);
+    if (!f) {
+        throw std::runtime_error("cannot open " + path);
+    }
+    return json::parse(f);
+}
+
+static void write_json(const std::string & path, const json & j) {
+    std::ofstream f(path);
+    if (!f) {
+        throw std::runtime_error("cannot write " + path);
+    }
+    f << j.dump();
+}
+
+static json prompts_of(const json & j) {
+    if (j.contains("prompts")) {
+        return j.at("prompts");
+    }
+    return j.at("original_reference").at("prompts");
+}
+
+static std::vector<llama_token> ids_of_prompt(const llama_vocab * ctx, const common_chat_templates * tmpls, const json & p) {
+    if (p.contains("text")) {
+        return common_tokenize(ctx, p.at("text").get<std::string>(), true, false);
+    }
+    common_chat_templates_inputs inputs;
+    for (const auto & m : p.at("messages")) {
+        common_chat_msg msg;
+        msg.role    = m.at("role").get<std::string>();
+        msg.content = m.at("content").get<std::string>();
+        inputs.messages.push_back(msg);
+    }
+    inputs.add_generation_prompt = true;
+    inputs.use_jinja             = true;
+    const auto params = common_chat_templates_apply(tmpls, inputs);
+    // as the server does: the chat layer leaves the BOS to the tokenizer when the vocabulary adds one
+    std::vector<llama_token> ids;
+    for (size_t i = 0; i < params.prompt.parts.size(); ++i) {
+        const auto & part = params.prompt.parts[i];
+        const auto t = common_tokenize(ctx, part.text, i == 0, !part.is_input);
+        ids.insert(ids.end(), t.begin(), t.end());
+    }
+    return ids;
+}
+
+int main(int argc, char ** argv) {
+    common_params params;
+    std::string in_readback;
+    std::string in_tokenize;
+    std::string out_path;
+    int top = 20;
+
+    // the tool's own arguments, taken out before the common parser sees the rest
+    std::vector<char *> rest = { argv[0] };
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--readback" && i + 1 < argc) {
+            in_readback = argv[++i];
+        } else if (a == "--tokenize" && i + 1 < argc) {
+            in_tokenize = argv[++i];
+        } else if ((a == "-o" || a == "--out") && i + 1 < argc) {
+            out_path = argv[++i];
+        } else if (a == "--top" && i + 1 < argc) {
+            top = std::stoi(argv[++i]);
+        } else {
+            rest.push_back(argv[i]);
+        }
+    }
+    if ((in_readback.empty() == in_tokenize.empty()) || out_path.empty()) {
+        fprintf(stderr, "usage: %s -m MODEL (--readback IN.json | --tokenize PROMPTS.json) -o OUT.json [--top N] [common options]\n", argv[0]);
+        return 2;
+    }
+
+    if (!common_params_parse((int) rest.size(), rest.data(), params, LLAMA_EXAMPLE_COMMON)) {
+        return 2;
+    }
+
+    common_init();
+    llama_backend_init();
+    llama_numa_init(params.numa);
+
+    json in = read_json(in_readback.empty() ? in_tokenize : in_readback);
+    const json prompts = prompts_of(in);
+
+    if (!in_readback.empty()) {
+        // the whole sequence must fit one context; the batch the readback is evaluated in is -ub
+        size_t longest = 0;
+        for (const auto & p : prompts) {
+            longest = std::max(longest, p.at("ids").size());
+        }
+        params.n_ctx   = std::max<int>(params.n_ctx, (int) longest + 16);
+        params.n_batch = std::max<int>(params.n_batch, (int) longest);
+        params.n_parallel = 1;
+    }
+
+    if (!in_tokenize.empty()) {
+        // the vocabulary and the chat template are enough
+        llama_model_params mparams = llama_model_default_params();
+        mparams.vocab_only = true;
+        llama_model * model = llama_model_load_from_file(params.model.path.c_str(), mparams);
+        if (model == nullptr) {
+            LOG_ERR("%s: failed to load the vocabulary\n", __func__);
+            return 1;
+        }
+        common_chat_templates_ptr tmpls = common_chat_templates_init(model, params.chat_template);
+        json out_ids = json::array();
+        for (const auto & p : prompts) {
+            const auto ids = ids_of_prompt(llama_model_get_vocab(model), tmpls.get(), p);
+            LOG_INF("%s: %zu ids\n", p.at("id").get<std::string>().c_str(), ids.size());
+            out_ids.push_back({ { "id", p.at("id") }, { "ids", ids } });
+        }
+        write_json(out_path, { { "prompts", out_ids } });
+        llama_model_free(model);
+        return 0;
+    }
+
+    common_init_result_ptr init = common_init_from_params(params);
+    llama_model   * model = init->model();
+    llama_context * ctx   = init->context();
+    if (model == nullptr || ctx == nullptr) {
+        LOG_ERR("%s: failed to load the model\n", __func__);
+        return 1;
+    }
+    const llama_vocab * vocab = llama_model_get_vocab(model);
+    const int n_vocab = llama_vocab_n_tokens(vocab);
+
+    json out_prompts = json::array();
+
+    llama_memory_t mem = llama_get_memory(ctx);
+    const int n_ubatch = (int) llama_n_ubatch(ctx);
+    double sum_own = 0.0;
+    size_t n_own = 0;
+
+    for (const auto & p : prompts) {
+        const std::string id = p.at("id").get<std::string>();
+        const std::vector<llama_token> ids = p.at("ids").get<std::vector<llama_token>>();
+        const int n = (int) ids.size();
+        for (llama_token t : ids) {
+            if (t < 0 || t >= n_vocab) {
+                LOG_ERR("%s: token %d out of the vocabulary\n", id.c_str(), t);
+                return 1;
+            }
+        }
+
+        llama_memory_clear(mem, true);
+
+        // all the positions in one llama_decode call: the context splits it into ubatches of -ub
+        llama_batch batch = llama_batch_init(n, 0, 1);
+        for (int i = 0; i < n; ++i) {
+            batch.token[i]     = ids[i];
+            batch.pos[i]       = i;
+            batch.n_seq_id[i]  = 1;
+            batch.seq_id[i][0] = 0;
+            batch.logits[i]    = true;
+        }
+        batch.n_tokens = n;
+        if (llama_decode(ctx, batch) != 0) {
+            LOG_ERR("%s: llama_decode failed\n", id.c_str());
+            llama_batch_free(batch);
+            return 1;
+        }
+
+        json tops = json::array();
+        tops.push_back(nullptr);
+        double own = 0.0;
+        std::vector<std::pair<double, int>> lp(n_vocab);
+        for (int i = 1; i < n; ++i) {
+            const float * logits = llama_get_logits_ith(ctx, i - 1);
+            double mx = -INFINITY;
+            for (int t = 0; t < n_vocab; ++t) {
+                mx = std::max(mx, (double) logits[t]);
+            }
+            double sum = 0.0;
+            for (int t = 0; t < n_vocab; ++t) {
+                sum += std::exp((double) logits[t] - mx);
+            }
+            const double lse = mx + std::log(sum);
+            for (int t = 0; t < n_vocab; ++t) {
+                lp[t] = { (double) logits[t] - lse, t };
+            }
+            own += lp[ids[i]].first;
+            std::partial_sort(lp.begin(), lp.begin() + top, lp.end(), [](const auto & a, const auto & b) {
+                return a.first > b.first || (a.first == b.first && a.second < b.second);
+            });
+            json row = json::array();
+            for (int r = 0; r < top; ++r) {
+                row.push_back({ lp[r].second, lp[r].first });
+            }
+            tops.push_back(row);
+        }
+        llama_batch_free(batch);
+
+        sum_own += own;
+        n_own   += n - 1;
+        LOG_INF("%s: %d positions, mean log-probability of the next id %.4f (ubatch %d)\n",
+                id.c_str(), n - 1, own / std::max(1, n - 1), n_ubatch);
+
+        out_prompts.push_back({ { "id", id }, { "ids", ids }, { "top", tops } });
+    }
+
+    LOG_INF("all: %zu positions, mean log-probability of the next id %.4f\n", n_own, sum_own / std::max<size_t>(1, n_own));
+    write_json(out_path, { { "prompts", out_prompts } });
+
+    return 0;
+}
