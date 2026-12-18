@@ -111,7 +111,8 @@ static void write_json(const std::string & path, const json & j) {
     if (!f) {
         throw std::runtime_error("cannot write " + path);
     }
-    f << j.dump();
+    // a written answer can end inside a character: such bytes are replaced, not refused
+    f << j.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
 static json prompts_of(const json & j) {

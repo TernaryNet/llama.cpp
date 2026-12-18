@@ -63,7 +63,8 @@ step() {
     fi
     [ "$limit" -gt "$left" ] && limit=$left
     echo "=== $name (limit ${limit} s): $*" >&2
-    timeout --kill-after=30 "$limit" "$@" > "$out/logs/$name.log" 2>&1
+    # in a bash of its own, so that the functions of this script (exported) run under the limit as programs do
+    timeout --kill-after=30 "$limit" bash -c '"$@"' "$name" "$@" > "$out/logs/$name.log" 2>&1
     local rc=$?
     local t1; t1=$(date +%s)
     note "step.$name" "{\"exit\": $rc, \"seconds\": $((t1 - now)), \"limit\": $limit}"
@@ -78,7 +79,7 @@ note cards "$(python3 -c 'import json,sys; print(json.dumps([l.strip() for l in 
 nvcc=${NVCC:-/usr/local/cuda/bin/nvcc}
 [ -x "$nvcc" ] || nvcc=$(command -v nvcc || echo nvcc)
 note nvcc "\"$("$nvcc" --version 2>/dev/null | tail -1)\""
-gen=(); command -v ninja > /dev/null && gen=(-G Ninja)
+GEN=""; command -v ninja > /dev/null && GEN="Ninja"
 
 # --- python: the converter's and the checks' packages, pinned (scripts/nemochonk/requirements.txt) ----------------
 py="$work/venv/bin/python"
@@ -91,8 +92,11 @@ setup_py() {
 # --- builds, with the options the flow's engine stage builds this fork with ----------------------------------------
 build() { # dir targets extra-cmake-args...
     local dir=$1 targets=$2; shift 2
-    cmake -S "$fork" -B "$dir" "${gen[@]}" -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON \
-        -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH:-120}" -DCMAKE_CUDA_COMPILER="$nvcc" \
+    local cuda=(-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH:-120}" -DCMAKE_CUDA_COMPILER="$nvcc")
+    # GGML_CUDA=OFF builds for the CPU, to try this script on a machine without a card
+    [ "${GGML_CUDA:-ON}" = OFF ] && cuda=(-DGGML_CUDA=OFF)
+    local gen=(); [ -n "$GEN" ] && gen=(-G "$GEN")
+    cmake -S "$fork" -B "$dir" "${gen[@]}" -DCMAKE_BUILD_TYPE=Release "${cuda[@]}" \
         -DLLAMA_CURL=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=ON "$@" &&
     # shellcheck disable=SC2086
     cmake --build "$dir" -j "$jobs" --target $targets
@@ -104,11 +108,16 @@ convert() { # out.gguf report.json [env...]
         "$py" "$fork/convert_hf_to_gguf.py" --mistral-format --outtype bf16 --outfile "$o" "$model"
 }
 
+# what the steps' own bash needs
+export fork model refrb prompts out work jobs here summary nvcc GEN py
+export -f note setup_py build convert
+
 if [ "$mode" = answer ]; then
     step python 600 setup_py || { note done '"no python"'; cat "$summary"; exit 0; }
     step build_default 1800 build "$work/build-default" llama-readback || { note done '"no build"'; cat "$summary"; exit 0; }
     A="$work/build-default/bin"
     gguf="$work/model-bf16.gguf"
+    export A gguf
     step convert 9000 convert "$gguf" "$out/convert_report.json" || { note done '"no gguf"'; cat "$summary"; exit 0; }
     ls -l "$gguf" > "$out/logs/gguf_size.txt" 2>&1
     step tokenize 300 "$A/llama-readback" -m "$gguf" --tokenize "$prompts" -o "$out/fork_prompt_ids.json"
@@ -131,9 +140,11 @@ step python 600 setup_py
 step build_default 1800 build "$work/build-default" "llama-readback test-backend-ops test-llama-archs"
 step build_cublas  1500 build "$work/build-cublas" "llama-readback" -DGGML_CUDA_FORCE_CUBLAS=ON
 A="$work/build-default/bin"; B="$work/build-cublas/bin"
+export A B
 
 # --- the tiny random model: the card against the CPU, several batches against one, the MXFP4 experts -------------
 tiny="$work/tiny"
+export tiny
 tiny_run() {
     rm -rf "$tiny" && mkdir -p "$tiny" &&
     "$py" "$here/make_tiny.py" "$tiny/ckpt" --tekken "$model/tekken.json" &&
@@ -153,10 +164,12 @@ json.dump({'prompts':[{'id':'a','ids':ids[:9]},{'id':'b','ids':ids}]}, open('$ti
         "$py" "$here/compare_readbacks.py" "$out/tiny_cpu.json" "$out/tiny_$v.json" > "$out/tiny_cpu_vs_$v.json"
     done
 }
+export -f tiny_run
 step tiny 600 tiny_run
 
 # --- the converter on the real checkpoint, and the read-back the acceptance is asked on -------------------------
 gguf="$work/nano-bf16.gguf"
+export gguf
 step convert 3000 convert "$gguf" "$out/convert_report.json"
 ls -l "$gguf" > "$out/logs/gguf_size.txt" 2>&1
 
@@ -175,12 +188,14 @@ for pid, ids in ref.items():
 print(json.dumps({"prompts": len(rows), "identical": sum(r["identical"] for r in rows), "rows": rows}, indent=1))
 EOF
 }
+export -f tok_check
 step tokenizer 300 tok_check
 
 rb() { # bin out extra...
     local bin=$1 o=$2; shift 2
     "$bin/llama-readback" -m "$gguf" --readback "$refrb" -o "$o" -ngl 99 -c 8192 -b 8192 -ub 2048 "$@"
 }
+export -f rb
 step readback_cublas  900 rb "$B" "$out/readback_cublas.json"
 step readback_default 900 rb "$A" "$out/readback_default.json"
 
@@ -190,7 +205,7 @@ tail -1 "$out/logs/experts.log" > "$out/experts.json" 2>/dev/null
 step kv_diff 300 env PYTHONPATH="$fork/gguf-py" "$py" "$here/kv_diff.py" "$model/params.json" "$gguf"
 step backend_ops 1200 "$A/test-backend-ops" -b CUDA0 -o FP8_ROUND,GATED_DELTA_NET,LIGHTNING_INDEXER,TOP_K_MASK,TOP_K,SSM_CONV,MUL_MAT_ID,SOFTPLUS,PAD,CONCAT,RMS_NORM,NORM,SET_ROWS,GET_ROWS
 step archs 300 "$A/test-llama-archs" -a mistral-large5
-step tiny_blocks_cuda 600 env PYTHON="$py" TOL=1e-3 "$here/run_tiny.sh" "$work/tiny_f32" "$model/tekken.json" "$A" nano nofp8 -ngl 99
+step tiny_blocks_cuda 600 env PYTHON="$py" TOL=3e-4 "$here/run_tiny.sh" "$work/tiny_f32" "$model/tekken.json" "$A" nano nofp8 -ngl 99 -ctk f32 -ctv f32 -fa off
 
 # --- the other read-backs: how the result moves with the indexer, the batch, flash attention ----------------------
 step readback_cublas_dense  600 rb "$B" "$out/readback_cublas_dense.json" --override-kv mistral-large5.attention.indexer.top_k=int:0
@@ -204,6 +219,7 @@ note mxfp8_values_changed "\"$changed\""
 if [ "$changed" != "0" ] && [ "$changed" != "unknown" ] && [ "${SKIP_BF16_STORED:-0}" != "1" ]; then
     rm -f "$gguf"
     gguf="$work/nano-bf16-stored.gguf"
+    export gguf
     step convert_stored 3000 convert "$gguf" "$out/convert_report_stored.json" NEMOCHONK_NO_MXFP8=1 &&
         step readback_cublas_stored 900 rb "$B" "$out/readback_cublas_stored.json"
 fi
