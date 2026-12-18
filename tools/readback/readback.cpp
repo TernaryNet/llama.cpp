@@ -271,19 +271,13 @@ int main(int argc, char ** argv) {
             std::filesystem::create_directories(dump.dir);
         }
 
-        // all the positions in one llama_decode call: the context splits it into ubatches of -ub
-        llama_batch batch = llama_batch_init(n, 0, 1);
+        // all the positions in one decode call: the context splits it into ubatches of -ub
+        common_batch batch(ctx);
         for (int i = 0; i < n; ++i) {
-            batch.token[i]     = ids[i];
-            batch.pos[i]       = i;
-            batch.n_seq_id[i]  = 1;
-            batch.seq_id[i][0] = 0;
-            batch.logits[i]    = true;
+            batch.add(ids[i], i, 0, true);
         }
-        batch.n_tokens = n;
-        if (llama_decode(ctx, batch) != 0) {
-            LOG_ERR("%s: llama_decode failed\n", id.c_str());
-            llama_batch_free(batch);
+        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+            LOG_ERR("%s: decoding failed\n", id.c_str());
             return 1;
         }
 
@@ -315,8 +309,6 @@ int main(int argc, char ** argv) {
             }
             tops.push_back(row);
         }
-        llama_batch_free(batch);
-
         sum_own += own;
         n_own   += n - 1;
         LOG_INF("%s: %d positions, mean log-probability of the next id %.4f (ubatch %d)\n",
