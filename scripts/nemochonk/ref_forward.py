@@ -186,6 +186,13 @@ class Checkpoint:
     def has(self, name):
         return name in self.where
 
+    def at(self, ids, rest):
+        """`layers.<id>.<rest>` under whichever of a block's ids holds it (a latent MoE is under its mixer's id)."""
+        found = [f"layers.{i}.{rest}" for i in ids if f"layers.{i}.{rest}" in self.where]
+        if len(found) != 1:
+            raise KeyError(f"{rest} is under {len(found)} of the ids {ids}")
+        return found[0]
+
     def raw(self, name):
         f = self.where[name]
         if f not in self.files:
@@ -236,10 +243,14 @@ def forward(ck: Checkpoint, ids: list[int], negative=None):
         L = f"layers.{m}."
         x = read(S, L + "attention_connection.reader.read_logit", L + "attention_norm.weight")
         dumps[f"attn_norm-{il}"] = x
+        ids = [m] if f is None else [m, f]
+
+        def ffn(rest, ids=ids):
+            return ck.at(ids, rest)
+
         sc = None
         if f is not None and pattern[f] == "E":
-            Fp = f"layers.{f}."
-            sc = read(S, Fp + "shortcut_moe_reader.read_logit", Fp + "shortcut_moe_pre_norm.weight")
+            sc = read(S, ffn("shortcut_moe_reader.read_logit"), ffn("shortcut_moe_pre_norm.weight"))
             dumps[f"shortcut_norm-{il}"] = sc
 
         if pattern[m] == "M":
@@ -320,34 +331,34 @@ def forward(ck: Checkpoint, ids: list[int], negative=None):
         dumps[f"streams_mixer-{il}"] = S
 
         if f is not None:
-            Fp = f"layers.{f}."
-            y = read(S, Fp + "ffn_connection.reader.read_logit", Fp + "ffn_norm.weight")
+            y = read(S, ffn("ffn_connection.reader.read_logit"), ffn("ffn_norm.weight"))
             dumps[f"ffn_norm-{il}"] = y
             if pattern[f] == "-":
-                u = clamped_relu2(y @ ck.w(Fp + "ffn.ffn.w1.weight").T, clamp) @ ck.w(Fp + "ffn.ffn.w2.weight").T
+                u = clamped_relu2(y @ ck.w(ffn("ffn.ffn.w1.weight")).T, clamp) @ ck.w(ffn("ffn.ffn.w2.weight")).T
             else:
-                logits = sc @ ck.w(Fp + "gate.weight").T
+                logits = sc @ ck.w(ffn("gate.weight")).T
                 dumps[f"ffn_moe_logits-{il}"] = logits
-                weights, top = sigmoid_bias_routing(logits, ck.raw(Fp + "router_biases"), moe["num_experts_per_tok"],
+                weights, top = sigmoid_bias_routing(logits, ck.raw(ffn("router_biases")), moe["num_experts_per_tok"],
                                                     moe["routed_scale"], moe.get("router_bias_space", "logit"))
-                lat = sc @ ck.w(Fp + "routed_expert_down_proj.weight").T
+                lat = sc @ ck.w(ffn("routed_expert_down_proj.weight")).T
                 dumps[f"ffn_routed_in-{il}"] = lat
                 routed = torch.zeros_like(lat)
                 for t in range(T):
                     for j in range(top.shape[1]):
                         e = int(top[t, j])
-                        E = f"{Fp}experts.{e}."
-                        w1 = dequantize_mxfp4_e8m0(ck.raw(E + "w1.weight"), ck.raw(E + "w1.weight_scale"))
-                        w2 = dequantize_mxfp4_e8m0(ck.raw(E + "w2.weight"), ck.raw(E + "w2.weight_scale"))
+                        E = f"experts.{e}."
+                        w1 = dequantize_mxfp4_e8m0(ck.raw(ffn(E + "w1.weight")), ck.raw(ffn(E + "w1.weight_scale")))
+                        w2 = dequantize_mxfp4_e8m0(ck.raw(ffn(E + "w2.weight")), ck.raw(ffn(E + "w2.weight_scale")))
                         routed[t] += weights[t, j] * (clamped_relu2(lat[t] @ w1.T, clamp) @ w2.T)
                 dumps[f"ffn_moe_out-{il}"] = routed
-                routed = rms_norm(routed, ck.w(Fp + "routed_expert_norm.weight"), eps) @ ck.w(Fp + "routed_expert_up_proj.weight").T
+                routed = rms_norm(routed, ck.w(ffn("routed_expert_norm.weight")), eps) @ ck.w(ffn("routed_expert_up_proj.weight")).T
                 dumps[f"ffn_routed_out-{il}"] = routed
-                shared = clamped_relu2(y @ ck.w(Fp + "shared_experts.w1.weight").T, clamp) @ ck.w(Fp + "shared_experts.w2.weight").T
+                shared = clamped_relu2(y @ ck.w(ffn("shared_experts.w1.weight")).T, clamp) @ ck.w(ffn("shared_experts.w2.weight")).T
                 dumps[f"ffn_shexp-{il}"] = shared
                 u = routed + shared
             dumps[f"ffn_out-{il}"] = u
-            S = write(S, u, Fp + "ffn_connection.writer.")
+            S = wide_write(S, u, ck.w(ffn("ffn_connection.writer.write_logit")),
+                           ck.w(ffn("ffn_connection.writer.discount.retention_logit")), max_forget)
         dumps[f"l_out-{il}"] = S
 
     h = rms_norm(wide_read(S, ck.w("wide_residual_readout.read_logit")), ck.w("norm.weight"), eps)

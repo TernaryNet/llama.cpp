@@ -16,7 +16,7 @@
 # Environment:
 #   DEADLINE_S     seconds from the start after which no step starts and a running one is cut (default 19800): the
 #                  caller sets it well under the box's run limit, so that the outputs are uploaded. The steps' own
-#                  limits sum to 18,900 s in the reference mode and 17,100 s in the answer mode
+#                  limits sum to 19,200 s in the reference mode and 17,100 s in the answer mode
 #   JOBS           build parallelism (default nproc)
 #   CUDA_ARCH      CMAKE_CUDA_ARCHITECTURES (default 120, the RTX PRO 6000); NVCC the compiler (default
 #                  /usr/local/cuda/bin/nvcc, else the one on PATH)
@@ -173,6 +173,7 @@ step tiny 600 tiny_run
 # --- the converter on the real checkpoint, and the read-back the acceptance is asked on -------------------------
 gguf="$work/nano-bf16.gguf"
 export gguf
+step index 300 env PYTHONPATH="$fork/gguf-py" "$py" "$here/check_index.py" "$model" "$model"/consolidated-*.safetensors
 step convert 3000 convert "$gguf" "$out/convert_report.json"
 ls -l "$gguf" > "$out/logs/gguf_size.txt" 2>&1
 
@@ -209,6 +210,8 @@ step kv_diff 300 env PYTHONPATH="$fork/gguf-py" "$py" "$here/kv_diff.py" "$model
 step backend_ops 1200 "$A/test-backend-ops" -b CUDA0 -o FP8_ROUND,GATED_DELTA_NET,LIGHTNING_INDEXER,TOP_K_MASK,TOP_K,SSM_CONV,MUL_MAT_ID,SOFTPLUS,PAD,CONCAT,RMS_NORM,NORM,SET_ROWS,GET_ROWS
 step archs 300 "$A/test-llama-archs" -a mistral-large5
 step tiny_blocks_cuda 600 env PYTHON="$py" TOL=3e-4 "$here/run_tiny.sh" "$work/tiny_f32" "$model/tekken.json" "$A" nano nofp8 -ngl 99 -ctk f32 -ctv f32 -fa off
+# its own logs, kept
+mkdir -p "$out/logs/tiny_blocks_cuda" && cp "$work"/tiny_f32/nano-nofp8/*.log "$work"/tiny_f32/nano-nofp8/*.txt "$out/logs/tiny_blocks_cuda/" 2>/dev/null
 
 # --- the other read-backs: how the result moves with the indexer, the batch, flash attention ----------------------
 step readback_cublas_dense  600 rb "$B" "$out/readback_cublas_dense.json" --override-kv mistral-large5.attention.indexer.top_k=int:0

@@ -187,6 +187,9 @@ def make(out: pathlib.Path, tekken: pathlib.Path, variant: str, seed: int, fp8: 
                 t[pre + "attention.indexer.k_norm.bias"] = rnd(idim, scale=0.1)
                 mat(pre + "attention.indexer.weights_proj", ih, d)
         elif sym in "-E":
+            # as the previews store it: a latent MoE under the id of the mixer before it, a dense FFN under its own
+            if sym == "E":
+                pre = f"layers.{sub - 1}."
             t[pre + "ffn_norm.weight"] = (1.0 + rnd(d, scale=0.1).float()).to(torch.bfloat16)
             for k in ("reader.read_logit", "writer.write_logit", "writer.discount.retention_logit"):
                 t[pre + "ffn_connection." + k] = rnd(3, scale=1.0)

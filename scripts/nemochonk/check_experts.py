@@ -36,13 +36,18 @@ def main() -> int:
     ck = ref_forward.Checkpoint(a.ckpt)
     pattern = ck.p["hybrid_layer_pattern"]
     n_expert = ck.p["moe"]["num_experts"]
+    # each MoE block's experts, under whichever of its ids holds them (the previews: the mixer's)
     moe_blocks = {}
     blk = -1
+    ids = {}
     for sub, sym in enumerate(pattern):
         if sym in "M*":
             blk += 1
-        elif sym == "E":
-            moe_blocks[blk] = sub
+        ids.setdefault(blk, []).append(sub)
+        if sym == "E":
+            moe_blocks[blk] = None
+    for b in moe_blocks:
+        moe_blocks[b] = next(i for i in ids[b] if ck.has(f"layers.{i}.experts.0.w1.weight"))
     if a.all:
         chosen = sorted(moe_blocks)
     elif a.blocks:

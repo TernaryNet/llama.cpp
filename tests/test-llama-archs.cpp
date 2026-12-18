@@ -969,7 +969,9 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_SSM_INNER_SIZE,               uint32_t(64));
         ms.add_kv(LLM_KV_ML5_HOUSEHOLDER_COUNT,        uint32_t(3));
         ms.add_kv(LLM_KV_ML5_DECAY_LOWER_BOUND,        -20.0f);
-        ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(4));
+        // 16 indexer heads (the previews have 4 and 8): with few heads a key's score is often exactly 0 and the order
+        // of tied keys at the top-k's edge differs between backends
+        ms.add_kv(LLM_KV_ATTENTION_INDEXER_HEAD_COUNT, uint32_t(16));
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, uint32_t(128));
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_TOP_K,      uint32_t(16));
         ms.add_kv(LLM_KV_ATTENTION_INDEXER_TYPES,      std::vector<uint32_t>{1, 1, 1, 0});
@@ -979,8 +981,10 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe, const 
         ms.add_kv(LLM_KV_EXPERT_WEIGHTS_NORM,          true);
         ms.add_kv(LLM_KV_EXPERT_GATING_FUNC,           uint32_t(2)); // sigmoid
         ms.add_kv(LLM_KV_EXPERT_LATENT_LENGTH,         uint32_t(64));
-        ms.add_kv(LLM_KV_ML5_FP8_KV_CACHE,             true);
-        ms.add_kv(LLM_KV_ML5_FP8_INDEXER,              true);
+        // the FP8 rounding is held bit for bit by test-backend-ops (FP8_ROUND); here it would turn a backend's last-bit
+        // difference into a step of an e4m3 value, which the NMSE bound is not for
+        ms.add_kv(LLM_KV_ML5_FP8_KV_CACHE,             false);
+        ms.add_kv(LLM_KV_ML5_FP8_INDEXER,              false);
     }
 
     for (uint32_t il = 0; il < n_layer; il++) {

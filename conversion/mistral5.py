@@ -48,8 +48,11 @@ class MistralLarge5Model(MistralModel):
     """Mistral Large 5 (NemoChonk previews) from the lab's own layout (params.json, consolidated safetensors,
     tekken.json), text path only.
 
-    The checkpoint's `layers.N` are the N-th symbol of `hybrid_layer_pattern` (a mixer `M` or `*`, or the FFN
-    `-` or `E` that follows one); a GGUF block is one mixer and its FFN. Weights with a `qscale_weight` beside
+    The checkpoint's `layers.N` index the symbols of `hybrid_layer_pattern` (a mixer `M` or `*`, or the FFN `-`
+    or `E` that follows one), and a GGUF block is one mixer and its FFN; the lab's loader maps a tensor to the block
+    of its symbol (`blocks_of_sublayers`). As stored, a latent MoE is under the id of the mixer before it (its own
+    `E` id has no tensor) and a dense FFN under its own: so a tensor goes by its name to its block's mixer or FFN,
+    whichever id it is under. Weights with a `qscale_weight` beside
     them are quantised to e4m3 with that UE8M0 block scale, as the lab's engine does when it loads them
     (`quantize_weight_to_mxfp8`), and the exact product is written in the output type (BF16 holds it). The
     routed experts are 4-bit codes with E8M0 scales per 32, repacked into GGML_TYPE_MXFP4 bit for bit. Left
@@ -288,8 +291,14 @@ class MistralLarge5Model(MistralModel):
         if found is None:
             raise ValueError(f"tensor {name!r} has no place in the GGUF")
         sub, rest = int(found.group(1)), found.group(2)
+        if sub >= len(self.sub_block):
+            raise ValueError(f"tensor {name!r}: id {sub} is past the pattern's {len(self.sub_block)} symbols")
         blk = self.sub_block[sub]
-        sym = self.pattern[sub]
+        # the mixer's tensors by their names, the FFN's the rest, whichever id of the block they are under
+        is_mixer = rest.startswith(("attention.", "attention_norm.", "attention_connection."))
+        sym = self.block_mixer[blk] if is_mixer else self.block_ffn[blk]
+        if not sym:
+            raise ValueError(f"tensor {name!r}: block {blk} has no FFN for it")
 
         if rest.endswith(".weight"):
             scale_name = name.removesuffix(".weight") + ".qscale_weight"
@@ -301,7 +310,10 @@ class MistralLarge5Model(MistralModel):
                 self.n_mxfp8 += 1
                 self.n_mxfp8_changed += int(torch.count_nonzero(data_torch != weight.float()))
 
-        if sym in "M*":
+        if is_mixer:
+            if sym != "M" and (rest.startswith("attention.decay.") or "_conv1d." in rest or rest.startswith(
+                    ("attention.w_decay.", "attention.w_beta.", "attention.wo_gate.", "attention.o_norm."))):
+                raise ValueError(f"tensor {name!r}: a gated DeltaProduct tensor in a sparse attention block")
             if rest == "attention.decay.A_log":
                 # ssm_a holds -exp(A_log), as compute_log_decay uses it
                 yield self.format_tensor_name(gguf.MODEL_TENSOR.SSM_A, blk, suffix=""), -torch.exp(data_torch.float())
@@ -319,7 +331,7 @@ class MistralLarge5Model(MistralModel):
         else:
             key = self.FFN_NAMES.get(rest)
         if key is None:
-            raise ValueError(f"tensor {name!r} ({rest!r} of a {sym!r} symbol) has no place in the GGUF")
+            raise ValueError(f"tensor {name!r} ({rest!r} of a {sym!r} block) has no place in the GGUF")
         if key in (gguf.MODEL_TENSOR.WRES_ATTN_READ, gguf.MODEL_TENSOR.WRES_ATTN_WRITE, gguf.MODEL_TENSOR.WRES_ATTN_RETAIN,
                    gguf.MODEL_TENSOR.WRES_FFN_READ, gguf.MODEL_TENSOR.WRES_FFN_WRITE, gguf.MODEL_TENSOR.WRES_FFN_RETAIN,
                    gguf.MODEL_TENSOR.WRES_SHORTCUT_READ, gguf.MODEL_TENSOR.SSM_DT, gguf.MODEL_TENSOR.FFN_EXP_PROBS_B):
@@ -333,15 +345,22 @@ class MistralLarge5Model(MistralModel):
             return gguf.GGMLQuantizationType.F32
         return super().tensor_force_quant(name, new_name, bid, n_dims)
 
+    def _block_id_holding(self, blk: int, rest: str) -> int:
+        """The id among the block's symbols under which the checkpoint stores `layers.<id>.<rest>`."""
+        found = [sub for sub, b in enumerate(self.sub_block) if b == blk and f"layers.{sub}.{rest}" in self.model_tensors]
+        if len(found) != 1:
+            raise ValueError(f"block {blk}: `{rest}` is under {len(found)} of its ids, expected one")
+        return found[0]
+
     def generate_extra_tensors(self) -> Iterable[tuple[str, Tensor]]:
         # the experts of each MoE symbol, one MXFP4 tensor a projection, streamed an expert at a time; for tests,
         # NEMOCHONK_EXPERTS_F32=1 writes their decoded values as F32 instead (lab: dequantize_mxfp4_e8m0)
         n_expert = self.hparams["moe"]["num_experts"]
         experts_f32 = os.environ.get("NEMOCHONK_EXPERTS_F32", "0") == "1"
-        for sub, sym in enumerate(self.pattern):
-            if sym != "E":
+        for blk, ffn in enumerate(self.block_ffn):
+            if ffn != "E":
                 continue
-            blk = self.sub_block[sub]
+            sub = self._block_id_holding(blk, "experts.0.w1.weight")
             for proj, key in (("w1", gguf.MODEL_TENSOR.FFN_UP_EXP), ("w2", gguf.MODEL_TENSOR.FFN_DOWN_EXP)):
                 names = [f"layers.{sub}.experts.{e}.{proj}" for e in range(n_expert)]
                 pairs = [(self.model_tensors[n + ".weight"], self.model_tensors[n + ".weight_scale"]) for n in names]
@@ -366,10 +385,10 @@ class MistralLarge5Model(MistralModel):
                 self.gguf_writer.add_tensor(self.format_tensor_name(key, blk), data, raw_dtype=gguf.GGMLQuantizationType.MXFP4)
 
         # the convolution of each M symbol: q, k and v stacked, [channels, width] -> ggml {width, channels}
-        for sub, sym in enumerate(self.pattern):
-            if sym != "M":
+        for blk, mixer in enumerate(self.block_mixer):
+            if mixer != "M":
                 continue
-            blk = self.sub_block[sub]
+            sub = self._block_id_holding(blk, "attention.q_conv1d.weight")
             parts = [LazyTorchTensor.to_eager(self.model_tensors[f"layers.{sub}.attention.{p}_conv1d.weight"]()) for p in "qkv"]
             yield self.format_tensor_name(gguf.MODEL_TENSOR.SSM_CONV1D, blk), torch.cat(parts, dim=0).float()
 

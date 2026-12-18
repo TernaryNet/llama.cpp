@@ -12,6 +12,8 @@ root=$(cd "$here/../.." && pwd)
 names=Kcur_pre_fp8,Vcur_pre_fp8,indexer_q_pre_fp8,indexer_k_pre_fp8,attn_norm,shortcut_norm,mixer_out,streams_mixer,ffn_norm,ffn_out,l_out,gdp_q,gdp_k,gdp_conv,gdp_g,gdp_beta,gdp_o,gdp_o_norm,gdp_z,Qcur,Kcur,Vcur,indexer_q,indexer_k,indexer_score,kqv_out,ffn_moe_logits,ffn_routed_in,ffn_moe_out,ffn_routed_out,ffn_shexp,result_norm,result_output,inp_embd
 d="$work/$variant-$fp8"
 rm -rf "$d"; mkdir -p "$d"
+# on a failure, the last lines of every log of this run
+trap 'for f in "$d"/*.log; do echo "== $f"; tail -20 "$f"; done' ERR
 "$py" "$here/make_tiny.py" "$d/ckpt" --tekken "$tekken" --variant "$variant" $([ "$fp8" = nofp8 ] && echo --no-fp8)
 NEMOCHONK_EXPERTS_F32=1 PYTHONPATH="$root/gguf-py" "$py" "$root/convert_hf_to_gguf.py" --mistral-format --outtype f32 \
     --outfile "$d/f32.gguf" "$d/ckpt" > "$d/convert.log" 2>&1
