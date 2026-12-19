@@ -53,22 +53,6 @@ GGML_CUDA_NO_MMVQ_ONE_PASS=1 GGML_CUDA_NO_MMVQ_ROWS=1 GGML_CUDA_NO_MMVQ_ROWS_COL
 GGML_CUDA_NO_Q8_1_CACHE=1 GGML_CUDA_NO_REDUCTION_TAIL=1 GGML_CUDA_NO_RMS_MUL_SILU=1 GGML_CUDA_NO_RMS_MUL_SILU_FWHT=1
 GGML_CUDA_NO_SHEXP_TAIL=1 GGML_CUDA_NO_SIDE_STREAM=1 GGML_CUDA_NO_TIER_GEN=1 GGML_CUDA_NO_TIER_SINGLE=1 GGML_CUDA_TIER=0"
 
-# read ENGINE WHERE CTX CHUNKS BASE MODE [NAME=VALUE ...]: one llama-perplexity run of ENGINE (ours, upstream) on the
-# CPU or the card, writing the base logits (MODE base) or reading against them (MODE read)
-read_kl() {
-    local engine=$1 where=$2 ctx=$3 chunks=$4 base=$5 mode=$6; shift 6
-    local bin="$work/build-$engine/bin"
-    local args=(-m "$work/model.gguf" -f "$fork/docs/build.md" -c "$ctx" --chunks "$chunks" --kl-divergence-base "$base")
-    [ "$mode" = read ] && args+=(--kl-divergence)
-    if [ "$where" = cpu ]; then
-        args+=(--device none -ngl 0 --no-op-offload --no-repack)
-    else
-        args+=(-ngl 999)
-    fi
-    [ "$engine" = ours ] && args+=(--override-kv nemochonk.fp8_kv_cache=bool:false,nemochonk.fp8_indexer=bool:false)
-    env GGML_CUDA_MMQ_PREC=q8 "$@" LD_LIBRARY_PATH="$bin" "$bin/llama-perplexity" "${args[@]}"
-}
-
 # arm NAME LIMIT ENGINE WHERE CTX CHUNKS BASE MODE [NAME=VALUE ...]: a read as a step, its log kept in reads/
 arm() {
     local name=$1 limit=$2; shift 2

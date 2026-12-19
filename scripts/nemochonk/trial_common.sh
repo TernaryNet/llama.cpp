@@ -90,6 +90,28 @@ download() {
     [ "$got" = "$want" ]
 }
 
+# read_kl ENGINE WHERE CTX CHUNKS BASE MODE [NAME=VALUE ...] [-- ARG ...]: one llama-perplexity run of ENGINE
+# (ours, upstream: $work/build-ENGINE) on the CPU or the card, on $work/model.gguf and this fork's docs/build.md,
+# writing the base logits (MODE base) or reading against them (MODE read); the NAME=VALUE words are put in its
+# environment, the words after -- added to its arguments. This fork reads with its FP8 rounding of K, V and the
+# indexer off (upstream applies none). On the CPU: no device, no repacking, no offload to a card.
+read_kl() {
+    local engine=$1 where=$2 ctx=$3 chunks=$4 base=$5 mode=$6; shift 6
+    local envs=()
+    while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
+    [ "${1:-}" = -- ] && shift
+    local bin="$work/build-$engine/bin"
+    local args=(-m "$work/model.gguf" -f "$fork/docs/build.md" -c "$ctx" --chunks "$chunks" --kl-divergence-base "$base")
+    [ "$mode" = read ] && args+=(--kl-divergence)
+    if [ "$where" = cpu ]; then
+        args+=(--device none -ngl 0 --no-op-offload --no-repack)
+    else
+        args+=(-ngl 999)
+    fi
+    [ "$engine" = ours ] && args+=(--override-kv nemochonk.fp8_kv_cache=bool:false,nemochonk.fp8_indexer=bool:false)
+    env GGML_CUDA_MMQ_PREC=q8 "${envs[@]}" LD_LIBRARY_PATH="$bin" "$bin/llama-perplexity" "${args[@]}" "$@"
+}
+
 # kl_stats NAME=LOG ...: llama-perplexity's numbers from each log, as one JSON object (a missing log gives {})
 kl_stats() {
     python3 - "$@" <<'EOF'
