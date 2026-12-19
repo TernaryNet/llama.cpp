@@ -3102,12 +3102,22 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
                 llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
                 llama_model_save_to_file(model.get(), path_plain.c_str());
             }
-            // mistral-large5: the fixture's A (-|N(0, stdev)|, fill_ssm_a) keeps the delta rule's decay near 1 at every
-            // step, where the decay projection (ssm_alpha) moves the logits only 1000x the folded run's rounding; ten
-            // times A gives it the reach every kind of this check needs
-            if (c.arch == LLM_ARCH_MISTRAL_LARGE5 &&
-                    scale_gguf_f32(path_plain, std::regex("^blk\\.\\d+\\.ssm_a$"), 10.0f) == 0) {
-                throw std::runtime_error("no ssm_a to scale");
+            // mistral-large5: the fixture keeps the delta rule's decay near 1 at every step (its A is -|N(0, stdev)|,
+            // fill_ssm_a) and its decay and beta projections small, so that those two kinds, read without their
+            // transform, move the logits by only about 1000x the folded run's rounding, which another CPU's F32 products
+            // raise twenty to sixty times (the CI's x64 and Windows jobs). Ten times A, thirty times the decay
+            // projection and ten times beta give each kind of this check a reach of 1e-5 or more
+            if (c.arch == LLM_ARCH_MISTRAL_LARGE5) {
+                const std::pair<const char *, float> scales[] = {
+                    { "^blk\\.\\d+\\.ssm_a$",            10.0f },
+                    { "^blk\\.\\d+\\.ssm_alpha\\.weight$", 30.0f },
+                    { "^blk\\.\\d+\\.ssm_beta\\.weight$",  10.0f },
+                };
+                for (const auto & [pattern, factor] : scales) {
+                    if (scale_gguf_f32(path_plain, std::regex(pattern), factor) == 0) {
+                        throw std::runtime_error(std::string("no tensor matches ") + pattern);
+                    }
+                }
             }
             // the experts split into tiers with separate maps, every stack with its scale
             const std::string * base = &path_plain;
