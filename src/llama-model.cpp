@@ -2332,6 +2332,20 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             // the routed stacks go through build_lora_mm / build_lora_mm_id (audited); the compressor, indexer, Engram,
             // hyper-connection and router weights are not listed kinds
             case LLM_ARCH_DEEPSEEK41:
+            // mistral-large5 (src/models/mistral-large5.cpp; audited): the gated DeltaProduct's attn_q, attn_k, attn_v,
+            // attn_gate (the output gate z), ssm_alpha (decay) and ssm_beta through build_lora_mm on the block's read of
+            // the wide residual streams (an RMS norm of their mix), and its attn_output (wo) on the gated, head-normed
+            // output; the sparse MQA's attn_q, attn_k, attn_v on that read and its attn_output on the attention's output;
+            // a dense layer's ffn_up and ffn_down; the latent MoE's ffn_routed_down (into the latent, on the shortcut
+            // read), the routed experts (ffn_up_exps, ffn_down_exps with their _hi tiers; squared ReLU with a tanh clamp,
+            // no gate) through build_moe_ffn's build_lora_mm_id on the latent, ffn_routed_up on the latent's RMS norm,
+            // the shared expert's ffn_up_shexp and ffn_down_shexp; the head. Every folded matrix reads a normed input or
+            // an activation of the graph, never a mix of the streams themselves. The router, the indexer (its q, k and
+            // weights projections, whose scores the FP8 rounding and the top-k read), the wide-residual logits, the
+            // convolution and the norms are not listed kinds. K and V are rounded to FP8 after their products, so the
+            // transform of their input does not change what the cache keeps. The token table is restored by
+            // build_inp_embd before the streams are made from it
+            case LLM_ARCH_MISTRAL_LARGE5:
                 break;
             default:
                 throw std::runtime_error(format(
@@ -2360,6 +2374,9 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
                 // deepseek41: the low-rank attention projections; attn_output_a is one matrix a group, all groups read
                 // the same transform of their own input slice
                 "attn_q_a", "attn_q_b", "attn_kv", "attn_output_a", "attn_output_b",
+                // the projections into and out of a latent MoE's latent: every graph that has them reads them through
+                // build_lora_mm (mistral-large5.cpp, kimi-k31.cpp, hy-v4-flash.cpp)
+                "ffn_routed_down", "ffn_routed_up",
             };
             if (name == "output.weight") {
                 return true; // the output head is built through build_lora_mm in every arch

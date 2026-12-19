@@ -7786,6 +7786,79 @@ struct test_mul_mat_id : public test_case {
     }
 };
 
+// fork: MUL_MAT_ID on a folded input, as a model with Hadamard-folded experts computes it (build_hadamard_input): the
+// input times its +1/-1 signs, the normalized block Walsh-Hadamard transform of each block of `blk` (a MUL_MAT with
+// the Hadamard hint), then the expert product with a per-channel per-expert weight scale. The block is the largest
+// power of two dividing k: 64 at 1856, 128 at 2688.
+struct test_mul_mat_id_folded : public test_case {
+    const ggml_type type_a;
+    const int n_mats;
+    const int n_used;
+    const int64_t m;
+    const int64_t n;
+    const int64_t k;
+    const int64_t blk;
+
+    std::string vars() override {
+        return VARS_TO_STR7(type_a, n_mats, n_used, m, n, k, blk);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_mul_mat_id_folded(ggml_type type_a = GGML_TYPE_T3_2, int n_mats = 8, int n_used = 2,
+            int64_t m = 32, int64_t n = 4, int64_t k = 768)
+        : type_a(type_a), n_mats(n_mats), n_used(n_used), m(m), n(n), k(k), blk(std::min<int64_t>(k & -k, 1024)) {
+            GGML_ASSERT(n_used <= n_mats);
+        }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * as = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
+        ggml_set_name(as, "as");
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+        ggml_set_name(ids, "ids");
+        if (n_used != n_mats) {
+            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+            ggml_set_name(ids, "view_of_ids");
+        }
+        // the activation [k, 1, n], read by every used expert, as the routed experts read theirs
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, 1, n);
+        ggml_set_name(x, "x");
+        ggml_tensor * signs = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, k);
+        ggml_set_name(signs, "signs");
+        ggml_tensor * had = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, blk, blk);
+        ggml_set_name(had, "had");
+        ggml_tensor * rot = ggml_mul_mat(ctx, had, ggml_reshape_2d(ctx, ggml_mul(ctx, x, signs), blk, k / blk * n));
+        ggml_mul_mat_set_hint(rot, GGML_HINT_SRC0_IS_HADAMARD);
+        ggml_tensor * b = ggml_reshape_3d(ctx, rot, k, 1, n);
+        ggml_tensor * s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, n_mats);
+        ggml_set_name(s, "s");
+        ggml_tensor * out = ggml_mul_mat_id_ext(ctx, as, b, ids, s, nullptr);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        init_mul_mat_id_tensors(ctx, n_mats);
+        std::vector<float> h(blk * blk);
+        const float scale = 1.0f / sqrtf((float) blk);
+        for (int64_t r = 0; r < blk; r++) {
+            for (int64_t i = 0; i < blk; i++) {
+                h[r * blk + i] = __builtin_popcountll(r & i) % 2 == 0 ? scale : -scale;
+            }
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "had"), h.data(), 0, h.size() * sizeof(float));
+        std::vector<float> sg(k);
+        for (int64_t i = 0; i < k; i++) {
+            sg[i] = (i * 2654435761u >> 13) & 1 ? 1.0f : -1.0f;
+        }
+        ggml_backend_tensor_set(ggml_get_tensor(ctx, "signs"), sg.data(), 0, sg.size() * sizeof(float));
+        // per-channel per-expert scales near 1
+        init_tensor_uniform(ggml_get_tensor(ctx, "s"), 0.5f, 2.0f);
+    }
+};
+
 // MUL_MAT_ID with skipped slots (id -1: the slot's row of the result is zero) and repeated ids, in fixed patterns per
 // token t and slot i (only the n_used slots that the view uses are set):
 //   0: -1 where (i + t) % 3 != 2: two or more -1 in every token for n_used >= 3, all or one -1 for n_used = 2
@@ -15496,6 +15569,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         // no CPY to F32: no backend has one for these types, so the case would compare nothing (dequantization is
         // compared through GET_ROWS above)
+    }
+
+    // fork: the routed experts of a rotated mistral-large5 file (orders/mistral5_rotation-1): the product on a folded input
+    // at the previews' expert widths, NemoChonk Nano's up 768 (block 256: T3_4, U9_2) and down 4096, Flash's up 1536
+    // (block 512) and down 7168, and 2048; mat-vec and MMQ batch sizes
+    for (int n : {1, 4, 9, 33}) {
+        for (ggml_type t : {GGML_TYPE_T3_4, GGML_TYPE_U9_2}) {
+            test_cases.emplace_back(new test_mul_mat_id_folded(t, 8, 2, 4096, n, 768));
+        }
+        for (ggml_type t : {GGML_TYPE_T3_2, GGML_TYPE_U9_2}) {
+            test_cases.emplace_back(new test_mul_mat_id_folded(t, 8, 2, 768, n, 4096));
+            test_cases.emplace_back(new test_mul_mat_id_folded(t, 8, 2, 1536, n, 2048));
+            test_cases.emplace_back(new test_mul_mat_id_folded(t, 8, 2, 7168, n, 1536));
+            test_cases.emplace_back(new test_mul_mat_id_folded(t, 8, 2, 1536, n, 7168));
+        }
     }
 
     // fork: GGML_TYPE_T3_2 (512-weight blocks) has its own cases: the shared type lists feed loops with K = 256

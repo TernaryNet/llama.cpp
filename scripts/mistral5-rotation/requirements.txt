@@ -1,0 +1,3 @@
+# the tiny model's maker, the converter (as a library) and the checks: the pins of scripts/nemochonk (torch from
+# the PyTorch CPU index: pip install --extra-index-url https://download.pytorch.org/whl/cpu -r requirements.txt)
+-r ../nemochonk/requirements.txt
