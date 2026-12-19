@@ -15506,6 +15506,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // fork: the widths of Muse Glimmer 1.5 30B's packed matrices: MUL_MAT of P5_1, T3_2 and U27_1 at K = 6656 (the
+    // hidden width, 13 blocks of 512), 19968 (the MLP's, 39 x 512) and 4096 (the attention's), at MMVQ and MMQ batch
+    // sizes and a row count that leaves a tail in every MMVQ block; GET_ROWS of U27_1 at 6656 (the token table)
+    for (ggml_type type_a : {GGML_TYPE_P5_1, GGML_TYPE_T3_2, GGML_TYPE_U27_1}) {
+        for (int64_t k : {6656, 19968, 4096}) {
+            for (int n : {1, 2, 8, 9, 64, 129}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 33, n, k, {1, 1}, {1, 1}));
+            }
+        }
+    }
+    for (int be1 : {1, 7}) {
+        for (bool v : {false, true}) {
+            test_cases.emplace_back(new test_get_rows(GGML_TYPE_U27_1, 6656, 37, 19, be1, 1, v, false));
+        }
+    }
+
     // Test IQP panel path for all grid IQ types
     for (ggml_type type_a : {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS,
                              GGML_TYPE_IQ3_S, GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_XS}) {

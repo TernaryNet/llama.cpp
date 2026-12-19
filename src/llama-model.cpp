@@ -2329,6 +2329,18 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             // the routed stacks go through build_lora_mm / build_lora_mm_id (audited); the compressor, indexer, Engram,
             // hyper-connection and router weights are not listed kinds
             case LLM_ARCH_DEEPSEEK41:
+            // muse-glimmer (text model, src/models/muse-glimmer.cpp; audited): attn_q / attn_k / attn_v through build_qkv
+            // (build_lora_mm each, or attn_qkv when a file has it), attn_gate (wqkv_gate) and attn_output (wo, after the
+            // gate) through build_lora_mm, ffn_gate / ffn_up / ffn_down through build_ffn (build_lora_mm each), the head
+            // through build_lora_mm; build_attn gets no wo. No other matrix product reads a weight: the norms, the
+            // gate's sigmoid and the softcap are element-wise. A latent token_embd: build_inp_embd restores the token
+            // rows (build_hadamard_latent_rows, in token and mixed batches; embeddings given as vectors are not touched)
+            // before the graph's weightless RMS norm, as the norm of the original rows needs. llama_model_get_tok_embd
+            // and llama_model_get_tok_embd_rows hand out the stored rows as they are; no muse-glimmer path calls them
+            // (their callers are audio paths of other archs). The vision tower is a separate model (mtmd). At context
+            // creation llama_verify_hadamard_graph refuses a graph that reads a listed weight or the table without its
+            // transform; it does not see the signs, which test-llama-archs --hadamard checks by the logits
+            case LLM_ARCH_MUSE_GLIMMER:
                 break;
             default:
                 throw std::runtime_error(format(

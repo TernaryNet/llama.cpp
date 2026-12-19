@@ -1,0 +1,5 @@
+# the tiny model's script and its check (rotated_gguf.py, check_tiny.py) with the fork's gguf-py on PYTHONPATH
+numpy==2.2.6
+PyYAML==6.0.5
+tqdm==4.70.2
+requests==2.34.2

@@ -288,6 +288,9 @@ int main() {
         { GGML_TYPE_T3_4, 2304 }, { GGML_TYPE_T3_4, 256 },
         { GGML_TYPE_U9_2, 2304 }, { GGML_TYPE_U9_2, 5120 },
         { GGML_TYPE_U27_1, 1024 }, { GGML_TYPE_U27_1, 128 },
+        // the input widths of Muse Glimmer 1.5 30B's packed matrices (P5_1 has no repack: its vec_dot path is the one)
+        { GGML_TYPE_T3_2, 6656 }, { GGML_TYPE_T3_2, 19968 },
+        { GGML_TYPE_U27_1, 4096 }, { GGML_TYPE_U27_1, 6656 }, { GGML_TYPE_U27_1, 19968 },
     };
     int fails = 0, cases = 0, skips = 0;
     for (const auto & tc : types) {

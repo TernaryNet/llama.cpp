@@ -1,5 +1,5 @@
-// Fork block types (T3_2, T3_4, U9_2, U27_1) x Q8_0: the CPU backend's vec_dot (SIMD where the build has it, else the
-// generic C) against a double-precision reference built from the base library's own dequantizers.
+// Fork block types (T3_2, T3_4, U9_2, U27_1, P5_1) x Q8_0: the CPU backend's vec_dot (SIMD where the build has it, else
+// the generic C) against a double-precision reference built from the base library's own dequantizers.
 //
 // The weights are random bytes, not quantizer output, so every byte value of every trit position is decoded (the
 // dequantizer and the kernels share the digit formula, which is defined for any byte); the grid codes are random too.
@@ -31,9 +31,12 @@ static const fork_type k_types[] = {
     { GGML_TYPE_T3_4,  -1 },
     { GGML_TYPE_U9_2,  -1 },
     { GGML_TYPE_U27_1,  0 },
+    // the scale last, after the code words (every byte of them decodes: a byte is a base-5 fraction)
+    { GGML_TYPE_P5_1,  38 },
 };
 
-static const int64_t k_lengths[] = { 512, 2304, 5120, 7168 };
+// 4096, 6656 and 19968: the input widths of Muse Glimmer 1.5 30B's packed matrices
+static const int64_t k_lengths[] = { 512, 2304, 4096, 5120, 6656, 7168, 19968 };
 
 // random Q8_0 blocks: d in [2^-10, 2^-4), qs over the whole int8 range; ext = true makes every qs -128 or 127
 static void fill_q8_0(std::vector<uint8_t> & buf, int64_t n, std::mt19937 & rng, bool ext) {
