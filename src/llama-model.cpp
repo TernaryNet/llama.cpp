@@ -2329,6 +2329,17 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             // the routed stacks go through build_lora_mm / build_lora_mm_id (audited); the compressor, indexer, Engram,
             // hyper-connection and router weights are not listed kinds
             case LLM_ARCH_DEEPSEEK41:
+            // nemotron_h_moe (src/models/nemotron-h.cpp, nemotron-h-moe.cpp, mamba-base.cpp; audited): the state-space
+            // in-projection ssm_in and out-projection ssm_out through build_lora_mm (build_mamba2_layer; ssm_out reads
+            // the gated, group-normed y, which is what the transform is applied to); attn_q / attn_k / attn_v through
+            // build_qkv and attn_output (wo) through build_attn, both build_lora_mm; the routed experts (ffn_up_exps,
+            // ffn_down_exps, their _hi tiers; relu2, no gate) through build_moe_ffn's build_lora_mm_id, the shared expert
+            // (ffn_up_shexp, ffn_down_shexp) and a dense layer's ffn_up / ffn_down through build_ffn, the head through
+            // build_lora_mm. The router, ffn_latent_down / ffn_latent_up, the convolution, A, D, dt and the norms are not
+            // listed kinds; the MTP block's matrices take the same paths, its eh_proj is not a kind. A latent token table
+            // is restored by build_inp_embd in the trunk; the MTP block reads its rows with ggml_get_rows, so a file
+            // with one is refused at the draft context's creation (llama_verify_hadamard_graph)
+            case LLM_ARCH_NEMOTRON_H_MOE:
                 break;
             default:
                 throw std::runtime_error(format(
@@ -2346,7 +2357,8 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
                 // tiered expert stacks: build_lora_mm_id runs the rich stack on its own transformed input
                 "ffn_gate_exps_hi", "ffn_up_exps_hi", "ffn_down_exps_hi",
                 "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp",
-                "ssm_out",
+                // ssm_in: every graph that has one reads it through build_lora_mm (mamba-base.cpp, qwen3next.cpp, plamo2.cpp)
+                "ssm_in", "ssm_out",
                 "shortconv.in_proj", "shortconv.out_proj",
                 // qwen4exp: the linear-attention in-projection with its gate in one weight, its beta / alpha
                 // projections, the indexer projections and the up projection of a hyper-connection mixer (256-wide

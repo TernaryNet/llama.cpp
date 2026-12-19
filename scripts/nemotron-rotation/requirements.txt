@@ -1,0 +1,2 @@
+# the tiny model's maker, the converter (as a library) and the checks: the pins of scripts/nemotron1856
+-r ../nemotron1856/requirements.txt
