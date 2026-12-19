@@ -1,0 +1,8 @@
+# the tiny model's maker, the converter (as a library) and the checks, pinned
+--extra-index-url https://download.pytorch.org/whl/cpu
+numpy==2.5.5
+safetensors==0.8.0
+torch==2.11.0
+transformers==5.27.1
+sentencepiece==0.2.3
+PyYAML==6.0.5
