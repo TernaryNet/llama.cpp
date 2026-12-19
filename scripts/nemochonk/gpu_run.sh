@@ -37,6 +37,13 @@ deadline=$(( start + ${DEADLINE_S:-19800} ))
 summary="$out/summary.json"
 echo '{}' > "$summary"
 here="$fork/scripts/nemochonk"
+# A model's size sets the time its conversion and each read of it take: the limits of the steps that touch the model
+# are scaled by its checkpoint's size in units of 100 GB (Nano 1, Flash 3), and a model over 150 GB is read back at
+# the settings that serve it only (the default build with 8-bit products, the cuBLAS build in BF16, and the first
+# two), not the diagnostics and the benches, which a model of Nano's size has already answered.
+size_gb=$(( $(du -sbL "$model" | cut -f1) / 1000000000 ))
+scale=$(( (size_gb + 99) / 100 )); [ "$scale" -lt 1 ] && scale=1
+large=0; [ "$size_gb" -gt 150 ] && large=1
 
 note() { # key value(json)
     python3 - "$summary" "$1" "$2" <<'EOF'
@@ -55,6 +62,17 @@ EOF
 step() {
     local name=$1 limit=$2; shift 2
     local now; now=$(date +%s)
+    case "$name" in
+        index|convert|tokenizer|experts|kv_diff|readback_*|bench_*|batched_*|answer_*) limit=$(( limit * scale )) ;;
+    esac
+    if [ "$large" = 1 ]; then
+        case "$name" in
+            readback_cublas_dense|readback_cublas_ub8192|readback_cublas_nofa|readback_cublas_bf16_ub8|readback_default_mmq_q8_ub8|bench_*|batched_*)
+                note "step.$name" '{"exit": 0, "seconds": 0, "limit": 0, "skipped": "a model over 150 GB: the serving settings only"}'
+                echo "=== $name: skipped, a model over 150 GB" >&2
+                return 0 ;;
+        esac
+    fi
     local left=$(( deadline - now ))
     if [ "$left" -le 30 ]; then
         note "step.$name" '{"exit": "skipped: the deadline"}'
@@ -73,6 +91,8 @@ step() {
 }
 
 note mode "\"$mode\""
+note model_gb "$size_gb"
+note limit_scale "$scale"
 note fork_commit "\"$(git -C "$fork" rev-parse HEAD)\""
 nvidia-smi --query-gpu=name,driver_version,memory.total,compute_cap --format=csv,noheader > "$out/logs/cards.txt" 2>&1
 note cards "$(python3 -c 'import json,sys; print(json.dumps([l.strip() for l in open(sys.argv[1]) if l.strip()]))' "$out/logs/cards.txt")"
