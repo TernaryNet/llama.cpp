@@ -946,9 +946,9 @@ void llama_context::sched_new(const sched_params & params) {
     sched_params_cur = params;
 }
 
-void llama_context::sched_select(int kind) {
+bool llama_context::sched_select(int kind) {
     if (kind == sched_kind) {
-        return;
+        return false;
     }
 
     {
@@ -980,6 +980,28 @@ void llama_context::sched_select(int kind) {
             res = std::make_unique<llm_graph_result>(graph_max_nodes());
         }
         gf_res_prev_active = nullptr;
+
+        return true;
+    }
+
+    return false;
+}
+
+void llama_context::sched_reserve_kind(const llama_ubatch & ubatch, llm_graph_type gtype, const llama_memory_context_i * mctx) {
+    const auto save_n_outputs = n_outputs;
+    n_outputs = (int32_t) ubatch.n_tokens;
+
+    auto * res = gf_res_reserve.get();
+    res->reset();
+    // the reserve graph takes the samplers (see gf_res_samplers)
+    gf_res_samplers = nullptr;
+
+    auto * gf = model.build_graph(graph_params(res, ubatch, mctx, gtype));
+
+    n_outputs = save_n_outputs;
+
+    if (gf == nullptr || !ggml_backend_sched_reserve(sched.get(), gf)) {
+        LLAMA_LOG_WARN("%s: could not reserve the scheduler of graph kind %d\n", __func__, sched_kind);
     }
 }
 
@@ -2080,7 +2102,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     kind += SCHED_KIND_SMALL_MAX;
                 }
             }
-            sched_select(kind);
+            if (sched_select(kind) && kind != 0) {
+                sched_reserve_kind(ubatch, gtype, mctx);
+            }
         }
     }
 

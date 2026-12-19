@@ -331,9 +331,12 @@ public:
     ggml_tensor * s_copy_main; // I32 [n_seqs]
     ggml_tensor * s_copy_tail; // I32 [n_rs - 1]
 
-    // the rollback slot order {Kw - 1, ..., 0} of the conv-state snapshots of this ubatch (build_conv_state_store), one
-    // input shared by every conv layer of the graph; nullptr when the graph keeps no snapshots
-    ggml_tensor * s_slot_rev = nullptr; // I32 [min(n_seq_tokens, n_rs_seq + 1)]
+    // the rollback slot order {K - 1, ..., 0} of the conv-state snapshots (build_conv_state_store), K = n_rs_seq + 1, one
+    // input shared by every conv layer of the graph; nullptr when the graph keeps no snapshots. Its size never depends
+    // on the ubatch, so the reserved graph covers every ubatch
+    ggml_tensor * s_slot_rev   = nullptr; // I32 [n_rs_seq + 1]
+    // the tail {Kw - 1, ..., 0} of s_slot_rev the conv layers of this ubatch read, Kw = min(n_seq_tokens, K): one view
+    ggml_tensor * s_slot_order = nullptr; // I32 [min(n_seq_tokens, n_rs_seq + 1)]
 
     // writes s_slot_rev (the inputs that wrap this one call it from their set_input)
     void set_slot_order();

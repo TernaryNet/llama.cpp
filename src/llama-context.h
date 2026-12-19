@@ -425,8 +425,13 @@ private:
     std::array<sched_slot, 2 + 3*SCHED_KIND_SMALL_MAX> sched_slots;
     int                                                sched_kind = 0;
 
-    // make the scheduler and graph results of graph kind `kind` active, created on first use
-    void sched_select(int kind);
+    // make the scheduler and graph results of graph kind `kind` active, created on first use; true if it was created
+    bool sched_select(int kind);
+
+    // reserve the active scheduler with the graph of `ubatch` with every token an output: a scheduler of a graph kind
+    // is created at its first ubatch and is not reserved by sched_reserve, so without this its first allocation is sized
+    // by that ubatch, and a later ubatch of the same graph with more outputs (the same nodes, larger) reallocates
+    void sched_reserve_kind(const llama_ubatch & ubatch, llm_graph_type gtype, const llama_memory_context_i * mctx);
 
     // make kind 0 active and free the other schedulers, before the scheduler is reserved or reset
     void sched_slots_free();

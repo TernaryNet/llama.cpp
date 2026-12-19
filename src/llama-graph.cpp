@@ -4300,9 +4300,12 @@ void llm_graph_context::build_conv_state_store(
     const int64_t K  = (int64_t) cparams.n_rs_seq + 1;
     const int64_t Kw = std::min(n, K);
 
-    // the slot order of this ubatch, {Kw-1, ..., 0}: the tail of {K-1, ..., 0}. It is one graph input of Kw integers
-    // shared by the conv layers, read by each directly (a view per layer of an input that lives on another backend
-    // would be a scheduler copy per layer); the scheduler copies it to the device of the layers that read it. Built
+    // the slot order of this ubatch, {Kw-1, ..., 0}: the tail of {K-1, ..., 0}. It is one graph input of K integers and
+    // one view of its tail, shared by the conv layers, read by each directly (a view per layer of an input that lives on
+    // another backend would be a scheduler copy per layer); the scheduler copies the view to the device of the layers
+    // that read it. The input has K integers whatever the ubatch: an input of Kw would grow past its reserved size when
+    // a ubatch has more tokens per sequence than the reserved one (one sequence of n_ubatch tokens against n_seq_max
+    // sequences), and a scheduler with more than one buffer (a BLAS backend beside the CPU) then reallocates. Built
     // per layer it was an arange, a scale and a cast for every conv state: 576 kernels in a decode step of Inkling 2
     // Mini with a draft model. LLAMA_RS_SLOT_ORDER_PER_LAYER=1: built in the graph by each layer, as before.
     static const bool slot_order_per_layer = [] {
@@ -4310,13 +4313,15 @@ void llm_graph_context::build_conv_state_store(
         return e != nullptr && atoi(e) != 0;
     }();
     if (!slot_order_per_layer && !inp->s_slot_rev) {
-        inp->s_slot_rev = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, Kw);
+        inp->s_slot_rev = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, K);
         ggml_set_input(inp->s_slot_rev);
         cb(inp->s_slot_rev, "s_slot_rev", -1);
+        inp->s_slot_order = ggml_view_1d(ctx0, inp->s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
+        cb(inp->s_slot_order, "s_slot_order", -1);
     }
     ggml_tensor * slot_order;
-    if (!slot_order_per_layer && inp->s_slot_rev->ne[0] == Kw) {
-        slot_order = inp->s_slot_rev;
+    if (!slot_order_per_layer && inp->s_slot_order->ne[0] == Kw) {
+        slot_order = inp->s_slot_order;
     } else {
         // each conv layer builds its own slot order {K-1, ..., 0}, on the device of the layer, and takes its tail
         // {Kw-1, ..., 0}; the size K never depends on the ubatch, so the reserved graph covers them all
