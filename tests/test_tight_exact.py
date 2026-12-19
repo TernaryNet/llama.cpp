@@ -198,8 +198,8 @@ def check(lib, rng, rows: int, c: int, stored: str, want: T, corrupt: bool = Fal
         "c_block_mismatches": int(bad_c.sum()) if blk_c is not None else None,
         "bpw_with_row_factor": 8 * (blocks.shape[1] + 4) / c,
     })
-    res["exact"] = all(res[key] == 0 for key in ("code_mismatches", "value_mismatches", "f32_scale_mismatches",
-                                                  "gguf_py_block_mismatches")) and res["c_block_mismatches"] in (0, None)
+    keys = ("code_mismatches", "value_mismatches", "f32_scale_mismatches", "gguf_py_block_mismatches")
+    res["exact"] = all(res[key] == 0 for key in keys) and res["c_block_mismatches"] in (0, None)
     return res
 
 

@@ -1340,6 +1340,7 @@ class U9_2(__Quant, qtype=GGMLQuantizationType.U9_2):
             out[:, s] = d[:, s, None] * (3 * ta.astype(np.float32) + tb.astype(np.float32) - 4)
         return out.reshape(n_blocks, 256)
 
+
 class T3_6(__Quant, qtype=GGMLQuantizationType.T3_6):
     # fork (id 77): 64 ternary weights in 14 bytes: k (grid code), qh (one 4-trit byte), qs[12] (5-trit bytes); the block
     # is code * D[k], D the grid of T3_2. Its 64-weight part is the first two chunks of a T3_1 block's qh / qs with the
@@ -1353,16 +1354,16 @@ class T3_6(__Quant, qtype=GGMLQuantizationType.T3_6):
         digit = np.empty(64, dtype=np.intp)
         for c in range(2):
             for i in range(8):
-                for l in range(4):
+                for ln in range(4):
                     if i <= 4:
-                        b, n = qs + 4 * c + l, i
+                        b, n = qs + 4 * c + ln, i
                     elif i <= 6:
-                        b, n = qs + 8 + 2 * c + (i - 5), l
-                    elif l < 2:
-                        b, n = qs + 8 + 2 * c + l, 4
+                        b, n = qs + 8 + 2 * c + (i - 5), ln
+                    elif ln < 2:
+                        b, n = qs + 8 + 2 * c + ln, 4
                     else:
-                        b, n = qh, 2 * c + l - 2
-                    byte[32 * c + 4 * i + l], digit[32 * c + 4 * i + l] = b, n
+                        b, n = qh, 2 * c + ln - 2
+                    byte[32 * c + 4 * i + ln], digit[32 * c + 4 * i + ln] = b, n
         return byte, digit
 
     @classmethod
