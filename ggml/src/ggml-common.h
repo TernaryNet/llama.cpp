@@ -129,6 +129,12 @@ typedef sycl::half2 ggml_half2;
 #define QI_U9_2 (QK_U9_2 / 32)
 #define QR_U9_2 1
 
+#define QI_T3_6 (QK_T3_6 / 32)
+#define QR_T3_6 1
+
+#define QI_U9_3 (QK_U9_3 / 32)
+#define QR_U9_3 1
+
 
 #define QI4_0 (QK4_0 / (4 * QR4_0))
 #define QR4_0 2
@@ -339,6 +345,38 @@ typedef struct {
 } block_u9_2;
 static_assert(sizeof(block_u9_2_sub) == 52, "wrong u9_2 sub-block size/padding");
 static_assert(sizeof(block_u9_2) == 2 + 2*52, "wrong u9_2 block size/padding");
+
+// The 64-weight part (T3_6, U9_3): 64 trits in 13 bytes, the first two chunks of a 28-byte ternary (id 63) block's qh / qs
+// with its second qs section moved up to follow them: qs[12] (5-trit bytes) and qh (one 4-trit byte). A byte of n trits
+// t = trit + 1 (digit 0 most significant) stores ceil(256 q / 3^n), q = sum t_j 3^(n-1-j); digit j =
+// ((b * 3^j) & 255) * 3 >> 8. Weight 32c + 4i + l (chunk c = 0, 1, int i, lane l): i <= 4: qs[4c+l] digit i; i = 5, 6:
+// qs[8+2c], qs[9+2c] digit l; i = 7: l = 0, 1: qs[8+2c+l] digit 4; l = 2, 3: qh digit 2c+l-2. A chunk so decodes from the
+// same three words as a chunk of id 63 (qs[4c..4c+3], the two bytes after them, the qh byte at digits 2(c%2)).
+
+// T3_6 (fork, id 77): 64 weights in {-1, 0, 1} * D[k], 14 bytes (1.75 bpw), on T3_2's grid D: one 64-weight part with the
+// scale D[k]. Carries a row of any multiple of 64 weights, among them the 1,856 of a stored row whose last scale group
+// (of 128) is short: the two blocks of a group of 128 hold the same k. sizeof 14 = 2 x 7: blocks are 2-byte aligned
+// only; qs starts at byte 2, so its 16-bit halves are aligned.
+#define QK_T3_6 64
+typedef struct {
+    uint8_t k;       // grid code: the block's scale is D[k]
+    uint8_t qh;      // 4-trit byte of chunks 0 and 1
+    uint8_t qs[12];  // 5-trit bytes
+} block_t3_6;
+static_assert(sizeof(block_t3_6) == 1 + 1 + 12, "wrong t3_6 block size/padding");
+
+// U9_3 (fork, id 78): 64 weights in {-4..4} * D[k], 27 bytes (3.375 bpw), on T3_2's grid D: two 64-weight parts sharing
+// D[k], code = 3a + b (a, b in {-1, 0, 1}); part a in qha / qsa, part b in qsb / qhb (the order of U9_1's parts). sizeof
+// 27: blocks are byte aligned only (every read is a byte read).
+#define QK_U9_3 64
+typedef struct {
+    uint8_t k;        // grid code: the block's scale is D[k]
+    uint8_t qha;      // part a (weight 3): 4-trit byte
+    uint8_t qsa[12];  // part a: 5-trit bytes
+    uint8_t qsb[12];  // part b (weight 1): 5-trit bytes
+    uint8_t qhb;      // part b: 4-trit byte
+} block_u9_3;
+static_assert(sizeof(block_u9_3) == 1 + 1 + 12 + 12 + 1, "wrong u9_3 block size/padding");
 
 #define QK2_0 64
 typedef struct {

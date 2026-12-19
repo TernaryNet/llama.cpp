@@ -271,7 +271,10 @@ extern "C" {
         // 70, 71: not used here (71 is taken on another branch of the fork)
         GGML_TYPE_T3_4    = 72, // fork: ternary on T3_2's 8-bit scale grid, 256-weight blocks in 54 bytes (1.6875 bpw)
         GGML_TYPE_U9_2    = 73, // fork: nine-level on T3_2's 8-bit scale grid, 256-weight blocks in 106 bytes (3.3125 bpw)
-        GGML_TYPE_COUNT   = 74,
+        // 74..76: not used here (taken on other branches of the fork)
+        GGML_TYPE_T3_6    = 77, // fork: ternary on T3_2's 8-bit scale grid, 64-weight blocks in 14 bytes (1.75 bpw)
+        GGML_TYPE_U9_3    = 78, // fork: nine-level on T3_2's 8-bit scale grid, 64-weight blocks in 27 bytes (3.375 bpw)
+        GGML_TYPE_COUNT   = 79,
     };
 
     // [TAG_GGML_PREC]

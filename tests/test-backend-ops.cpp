@@ -110,7 +110,8 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
         }
     }
 
-    if (tensor->type == GGML_TYPE_T3_4 || tensor->type == GGML_TYPE_U9_2) {
+    if (tensor->type == GGML_TYPE_T3_4 || tensor->type == GGML_TYPE_U9_2 || tensor->type == GGML_TYPE_T3_6 ||
+        tensor->type == GGML_TYPE_U9_3) {
         // fork: blocks of random bytes. Quantized uniform data would clamp every sub-block to the top of the scale grid,
         // so a kernel that swapped or misread the grid codes would pass; every byte pattern is a valid block.
         std::vector<uint8_t> bytes(ggml_nbytes(tensor));
@@ -15586,6 +15587,39 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // fork: T3_6 / U9_3 (64-weight blocks on T3_2's grid): blocks of random bytes (any grid code, see init_tensor_uniform).
+    // The input widths: 64 (one block), 1856 (29 blocks, the routed experts' down projection of a nemotron_h model, whose
+    // last MMQ step of 256 weights holds one block of the row and three past it), 2688 (42 blocks, its up projection),
+    // 2304 and 4096; rows start at any even byte (T3_6) or any byte (U9_3). Mat-vec and MMQ batch sizes; experts with
+    // skipped slots and per-channel per-expert weight scales at the model's shapes; GET_ROWS and CPY.
+    for (ggml_type t : {GGML_TYPE_T3_6, GGML_TYPE_U9_3}) {
+        for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+            for (int n : {1, 4, 16}) {
+                test_cases.emplace_back(new test_mul_mat(t, type_b, 16, n, 1856, {1, 1}, {1, 1}));
+                test_cases.emplace_back(new test_mul_mat(t, type_b, 16, n, 512, {3, 2}, {2, 2}));
+                test_cases.emplace_back(new test_mul_mat(t, type_b, 16, n, 1856, {2, 3}, {1, 1}, {0, 2, 1, 3}));
+            }
+        }
+        for (int n : {1, 2, 3, 5, 8, 9, 17, 33, 129}) {
+            for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{1, 64}, {7, 1856}, {48, 2688}, {1001, 1856}, {13, 2304}, {256, 4096}}) {
+                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+            }
+        }
+        for (int n : {1, 4, 9, 33}) {
+            for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{2688, 1856}, {1856, 2688}, {256, 64}}) {
+                // plain, then with skipped slots and a per-channel per-expert scale [m, n_mats]
+                test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 8, 2, false, mk.first, n, mk.second));
+                test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 8, 2, false, mk.first, n, mk.second, 0, false, true, 2));
+            }
+        }
+        for (int b : {1, 7}) {
+            for (bool v : {false, true}) {
+                test_cases.emplace_back(new test_get_rows(t, 1856, 5, 4, b, 1, v, false));
+            }
+        }
+        test_cases.emplace_back(new test_cpy(t, GGML_TYPE_F32, {1856, 2, 3, 4}));
+    }
+
     // fork: GGML_TYPE_T3_2 (512-weight blocks) has its own cases: the shared type lists feed loops with K = 256
     {
         const ggml_type t32 = GGML_TYPE_T3_2;
@@ -17320,6 +17354,22 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             }
         }
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 200058, 1, 1152, {1, 1}, {1, 1}));
+    }
+
+    // fork: a nemotron_h model's routed experts (128 stacks, top-6; up 2688 -> 1856, down 1856 -> 2688) in T3_6 / U9_3,
+    // against the same products with the input width padded to 1920 (15 blocks of 128) in T3_1 / U9_1, and to 2048 in
+    // T3_4. Plain products of one [2688, k] matrix and the expert stacks, mat-vec and batched
+    for (auto [t, k] : std::vector<std::pair<ggml_type, int64_t>>{{GGML_TYPE_T3_6, 1856}, {GGML_TYPE_T3_1, 1920}, {GGML_TYPE_T3_4, 2048},
+                                                                   {GGML_TYPE_U9_3, 1856}, {GGML_TYPE_U9_1, 1920}}) {
+        for (int64_t n : {1, 4, 16, 512}) {
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 2688, n, k, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 128, 6, false, 2688, n, k));
+        }
+    }
+    for (ggml_type t : {GGML_TYPE_T3_6, GGML_TYPE_T3_1, GGML_TYPE_U9_3, GGML_TYPE_U9_1}) {
+        for (int64_t n : {1, 16, 512}) {
+            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 128, 6, false, 1856, n, 2688));
+        }
     }
 
     // fork: tiered experts, 512 stacks, top-16, 640 x 2560 and 2560 x 640; pattern 0 skips about 2/3

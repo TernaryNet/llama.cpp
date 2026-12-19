@@ -330,6 +330,18 @@ llama_test_cmd(python3
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
     ARGS -m unittest discover -s tests -p test_kv_cache_scales.py -v
 )
+# fork: our stored formats packed by gguf-py's tight.py into the grid block types decode to the stored values exactly
+# (T3_6 / U9_3 at 1,856 and 2,688, T3_4 / U9_2 / T3_2 at 2,304 and 5,120), by gguf-py and by this build's libggml-base;
+# skipped (77) without numpy or a shared libggml-base
+if (NOT WIN32 AND BUILD_SHARED_LIBS)
+    llama_test_cmd(python3
+        NAME test-tight-exact
+        LABEL "main behavior"
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        ARGS tests/test_tight_exact.py --lib $<TARGET_FILE:ggml-base>
+    )
+    set_tests_properties(test-tight-exact PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 llama_build_and_test(test-json-schema.cpp  LABEL behavior)
 llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-chat-template.cpp  LABEL behavior)
