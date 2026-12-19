@@ -1,12 +1,12 @@
-// Fork block types (T3_2, T3_4, U9_2, U27_1) x Q8_0: the CPU backend's vec_dot (SIMD where the build has it, else the
+// Fork block types (T3_2, T3_4, U9_2, U27_1, T3_6, U9_3) x Q8_0: the CPU backend's vec_dot (SIMD where the build has it, else the
 // generic C) against a double-precision reference built from the base library's own dequantizers.
 //
 // The weights are random bytes, not quantizer output, so every byte value of every trit position is decoded (the
 // dequantizer and the kernels share the digit formula, which is defined for any byte); the grid codes are random too.
 // The activations are random Q8_0 blocks over the whole int8 range, -128 included. A dot product passes when it is
 // within TOL of the sum of |w * y|: rounding in the kernels' float accumulation is ~1e-7 of that sum, one wrong weight
-// is ~1/n of it (>= 1e-4 for the lengths here). Every case also runs on buffers offset by 1 and 2 bytes, since T3_4 and
-// U9_2 rows are only 2-byte aligned.
+// is ~1/n of it (>= 1e-4 for the lengths here). Every case also runs on buffers offset by 1 and 2 bytes, since T3_4,
+// U9_2 and T3_6 rows are only 2-byte aligned and U9_3 rows byte aligned.
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -30,10 +30,12 @@ static const fork_type k_types[] = {
     { GGML_TYPE_T3_2,  -1 },
     { GGML_TYPE_T3_4,  -1 },
     { GGML_TYPE_U9_2,  -1 },
+    { GGML_TYPE_T3_6,  -1 },
+    { GGML_TYPE_U9_3,  -1 },
     { GGML_TYPE_U27_1,  0 },
 };
 
-static const int64_t k_lengths[] = { 512, 2304, 5120, 7168 };
+static const int64_t k_lengths[] = { 64, 512, 1856, 2304, 2688, 5120, 7168 };
 
 // random Q8_0 blocks: d in [2^-10, 2^-4), qs over the whole int8 range; ext = true makes every qs -128 or 127
 static void fill_q8_0(std::vector<uint8_t> & buf, int64_t n, std::mt19937 & rng, bool ext) {
