@@ -136,11 +136,13 @@ static std::vector<llama_token> ids_of_prompt(const llama_vocab * ctx, const com
     inputs.add_generation_prompt = true;
     inputs.use_jinja             = true;
     const auto params = common_chat_templates_apply(tmpls, inputs);
-    // as the server does: the chat layer leaves the BOS to the tokenizer when the vocabulary adds one
+    // as the server does: the chat layer leaves the BOS to the tokenizer when the vocabulary adds one, or, with
+    // LLAMA_CHAT_BOS=template, to the template (common_chat_bos_from_template)
+    const bool add_bos = !common_chat_bos_from_template();
     std::vector<llama_token> ids;
     for (size_t i = 0; i < params.prompt.parts.size(); ++i) {
         const auto & part = params.prompt.parts[i];
-        const auto t = common_tokenize(ctx, part.text, i == 0, !part.is_input);
+        const auto t = common_tokenize(ctx, part.text, add_bos && i == 0, !part.is_input);
         ids.insert(ids.end(), t.begin(), t.end());
     }
     return ids;
