@@ -4302,6 +4302,17 @@ static inline fork_v32 part3_chunk(const uint8_t * GGML_RESTRICT blk, const size
     return _mm512_mulhi_epu16(_mm512_mullo_epi16(b, _mm512_loadu_si512((const void *) k_part3_mul[c & 1])), _mm512_set1_epi16(3));
 }
 
+// the 32 digits (0..2) of chunk c (0, 1) of a 64-weight part (T3_6, U9_3; see ggml-common.h): part3_chunk's three
+// windows built from its own bytes, A = qs[4c..4c+3], B = qs[6+2c..9+2c] (qs[8+2c] and qs[9+2c] are its bytes 2 and 3),
+// C = the qh byte as byte 2; no byte outside the part is read
+static inline fork_v32 part64_chunk(const uint8_t * GGML_RESTRICT qs, const uint8_t qh, const int c) {
+    __m512i v = _mm512_set1_epi32(fork_load_i32(qs + 4*c));
+    v = _mm512_mask_mov_epi32(v, 0x7C00, _mm512_set1_epi32(fork_load_i32(qs + 6 + 2*c)));
+    v = _mm512_mask_mov_epi32(v, 0x8000, _mm512_set1_epi32((int) ((uint32_t) qh << 16)));
+    const __m512i b = _mm512_shuffle_epi8(v, _mm512_loadu_si512((const void *) k_part3_shuf[0]));
+    return _mm512_mulhi_epu16(_mm512_mullo_epi16(b, _mm512_loadu_si512((const void *) k_part3_mul[c & 1])), _mm512_set1_epi16(3));
+}
+
 // the 32 digits (0..4) of chunk c of a P5_1 block
 static inline fork_v32 p5_1_chunk(const uint8_t * GGML_RESTRICT qs, const uint64_t h, const int c) {
     const __m512i b = _mm512_shuffle_epi8(_mm512_broadcast_i32x4(p5_1_chunk_src(qs, h, c)),
@@ -4354,6 +4365,22 @@ static inline fork_v32 part3_chunk(const uint8_t * GGML_RESTRICT blk, const size
     const __m256i m  = _mm256_set1_epi16(3);
     const __m256i b_lo = _mm256_shuffle_epi8(a, _mm256_loadu_si256((const __m256i *) k_part3_shuf[c >> 1]));
     const __m256i b_hi = _mm256_shuffle_epi8(h, _mm256_loadu_si256((const __m256i *) (k_part3_shuf[c >> 1] + 32)));
+    const fork_v32 r = {
+        _mm256_mulhi_epu16(_mm256_mullo_epi16(b_lo, _mm256_loadu_si256((const __m256i *) k_part3_mul[c & 1])), m),
+        _mm256_mulhi_epu16(_mm256_mullo_epi16(b_hi, _mm256_loadu_si256((const __m256i *) (k_part3_mul[c & 1] + 16))), m),
+    };
+    return r;
+}
+
+// the 32 digits (0..2) of chunk c (0, 1) of a 64-weight part (T3_6, U9_3; see ggml-common.h): part3_chunk's three
+// windows built from its own bytes, A = qs[4c..4c+3], B = qs[6+2c..9+2c], C = the qh byte as byte 2
+static inline fork_v32 part64_chunk(const uint8_t * GGML_RESTRICT qs, const uint8_t qh, const int c) {
+    const __m256i a  = _mm256_set1_epi32(fork_load_i32(qs + 4*c));
+    const __m256i hb = _mm256_blend_epi32(a, _mm256_set1_epi32(fork_load_i32(qs + 6 + 2*c)), 0x7C);
+    const __m256i h  = _mm256_blend_epi32(hb, _mm256_set1_epi32((int) ((uint32_t) qh << 16)), 0x80);
+    const __m256i m  = _mm256_set1_epi16(3);
+    const __m256i b_lo = _mm256_shuffle_epi8(a, _mm256_loadu_si256((const __m256i *) k_part3_shuf[0]));
+    const __m256i b_hi = _mm256_shuffle_epi8(h, _mm256_loadu_si256((const __m256i *) (k_part3_shuf[0] + 32)));
     const fork_v32 r = {
         _mm256_mulhi_epu16(_mm256_mullo_epi16(b_lo, _mm256_loadu_si256((const __m256i *) k_part3_mul[c & 1])), m),
         _mm256_mulhi_epu16(_mm256_mullo_epi16(b_hi, _mm256_loadu_si256((const __m256i *) (k_part3_mul[c & 1] + 16))), m),
@@ -4599,6 +4626,61 @@ void ggml_vec_dot_u9_2_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     *s = fork_acc_sum(acc);
 #else
     ggml_vec_dot_u9_2_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_t3_6_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__AVX2__)
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    assert(n % QK_T3_6 == 0);
+    const block_t3_6 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_T3_6;
+    fork_acc acc = fork_acc_zero();
+    for (int i = 0; i < nb; i++) {
+        fork_acc accb = fork_acc_zero();
+        for (int c = 0; c < 2; c++) {
+            // the code -1..1
+            const fork_v32 q = fork_v32_addk(part64_chunk(x[i].qs, x[i].qh, c), -1);
+            accb = fork_v32_dot_acc(q, &y[2*i + c], accb);
+        }
+        acc = fork_acc_fmadd(accb, ggml_cpu_t3_2_grid[x[i].k], acc);
+    }
+    *s = fork_acc_sum(acc);
+#else
+    ggml_vec_dot_t3_6_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_u9_3_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__AVX2__)
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    assert(n % QK_U9_3 == 0);
+    const block_u9_3 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_U9_3;
+    fork_acc acc = fork_acc_zero();
+    for (int i = 0; i < nb; i++) {
+        fork_acc accb = fork_acc_zero();
+        for (int c = 0; c < 2; c++) {
+            // the code -4..4: 3 a + b - 4
+            const fork_v32 q = fork_v32_addk(fork_v32_add(fork_v32_mulk(part64_chunk(x[i].qsa, x[i].qha, c), 3),
+                                                          part64_chunk(x[i].qsb, x[i].qhb, c)), -4);
+            accb = fork_v32_dot_acc(q, &y[2*i + c], accb);
+        }
+        acc = fork_acc_fmadd(accb, ggml_cpu_t3_2_grid[x[i].k], acc);
+    }
+    *s = fork_acc_sum(acc);
+#else
+    ggml_vec_dot_u9_3_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif
 }
 
