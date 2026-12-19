@@ -91,7 +91,8 @@ download() {
 }
 
 # read_kl ENGINE WHERE CTX CHUNKS BASE MODE [NAME=VALUE ...] [-- ARG ...]: one llama-perplexity run of ENGINE
-# (ours, upstream: $work/build-ENGINE) on the CPU or the card, on $work/model.gguf and this fork's docs/build.md,
+# (ours, upstream: $work/build-ENGINE) on the CPU or the card, on $gguf (default $work/model.gguf; a split file is
+# opened by its first shard's own name) and this fork's docs/build.md,
 # writing the base logits (MODE base) or reading against them (MODE read); the NAME=VALUE words are put in its
 # environment, the words after -- added to its arguments. This fork reads with its FP8 rounding of K, V and the
 # indexer off (upstream applies none). On the CPU: no device, no repacking, no offload to a card.
@@ -101,7 +102,8 @@ read_kl() {
     while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
     [ "${1:-}" = -- ] && shift
     local bin="$work/build-$engine/bin"
-    local args=(-m "$work/model.gguf" -f "$fork/docs/build.md" -c "$ctx" --chunks "$chunks" --kl-divergence-base "$base")
+    local args=(-m "${gguf:-$work/model.gguf}" -f "$fork/docs/build.md" -c "$ctx" --chunks "$chunks"
+                --kl-divergence-base "$base")
     [ "$mode" = read ] && args+=(--kl-divergence)
     if [ "$where" = cpu ]; then
         args+=(--device none -ngl 0 --no-op-offload --no-repack)
@@ -110,6 +112,54 @@ read_kl() {
     fi
     [ "$engine" = ours ] && args+=(--override-kv nemochonk.fp8_kv_cache=bool:false,nemochonk.fp8_indexer=bool:false)
     env GGML_CUDA_MMQ_PREC=q8 "${envs[@]}" LD_LIBRARY_PATH="$bin" "$bin/llama-perplexity" "${args[@]}" "$@"
+}
+
+# sums ENGINE: llama-debug on the CPU, one ubatch of the text's first 2,000 bytes of docs/build.md, printing the
+# sum of each output of the blocks $layers (default 0-4: one digit each) of $gguf (default $work/model.gguf)
+sums() {
+    local engine=$1
+    local bin="$work/build-$engine/bin"
+    local extra=()
+    [ "$engine" = ours ] && extra=(--override-kv nemochonk.fp8_kv_cache=bool:false,nemochonk.fp8_indexer=bool:false)
+    head -c 2000 "$fork/docs/build.md" > "$work/prompt.txt"
+    LD_LIBRARY_PATH="$bin" "$bin/llama-debug" -m "${gguf:-$work/model.gguf}" -f "$work/prompt.txt" \
+        -c 1024 -b 1024 -ub 1024 --device none -ngl 0 --no-op-offload --no-repack \
+        --tensor-filter "l_out-[${layers:-0-4}]\$" "${extra[@]}"
+}
+
+# layer_sums UPSTREAM_LOG OURS_LOG: the sums two `sums` runs printed, by block, and their difference, as JSON
+layer_sums() {
+    python3 - "$1" "$2" <<'EOF'
+import json, re, sys
+
+def sums(path):
+    found, name = {}, None
+    try:
+        text = open(path, errors="replace").read()
+    except OSError:
+        return found
+    for line in text.splitlines():
+        m = re.search(r"common_debug_cb_eval:\s+(\S+) = ", line) or re.search(r"ggml_debug:\s+(\S+) = ", line)
+        if m:
+            name = m.group(1)
+            continue
+        m = re.search(r"sum = (-?[0-9.]+(?:e[-+]?[0-9]+)?|nan|-?inf)", line)
+        if m and name is not None:
+            found[name] = float(m.group(1))
+            name = None
+    return found
+
+up, ours = sums(sys.argv[1]), sums(sys.argv[2])
+rows = {}
+for name in sorted(set(up) | set(ours), key=lambda n: (len(n), n)):
+    a, b = up.get(name), ours.get(name)
+    row = {"upstream": a, "ours": b}
+    if a is not None and b is not None:
+        row["difference"] = b - a
+        row["relative"] = abs(b - a) / max(abs(a), abs(b), 1e-30)
+    rows[name] = row
+print(json.dumps(rows, indent=1))
+EOF
 }
 
 # kl_stats NAME=LOG ...: llama-perplexity's numbers from each log, as one JSON object (a missing log gives {})
@@ -132,6 +182,11 @@ def stats(log: pathlib.Path) -> dict:
     m = re.search(r"Final estimate: PPL = ([0-9.]+)", text)
     if m:
         found["ppl"] = float(m.group(1))
+    m = re.search(r"^Mean\s+PPL\(Q\)/PPL\(base\)\s*:\s*([0-9.]+)(?:\s*±\s*(-?nan|[0-9.]+))?", text, re.M)
+    if m:
+        found["ppl_ratio"] = float(m.group(1))
+        if m.group(2) and "nan" not in m.group(2):
+            found["ppl_ratio_err"] = float(m.group(2))
     return found
 
 print(json.dumps({k: stats(pathlib.Path(v)) for k, v in (a.split("=", 1) for a in sys.argv[1:])}, indent=1))

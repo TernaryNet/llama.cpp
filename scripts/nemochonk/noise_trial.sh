@@ -50,18 +50,6 @@ arm() {
     return $rc
 }
 
-# sums ENGINE: llama-debug on the CPU, one ubatch of the text's first 2,000 bytes, printing the blocks' outputs
-sums() {
-    local engine=$1
-    local bin="$work/build-$engine/bin"
-    local extra=()
-    [ "$engine" = ours ] && extra=(--override-kv nemochonk.fp8_kv_cache=bool:false,nemochonk.fp8_indexer=bool:false)
-    head -c 2000 "$fork/docs/build.md" > "$work/prompt.txt"
-    LD_LIBRARY_PATH="$bin" "$bin/llama-debug" -m "$work/model.gguf" -f "$work/prompt.txt" \
-        -c 1024 -b 1024 -ub 1024 --device none -ngl 0 --no-op-offload --no-repack \
-        --tensor-filter "l_out-[$layers]\$" "${extra[@]}"
-}
-
 export fork out work jobs here summary nvcc GEN TRIAL_MODEL GGML_CUDA UPSTREAM_REPO UPSTREAM_COMMIT HF_REPO HF_REVISION HF_FILE layers
 export -f note build fetch_upstream download read_kl sums
 
@@ -99,37 +87,7 @@ names="n_upstream_cpu n_threads n_fa_off n_ub256 n_kv_f32 o_cpu o_card o_card_no
 kl_stats $(for n in $names; do echo "$n=$r/$n.log"; done) > "$out/kl.json"
 
 # each block's sum by both engines, and their difference
-python3 - "$out/logs/sums_upstream.log" "$out/logs/sums_ours.log" > "$out/layer_sums.json" <<'EOF'
-import json, re, sys
-
-def sums(path):
-    found, name = {}, None
-    try:
-        text = open(path, errors="replace").read()
-    except OSError:
-        return found
-    for line in text.splitlines():
-        m = re.search(r"common_debug_cb_eval:\s+(\S+) = ", line) or re.search(r"ggml_debug:\s+(\S+) = ", line)
-        if m:
-            name = m.group(1)
-            continue
-        m = re.search(r"sum = (-?[0-9.]+(?:e[-+]?[0-9]+)?|nan|-?inf)", line)
-        if m and name is not None:
-            found[name] = float(m.group(1))
-            name = None
-    return found
-
-up, ours = sums(sys.argv[1]), sums(sys.argv[2])
-rows = {}
-for name in sorted(set(up) | set(ours), key=lambda n: (len(n), n)):
-    a, b = up.get(name), ours.get(name)
-    row = {"upstream": a, "ours": b}
-    if a is not None and b is not None:
-        row["difference"] = b - a
-        row["relative"] = abs(b - a) / max(abs(a), abs(b), 1e-30)
-    rows[name] = row
-print(json.dumps(rows, indent=1))
-EOF
+layer_sums "$out/logs/sums_upstream.log" "$out/logs/sums_ours.log" > "$out/layer_sums.json"
 note kl "$(cat "$out/kl.json")"
 note layer_sums "$(cat "$out/layer_sums.json")"
 note done "true"
