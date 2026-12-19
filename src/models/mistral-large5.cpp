@@ -320,6 +320,24 @@ void llama_model_mistral_large5::load_arch_tensors(llama_model_loader &) {
         layer.ffn_up_shexp       = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,       "weight", i), {n_embd, n_ff_shexp}, 0);
         layer.ffn_down_shexp     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,     "weight", i), {n_ff_shexp, n_embd}, 0);
     }
+
+    // An upstream file's hyper-connection weights are read as F32 or F16 (cast to F32 where they are used), as
+    // upstream reads them. Not BF16: upstream's product rounds the streams there, and rounding them to BF16 here
+    // came within 5e-6 of its numbers on a tiny model, not to them.
+    auto hc_type_ok = [](const ggml_tensor * t) {
+        return t == nullptr || t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16;
+    };
+    std::vector<const ggml_tensor *> hc = { output_wres_read };
+    for (const auto & layer : layers) {
+        hc.insert(hc.end(), { layer.wres_attn_read, layer.wres_attn_write, layer.wres_attn_retain, layer.wres_ffn_read,
+                              layer.wres_ffn_write, layer.wres_ffn_retain, layer.wres_shortcut_read });
+    }
+    for (const ggml_tensor * t : hc) {
+        if (up && !hc_type_ok(t)) {
+            throw std::runtime_error(std::string("a hyper-connection weight of type ") + ggml_type_name(t->type) +
+                                     " (" + ggml_get_name(t) + "): F32 or F16 are read");
+        }
+    }
 }
 
 std::unique_ptr<llm_graph_context> llama_model_mistral_large5::build_arch_graph(const llm_graph_params & params) const {
@@ -332,6 +350,10 @@ ggml_tensor * llama_model_mistral_large5::graph::wres_read(ggml_tensor * streams
     const int64_t n_wres = streams->ne[1];
     // an upstream file holds the sigmoid itself
     ggml_tensor * factor = hparams.ml5_upstream ? read_logit : ggml_sigmoid(ctx0, read_logit);
+    if (hparams.ml5_upstream && read_logit->type != GGML_TYPE_F32) {
+        // as wres_write: an F16 weight, cast to F32
+        factor = ggml_cast(ctx0, read_logit, GGML_TYPE_F32);
+    }
     ggml_tensor * mix = nullptr;
     for (int64_t r = 0; r < n_wres; ++r) {
         ggml_tensor * s = ggml_view_2d(ctx0, streams, streams->ne[0], streams->ne[2], streams->nb[2], r * streams->nb[1]);
@@ -352,8 +374,14 @@ ggml_tensor * llama_model_mistral_large5::graph::wres_write(ggml_tensor * stream
         // an upstream file holds 2*sigmoid(write) and diag(retention): each stream keeps its own residual, so the
         // matrix its converter writes is diagonal, and its diagonal is the retention
         gain   = write_logit;
-        retain = ggml_cont(ctx0, ggml_view_2d(ctx0, retain_logit, 1, n_wres,
-                                              (n_wres + 1) * ggml_element_size(retain_logit), 0));
+        retain = ggml_view_2d(ctx0, retain_logit, 1, n_wres, (n_wres + 1) * ggml_element_size(retain_logit), 0);
+        // A file may hold these weights as F16 (Flash's IQ1_M holds the mix so). Upstream multiplies the F32 streams
+        // by them as they are, and its CPU product of F16 weights and F32 streams is the F32 one of the weights'
+        // values (the streams are not rounded): the weights cast to F32, which is exact, give its numbers.
+        retain = retain_logit->type == GGML_TYPE_F32 ? ggml_cont(ctx0, retain) : ggml_cast(ctx0, retain, GGML_TYPE_F32);
+        if (gain->type != GGML_TYPE_F32) {
+            gain = ggml_cast(ctx0, gain, GGML_TYPE_F32);
+        }
     } else {
         gain   = ggml_scale(ctx0, ggml_sigmoid(ctx0, write_logit), 2.0f);
         retain = ggml_scale_bias(ctx0, ggml_sigmoid(ctx0, ggml_scale(ctx0, retain_logit, -1.0f)),
