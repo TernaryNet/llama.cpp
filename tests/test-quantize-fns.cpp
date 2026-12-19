@@ -334,7 +334,8 @@ static int test_vec_dot_q(bool verbose) {
 
         // fork: T3_2's scales sit on a fixed grid that does not reach this vector's (~1.7): T3_2 quantizes it scaled by
         // 2^-4 (inside the grid), and its absolute error tolerances scale with it; t32_s = 1 for every other type
-        const float t32_s = type == GGML_TYPE_T3_2 || type == GGML_TYPE_T3_4 || type == GGML_TYPE_U9_2 ? 0.0625f : 1.0f;
+        const float t32_s = type == GGML_TYPE_T3_2 || type == GGML_TYPE_T3_4 || type == GGML_TYPE_U9_2 ||
+                            type == GGML_TYPE_T3_6 || type == GGML_TYPE_U9_3 ? 0.0625f : 1.0f;
         std::vector<float> t32_data(test_data);
         for (auto & v : t32_data) {
             v *= t32_s;
@@ -352,6 +353,8 @@ static int test_vec_dot_q(bool verbose) {
                 type == GGML_TYPE_T3_3    ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_T3_4    ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_U9_2    ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
+                type == GGML_TYPE_T3_6    ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
+                type == GGML_TYPE_U9_3    ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
                 type == GGML_TYPE_Q2_K    ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_P5_0    ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_U9_1    ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
@@ -376,11 +379,11 @@ static int test_vec_dot_q(bool verbose) {
 
             const float vec_dot_error = dot_product_error(qfns_cpu, type, test_size, t32_data.data(), test_data2.data(), nullptr, nullptr, 1);
             const float max_allowed_error = type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_XXS ||
-                type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_P5_0 || type == GGML_TYPE_P5_1 || type == GGML_TYPE_U9_1 || type == GGML_TYPE_U9_2
+                type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_P5_0 || type == GGML_TYPE_P5_1 || type == GGML_TYPE_U9_1 || type == GGML_TYPE_U9_2 || type == GGML_TYPE_U9_3
                 ? MAX_DOT_PRODUCT_ERROR_LOWBIT
                 : type == GGML_TYPE_Q1_0
                 ? MAX_DOT_PRODUCT_ERROR_BINARY
-                : type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_T3_1 || type == GGML_TYPE_T3_2 || type == GGML_TYPE_T3_3 || type == GGML_TYPE_T3_4
+                : type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_T3_1 || type == GGML_TYPE_T3_2 || type == GGML_TYPE_T3_3 || type == GGML_TYPE_T3_4 || type == GGML_TYPE_T3_6
                 ? MAX_DOT_PRODUCT_ERROR_TERNARY
                 : type == GGML_TYPE_NVFP4
                 ? MAX_DOT_PRODUCT_ERROR_FP4
