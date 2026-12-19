@@ -16,7 +16,7 @@
 # Environment:
 #   DEADLINE_S     seconds from the start after which no step starts and a running one is cut (default 19800): the
 #                  caller sets it well under the box's run limit, so that the outputs are uploaded. The steps' own
-#                  limits sum to 21,900 s in the reference mode and 17,100 s in the answer mode
+#                  limits sum to 23,700 s in the reference mode and 17,100 s in the answer mode
 #   JOBS           build parallelism (default nproc)
 #   CUDA_ARCH      CMAKE_CUDA_ARCHITECTURES (default 120, the RTX PRO 6000); NVCC the compiler (default
 #                  /usr/local/cuda/bin/nvcc, else the one on PATH)
@@ -242,6 +242,15 @@ step readback_cublas_bf16   600 rb_ct bf16 "$B" "$out/readback_cublas_bf16.json"
 # which quantise their activations to 8 bits on every build, and the router and the BF16 matrices the vector F32 ones
 step readback_cublas_bf16_ub8 1200 rb_ct bf16 "$B" "$out/readback_cublas_bf16_ub8.json" -ub 8
 "$py" "$here/compare_readbacks.py" "$out/readback_cublas_bf16_ub8.json" "$out/readback_cublas_bf16.json" > "$out/cublas_bf16_ub8_vs_bf16.json" 2>/dev/null
+# the default build with MMQ held to 8-bit activations (on Blackwell it takes FP4 activations for MXFP4 by itself, the
+# default read-back's failure), whole batches and micro-batches of 8 (where MMQ is not used: the default build's decode)
+rb_mmq() { # mmq-prec bin out extra...
+    local p=$1; shift
+    GGML_CUDA_MMQ_PREC=$p rb "$@"
+}
+export -f rb_mmq
+step readback_default_mmq_q8     600 rb_mmq q8 "$A" "$out/readback_default_mmq_q8.json"
+step readback_default_mmq_q8_ub8 1200 rb_mmq q8 "$A" "$out/readback_default_mmq_q8_ub8.json" -ub 8
 "$py" "$here/compare_readbacks.py" "$out/readback_cublas_bf16.json" "$out/readback_cublas.json" > "$out/cublas_bf16_vs_cublas.json" 2>/dev/null
 step answer                 600 "$B/llama-readback" -m "$gguf" --answer "$prompts" -o "$out/answers.json" -n 256 -ngl 99 -c 8192
 

@@ -457,6 +457,10 @@ static ggml_cuda_device_info ggml_cuda_init() {
             GGML_LOG_INFO("  Device %d: cuBLAS: quantized weights as %s, compute type %s, TF32 %s\n", id,
                           info.devices[id].prefer_fp32_acc ? "BF16 (F32 sums)" : "F16 (F16 sums)",
                           ct ? ct : "by weight type", getenv("GGML_CUDA_NO_TF32") ? "off" : "on");
+            // MMQ's activations for the FP4 weight types (GGML_CUDA_MMQ_PREC overrides)
+            GGML_LOG_INFO("  Device %d: MMQ: MXFP4 activations %s\n", id,
+                          ggml_cuda_mmq_get_prec_src1(GGML_TYPE_MXFP4, GGML_PREC_UNDEFINED, info.devices[id].cc) == GGML_PREC_Q4 ?
+                              "FP4 (native W4A4)" : "Q8_1");
         }
         std::string device_name(prop.name);
         if (device_name == "NVIDIA GeForce MX450") {
