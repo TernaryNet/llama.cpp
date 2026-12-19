@@ -210,6 +210,44 @@ static __device__ __forceinline__ void dequantize_u9_2(const void * vx, const in
     v.y = (float) (3*u9_1_trit(xs->qsa, xs->qha, j + 1) + u9_1_trit(xs->qsb, xs->qhb, j + 1) - 4) * d;
 }
 
+// The 64-weight part of T3_6 / U9_3 (see ggml-common.h): trit (0..2) of weight j (0..63), qs its 12 five-trit bytes, qh
+// its 4-trit byte. Byte reads only.
+static __device__ __forceinline__ int part64_trit(const uint8_t * qs, const int qh, const int j) {
+    const int c = j >> 5;
+    const int i = (j >> 2) & 7;
+    const int k = j & 3;
+    int v;
+    int n;
+    if (i <= 4) {
+        v = qs[4*c + k];  n = i;
+    } else if (i <= 6) {
+        v = qs[8 + 2*c + (i - 5)];  n = k;
+    } else if (k < 2) {
+        v = qs[8 + 2*c + k];  n = 4;
+    } else {
+        v = qh;  n = 2*c + (k - 2);
+    }
+    const int m = n == 0 ? 1 : (n == 1 ? 3 : (n == 2 ? 9 : (n == 3 ? 27 : 81)));
+    return (((v * m) & 0xFF) * 3) >> 8;
+}
+
+// T3_6 (fork): weights iqs and iqs + 1 (iqs even) of a block: code * D[k]. Byte reads only.
+static __device__ __forceinline__ void dequantize_t3_6(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_t3_6 * x = (const block_t3_6 *) vx + ib;
+    const float d = t3_2_grid[x->k];
+    v.x = (float) (part64_trit(x->qs, x->qh, iqs + 0) - 1) * d;
+    v.y = (float) (part64_trit(x->qs, x->qh, iqs + 1) - 1) * d;
+}
+
+// U9_3 (fork): weights iqs and iqs + 1 (iqs even) of a block: code = 3 t_a + t_b - 4 of its two parts, times D[k]. Byte
+// reads only: the blocks are byte aligned.
+static __device__ __forceinline__ void dequantize_u9_3(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_u9_3 * x = (const block_u9_3 *) vx + ib;
+    const float d = t3_2_grid[x->k];
+    v.x = (float) (3*part64_trit(x->qsa, x->qha, iqs + 0) + part64_trit(x->qsb, x->qhb, iqs + 0) - 4) * d;
+    v.y = (float) (3*part64_trit(x->qsa, x->qha, iqs + 1) + part64_trit(x->qsb, x->qhb, iqs + 1) - 4) * d;
+}
+
 static __device__ __forceinline__ void dequantize_q2_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
     const block_q2_0 * x = (const block_q2_0 *) vx;
 

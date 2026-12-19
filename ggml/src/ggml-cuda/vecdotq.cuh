@@ -128,6 +128,10 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
 #define VDR_T3_4_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
 #define VDR_U9_2_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
 #define VDR_U9_2_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
+#define VDR_T3_6_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
+#define VDR_T3_6_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
+#define VDR_U9_3_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
+#define VDR_U9_3_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
 
 #define VDR_Q2_0_Q8_1_MMVQ 1  // Process one 32-element chunk at a time for parallelism
 #define VDR_Q2_0_Q8_1_MMQ  2  // Q2_0 group 64: 128 bits (4 ints) per block, 2 32-element chunks
@@ -1268,6 +1272,112 @@ static __device__ __forceinline__ float vec_dot_u9_2_q8_1(
     const float d = t3_2_grid[bx->k[s]];
     int v[8];
     u9_2_decode_chunk<false>(bx, s, iqs & 3, v);
+
+    int sumi = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        sumi = ggml_cuda_dp4a(v[i], get_int_b4(by->qs, i), sumi);
+    }
+    const float2 ds8f = __half22float2(by->ds);
+    return d * (sumi * ds8f.x - 4.0f * ds8f.y);
+}
+
+// T3_6 / U9_3 (fork, 64-weight blocks on T3_2's grid; see ggml-common.h): the P words of chunk c (0, 1) of a 64-weight
+// part are U9_1's (u9_1_part_p) of W = qs[4c..4c+3], V = qs[8+2c] | qs[9+2c] << 8 and its qh byte, the qh digits of
+// chunk c being those of an odd or even id-63 chunk (c & 1).
+
+// T3_6: the 8 dp4a operands of chunk c (0, 1) of a block, 4 byte lanes each: digits t = code + 1 (signed_codes = false)
+// or the codes -1..1 as int8 (signed_codes = true). The block is 14 bytes (2-byte aligned) with qs at byte 2: every
+// 32-bit word is two 16-bit loads.
+template <bool signed_codes>
+static __device__ __forceinline__ void t3_6_decode_chunk(const block_t3_6 * __restrict__ bx, const int c, int * __restrict__ v) {
+    const uint16_t * b16 = (const uint16_t *) bx;
+    const uint32_t W  = b16[1 + 2*c] | ((uint32_t) b16[2 + 2*c] << 16);  // qs[4c .. 4c+3]
+    const uint32_t V  = b16[5 + c];                                       // qs[8+2c] | qs[9+2c] << 8
+    const uint32_t sh = b16[0] >> 8;                                      // qh
+    uint32_t P[9];
+    u9_1_part_p(W, V, sh, c, P);
+    uint32_t dw[8];
+    uint32_t prev = 0;
+#pragma unroll
+    for (int i = 0; i < 5; ++i) {
+        dw[i] = P[i] - 3u*prev;
+        prev = P[i];
+    }
+    dw[5] = P[5] * 0xFFFFFD01u;
+    dw[6] = P[6] * 0xFFFFFD01u;
+    dw[7] = P[7] - 3u*P[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        // lanes 0..2 -> int8 -1..1
+        v[i] = signed_codes ? (int) ((dw[i] + 0x7F7F7F7Fu) ^ 0x80808080u) : (int) dw[i];
+    }
+}
+
+static __device__ __forceinline__ float vec_dot_t3_6_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    // T3_6 (fork, 64-weight blocks): iqs selects the 32-weight chunk (0, 1), against one q8_1 block; as T3_4: dp4a on the
+    // digits t = code + 1, the q8_1 block's own d8 * sum(q8) (ds.y) takes the offset off, the scale is D[k].
+    const block_t3_6 * bx = (const block_t3_6 *) vbq + kbx;
+    const block_q8_1 * by = bq8_1 + iqs;
+
+    const float d = t3_2_grid[bx->k];
+    int v[8];
+    t3_6_decode_chunk<false>(bx, iqs, v);
+
+    int sumi = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        sumi = ggml_cuda_dp4a(v[i], get_int_b4(by->qs, i), sumi);
+    }
+    const float2 ds8f = __half22float2(by->ds);
+    return d * (sumi * ds8f.x - ds8f.y);
+}
+
+// U9_3: the 8 dp4a operands of chunk c (0, 1) of a block, 4 byte lanes each: code + 4 (0..8; signed_codes = false) or the
+// codes -4..4 as int8 (signed_codes = true), formed as U9_1's on S = 3 Pa + Pb. The block is 27 bytes (byte aligned):
+// every word is assembled from byte loads.
+template <bool signed_codes>
+static __device__ __forceinline__ void u9_3_decode_chunk(const block_u9_3 * __restrict__ bx, const int c, int * __restrict__ v) {
+    const uint8_t * q = (const uint8_t *) bx;
+    const uint32_t Wa = q[2 + 4*c] | ((uint32_t) q[3 + 4*c] << 8) | ((uint32_t) q[4 + 4*c] << 16) | ((uint32_t) q[5 + 4*c] << 24);
+    const uint32_t Va = q[10 + 2*c] | ((uint32_t) q[11 + 2*c] << 8);
+    const uint32_t Wb = q[14 + 4*c] | ((uint32_t) q[15 + 4*c] << 8) | ((uint32_t) q[16 + 4*c] << 16) | ((uint32_t) q[17 + 4*c] << 24);
+    const uint32_t Vb = q[22 + 2*c] | ((uint32_t) q[23 + 2*c] << 8);
+    uint32_t pa[9];
+    uint32_t pb[9];
+    u9_1_part_p(Wa, Va, q[1], c, pa);
+    u9_1_part_p(Wb, Vb, q[26], c, pb);
+    uint32_t dw[8];
+    uint32_t sp = 0;
+#pragma unroll
+    for (int i = 0; i < 5; ++i) {
+        const uint32_t S = 3u*pa[i] + pb[i];
+        dw[i] = S - 3u*sp;
+        sp = S;
+    }
+    dw[5] = (3u*pa[5] + pb[5]) * 0xFFFFFD01u;
+    dw[6] = (3u*pa[6] + pb[6]) * 0xFFFFFD01u;
+    dw[7] = (3u*pa[7] + pb[7]) - 3u*(3u*pa[8] + pb[8]);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        // lanes 0..8 -> int8 -4..4 (v + 124 <= 132: no carry between lanes)
+        v[i] = signed_codes ? (int) ((dw[i] + 0x7C7C7C7Cu) ^ 0x80808080u) : (int) dw[i];
+    }
+}
+
+static __device__ __forceinline__ float vec_dot_u9_3_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    // U9_3 (fork, 64-weight blocks): iqs selects the 32-weight chunk (0, 1), against one q8_1 block; as U9_2: dp4a on
+    // code + 4, the q8_1 block's own d8 * sum(q8) (ds.y) takes 4 sum(q8) off, the scale is D[k].
+    const block_u9_3 * bx = (const block_u9_3 *) vbq + kbx;
+    const block_q8_1 * by = bq8_1 + iqs;
+
+    const float d = t3_2_grid[bx->k];
+    int v[8];
+    u9_3_decode_chunk<false>(bx, iqs, v);
 
     int sumi = 0;
 #pragma unroll

@@ -4487,6 +4487,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_T3_3:
                     case GGML_TYPE_T3_4:
                     case GGML_TYPE_U9_2:
+                    case GGML_TYPE_T3_6:
+                    case GGML_TYPE_U9_3:
                     case GGML_TYPE_Q2_0:
                     case GGML_TYPE_P5_0:
                     case GGML_TYPE_P5_1:
@@ -4537,6 +4539,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_T3_3:
                     case GGML_TYPE_T3_4:
                     case GGML_TYPE_U9_2:
+                    case GGML_TYPE_T3_6:
+                    case GGML_TYPE_U9_3:
                     case GGML_TYPE_Q2_0:
                     case GGML_TYPE_P5_0:
                     case GGML_TYPE_P5_1:
