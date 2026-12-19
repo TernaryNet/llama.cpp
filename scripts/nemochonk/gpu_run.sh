@@ -16,7 +16,7 @@
 # Environment:
 #   DEADLINE_S     seconds from the start after which no step starts and a running one is cut (default 19800): the
 #                  caller sets it well under the box's run limit, so that the outputs are uploaded. The steps' own
-#                  limits sum to 23,700 s in the reference mode and 17,100 s in the answer mode
+#                  limits sum to 28,200 s in the reference mode and 17,100 s in the answer mode
 #   JOBS           build parallelism (default nproc)
 #   CUDA_ARCH      CMAKE_CUDA_ARCHITECTURES (default 120, the RTX PRO 6000); NVCC the compiler (default
 #                  /usr/local/cuda/bin/nvcc, else the one on PATH)
@@ -137,11 +137,11 @@ if [ "$mode" = answer ]; then
 fi
 
 step python 600 setup_py || { note done '"no python"'; cat "$summary"; exit 0; }
-step build_default 1800 build "$work/build-default" "llama-readback test-backend-ops test-llama-archs" ||
+step build_default 1800 build "$work/build-default" "llama-readback test-backend-ops test-llama-archs llama-bench llama-batched-bench" ||
     { note done '"no build"'; cat "$summary"; exit 0; }
 A="$work/build-default/bin"; B="$work/build-cublas/bin"
 # without the cuBLAS build the read-backs it would make are made by the default one, and summary.json says so
-step build_cublas  1500 build "$work/build-cublas" "llama-readback" -DGGML_CUDA_FORCE_CUBLAS=ON ||
+step build_cublas  1500 build "$work/build-cublas" "llama-readback llama-bench llama-batched-bench" -DGGML_CUDA_FORCE_CUBLAS=ON ||
     { B=$A; note cublas_build_missing true; }
 export A B
 
@@ -251,6 +251,25 @@ rb_mmq() { # mmq-prec bin out extra...
 export -f rb_mmq
 step readback_default_mmq_q8     600 rb_mmq q8 "$A" "$out/readback_default_mmq_q8.json"
 step readback_default_mmq_q8_ub8 1200 rb_mmq q8 "$A" "$out/readback_default_mmq_q8_ub8.json" -ub 8
+
+# --- speed: prompt reading and decoding on the two settings that pass, and the default build as it is ------------
+# llama-bench: one sequence, pp 512 and 2048 in batches of 2048, tg 128, 3 repetitions, JSON in the step's log;
+# batched-bench: 512-token prompts and 128 tokens written by 1, 4 and 16 sequences at once, JSONL in the step's log
+lb() { # bin extra...
+    local bin=$1; shift
+    "$bin/llama-bench" -m "$gguf" -ngl 99 -fa 1 -b 2048 -ub 2048 -p 512,2048 -n 128 -r 3 -o json "$@"
+}
+bb() { # bin extra...
+    local bin=$1; shift
+    "$bin/llama-batched-bench" -m "$gguf" -ngl 99 -fa on -c 12288 -b 2048 -ub 2048 -npp 512 -ntg 128 -npl 1,4,16 \
+        --output-format jsonl "$@"
+}
+export -f lb bb
+step bench_cublas_bf16      900 env GGML_CUDA_CUBLAS_COMPUTE_TYPE=bf16 bash -c 'lb "$B"'
+step bench_default_mmq_q8   900 env GGML_CUDA_MMQ_PREC=q8 bash -c 'lb "$A"'
+step bench_default          900 bash -c 'lb "$A"'
+step batched_cublas_bf16    900 env GGML_CUDA_CUBLAS_COMPUTE_TYPE=bf16 bash -c 'bb "$B"'
+step batched_default_mmq_q8 900 env GGML_CUDA_MMQ_PREC=q8 bash -c 'bb "$A"'
 "$py" "$here/compare_readbacks.py" "$out/readback_cublas_bf16.json" "$out/readback_cublas.json" > "$out/cublas_bf16_vs_cublas.json" 2>/dev/null
 step answer                 600 "$B/llama-readback" -m "$gguf" --answer "$prompts" -o "$out/answers.json" -n 256 -ngl 99 -c 8192
 
