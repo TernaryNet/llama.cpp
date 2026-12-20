@@ -5993,6 +5993,78 @@ struct test_qwen4_gdn_out : public test_case {
     }
 };
 
+// the rotation of a weight's input (build_hadamard_input): MUL by the signs -> RESHAPE -> Hadamard-hinted MUL_MAT. reuse:
+// an ADD also reads the signed input (a backend that fuses the group must not); signs_node: the signs computed in the
+// graph (the SGN of an input) instead of a leaf
+struct test_hadamard_input : public test_case {
+    const int64_t rot_n;
+    const int64_t n;      // the input's row: a whole number of rotations
+    const int64_t n_tok;
+    const bool    reuse;
+    const bool    signs_node;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HADAMARD_INPUT";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(rot_n, n, n_tok, reuse, signs_node);
+    }
+
+    test_hadamard_input(int64_t rot_n = 128, int64_t n = 512, int64_t n_tok = 1, bool reuse = false, bool signs_node = false)
+        : rot_n(rot_n), n(n), n_tok(n_tok), reuse(reuse), signs_node(signs_node) {}
+
+    // the whole graph at once, so that a backend that fuses the group runs it fused
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 1e-7; }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_case::initialize_tensors(ctx);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "had") == 0) {
+                const int64_t      m = t->ne[0];
+                std::vector<float> data(m * m);
+                const float        scale = 1.0f / sqrtf((float) m);
+                for (int64_t r = 0; r < m; r++) {
+                    for (int64_t i = 0; i < m; i++) {
+                        data[r * m + i] = (__builtin_popcountll(r & i) % 2 == 0) ? scale : -scale;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+            } else if (strcmp(t->name, "signs") == 0) {
+                std::vector<float> data(ggml_nelements(t));
+                for (size_t i = 0; i < data.size(); i++) {
+                    data[i] = (i * 2654435761u >> 13) & 1 ? 1.0f : -1.0f;
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+            }
+        }
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_tok);
+        ggml_set_name(x, "x");
+        ggml_tensor * signs = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+        ggml_set_name(signs, "signs");
+        if (signs_node) {
+            signs = ggml_sgn(ctx, signs);
+        }
+        ggml_tensor * had = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rot_n, rot_n);
+        ggml_set_name(had, "had");
+        ggml_tensor * m   = ggml_mul(ctx, x, signs);
+        ggml_tensor * rot = ggml_mul_mat(ctx, had, ggml_reshape_2d(ctx, m, rot_n, n * n_tok / rot_n));
+        ggml_mul_mat_set_hint(rot, GGML_HINT_SRC0_IS_HADAMARD);
+        ggml_tensor * out = ggml_reshape_2d(ctx, rot, n, n_tok);
+        if (reuse) {
+            out = ggml_add(ctx, out, m);
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // qwen4exp gated delta net gates: gate = softplus(alpha + dt) * a and sigmoid(beta), alpha and beta rows of one matvec.
 // Both results are read afterwards (here by one ADD), in the order the GATED_DELTA_NET op reads them.
 struct test_qwen4_gdn_gates : public test_case {
@@ -13324,6 +13396,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U27_1, 128, 32, true, false, 1024));
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U81_1, 128, 8, false, true, 1024));
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U27_1, 128, 32, false, true, 512));
+    // a rotation of at most 256 points (the simdgroup FWHT kernels), the signs repeating 16 times over the input
+    for (int64_t rot_n : {64, 128, 256, 1024}) {
+        for (int64_t n_tok : {1, 3}) {
+            test_cases.emplace_back(new test_hadamard_input(rot_n, 4 * rot_n, n_tok));
+        }
+    }
+    test_cases.emplace_back(new test_hadamard_input(128, 512, 3, true));         // the signed input read twice: no fusion
+    test_cases.emplace_back(new test_hadamard_input(256, 1024, 3, false, true)); // the signs a node of the graph
+    test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U27_1, 128, 32, false, true, 256));
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_F32, 128, 32, false, true, 4096));
     test_cases.emplace_back(new test_qwen4_conv_step(4, 8192, true));
     test_cases.emplace_back(new test_qwen4_conv_step(4, 256, false));
