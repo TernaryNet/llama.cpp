@@ -9,10 +9,11 @@
 // repacked op must be accepted with it as without it (the loader places the weight with a probe op that has none).
 // An expert stack (3-D) whose row count is not a multiple of 16 must be refused by the repack buffer. A 2-D weight with
 // such a row count (40, 24, 7) is repacked with its last group padded by zero rows: its products must be right on every
-// path (one column, several, the SME path's 33 and more), repacked in place and next to a neighbour, and so must those
-// on a view of all of it or of its first 32 rows. A view of a repacked weight that does not start on a group of 16
-// rows, has another row stride (twice the weight's, or 0) or is wider than the weight's rows must be refused; views
-// that keep the weight's rows (a row range from a group, a column prefix) must give the plain product. A view the
+// path (one column, several, the SME path's 33 and more: at one thread the padded group too), repacked in place and
+// next to a neighbour, and so must those on a view of all of it or of its first 32 rows. A view of a repacked weight
+// that does not start on a group of 16 rows, has another row stride (twice the weight's, or 0) or is wider than the
+// weight's rows must be refused; views that keep the weight's rows (a row range from a group, a column prefix) must
+// give the plain product. A view the
 // repack refuses must not run on the plain kernel, which would read repacked bytes: `test-fork-repack --refused-view`
 // runs this program again to compute one on the CPU backend directly, and passes when that run aborts.
 // A 2-D U27_1 grows in its repack (U27_2's groups, 82 bytes a block instead of 80): a view of it must start at its
@@ -753,6 +754,13 @@ int main(int argc, char ** argv) {
                 record("MUL_MAT M=40 n=2 exact", run_case(backend, repack_buft, tc.type, tc.K, 40, 0, 0, 0, 2, false, rng, o));
                 ggml_backend_cpu_set_n_threads(backend, 7);
                 record("MUL_MAT M=40 n=40 exact 7 threads", run_case(backend, repack_buft, tc.type, tc.K, 40, 0, 0, 0, 40, false, rng, o));
+                // one thread: every group, the padded one included, on the SME path in SME builds (with more threads the
+                // last NEON thread takes it)
+                ggml_backend_cpu_set_n_threads(backend, 1);
+                for (int64_t M : {40, 7}) {
+                    record(("MUL_MAT M=" + std::to_string(M) + " n=64 exact 1 thread").c_str(),
+                           run_case(backend, repack_buft, tc.type, tc.K, M, 0, 0, 0, 64, false, rng, o));
+                }
                 ggml_backend_cpu_set_n_threads(backend, 4);
                 o.exact = false;
                 o.inplace = true;
