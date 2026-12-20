@@ -8,7 +8,8 @@
 // An activation scale (MUL_MAT src[3], MUL_MAT_ID src[4]) leaves the CPU product as it is, plain or repacked, and the
 // repacked op must be accepted with it as without it (the loader places the weight with a probe op that has none).
 // A tensor whose row count is not a multiple of 16 must be refused by the repack buffer.
-// Builds without the fork repack (neither AVX-512 VNNI nor AVX2 + FMA + F16C) report SKIP.
+// Builds without the fork repack (neither AVX-512 VNNI, AVX2 + FMA + F16C nor aarch64 with dotprod) report SKIP; the
+// aarch64 build repacks the base-3 types only.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
