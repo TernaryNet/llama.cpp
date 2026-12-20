@@ -102,6 +102,9 @@ typedef sycl::half2 ggml_half2;
 #define QI_U27_1 (QK_U27_1 / 32)
 #define QR_U27_1 1
 
+#define QI_U27_2 (QK_U27_2 / 32)
+#define QR_U27_2 1
+
 #define QI_U81_1 (QK_U81_1 / 32)
 #define QR_U81_1 1
 
@@ -241,6 +244,17 @@ typedef struct {
     uint8_t qsc[24];  // part c: 5-trit bytes
 } block_u27_1;
 static_assert(sizeof(block_u27_1) == sizeof(ggml_half) + 78, "wrong u27_1 block size/padding");
+
+// U27_2 (fork, id 71): 128 weights in {-13..13} * d, 82 bytes (5.125 bpw): the values of U27_1 in another layout.
+// q is a little-endian stream of 640 bits: weight j (0..127) is the 5-bit field at bits 5j..5j+4, holding code + 13
+// (0..26; 27..31 are not written). The 32 weights of chunk c are the 160 bits of q[10c..10c+9]. d follows the codes.
+// The block is 2-byte aligned: every second block of a row starts 2 bytes off a 4-byte boundary.
+#define QK_U27_2 128
+typedef struct {
+    uint16_t q[40];   // 128 5-bit codes
+    ggml_half d;      // scale
+} block_u27_2;
+static_assert(sizeof(block_u27_2) == 80 + sizeof(ggml_half), "wrong u27_2 block size/padding");
 
 // U81_1 (fork, id 68): 128 weights in {-40..40} * d, 108 bytes (6.75 bpw): four parts sharing d,
 // code = 27a + 9b + 3c + e (a, b, c, e in {-1, 0, 1}); parts a, b, c as in U27_1 (qha / qsa, qsb / qhb, qhc / qsc), part e
