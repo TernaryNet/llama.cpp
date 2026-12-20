@@ -27,8 +27,9 @@ The server then answers OpenAI-style requests on `http://127.0.0.1:8080/v1/chat/
 
 - **Weight formats.** Dense block formats for low-bit weights, with one scale per block of 128
   weights: `T3_1` (ternary, 1.75 bits per weight), `P5_1` (five-level, 2.5),
-  `U9_1` (nine-level, 3.375), `U27_1` (27-level, 5.0), `U81_1` (81-level, 6.75) and `T3_2`
-  (ternary on a fixed scale grid, 1.6875), with reference quantisers, `gguf-py` support and CPU,
+  `U9_1` (nine-level, 3.375), `U27_1` (27-level, 5.0), `U27_2` (the weights of `U27_1` as 5-bit
+  codes, 5.125), `U81_1` (81-level, 6.75) and `T3_2` (ternary on a fixed scale grid, 1.6875),
+  with reference quantisers, `gguf-py` support and CPU,
   CUDA and Metal kernels.
 - **Model graph.** For the `qwen4exp` architecture: expert projections stored as two stacks in
   different formats with a routed-id map for each, expert ids below zero that skip their slot, an
