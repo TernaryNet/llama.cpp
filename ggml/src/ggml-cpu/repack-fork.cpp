@@ -1839,12 +1839,24 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         const int64_t K = src1->ne[0];
         const int64_t ncols = ggml_nrows(src1);
         const int64_t nchunk = K/QK8_0;
-        for (int64_t col = params->ith; col < ncols; col += params->nth) {
+        auto col_x = [&](int64_t col) {
             const int64_t i11 = col % src1->ne[1];
             const int64_t i12 = (col / src1->ne[1]) % src1->ne[2];
             const int64_t i13 = col / (src1->ne[1]*src1->ne[2]);
-            const float * x = (const float *) ((const char *) src1->data + i11*src1->nb[1] + i12*src1->nb[2] + i13*src1->nb[3]);
-            act_row(x, act + col*nchunk, K, NPARTS == P5);
+            return (const float *) ((const char *) src1->data + i11*src1->nb[1] + i12*src1->nb[2] + i13*src1->nb[3]);
+        };
+        if (ncols >= params->nth) {
+            for (int64_t col = params->ith; col < ncols; col += params->nth) {
+                act_row(col_x(col), act + col*nchunk, K, NPARTS == P5);
+            }
+        } else {
+            // fewer columns than threads (decode): every thread converts its slice of each column's chunks, instead of
+            // one thread converting a whole column while the rest wait at the caller's barrier
+            const int64_t c0 = (params->ith*nchunk)/params->nth;
+            const int64_t c1 = ((params->ith + 1)*nchunk)/params->nth;
+            for (int64_t col = 0; col < ncols && c0 < c1; col++) {
+                act_row(col_x(col) + c0*QK8_0, act + col*nchunk + c0, (c1 - c0)*QK8_0, NPARTS == P5);
+            }
         }
         return act;
     }
