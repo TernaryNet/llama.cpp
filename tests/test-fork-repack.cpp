@@ -13,6 +13,10 @@
 // that keep the weight's rows (a row range from a group, a column prefix) must give the plain product. A view the
 // repack refuses must not run on the plain kernel, which would read repacked bytes: `test-fork-repack --refused-view`
 // runs this program again to compute one on the CPU backend directly, and passes when that run aborts.
+// A 2-D U27_1 grows in its repack (U27_2's groups, 82 bytes a block instead of 80): a view of it must start at its
+// first row, the repack must fit in the buffer's room for it (a neighbour weight allocated just before is repacked
+// last, so writing past its room overwrites the weight under test), and a repack of the tensor's own bytes (in place)
+// must work last group first.
 // Exact cases: power-of-two weight scales and Q8_0 chunk scales (activations y 2^-e with a |y| = 127 in each chunk)
 // make every float operation exact, so the outputs must equal the reference bit for bit; they also run at 3 and 7
 // threads, where the slices of a column's chunks (decode) are uneven.
@@ -106,6 +110,8 @@ struct case_opts {
     bool xs    = false; // an activation scale: a scalar (MUL_MAT) or one per expert (MUL_MAT_ID)
     bool exact = false; // power-of-two scales: the outputs must equal the reference exactly (see the file comment)
     int  rerun = 0;     // compute the graph this many more times: the repacked output must repeat bit for bit
+    bool inplace = false;   // repack from the weight's own bytes (copied raw into the repack buffer first)
+    bool neighbour = false; // a second weight allocated just before, repacked after the weight under test
 };
 
 // the squared error over the squared sums of |w y| of each output (not the outputs themselves, which can cancel to
@@ -190,6 +196,11 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
     ggml_context * ctx_i = ggml_init(ip);
     ggml_context * ctx_g = ggml_init(ip);
 
+    // a neighbour first: the buffer allocates in creation order
+    ggml_tensor * wn = nullptr;
+    if (opts.neighbour) {
+        wn = E ? ggml_new_tensor_3d(ctx_r, type, K, M, E) : ggml_new_tensor_2d(ctx_r, type, K, M);
+    }
     ggml_tensor * wr = E ? ggml_new_tensor_3d(ctx_r, type, K, M, E) : ggml_new_tensor_2d(ctx_r, type, K, M);
     ggml_tensor * wp = E ? ggml_new_tensor_3d(ctx_p, type, K, M, E) : ggml_new_tensor_2d(ctx_p, type, K, M);
     ggml_tensor * b  = E ? ggml_new_tensor_3d(ctx_i, GGML_TYPE_F32, K, ne11, ntok) : ggml_new_tensor_2d(ctx_i, GGML_TYPE_F32, K, ntok);
@@ -206,8 +217,18 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
     } else {
         std::vector<uint8_t> w(ggml_nbytes(wr));
         fill_weights(w, type, opts.wmode, rng, opts.exact);
-        ggml_backend_tensor_set(wr, w.data(), 0, w.size());
+        if (opts.inplace) {
+            memcpy(wr->data, w.data(), w.size());
+            ggml_backend_tensor_set(wr, wr->data, 0, w.size());
+        } else {
+            ggml_backend_tensor_set(wr, w.data(), 0, w.size());
+        }
         ggml_backend_tensor_set(wp, w.data(), 0, w.size());
+        if (wn != nullptr) {
+            std::vector<uint8_t> wnb(ggml_nbytes(wn));
+            fill_weights(wnb, type, opts.wmode, rng, opts.exact);
+            ggml_backend_tensor_set(wn, wnb.data(), 0, wnb.size());
+        }
         std::normal_distribution<float> nd(0.0f, 1.0f);
         std::vector<float> bv(ggml_nelements(b));
         float sign = 1.0f;
@@ -460,6 +481,25 @@ static void setenv_no_backtrace() {
 #endif
 }
 
+// a view of a repacked weight in 3 dimensions (two of its 16-row groups as two matrices): its traits must be none
+// (refuse) or the weight's
+static result view3d_case(ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K, bool refuse) {
+    result res;
+    ggml_init_params ip = { 8*ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx_w = ggml_init(ip);
+    ggml_context * ctx_i = ggml_init(ip);
+    ggml_tensor * w = ggml_new_tensor_2d(ctx_w, type, K, 48);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, repack_buft);
+    ggml_tensor * v = ggml_view_3d(ctx_i, w, K, 16, 2, w->nb[1], 16*w->nb[1], 0);
+    ggml_backend_view_init(v);
+    res.ok = w->extra != nullptr && (v->extra == nullptr) == refuse;
+    res.nmse = res.ok ? 0.0 : INFINITY;
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx_w);
+    ggml_free(ctx_i);
+    return res;
+}
+
 // --refused-view-child: the product on a view the repack refuses (from row 8), computed on the CPU backend directly
 // (as a CPU-only scheduler would place it): must abort; returns 1 if it does not
 static int compute_refused_view(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft) {
@@ -619,6 +659,17 @@ int main(int argc, char ** argv) {
             }
             ggml_backend_cpu_set_n_threads(backend, 4);
         }
+        // in place (more groups than one, so a grown tensor's groups overlap their sources), and a neighbour weight
+        {
+            case_opts o;
+            o.inplace = true;
+            record("MUL_MAT n=4 M=160 in place", run_case(backend, repack_buft, tc.type, tc.K, 160, 0, 0, 0, 4, false, rng, o));
+            record("MUL_MAT_ID tok=9 in place", run_case(backend, repack_buft, tc.type, tc.K, 32, 6, 4, 4, 9, false, rng, o));
+            o.inplace = false;
+            o.neighbour = true;
+            record("MUL_MAT n=4 neighbour", run_case(backend, repack_buft, tc.type, tc.K, 48, 0, 0, 0, 4, false, rng, o));
+            record("MUL_MAT_ID tok=9 neighbour", run_case(backend, repack_buft, tc.type, tc.K, 32, 6, 4, 4, 9, false, rng, o));
+        }
         // an activation scale
         {
             case_opts o;
@@ -636,13 +687,22 @@ int main(int argc, char ** argv) {
             record("MUL_MAT view, twice the row stride, refused", view_case(backend, repack_buft, tc.type, tc.K, 0, 2, true));
             record("MUL_MAT view, row stride 0, refused", view_case(backend, repack_buft, tc.type, tc.K, 0, 0, true));
             record("MUL_MAT view twice as wide as the rows, refused", view_case(backend, repack_buft, tc.type, tc.K, 0, 1, true, 2*tc.K));
-            record("MUL_MAT view at row 16 accepted", view_case(backend, repack_buft, tc.type, tc.K, 16, 1, false));
-            record("MUL_MAT view rows 16 .. 47", view_result_case(backend, repack_buft, tc.type, tc.K, 16, 32, tc.K, rng));
+            // a grown U27_1 (a 2-D one, in U27_2's groups) has no rows nb[1] apart: a view of it only from its first row
+            const bool grown = tc.type == GGML_TYPE_U27_1;
+            record(grown ? "MUL_MAT view at row 16 refused" : "MUL_MAT view at row 16 accepted",
+                   view_case(backend, repack_buft, tc.type, tc.K, 16, 1, grown));
+            record(grown ? "view in 3 dimensions: no traits" : "view in 3 dimensions: traits", view3d_case(repack_buft, tc.type, tc.K, grown));
+            record("MUL_MAT view rows 0 .. 31", view_result_case(backend, repack_buft, tc.type, tc.K, 0, 32, tc.K, rng));
+            if (!grown) {
+                record("MUL_MAT view rows 16 .. 47", view_result_case(backend, repack_buft, tc.type, tc.K, 16, 32, tc.K, rng));
+            }
             // a column prefix: whole blocks (T3_2's are 512 weights) and sub-blocks of 128
             const int64_t half = tc.K/2;
             if (half % SUB_K == 0 && half % ggml_blck_size(tc.type) == 0) {
                 record("MUL_MAT view, column prefix", view_result_case(backend, repack_buft, tc.type, tc.K, 0, 64, half, rng));
-                record("MUL_MAT view rows 16 .. 47, column prefix", view_result_case(backend, repack_buft, tc.type, tc.K, 16, 32, half, rng));
+                if (!grown) {
+                    record("MUL_MAT view rows 16 .. 47, column prefix", view_result_case(backend, repack_buft, tc.type, tc.K, 16, 32, half, rng));
+                }
             }
         }
         if (tn) {
