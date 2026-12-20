@@ -89,6 +89,7 @@ struct case_opts {
     int  amode = 0;     // 0 normal activations, 1 +-1 with one sign per 32 (all |q| = 127), 2 all +1
     bool xs    = false; // an activation scale: a scalar (MUL_MAT) or one per expert (MUL_MAT_ID)
     bool exact = false; // power-of-two scales: the outputs must equal the reference exactly (see the file comment)
+    int  rerun = 0;     // compute the graph this many more times: the repacked output must repeat bit for bit
 };
 
 // the squared error over the squared sums of |w y| of each output (not the outputs themselves, which can cancel to
@@ -281,6 +282,16 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
         if (!accepted) {
             printf("  the CPU device refuses the op on the repacked weight\n");
         }
+        // the same inputs give the same bits (the SME builds split the groups between the SME and NEON paths)
+        for (int i = 0; i < opts.rerun && res.ok; i++) {
+            ggml_backend_graph_compute(backend, gf);
+            std::vector<float> v2(vr.size());
+            ggml_backend_tensor_get(or_, v2.data(), 0, ggml_nbytes(or_));
+            if (memcmp(v2.data(), vr.data(), vr.size()*sizeof(float)) != 0) {
+                printf("  the repacked output changed on a rerun\n");
+                res.ok = false;
+            }
+        }
         ggml_gallocr_free(galloc);
     }
     ggml_backend_buffer_free(buf_r);
@@ -369,10 +380,20 @@ int main() {
                 printf("  %s K=%lld %s: nmse %.3g FAIL\n", ggml_type_name(tc.type), (long long) tc.K, what, r.nmse);
             }
         };
-        for (int64_t n : {1, 2, 3, 4, 5, 7, 8, 9, 16, 70}) {
+        // 33 .. 84 columns: the SME path's four-block, two-block and one-block passes on SME builds
+        for (int64_t n : {1, 2, 3, 4, 5, 7, 8, 9, 16, 33, 40, 70, 84}) {
             record(("MUL_MAT n=" + std::to_string(n)).c_str(), run_case(backend, repack_buft, tc.type, tc.K, 48, 0, 0, 0, n, false, rng));
         }
-        for (int64_t ntok : {1, 5, 9, 33}) {
+        // more 16-row groups than threads (SME builds: some on the SME path, the rest in the digit form), and the same
+        // bits on reruns
+        {
+            case_opts o;
+            o.rerun = 3;
+            record("MUL_MAT n=40 M=160 rerun", run_case(backend, repack_buft, tc.type, tc.K, 160, 0, 0, 0, 40, false, rng, o));
+            record("MUL_MAT_ID tok=80 M=160 rerun", run_case(backend, repack_buft, tc.type, tc.K, 160, 6, 4, 4, 80, false, rng, o));
+        }
+        // 80 tokens: experts with 32 columns or more (the SME path on SME builds)
+        for (int64_t ntok : {1, 5, 9, 33, 80}) {
             for (int64_t ne11 : {(int64_t) 1, (int64_t) 4}) {
                 for (bool scale : {false, true}) {
                     const std::string what = "MUL_MAT_ID tok=" + std::to_string(ntok) + " ne11=" + std::to_string(ne11) + (scale ? " scaled" : "");
@@ -387,10 +408,12 @@ int main() {
                 o.wmode = wmode;
                 o.amode = amode;
                 const std::string ex = " extreme w" + std::to_string(wmode) + " a" + std::to_string(amode);
-                for (int64_t n : {1, 4, 9}) {
+                for (int64_t n : {1, 4, 9, 40, 70}) {
                     record(("MUL_MAT n=" + std::to_string(n) + ex).c_str(), run_case(backend, repack_buft, tc.type, tc.K, 48, 0, 0, 0, n, false, rng, o));
                 }
-                record(("MUL_MAT_ID tok=9" + ex).c_str(), run_case(backend, repack_buft, tc.type, tc.K, 32, 6, 4, 4, 9, true, rng, o));
+                for (int64_t ntok : {9, 80}) {
+                    record(("MUL_MAT_ID tok=" + std::to_string(ntok) + ex).c_str(), run_case(backend, repack_buft, tc.type, tc.K, 32, 6, 4, 4, ntok, true, rng, o));
+                }
             }
         }
         // exact (power-of-two scales), at 4 threads, then at 3 and 7 (uneven slices of the decode's chunks)
@@ -419,6 +442,8 @@ int main() {
             o.xs = true;
             record("MUL_MAT n=4 activation scale", run_case(backend, repack_buft, tc.type, tc.K, 48, 0, 0, 0, 4, false, rng, o));
             record("MUL_MAT_ID tok=5 activation scale", run_case(backend, repack_buft, tc.type, tc.K, 32, 6, 4, 1, 5, true, rng, o));
+            record("MUL_MAT n=40 activation scale", run_case(backend, repack_buft, tc.type, tc.K, 48, 0, 0, 0, 40, false, rng, o));
+            record("MUL_MAT_ID tok=80 activation scale", run_case(backend, repack_buft, tc.type, tc.K, 32, 6, 4, 1, 80, true, rng, o));
         }
         // rows not a multiple of 16 (only in builds with the fork repack: without it every tensor is refused)
         if (tn) {

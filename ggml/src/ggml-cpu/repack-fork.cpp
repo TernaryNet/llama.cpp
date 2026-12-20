@@ -36,6 +36,9 @@
 // one column (decode) takes the telescoped form instead (group_dot1_t2).
 // P5_1 is the same in base 5: d_n = (5 x_n) >> 8 with x_n = 5^n f mod 256, so 256 d_n = 5 x_n - x_{n+1}, two vpdpbusd
 // chains for few columns (group_dot_p5); the digit form decodes in 16-bit lanes, where 5 x = (d_n << 8) | x_{n+1}.
+// aarch64 with SME (Apple M4, Arm C1): from SME_MIN columns, one thread takes groups through the SME unit's fp32 outer
+// products (group_dot_sme: the group decoded to a panel of floats, the columns packed to blocks of 16 floats) while
+// the others take groups in the NEON digit form, from a shared counter. The SME sums are the same terms in fp32.
 
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
@@ -69,6 +72,11 @@
 #define GGML_FORK_REPACK 1
 #define GGML_FORK_REPACK_NEON 1
 #include <arm_neon.h>
+#if defined(__ARM_FEATURE_SME)
+// and the SME unit (Apple M4 and later, Arm C1): fp32 outer products for the prompt's many columns
+#define GGML_FORK_REPACK_SME 1
+#include <arm_sme.h>
+#endif
 #endif
 
 #if defined(GGML_FORK_REPACK)
@@ -1225,6 +1233,236 @@ static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chu
     }
 }
 
+#if defined(GGML_FORK_REPACK_SME)
+
+// SME, from SME_MIN columns (the prompt). The SME unit's fp32 outer product (FMOPA) adds a 16-row by 16-column block
+// of products a weight: the rows from a vector of the 16 rows' weights, the columns from a vector of 16 columns'
+// activations. Both operands are the digit form's factors as exact floats: the code times the row's scale (at most
+// 7 + 11 significant bits; T3_2's grid values times -1, 0, 1) and the Q8_0 activation times its scale (8 + 11 bits).
+// Each product is rounded once and the sums run over the whole row in fp32 (ZA), where the NEON digit form sums each
+// chunk in int32 first: the same terms, another rounding and float order. A 16-row group is decoded once (NEON) to a panel of these
+// floats, weight-major; the columns are converted once per product and thread to blocks of 16 (pack_sme); four ZA
+// tiles take 64 columns a pass, or split K for fewer columns so that consecutive products do not wait on one tile.
+// columns from which the SME thread takes a product or an expert (Apple M4: T3_2 / P5_1 / U27_1 [2048 -> 512] at 16
+// columns 1545 / 1665 / 2128 us against the NEON digit form's 1526 / 1119 / 1463, at 32 1736 / 1855 / 2275 against
+// 1884 / 2012 / 2370). The SME unit is shared by a cluster's cores and one thread keeps it busy, so one thread (the
+// first) takes the SME path while the others take groups in the NEON digit form. The split is fixed for a given thread
+// count (sme_share), so outputs are bitwise reproducible for a given thread count; another thread count changes which
+// groups take the SME path, and so their float order.
+static constexpr int SME_MIN = 32;
+
+// one thread on the SME unit does about the work of SME_SPEED threads in the NEON digit form (M4, [2048 -> 2048] x 512
+// columns: 4.4 against ~20 ms a thread); with nth threads it takes this share of nt tasks
+static constexpr int SME_SPEED = 5;
+static int64_t sme_share(int64_t nt, int nth) {
+    return nth <= 1 ? nt : nt*SME_SPEED/(SME_SPEED + nth - 1);
+}
+
+// the SME code takes a 512-bit streaming vector (16 floats: the 16-row tiles, the 16-column blocks); the architecture
+// allows 128 .. 2048 bits. sme_ok() reads the length once, on the first thread that asks, and any other length takes
+// the NEON paths. On Linux the length is per thread (prctl PR_SME_SET_VL): mopa_sme checks it again on its own thread
+// and aborts on another length (a thread whose length changed after that first read).
+__arm_locally_streaming static uint64_t sme_vector_words() {
+    return svcntsw();
+}
+static bool sme_ok() {
+    static const bool ok = sme_vector_words() == 16;
+    return ok;
+}
+
+// weight t of a chunk in the digit form's order (lane t of act_vecs's y0, y1) as 4 column floats a vector, 4 columns
+// at a time: A[(b*K + t)*16 + j % 16] for the columns of block b; columns nc .. of the last block are zero. Columns
+// j0 .. j1 (multiples of 4) of the (nc + 15)/16 blocks.
+static void pack_sme(int nc, const act_chunk * const * act, int64_t nchunk, float * A, int jb, int je) {
+    const int64_t K = nchunk*QK8_0;
+    for (int j0 = jb; j0 < je; j0 += 4) {
+        float * dst = A + (size_t) (j0/16)*K*16 + (j0 % 16);
+        for (int64_t g = 0; g < nchunk; g++) {
+            // v[j][m]: column j0 + j, act-order weights 4m .. 4m+3
+            float32x4_t v[4][8];
+            for (int j = 0; j < 4; j++) {
+                if (j0 + j >= nc) {
+                    for (int m = 0; m < 8; m++) {
+                        v[j][m] = vdupq_n_f32(0.0f);
+                    }
+                    continue;
+                }
+                const act_chunk & a = act[j0 + j][g];
+                int8x16_t y0, y1;
+                act_vecs(a, y0, y1);
+                const int16x8_t h[4] = { vmovl_s8(vget_low_s8(y0)), vmovl_high_s8(y0), vmovl_s8(vget_low_s8(y1)),
+                                         vmovl_high_s8(y1) };
+                for (int m = 0; m < 8; m++) {
+                    const int16x8_t hm = h[m/2];
+                    const int32x4_t w  = m % 2 ? vmovl_high_s16(hm) : vmovl_s16(vget_low_s16(hm));
+                    v[j][m] = vmulq_n_f32(vcvtq_f32_s32(w), a.d);
+                }
+            }
+            for (int m = 0; m < 8; m++) {
+                // transpose: column j's weights 4m .. 4m+3 -> weight 4m + i's columns j0 .. j0+3
+                const float32x4_t t01a = vtrn1q_f32(v[0][m], v[1][m]), t01b = vtrn2q_f32(v[0][m], v[1][m]);
+                const float32x4_t t23a = vtrn1q_f32(v[2][m], v[3][m]), t23b = vtrn2q_f32(v[2][m], v[3][m]);
+                const float64x2_t a0 = vreinterpretq_f64_f32(t01a), a1 = vreinterpretq_f64_f32(t01b);
+                const float64x2_t b0 = vreinterpretq_f64_f32(t23a), b1 = vreinterpretq_f64_f32(t23b);
+                float * o = dst + (g*QK8_0 + 4*m)*16;
+                vst1q_f32(o + 0*16, vreinterpretq_f32_f64(vzip1q_f64(a0, b0)));
+                vst1q_f32(o + 1*16, vreinterpretq_f32_f64(vzip1q_f64(a1, b1)));
+                vst1q_f32(o + 2*16, vreinterpretq_f32_f64(vzip2q_f64(a0, b0)));
+                vst1q_f32(o + 3*16, vreinterpretq_f32_f64(vzip2q_f64(a1, b1)));
+            }
+        }
+    }
+}
+
+// a group's weights as floats, weight-major in the digit form's order: P[t*16 + r], t = 128 s + 32 c + 4 q + i
+template <int NPARTS, int SCALE>
+static void panel_sme(const uint8_t * grp, int64_t nsub, float * P) {
+    constexpr size_t SCALE_BYTES = scale_bytes(SCALE);
+    constexpr size_t SB_BYTES    = NPARTS == P5 ? SCALE_BYTES + P5_PART_BYTES
+                                                : SCALE_BYTES + part_bytes(NPARTS) + pad_bytes(NPARTS);
+    constexpr int offset = code_offset(NPARTS);
+    // byte i of each row of a row quad, zero-extended to the row's 32-bit lane
+    static const uint8_t k_col[4][16] = {
+        { 0, 255, 255, 255, 4, 255, 255, 255,  8, 255, 255, 255, 12, 255, 255, 255 },
+        { 1, 255, 255, 255, 5, 255, 255, 255,  9, 255, 255, 255, 13, 255, 255, 255 },
+        { 2, 255, 255, 255, 6, 255, 255, 255, 10, 255, 255, 255, 14, 255, 255, 255 },
+        { 3, 255, 255, 255, 7, 255, 255, 255, 11, 255, 255, 255, 15, 255, 255, 255 },
+    };
+    const uint8x16_t col[4] = { vld1q_u8(k_col[0]), vld1q_u8(k_col[1]), vld1q_u8(k_col[2]), vld1q_u8(k_col[3]) };
+    uint8x16_t W[4][8][4];
+    for (int64_t s = 0; s < nsub; s++) {
+        const uint8_t * sb = grp + s*SB_BYTES;
+        float32x4_t D[2][4];
+        sub_scales_neon<SCALE>(sb, D);
+        if constexpr (NPARTS == P5) {
+            decode_sub_p5_neon<SCALE>(sb, W);
+        } else {
+            decode_sub_neon<NPARTS, SCALE>(sb, W);
+        }
+        for (int c = 0; c < 4; c++) {
+            for (int k = 0; k < 4; k++) {
+                const float32x4_t dk = D[c < 2 ? 0 : 1][k];
+                // (u - offset) d = u d - offset d, exact
+                const float32x4_t nk = vmulq_n_f32(dk, (float) -offset);
+                for (int q = 0; q < 8; q++) {
+                    const uint8x16_t v = W[c][q][k];
+                    float * o = P + (s*SUB + 32*c + 4*q)*16 + 4*k;
+                    for (int i = 0; i < 4; i++) {
+                        const float32x4_t u = vcvtq_f32_u32(vreinterpretq_u32_u8(vqtbl1q_u8(v, col[i])));
+                        vst1q_f32(o + i*16, vfmaq_f32(nk, u, dk));
+                    }
+                }
+            }
+        }
+    }
+}
+
+// the products of a panel and NB blocks of 16 packed columns (block stride K*16 floats); out[j] gets the 16 rows of
+// column j < nvalid. NB 4: tile b is block b. NB 2: tiles b and b + 2 take the even and odd weights of block b. NB 1:
+// tile t % 4 takes weight t. Every SME_KB weights the tiles are added to the outputs (the first time stored) and
+// cleared: a float sum of K one-rounded products drifts by up to K rounding steps when the terms share a sign (T3_2
+// K = 5120, codes and activations all +1, 2560 a tile: nmse 1.2e-10 against the exact sum), so no chain in a tile is
+// longer than SME_KB. The flushes cost about 4 % (M4, U27_1 [2048 -> 2048], 512 columns: 4.55 against 4.37 ms).
+// The loops are written as the compiler schedules them best here: loading the operands of two steps ahead of their
+// products measured 22 % slower (5.34 ms).
+static constexpr int64_t SME_KB = 512;
+
+template <int NB>
+__arm_new("za") __arm_locally_streaming
+static void mopa_sme(const float * P, const float * A, int64_t K, float * const * out, int nvalid) {
+    GGML_ASSERT(svcntsw() == 16);
+    const svbool_t pg = svptrue_b32();
+    const svfloat32_t z = svdup_n_f32(0.0f);
+    const float * A0 = A;
+    const float * A1 = A + K*16;
+    const float * A2 = A + 2*K*16;
+    const float * A3 = A + 3*K*16;
+    for (int64_t k0 = 0; k0 < K; k0 += SME_KB) {
+        const int64_t k1 = std::min(K, k0 + SME_KB);
+        const bool first = k0 == 0;
+        svzero_za();
+        if constexpr (NB == 4) {
+            for (int64_t t = k0; t < k1; t++) {
+                const svfloat32_t w = svld1_f32(pg, P + 16*t);
+                svmopa_za32_f32_m(0, pg, pg, w, svld1_f32(pg, A0 + 16*t));
+                svmopa_za32_f32_m(1, pg, pg, w, svld1_f32(pg, A1 + 16*t));
+                svmopa_za32_f32_m(2, pg, pg, w, svld1_f32(pg, A2 + 16*t));
+                svmopa_za32_f32_m(3, pg, pg, w, svld1_f32(pg, A3 + 16*t));
+            }
+            for (int c = 0; c < 16; c++) {
+                for (int b = 0; b < 4; b++) {
+                    const int j = 16*b + c;
+                    if (j < nvalid) {
+                        const svfloat32_t v = b == 0 ? svread_ver_za32_f32_m(z, pg, 0, c)
+                                            : b == 1 ? svread_ver_za32_f32_m(z, pg, 1, c)
+                                            : b == 2 ? svread_ver_za32_f32_m(z, pg, 2, c)
+                                                     : svread_ver_za32_f32_m(z, pg, 3, c);
+                        svst1_f32(pg, out[j], first ? v : svadd_f32_x(pg, svld1_f32(pg, out[j]), v));
+                    }
+                }
+            }
+        } else if constexpr (NB == 2) {
+            for (int64_t t = k0; t < k1; t += 2) {
+                const svfloat32_t w0 = svld1_f32(pg, P + 16*t);
+                const svfloat32_t w1 = svld1_f32(pg, P + 16*(t + 1));
+                svmopa_za32_f32_m(0, pg, pg, w0, svld1_f32(pg, A0 + 16*t));
+                svmopa_za32_f32_m(1, pg, pg, w0, svld1_f32(pg, A1 + 16*t));
+                svmopa_za32_f32_m(2, pg, pg, w1, svld1_f32(pg, A0 + 16*(t + 1)));
+                svmopa_za32_f32_m(3, pg, pg, w1, svld1_f32(pg, A1 + 16*(t + 1)));
+            }
+            for (int c = 0; c < 16; c++) {
+                if (c < nvalid) {
+                    const svfloat32_t v = svadd_f32_x(pg, svread_ver_za32_f32_m(z, pg, 0, c), svread_ver_za32_f32_m(z, pg, 2, c));
+                    svst1_f32(pg, out[c], first ? v : svadd_f32_x(pg, svld1_f32(pg, out[c]), v));
+                }
+                if (16 + c < nvalid) {
+                    const svfloat32_t v = svadd_f32_x(pg, svread_ver_za32_f32_m(z, pg, 1, c), svread_ver_za32_f32_m(z, pg, 3, c));
+                    svst1_f32(pg, out[16 + c], first ? v : svadd_f32_x(pg, svld1_f32(pg, out[16 + c]), v));
+                }
+            }
+        } else {
+            for (int64_t t = k0; t < k1; t += 4) {
+                svmopa_za32_f32_m(0, pg, pg, svld1_f32(pg, P + 16*t),       svld1_f32(pg, A0 + 16*t));
+                svmopa_za32_f32_m(1, pg, pg, svld1_f32(pg, P + 16*(t + 1)), svld1_f32(pg, A0 + 16*(t + 1)));
+                svmopa_za32_f32_m(2, pg, pg, svld1_f32(pg, P + 16*(t + 2)), svld1_f32(pg, A0 + 16*(t + 2)));
+                svmopa_za32_f32_m(3, pg, pg, svld1_f32(pg, P + 16*(t + 3)), svld1_f32(pg, A0 + 16*(t + 3)));
+            }
+            for (int c = 0; c < 16 && c < nvalid; c++) {
+                const svfloat32_t s01 = svadd_f32_x(pg, svread_ver_za32_f32_m(z, pg, 0, c), svread_ver_za32_f32_m(z, pg, 1, c));
+                const svfloat32_t s23 = svadd_f32_x(pg, svread_ver_za32_f32_m(z, pg, 2, c), svread_ver_za32_f32_m(z, pg, 3, c));
+                const svfloat32_t v   = svadd_f32_x(pg, s01, s23);
+                svst1_f32(pg, out[c], first ? v : svadd_f32_x(pg, svld1_f32(pg, out[c]), v));
+            }
+        }
+    }
+}
+
+// one group against nc packed columns
+template <int NPARTS, int SCALE>
+static void group_dot_sme(int nc, const uint8_t * grp, int64_t nsub, const float * A, float * const * out) {
+    static thread_local std::vector<float> panel;
+    const int64_t K = nsub*SUB;
+    panel.resize((size_t) K*ROWS);
+    panel_sme<NPARTS, SCALE>(grp, nsub, panel.data());
+    for (int j0 = 0; j0 < nc; ) {
+        const int rem = nc - j0;
+        const float * Aj = A + (size_t) (j0/16)*K*16;
+        // four blocks only while four are left; 33 .. 48 columns take 2 + 1
+        if (rem > 48) {
+            mopa_sme<4>(panel.data(), Aj, K, out + j0, rem);
+            j0 += 64;
+        } else if (rem > 16) {
+            mopa_sme<2>(panel.data(), Aj, K, out + j0, rem);
+            j0 += 32;
+        } else {
+            mopa_sme<1>(panel.data(), Aj, K, out + j0, rem);
+            j0 += 16;
+        }
+    }
+}
+
+#endif  // GGML_FORK_REPACK_SME
+
 #else  // GGML_FORK_REPACK_AVX2
 
 // AVX2: always the digit form (without VNNI, vpmaddubsw would saturate on group_dot's full bytes; on codes of at most
@@ -1743,6 +1981,11 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         switch (op->op) {
             case GGML_OP_MUL_MAT:
                 size = act;
+#if defined(GGML_FORK_REPACK_SME)
+                if (src1->ne[1] >= SME_MIN && sme_ok()) {
+                    size += sme_cols_floats(src1->ne[1], src1->ne[0])*src1->ne[2]*sizeof(float) + 64;
+                }
+#endif
                 return true;
             case GGML_OP_MUL_MAT_ID: {
                 const int64_t n_as = op->src[0]->ne[2];
@@ -1778,6 +2021,81 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
     }
 
   private:
+#if defined(GGML_FORK_REPACK_SME)
+    // the SME path's columns as float blocks of 16 (pack_sme), in this thread's buffer: once per product (or expert)
+    static std::vector<float> & pack_buf() {
+        static thread_local std::vector<float> buf;
+        return buf;
+    }
+    static const float * pack_thread(int nc, const act_chunk * const * act, int64_t nchunk) {
+        std::vector<float> & buf = pack_buf();
+        const int n16 = (nc + 15)/16*16;
+        buf.resize((size_t) n16*nchunk*QK8_0);
+        pack_sme(nc, act, nchunk, buf.data(), 0, n16);
+        return buf.data();
+    }
+
+    // floats of one i12's packed columns, and the SME path's extra work buffer for MUL_MAT
+    static size_t sme_cols_floats(int64_t ne11, int64_t K) { return (size_t) (ne11 + 15)/16*16*K; }
+
+    // MUL_MAT with at least SME_MIN columns: the columns packed once (by all threads), then the groups: the first
+    // sme_share of them by SME on the first thread, the rest in the digit form split over the others
+    void forward_mul_mat_sme(ggml_compute_params * params, ggml_tensor * op, act_chunk * act) {
+        const ggml_tensor * src0 = op->src[0];
+        const ggml_tensor * src1 = op->src[1];
+        ggml_tensor *       dst  = op;
+        GGML_TENSOR_BINARY_OP_LOCALS
+
+        const int64_t nchunk = ne00/QK8_0;
+        const int64_t nsub   = ne00/SUB;
+        const int64_t ngroup = ne01/ROWS;
+        const int64_t r2     = ne12/ne02;
+        const size_t  ncf    = sme_cols_floats(ne11, ne00);
+        float * A = (float *) GGML_PAD((uintptr_t) (act + ggml_nrows(src1)*nchunk), 64);
+        std::vector<const act_chunk *> acols(ne11);
+        std::vector<float *> outs(ne11);
+
+        ggml_barrier(params->threadpool);
+        const int64_t nq = (int64_t) ncf/ne00/4;  // column quads an i12
+        for (int64_t task = params->ith; task < ne12*nq; task += params->nth) {
+            const int64_t i12 = task/nq, q = task % nq;
+            for (int64_t i11 = 0; i11 < ne11; i11++) {
+                acols[i11] = act + (i11 + i12*ne11)*nchunk;
+            }
+            pack_sme((int) ne11, acols.data(), nchunk, A + i12*ncf, (int) (4*q), (int) (4*q + 4));
+        }
+        ggml_barrier(params->threadpool);
+
+        const int     nth   = params->nth;
+        const int64_t nt    = ne12*ngroup;
+        const int64_t n_sme = sme_share(nt, nth);
+        int64_t t0 = 0, t1 = n_sme;
+        if (params->ith > 0) {
+            t0 = n_sme + (params->ith - 1)*(nt - n_sme)/(nth - 1);
+            t1 = n_sme + params->ith*(nt - n_sme)/(nth - 1);
+        }
+        int64_t last_i12 = -1;
+        for (int64_t cur = t0; cur < t1; cur++) {
+            const int64_t i12 = cur/ngroup, g = cur % ngroup;
+            const uint8_t * w = (const uint8_t *) src0->data + (i12/r2)*nb02 + g*ROWS*nb01;
+            if (i12 != last_i12) {
+                for (int64_t i11 = 0; i11 < ne11; i11++) {
+                    acols[i11] = act + (i11 + i12*ne11)*nchunk;
+                }
+                last_i12 = i12;
+            }
+            for (int64_t i11 = 0; i11 < ne11; i11++) {
+                outs[i11] = (float *) ((char *) dst->data + i11*nb1 + i12*nb2) + g*ROWS;
+            }
+            if (params->ith == 0) {
+                group_dot_sme<NPARTS, SCALE>((int) ne11, w, nsub, A + i12*ncf, outs.data());
+            } else {
+                group_dot_n<NPARTS, SCALE>((int) ne11, w, nsub, acols.data(), outs.data());
+            }
+        }
+    }
+#endif
+
     // the activations of every column of src1 (contiguous rows of floats), by the threads
     static act_chunk * convert_src1(ggml_compute_params * params, const ggml_tensor * src1) {
         act_chunk * act = (act_chunk *) GGML_PAD((uintptr_t) params->wdata, 64);
@@ -1817,6 +2135,12 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         GGML_ASSERT(ne03 == 1 && ne13 == 1 && ne12 % ne02 == 0);
 
         act_chunk * act = convert_src1(params, src1);
+#if defined(GGML_FORK_REPACK_SME)
+        if (ne11 >= SME_MIN && sme_ok()) {
+            forward_mul_mat_sme(params, op, act);
+            return;
+        }
+#endif
         ggml_barrier(params->threadpool);
 
         const int64_t nchunk = ne00/QK8_0;
@@ -1829,10 +2153,12 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         std::vector<float *> outs(ne11);
         for (int64_t i12 = 0; i12 < ne12; i12++) {
             const uint8_t * w = (const uint8_t *) src0->data + (i12/r2)*nb02;
+            for (int64_t i11 = 0; i11 < ne11; i11++) {
+                acols[i11] = act + (i11 + i12*ne11)*nchunk;
+            }
             for (int64_t g = g0; g < g1; g++) {
                 for (int64_t i11 = 0; i11 < ne11; i11++) {
-                    acols[i11] = act + (i11 + i12*ne11)*nchunk;
-                    outs[i11]  = (float *) ((char *) dst->data + i11*nb1 + i12*nb2) + g*ROWS;
+                    outs[i11] = (float *) ((char *) dst->data + i11*nb1 + i12*nb2) + g*ROWS;
                 }
                 group_dot_n<NPARTS, SCALE>((int) ne11, w + g*ROWS*nb01, nsub, acols.data(), outs.data());
             }
@@ -1880,6 +2206,64 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
             }
         }
         ggml_barrier(params->threadpool);
+
+#if defined(GGML_FORK_REPACK_SME)
+        // experts with SME_MIN columns or more (the prompt): their (expert, group) tasks, in expert order, the first
+        // sme_share of them by SME on the first thread (its packed columns kept while it stays on an expert); the other
+        // threads split the rest and the tasks of the smaller experts, in the digit form
+        std::vector<int32_t> big, small;
+        for (int64_t e = 0; e < n_as; e++) {
+            if (counts[e] >= SME_MIN) {
+                big.push_back((int32_t) e);
+            } else if (counts[e] > 0) {
+                small.push_back((int32_t) e);
+            }
+        }
+        if (!big.empty() && sme_ok()) {
+            const int     nth   = params->nth;
+            const int64_t nbig  = (int64_t) big.size()*ngroup;
+            const int64_t nt    = nbig + (int64_t) small.size()*ngroup;
+            const int64_t n_sme = sme_share(nbig, nth);
+            int64_t t0 = 0, t1 = nth == 1 ? nt : n_sme;
+            if (params->ith > 0) {
+                t0 = n_sme + (params->ith - 1)*(nt - n_sme)/(nth - 1);
+                t1 = n_sme + params->ith*(nt - n_sme)/(nth - 1);
+            }
+            std::vector<const act_chunk *> acols;
+            std::vector<float *> outs;
+            const float * A = nullptr;
+            int64_t last_e = -1;
+            for (int64_t cur = t0; cur < t1; cur++) {
+                const int64_t e = cur < nbig ? big[cur/ngroup] : small[(cur - nbig)/ngroup], g = cur % ngroup, cnt = counts[e];
+                if (e != last_e) {
+                    acols.resize(cnt);
+                    outs.resize(cnt);
+                    for (int64_t k = 0; k < cnt; k++) {
+                        const int32_t * sl = slots + 2*(e*cap + k);
+                        acols[k] = act + ((sl[0] % ne11) + sl[1]*ne11)*nchunk;
+                    }
+                    // the SME tasks are the first thread's before n_sme (with one thread: every big expert's)
+                    A = params->ith == 0 && cur < n_sme ? pack_thread((int) cnt, acols.data(), nchunk) : nullptr;
+                    last_e = e;
+                }
+                for (int64_t k = 0; k < cnt; k++) {
+                    const int32_t * sl = slots + 2*(e*cap + k);
+                    outs[k] = (float *) ((char *) dst->data + sl[0]*nb1 + sl[1]*nb2) + g*ROWS;
+                }
+                const uint8_t * w = (const uint8_t *) src0->data + e*nb02 + g*ROWS*nb01;
+                if (A) {
+                    group_dot_sme<NPARTS, SCALE>((int) cnt, w, nsub, A, outs.data());
+                } else {
+                    group_dot_n<NPARTS, SCALE>((int) cnt, w, nsub, acols.data(), outs.data());
+                }
+            }
+            // the packed columns (up to the batch's tokens x K floats) are not kept past the op
+            if (params->ith == 0) {
+                std::vector<float>().swap(pack_buf());
+            }
+            return;
+        }
+#endif
 
         const int64_t g0 = (params->ith*ngroup)/params->nth;
         const int64_t g1 = ((params->ith + 1)*ngroup)/params->nth;
