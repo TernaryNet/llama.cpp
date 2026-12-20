@@ -305,12 +305,12 @@ static int test_f8_e4m3(bool verbose) {
 static int test_vec_dot_q(bool verbose) {
     int num_failed = 0;
 
-    const size_t test_size = 32 * 128;
+    const size_t test_size_all = 32 * 128;
 
-    std::vector<float> test_data(test_size);
-    std::vector<float> test_data2(test_size);
-    std::vector<float> test_data3(test_size);
-    std::vector<float> test_data4(test_size);
+    std::vector<float> test_data(test_size_all);
+    std::vector<float> test_data2(test_size_all);
+    std::vector<float> test_data3(test_size_all);
+    std::vector<float> test_data4(test_size_all);
 
     generate_data(0.0, test_data.size(), test_data.data());
     generate_data(1.0, test_data2.size(), test_data2.data());
@@ -326,6 +326,7 @@ static int test_vec_dot_q(bool verbose) {
         if (qfns->blck_size == 0) {
             continue;
         }
+        const size_t test_size = test_size_all - test_size_all % (size_t) qfns->blck_size;
 
         const ggml_type ei = (ggml_type)i;
 
@@ -350,11 +351,13 @@ static int test_vec_dot_q(bool verbose) {
                 type == GGML_TYPE_T3_2    ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_T3_1    ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_T3_3    ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
+                type == GGML_TYPE_T3_7    ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
                 type == GGML_TYPE_Q2_K    ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_P5_0    ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_U9_1    ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
                 type == GGML_TYPE_P5_1    ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_P5_2    ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
+                type == GGML_TYPE_P5_4    ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_IQ2_S   ? MAX_QUANTIZATION_TOTAL_ERROR_2BITS :
                 type == GGML_TYPE_Q3_K    ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
                 type == GGML_TYPE_IQ3_S   ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
@@ -375,11 +378,11 @@ static int test_vec_dot_q(bool verbose) {
 
             const float vec_dot_error = dot_product_error(qfns_cpu, type, test_size, t32_data.data(), test_data2.data(), nullptr, nullptr, 1);
             const float max_allowed_error = type == GGML_TYPE_Q2_K || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_XXS ||
-                type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_P5_0 || type == GGML_TYPE_P5_1 || type == GGML_TYPE_P5_2 || type == GGML_TYPE_U9_1
+                type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_P5_0 || type == GGML_TYPE_P5_1 || type == GGML_TYPE_P5_2 || type == GGML_TYPE_P5_4 || type == GGML_TYPE_U9_1
                 ? MAX_DOT_PRODUCT_ERROR_LOWBIT
                 : type == GGML_TYPE_Q1_0
                 ? MAX_DOT_PRODUCT_ERROR_BINARY
-                : type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_T3_1 || type == GGML_TYPE_T3_2 || type == GGML_TYPE_T3_3
+                : type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0 || type == GGML_TYPE_Q2_0 || type == GGML_TYPE_T3_1 || type == GGML_TYPE_T3_2 || type == GGML_TYPE_T3_3 || type == GGML_TYPE_T3_7
                 ? MAX_DOT_PRODUCT_ERROR_TERNARY
                 : type == GGML_TYPE_NVFP4
                 ? MAX_DOT_PRODUCT_ERROR_FP4

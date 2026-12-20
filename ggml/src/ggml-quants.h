@@ -39,6 +39,12 @@ GGML_API void dequantize_row_p5_0(const block_p5_0 * GGML_RESTRICT x, float * GG
 GGML_API size_t quantize_p5_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
 GGML_API void quantize_row_p5_1_ref(const float * GGML_RESTRICT x, block_p5_1 * GGML_RESTRICT y, int64_t k);
 GGML_API void quantize_row_p5_2_ref(const float * GGML_RESTRICT x, block_p5_2 * GGML_RESTRICT y, int64_t k);
+GGML_API void quantize_row_p5_4_ref(const float * GGML_RESTRICT x, block_p5_4 * GGML_RESTRICT y, int64_t k);
+GGML_API void dequantize_row_p5_4(const block_p5_4 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+GGML_API size_t quantize_p5_4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
+GGML_API void quantize_row_t3_7_ref(const float * GGML_RESTRICT x, block_t3_7 * GGML_RESTRICT y, int64_t k);
+GGML_API void dequantize_row_t3_7(const block_t3_7 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
+GGML_API size_t quantize_t3_7(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
 GGML_API void dequantize_row_p5_1(const block_p5_1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API void dequantize_row_p5_2(const block_p5_2 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k);
 GGML_API size_t quantize_p5_1(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix);

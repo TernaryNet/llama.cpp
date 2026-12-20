@@ -4,6 +4,10 @@
 // Rename `_generic` functions if no native implementation is available.
 // This effectively selects the generic implementation.
 
+// P5_4 / T3_7 (fork): no architecture has a native kernel yet, so every one takes the scalar form
+#define ggml_vec_dot_p5_4_q8_0_generic ggml_vec_dot_p5_4_q8_0
+#define ggml_vec_dot_t3_7_q8_0_generic ggml_vec_dot_t3_7_q8_0
+
 #if defined(GGML_CPU_GENERIC)
 // quants.c (fork block types)
 #define ggml_vec_dot_t3_1_q8_0_generic ggml_vec_dot_t3_1_q8_0

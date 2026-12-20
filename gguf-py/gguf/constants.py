@@ -7621,6 +7621,8 @@ class GGMLQuantizationType(IntEnum):
     U81_1   = 68
     T3_3   = 69
     P5_2   = 74
+    P5_4   = 79
+    T3_7   = 80
     T3_2    = 67
     U27_1    = 66
     U9_1    = 65
@@ -7889,6 +7891,8 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.P5_0:    (64, 2 + 22),
     GGMLQuantizationType.P5_1:    (128, 38 + 2),
     GGMLQuantizationType.P5_2:    (128, 38 + 4),
+    GGMLQuantizationType.P5_4:    (640, 20 + 160 + 28),
+    GGMLQuantizationType.T3_7:    (640, 20 + 80 + 40 + 8),
     GGMLQuantizationType.F8_E4M3: (1, 1),
 }
 
