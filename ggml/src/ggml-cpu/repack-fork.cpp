@@ -1175,65 +1175,12 @@ static void decode_sub_p5_neon(const uint8_t * sb, uint8x16_t W[4][8][4]) {
     }
 }
 
-#if defined(__ARM_FEATURE_MATMUL_INT8)
-// two columns against a decoded sub-block with smmla (i8mm): 2 rows x 8 bytes against 2 columns x 8 bytes, 32
-// multiply-adds an instruction against sdot's 16. Rows (4k, 4k+1) and (4k+2, 4k+3) of K-quads q, q+1 are the zip of
-// W[c][q][k] and W[c][q+1][k]; a column's octets are its activation vectors' halves. The 2 x 2 results go back to
-// per-column row quads with vuzp. Same integer sums and float order as digit_tile_neon.
-template <bool HALVES>
-static void digit_tile2_i8mm(const uint8x16_t W[4][8][4], int offset, const act_chunk * const * act, int64_t s,
-                             const float32x4_t D[2][4], float * const * out) {
-    float32x4_t fsum[2][4];
-    for (int j = 0; j < 2; j++) {
-        for (int k = 0; k < 4; k++) {
-            fsum[j][k] = vdupq_n_f32(0.0f);
-        }
-    }
-    for (int c = 0; c < 4; c++) {
-        const act_chunk & a0 = act[0][4*s + c];
-        const act_chunk & a1 = act[1][4*s + c];
-        int8x16_t y00, y01, y10, y11;
-        act_vecs(a0, y00, y01);
-        act_vecs(a1, y10, y11);
-        // the columns' octets q = 0, 2, 4, 6 as (column 0 | column 1)
-        const int8x16_t b[4] = {
-            vcombine_s8(vget_low_s8(y00), vget_low_s8(y10)), vcombine_s8(vget_high_s8(y00), vget_high_s8(y10)),
-            vcombine_s8(vget_low_s8(y01), vget_low_s8(y11)), vcombine_s8(vget_high_s8(y01), vget_high_s8(y11)),
-        };
-        for (int k = 0; k < 4; k++) {
-            int32x4_t m01 = vdupq_n_s32(0);  // rows 4k, 4k+1 x columns 0, 1
-            int32x4_t m23 = vdupq_n_s32(0);  // rows 4k+2, 4k+3
-            for (int o = 0; o < 4; o++) {
-                const uint32x4_t lo = vreinterpretq_u32_u8(W[c][2*o][k]);
-                const uint32x4_t hi = vreinterpretq_u32_u8(W[c][2*o + 1][k]);
-                m01 = vmmlaq_s32(m01, vreinterpretq_s8_u32(vzip1q_u32(lo, hi)), b[o]);
-                m23 = vmmlaq_s32(m23, vreinterpretq_s8_u32(vzip2q_u32(lo, hi)), b[o]);
-            }
-            // (r0 c0, r0 c1, r1 c0, r1 c1) of each row pair -> column 0's and column 1's four rows
-            const int32x4_t t0 = vsubq_s32(vuzp1q_s32(m01, m23), vdupq_n_s32(offset*a0.ysum));
-            const int32x4_t t1 = vsubq_s32(vuzp2q_s32(m01, m23), vdupq_n_s32(offset*a1.ysum));
-            fsum[0][k] = vfmaq_n_f32(fsum[0][k], vcvtq_f32_s32(t0), a0.d);
-            fsum[1][k] = vfmaq_n_f32(fsum[1][k], vcvtq_f32_s32(t1), a1.d);
-        }
-        if (HALVES && c == 1) {
-            for (int j = 0; j < 2; j++) {
-                for (int k = 0; k < 4; k++) {
-                    vst1q_f32(out[j] + 4*k, vfmaq_f32(vld1q_f32(out[j] + 4*k), fsum[j][k], D[0][k]));
-                    fsum[j][k] = vdupq_n_f32(0.0f);
-                }
-            }
-        }
-    }
-    for (int j = 0; j < 2; j++) {
-        for (int k = 0; k < 4; k++) {
-            vst1q_f32(out[j] + 4*k, vfmaq_f32(vld1q_f32(out[j] + 4*k), fsum[j][k], D[1][k]));
-        }
-    }
+// columns at which the digit form takes over, measured on Neoverse V2 (Graviton4), T-Qwen4 [2048 -> 512], 8 experts:
+// one-part types (T3, P5) 3 (two columns: telescoped 697 / 970 us against the digit form's 869 / 1010), more parts 2
+// (U27_1, two columns: 1791 digit against 2099 telescoped; U81_1 2249 against 2779)
+static constexpr int digit_min_neon(int nparts) {
+    return nparts == P5 || nparts == 1 ? 3 : 2;
 }
-#endif
-
-// columns at which the digit form takes over (to be measured on hardware)
-static constexpr int DIGIT_MIN_NEON = 2;
 static constexpr int DIGIT_TILE_NEON  = 2;
 static constexpr int DIGIT_BLOCK_NEON = 64;
 
@@ -1242,7 +1189,7 @@ static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chu
     constexpr size_t SCALE_BYTES = scale_bytes(SCALE);
     constexpr size_t SB_BYTES    = SCALE_BYTES + part_bytes(NPARTS) + pad_bytes(NPARTS);
     constexpr int offset = code_offset(NPARTS);
-    if (nc < DIGIT_MIN_NEON) {
+    if (nc < digit_min_neon(NPARTS)) {
         for (int j = 0; j < nc; j++) {
             if constexpr (NPARTS == P5) {
                 group_dot1_p5_neon<SCALE>(grp, nsub, act[j], out[j]);
@@ -1269,11 +1216,7 @@ static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chu
             }
             int j0 = jb;
             for (; j0 + DIGIT_TILE_NEON <= je; j0 += DIGIT_TILE_NEON) {
-#if defined(__ARM_FEATURE_MATMUL_INT8)
-                digit_tile2_i8mm<SCALE == SC_F16X2>(W, offset, act + j0, s, D, out + j0);
-#else
                 digit_tile_neon<DIGIT_TILE_NEON, SCALE == SC_F16X2>(W, offset, act + j0, s, D, out + j0);
-#endif
             }
             if (j0 < je) {
                 digit_tile_neon<1, SCALE == SC_F16X2>(W, offset, act + j0, s, D, out + j0);
