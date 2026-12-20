@@ -4924,7 +4924,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 }  // namespace ggml::cpu::repack
 
 static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
-    // fork: T3_2, T3_3, U27_1 (repack-fork.cpp)
+    // fork: T3_2, T3_3, U27_1, U81_1, P5_1 (repack-fork.cpp)
     if (const ggml::cpu::tensor_traits * fork = ggml_repack_fork_get_traits(cur)) {
         return fork;
     }

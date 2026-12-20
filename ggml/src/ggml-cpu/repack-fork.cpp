@@ -1406,6 +1406,8 @@ static inline void chunk_dot2(const __m256i Wc[8][2], const act_chunk * const * 
 #else
     // int16 sums of G vpmaddubsw stay below 2^15: |y| <= 127, codes <= 2, 8, 26, 80 (two products a vpmaddubsw lane)
     constexpr int G = NPARTS == 4 ? 1 : NPARTS == 3 ? 4 : 8;
+    static_assert(G*2*127*(NPARTS == P5 ? 4 : NPARTS == 1 ? 2 : NPARTS == 2 ? 8 : NPARTS == 3 ? 26 : 80) < 32768,
+                  "the vpmaddubsw int16 sums of a group overflow");
     const __m256i ones = _mm256_set1_epi16(1);
     for (int q0 = 0; q0 < 8; q0 += G) {
         __m256i s16[NT][2];
@@ -1914,6 +1916,10 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
     static const tensor_traits<4, SC_F16>   u81_1(GGML_TYPE_U81_1);
     static const tensor_traits<P5, SC_F16>   p5_1(GGML_TYPE_P5_1);
     if (cur->ne[0] % SUB != 0 || cur->ne[1] % ROWS != 0) {
+        return nullptr;
+    }
+    // a view of a repacked weight must start on a group of 16 rows (from there its rows are the groups' rows)
+    if (cur->view_src != nullptr && cur->view_offs % (ROWS*cur->nb[1]) != 0) {
         return nullptr;
     }
     switch (cur->type) {

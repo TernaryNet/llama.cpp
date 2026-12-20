@@ -6,8 +6,8 @@
 // T3_2's grid codes are random bytes.
 // The activations are random Q8_0 blocks over the whole int8 range, -128 included. A dot product passes when it is
 // within TOL of the sum of |w * y|: rounding in the kernels' float accumulation is ~1e-7 of that sum, one wrong weight
-// is ~1/n of it (>= 1e-4 for the lengths here). Every case also runs on buffers offset by 1 and 2 bytes, since T3_3
-// rows are only 2-byte aligned.
+// is ~1/n of it (>= 1e-4 for the lengths here). Every case also runs on a buffer offset by 2 bytes, since T3_3 rows are
+// only 2-byte aligned (no row is less aligned: an odd offset would make a sanitizer flag the test, not a kernel).
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -124,7 +124,7 @@ int main(int argc, char ** argv) {
             if (n % ggml_blck_size(ft.type) != 0) {
                 continue;
             }
-            for (size_t off = 0; off <= 2; off++) {
+            for (size_t off : {(size_t) 0, (size_t) 2}) {
                 for (int rep = 0; rep < 8; rep++) {
                     tfails += run_case(ft, n, off, rep == 0, rng, verbose && rep < 2);
                     tcases++;
