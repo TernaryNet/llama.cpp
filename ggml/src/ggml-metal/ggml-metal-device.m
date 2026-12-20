@@ -1562,7 +1562,9 @@ static bool ggml_metal_supports_mul_mat_op(
         op->src[0]->type == GGML_TYPE_TQ1_0 ||
         op->src[0]->type == GGML_TYPE_P5_0 ||
         op->src[0]->type == GGML_TYPE_T3_3 ||
-        op->src[0]->type == GGML_TYPE_P5_2) {
+        op->src[0]->type == GGML_TYPE_P5_2 ||
+        op->src[0]->type == GGML_TYPE_P5_4 ||
+        op->src[0]->type == GGML_TYPE_T3_7) {
         return false;
     }
 
@@ -2040,7 +2042,9 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                    op->src[0]->type != GGML_TYPE_F8_E4M3 &&
                    op->src[0]->type != GGML_TYPE_P5_0 &&
                    op->src[0]->type != GGML_TYPE_T3_3 &&
-                   op->src[0]->type != GGML_TYPE_P5_2;
+                   op->src[0]->type != GGML_TYPE_P5_2 &&
+                   op->src[0]->type != GGML_TYPE_P5_4 &&
+                   op->src[0]->type != GGML_TYPE_T3_7;
         case GGML_OP_SET_ROWS:
             {
                 if (op->src[0]->type == GGML_TYPE_F16) {

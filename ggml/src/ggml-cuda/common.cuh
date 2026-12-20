@@ -1283,6 +1283,46 @@ struct ggml_cuda_type_traits<GGML_TYPE_P5_2> {
     static constexpr int bs = sizeof(block_p5_2);
 };
 
+// P5_4 / T3_7 (fork): CUDA runs them in P5_2's / T3_3's 128-weight units (5 to a 640-weight block), with those types'
+// traits, so every launch, tile and order is theirs; bs is never used for addressing them (ggml_cuda_unit_offset)
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_P5_4> {
+    static constexpr int qk = QK_P5_2;
+    static constexpr int qr = QR_P5_2;
+    static constexpr int qi = QI_P5_2;
+    static constexpr int bs = sizeof(block_p5_2);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_T3_7> {
+    static constexpr int qk = QK_T3_3;
+    static constexpr int qr = QR_T3_3;
+    static constexpr int qi = QI_T3_3;
+    static constexpr int bs = sizeof(block_t3_3);
+};
+
+// src0 strides in blocks -> in CUDA units: 5 units to a P5_4 / T3_7 block, 1 for every other type
+static __host__ __device__ __forceinline__ int64_t ggml_cuda_src0_units(const ggml_type type) {
+    return type == GGML_TYPE_P5_4 || type == GGML_TYPE_T3_7 ? 5 : 1;
+}
+
+// the weights of one CUDA unit (128 for P5_4 / T3_7, the block size otherwise)
+static __host__ __forceinline__ int64_t ggml_cuda_unit_qk(const ggml_type type) {
+    return ggml_blck_size(type) / ggml_cuda_src0_units(type);
+}
+
+// the byte offset of unit u (for P5_4 / T3_7 the start of its 640-weight block)
+template <ggml_type type>
+static __device__ __forceinline__ size_t ggml_cuda_unit_offset(const int64_t u) {
+    if constexpr (type == GGML_TYPE_P5_4) {
+        return (size_t) (u / 5) * sizeof(block_p5_4);
+    } else if constexpr (type == GGML_TYPE_T3_7) {
+        return (size_t) (u / 5) * sizeof(block_t3_7);
+    } else {
+        return (size_t) u * ggml_cuda_type_traits<type>::bs;
+    }
+}
+
 // P5_1 (fork): the high bytes of the four 16-bit lanes of te, to as [te.b1, to.b1, te.b3, to.b3] (one PRMT on CUDA;
 // HIP / MUSA, untested, get the equivalent shift-and-mask, as stock code keeps __byte_perm off those builds).
 static __device__ __forceinline__ uint32_t p5_1_hi_bytes(const uint32_t te, const uint32_t to) {
@@ -1403,6 +1443,66 @@ static __device__ __forceinline__ void p5_2_unpack_chunk(const block_p5_2 * __re
         e = te & 0x00FF00FFu;
         o = to & 0x00FF00FFu;
     }
+}
+
+// P5_4 (fork): the 208-byte block of unit u, and P5_2's chunk unpack (8 ints of 4 digits u = code + 2, the same lanes:
+// int n holds weights 4n..4n+3) for chunk c (0..19) of a block. Blocks are 4-byte aligned: A, B (at 20 + 8c) and the
+// side field (bytes 180..207, words 0..6) are read as aligned words, never past the block.
+static __device__ __forceinline__ const uint8_t * p5_4_block(const void * vx, const int64_t u) {
+    return (const uint8_t *) vx + (size_t) (u / 5) * sizeof(block_p5_4);
+}
+
+static __device__ __forceinline__ void p5_4_unpack_chunk(const uint8_t * __restrict__ b, const int c, int * __restrict__ out) {
+    const uint32_t ga = *(const uint32_t *) (b + 20 + 8*c);
+    const uint32_t gb = *(const uint32_t *) (b + 24 + 8*c);
+
+    uint32_t e = ga & 0x00FE00FEu;
+    uint32_t o = (ga >> 8) & 0x00FE00FEu;
+#pragma unroll
+    for (int n = 0; n < 3; ++n) {
+        const uint32_t te = 5u*e;
+        const uint32_t to = 5u*o;
+        out[n] = (int) p5_1_hi_bytes(te, to);
+        e = te & 0x00FF00FFu;
+        o = to & 0x00FF00FFu;
+    }
+    e = gb & 0x00FE00FEu;
+    o = (gb >> 8) & 0x00FE00FEu;
+#pragma unroll
+    for (int n = 0; n < 3; ++n) {
+        const uint32_t te = 5u*e;
+        const uint32_t to = 5u*o;
+        out[3 + n] = (int) p5_1_hi_bytes(te, to);
+        e = te & 0x00FF00FFu;
+        o = to & 0x00FF00FFu;
+    }
+    // X: bit k (k < 8) = bit 0 of byte k of A, B; bits 8..18 = the chunk's 11-bit field at bit 11c of the side area
+    const uint32_t * qx = (const uint32_t *) (b + 180);
+    const int bit = 11*c;
+    const int ow  = bit & 31;
+    uint32_t h = qx[bit >> 5] >> ow;
+    if (ow > 21) {
+        h |= qx[(bit >> 5) + 1] << (32 - ow);
+    }
+    const uint32_t sp = (ga & 1u) | ((ga >> 7) & 2u) | ((ga >> 14) & 4u) | ((ga >> 21) & 8u) |
+                        ((gb & 1u) << 4) | ((gb >> 3) & 0x20u) | ((gb >> 10) & 0x40u) | ((gb >> 17) & 0x80u);
+    const uint32_t x = sp | ((h & 0x7FFu) << 8);
+    // weights 24..29: digits of the 14-bit fraction S; weights 30, 31: P5_1's pair decode of P
+    uint32_t f = x & 0x3FFFu;
+    uint32_t d6[6];
+#pragma unroll
+    for (int n = 0; n < 6; ++n) {
+        const uint32_t t = 5u*f;
+        d6[n] = t >> 14;
+        f = t & 0x3FFFu;
+    }
+    f = (x >> 14) << 3;
+    const uint32_t t0 = 5u*f;
+    const uint32_t p0 = t0 >> 8;
+    const uint32_t t1 = 5u*(t0 & 0xFFu);
+    const uint32_t p1 = t1 >> 8;
+    out[6] = (int) (d6[0] | (d6[1] << 8) | (d6[2] << 16) | (d6[3] << 24));
+    out[7] = (int) (d6[4] | (d6[5] << 8) | (p0 << 16) | (p1 << 24));
 }
 
 template<>

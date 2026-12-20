@@ -51,9 +51,11 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
         case GGML_TYPE_U9_1:    return vec_dot_u9_1_q8_1;
         case GGML_TYPE_T3_1:    return vec_dot_t3_1_q8_1;
         case GGML_TYPE_T3_3:    return vec_dot_t3_3_q8_1;
+        case GGML_TYPE_T3_7:    return vec_dot_t3_7_q8_1;
         case GGML_TYPE_Q2_0:    return vec_dot_q2_0_q8_1;
         case GGML_TYPE_P5_0:    return vec_dot_p5_0_q8_1;
         case GGML_TYPE_P5_2:    return vec_dot_p5_2_q8_1;
+        case GGML_TYPE_P5_4:    return vec_dot_p5_4_q8_1;
         case GGML_TYPE_P5_1:    return vec_dot_p5_1_q8_1;
         case GGML_TYPE_Q4_0:    return vec_dot_q4_0_q8_1;
         case GGML_TYPE_Q4_1:    return vec_dot_q4_1_q8_1;
@@ -89,9 +91,11 @@ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
         case GGML_TYPE_U9_1:    return VDR_U9_1_Q8_1_MMVQ;
         case GGML_TYPE_T3_1:    return VDR_T3_1_Q8_1_MMVQ;
         case GGML_TYPE_T3_3:    return VDR_T3_3_Q8_1_MMVQ;
+        case GGML_TYPE_T3_7:    return VDR_T3_7_Q8_1_MMVQ;
         case GGML_TYPE_Q2_0:    return VDR_Q2_0_Q8_1_MMVQ;
         case GGML_TYPE_P5_0:    return VDR_P5_0_Q8_1_MMVQ;
         case GGML_TYPE_P5_2:    return VDR_P5_2_Q8_1_MMVQ;
+        case GGML_TYPE_P5_4:    return VDR_P5_4_Q8_1_MMVQ;
         case GGML_TYPE_P5_1:    return VDR_P5_1_Q8_1_MMVQ;
         case GGML_TYPE_Q4_0:    return VDR_Q4_0_Q8_1_MMVQ;
         case GGML_TYPE_Q4_1:    return VDR_Q4_1_Q8_1_MMVQ;
@@ -917,7 +921,7 @@ static __global__ void mul_mat_vec_q(
             if (kbx_pf < blocks_per_row_x) {
 #pragma unroll
                 for (int i = 0; i < rows_per_cuda_block; ++i) {
-                    const size_t off = (size_t)(kbx_offset + row_offset_x[i] + kbx_pf) * ggml_cuda_type_traits<type>::bs;
+                    const size_t off = ggml_cuda_unit_offset<type>(kbx_offset + row_offset_x[i] + kbx_pf);
                     ggml_cuda_prefetch_l2((const char *) vx + off);
                     if constexpr (has_fusion) {
                         if (use_gate) {
@@ -2100,6 +2104,12 @@ static void mul_mat_vec_q_switch_type(
                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
                  nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
             break;
+        case GGML_TYPE_T3_7:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_T3_7>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
         case GGML_TYPE_Q2_0:
             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_Q2_0>
                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
@@ -2114,6 +2124,12 @@ static void mul_mat_vec_q_switch_type(
             break;
         case GGML_TYPE_P5_2:
             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_P5_2>
+                (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_P5_4:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_P5_4>
                 (vx, vy, ids, fusion, dst, ncols_x, nrows_x, ncols_dst, stride_row_x, stride_col_y, stride_col_dst,
                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
                  nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
@@ -2476,14 +2492,16 @@ static __global__ void mul_mat_vec_q_tier_gen(
 // types, which none of its exception lists name)
 static bool mmvq_tier_gen_small_k(const ggml_type type, const int64_t ncols_x, const mmvq_parameter_table_id table_id,
         const int warp_size) {
-    const int qk  = ggml_blck_size(type);
+    const int qk  = ggml_cuda_unit_qk(type);
     int qi  = 0;
     int vdr = 0;
     switch (type) {
         case GGML_TYPE_Q2_0: qi = QI2_0;   vdr = VDR_Q2_0_Q8_1_MMVQ; break;
         case GGML_TYPE_T3_3: qi = QI_T3_3; vdr = VDR_T3_3_Q8_1_MMVQ; break;
+        case GGML_TYPE_T3_7: qi = QI_T3_3; vdr = VDR_T3_7_Q8_1_MMVQ; break;
         case GGML_TYPE_P5_0: qi = QI_P5_0; vdr = VDR_P5_0_Q8_1_MMVQ; break;
         case GGML_TYPE_P5_2: qi = QI_P5_2; vdr = VDR_P5_2_Q8_1_MMVQ; break;
+        case GGML_TYPE_P5_4: qi = QI_P5_2; vdr = VDR_P5_4_Q8_1_MMVQ; break;
         default: GGML_ABORT("mmvq_tier_gen_small_k: type %s is not a tier path type", ggml_type_name(type));
     }
     const int nwarps = calc_nwarps(type, 1, table_id);
@@ -2970,7 +2988,8 @@ void ggml_cuda_mul_mat_vec_q_tier(ggml_backend_cuda_context & ctx, const ggml_te
         x_q8_1, (const int32_t *) (lookup_lo ? lookup_lo->src[1]->data : ids_lo->data),
         (const int32_t *) (lookup_hi ? lookup_hi->src[1]->data : ids_hi->data), (float *) dst->data,
         x->ne[0], dst->ne[0], dst->ne[1],
-        w_lo->nb[1] / ts_lo, w_lo->nb[2] / ts_lo, w_hi->nb[1] / ts_hi, w_hi->nb[2] / ts_hi,
+        w_lo->nb[1] * ggml_cuda_src0_units(w_lo->type) / ts_lo, w_lo->nb[2] * ggml_cuda_src0_units(w_lo->type) / ts_lo,
+            w_hi->nb[1] * ggml_cuda_src0_units(w_hi->type) / ts_hi, w_hi->nb[2] * ggml_cuda_src0_units(w_hi->type) / ts_hi,
         x->ne[1], stride_channel_y, stride_channel_dst,
         lookup_lo ? (const float *) lookup_lo->src[0]->data : nullptr, lookup_hi ? (const float *) lookup_hi->src[0]->data : nullptr,
         lookup_lo ? lookup_lo->src[0]->nb[1] / sizeof(float) : 0, lookup_hi ? lookup_hi->src[0]->nb[1] / sizeof(float) : 0,
@@ -3168,7 +3187,8 @@ static void mul_mat_vec_q_tier_moe_launch(
 // ---- fork: the generic-layout tier path (mul_mat_vec_q_tier_gen) and the dispatch between it and the fork's tier kernel
 
 static bool mmvq_tier_gen_types(const ggml_type type_lo, const ggml_type type_hi) {
-    return (type_lo == GGML_TYPE_T3_3 || type_lo == GGML_TYPE_Q2_0) && (type_hi == GGML_TYPE_P5_0 || type_hi == GGML_TYPE_P5_2);
+    return ((type_lo == GGML_TYPE_T3_3 || type_lo == GGML_TYPE_Q2_0) && (type_hi == GGML_TYPE_P5_0 || type_hi == GGML_TYPE_P5_2)) ||
+           (type_lo == GGML_TYPE_T3_7 && type_hi == GGML_TYPE_P5_4);
 }
 
 bool ggml_cuda_mul_mat_vec_q_tier_gen_supported(const ggml_tensor * up_lo, const ggml_tensor * up_hi,
@@ -3292,7 +3312,8 @@ void ggml_cuda_mul_mat_vec_q_tier_gen(ggml_backend_cuda_context & ctx, const ggm
             x_q8_1, (const int32_t *) (lookup_lo ? lookup_lo->src[1]->data : ids_lo->data),
             (const int32_t *) (lookup_hi ? lookup_hi->src[1]->data : ids_hi->data), (float *) dst->data,
             x->ne[0], dst->ne[0], dst->ne[1],
-            w_lo->nb[1] / ts_lo, w_lo->nb[2] / ts_lo, w_hi->nb[1] / ts_hi, w_hi->nb[2] / ts_hi,
+            w_lo->nb[1] * ggml_cuda_src0_units(w_lo->type) / ts_lo, w_lo->nb[2] * ggml_cuda_src0_units(w_lo->type) / ts_lo,
+            w_hi->nb[1] * ggml_cuda_src0_units(w_hi->type) / ts_hi, w_hi->nb[2] * ggml_cuda_src0_units(w_hi->type) / ts_hi,
             x->ne[1], stride_channel_y, stride_channel_dst,
             lookup_lo ? (const float *) lookup_lo->src[0]->data : nullptr, lookup_hi ? (const float *) lookup_hi->src[0]->data : nullptr,
             lookup_lo ? lookup_lo->src[0]->nb[1] / sizeof(float) : 0, lookup_hi ? lookup_hi->src[0]->nb[1] / sizeof(float) : 0,
@@ -3306,7 +3327,9 @@ void ggml_cuda_mul_mat_vec_q_tier_gen(ggml_backend_cuda_context & ctx, const ggm
         }
     };
     // the rich stack: P5_0, or P5_2 (P5_0's codes and scales in P5_1's code bytes, the same arithmetic)
-    if (w_hi->type == GGML_TYPE_P5_2) {
+    if (w_hi->type == GGML_TYPE_P5_4) {
+        run(std::integral_constant<ggml_type, GGML_TYPE_T3_7>{}, std::integral_constant<ggml_type, GGML_TYPE_P5_4>{});
+    } else if (w_hi->type == GGML_TYPE_P5_2) {
         run_lo(std::integral_constant<ggml_type, GGML_TYPE_P5_2>{});
     } else {
         run_lo(std::integral_constant<ggml_type, GGML_TYPE_P5_0>{});
@@ -3542,7 +3565,8 @@ void ggml_cuda_mul_mat_vec_q_tier_moe(ggml_backend_cuda_context & ctx, const ggm
             x_q8_1, (const int32_t *) (lookup_lo ? lookup_lo->src[1]->data : ids_lo->data),
             (const int32_t *) (lookup_hi ? lookup_hi->src[1]->data : ids_hi->data), (float *) dst->data,
             x->ne[0], dst->ne[0], n_used, n_tok,
-            w_lo->nb[1] / ts_lo, w_lo->nb[2] / ts_lo, w_hi->nb[1] / ts_hi, w_hi->nb[2] / ts_hi,
+            w_lo->nb[1] * ggml_cuda_src0_units(w_lo->type) / ts_lo, w_lo->nb[2] * ggml_cuda_src0_units(w_lo->type) / ts_lo,
+            w_hi->nb[1] * ggml_cuda_src0_units(w_hi->type) / ts_hi, w_hi->nb[2] * ggml_cuda_src0_units(w_hi->type) / ts_hi,
             x->ne[1], x->ne[1]*s11, s11, dst->nb[2] / sizeof(float), dst->nb[1] / sizeof(float),
             lookup_lo ? n_used : ids_lo->nb[1] / sizeof(int32_t), lookup_hi ? n_used : ids_hi->nb[1] / sizeof(int32_t),
             lookup_lo ? (const float *) lookup_lo->src[0]->data : nullptr, lookup_hi ? (const float *) lookup_hi->src[0]->data : nullptr,
@@ -3557,7 +3581,9 @@ void ggml_cuda_mul_mat_vec_q_tier_moe(ggml_backend_cuda_context & ctx, const ggm
         }
     };
     // the rich stack: P5_0, or P5_2 (P5_0's codes and scales in P5_1's code bytes, the same arithmetic)
-    if (w_hi->type == GGML_TYPE_P5_2) {
+    if (w_hi->type == GGML_TYPE_P5_4) {
+        run(std::integral_constant<ggml_type, GGML_TYPE_T3_7>{}, std::integral_constant<ggml_type, GGML_TYPE_P5_4>{});
+    } else if (w_hi->type == GGML_TYPE_P5_2) {
         run_lo(std::integral_constant<ggml_type, GGML_TYPE_P5_2>{});
     } else {
         run_lo(std::integral_constant<ggml_type, GGML_TYPE_P5_0>{});
@@ -3689,12 +3715,12 @@ void ggml_cuda_mul_mat_vec_q(
     ggml_cuda_pool_alloc<char> src1_q8_1_pool(ctx.pool());
     char * src1_q8_1 = mmvq_src1_q8_1(ctx, src1, src1_q8_1_pool);
 
-    const int64_t s01 = src0->nb[1] / ts_src0;
+    const int64_t s01 = src0->nb[1] * ggml_cuda_src0_units(src0->type) / ts_src0;
     const int64_t s11 = ne10_padded / QK8_1;
     const int64_t s1  =  dst->nb[1] / ts_dst;
-    const int64_t s02 = src0->nb[2] / ts_src0;
+    const int64_t s02 = src0->nb[2] * ggml_cuda_src0_units(src0->type) / ts_src0;
     const int64_t s2  =  dst->nb[2] / ts_dst;
-    const int64_t s03 = src0->nb[3] / ts_src0;
+    const int64_t s03 = src0->nb[3] * ggml_cuda_src0_units(src0->type) / ts_src0;
     const int64_t s3  =  dst->nb[3] / ts_dst;
 
     const int64_t s12 = ne11*s11;
@@ -3762,7 +3788,7 @@ void ggml_cuda_op_mul_mat_vec_q(
     // nrows_dst == nrows of the matrix that the kernel writes into
     const int64_t nrows_dst = id == ctx.device ? ne0 : row_diff;
 
-    const int stride_row_x = ne00 / ggml_blck_size(src0->type);
+    const int stride_row_x = ne00 / ggml_cuda_unit_qk(src0->type);
     const int stride_col_y = src1_padded_row_size / QK8_1;
 
     ggml_cuda_mm_fusion_args_device fusion_local{};
