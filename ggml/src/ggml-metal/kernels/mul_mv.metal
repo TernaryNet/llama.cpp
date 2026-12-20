@@ -3461,13 +3461,6 @@ static inline float4 u27_1_step(thread uint4 & m) {
     return float4((((p >> 1) & U27_1_MT)*U27_1_K) >> 27);
 }
 
-// P5_1: the next base-5 digit (0..4) of the fraction bytes of the four lanes
-static inline float4 p5_1_step(thread uint4 & f) {
-    const uint4 t = f*5u;
-    f = t & 255u;
-    return float4(t >> 8);
-}
-
 static inline float4 u27_1_step_e(thread uint4 & m) {
     const uint4 p = m*3u;
     m = p & 255u;
@@ -3562,6 +3555,8 @@ void kernel_mul_mv_u27_1_f32_impl(
 
             const short o = 12*c;
 
+            // the digits by floor (see T3_FLOOR): with t_k = floor(f 5^k / 256), digit n of a fraction byte f is
+            // t_{n+1} - 5 t_n (ggml-common.h: ((f 5^n) & 255) 5 >> 8)
             for (short row = row0; row < row1 && first_row + row < args.ne01; row++) {
                 const float d = *((device const half *) (b + 38));
 
@@ -3572,21 +3567,25 @@ void kernel_mul_mv_u27_1_f32_impl(
                 const uint4 qa = (uint4(wa) >> sh) & 255u;
                 const uint4 qb = (uint4(wb) >> sh) & 255u;
 
-                uint4 fa = qa & 0xFEu;
-                uint4 fb = qb & 0xFEu;
-                uint4 fp = ((qa & 1u) | ((qb & 1u) << 1) | (((uint4(hw) >> uint4(0u, 3u, 6u, 9u)) & 7u) << 2)) << 3;
+                const float4 fa = float4(qa & 0xFEu);
+                const float4 fb = float4(qb & 0xFEu);
+                const float4 fp = float4(((qa & 1u) | ((qb & 1u) << 1) | (((uint4(hw) >> uint4(0u, 3u, 6u, 9u)) & 7u) << 2)) << 3);
+
+                const float4 a1 = floor(fa*(5.0f/256)), a2 = floor(fa*(25.0f/256)), a3 = floor(fa*(125.0f/256));
+                const float4 b1 = floor(fb*(5.0f/256)), b2 = floor(fb*(25.0f/256)), b3 = floor(fb*(125.0f/256));
+                const float4 p1 = floor(fp*(5.0f/256)), p2 = floor(fp*(25.0f/256));
 
                 float4 w[8];
-                w[0] = p5_1_step(fa); w[1] = p5_1_step(fa); w[2] = p5_1_step(fa);
-                w[3] = p5_1_step(fb); w[4] = p5_1_step(fb); w[5] = p5_1_step(fb);
-                w[6] = p5_1_step(fp); w[7] = p5_1_step(fp);
+                w[0] = a1; w[1] = fma(-5.0f, a1, a2); w[2] = fma(-5.0f, a2, a3);
+                w[3] = b1; w[4] = fma(-5.0f, b1, b2); w[5] = fma(-5.0f, b2, b3);
+                w[6] = p1; w[7] = fma(-5.0f, p1, p2);
 
                 for (short j = 0; j < nr1; ++j) {
-                    float s = 0.0f;
+                    float4 s4 = 0.0f;
                     for (short i = 0; i < 8; ++i) {
-                        s += dot(w[i], yl[8*j + i]);
+                        s4 = fma(w[i], yl[8*j + i], s4);
                     }
-                    sumf[nr1*row + j] += d*(s - 2.0f*sumy[j]);
+                    sumf[nr1*row + j] += d*((s4.x + s4.y) + (s4.z + s4.w) - 2.0f*sumy[j]);
                 }
 
                 b += args.nb01;
@@ -3597,6 +3596,17 @@ void kernel_mul_mv_u27_1_f32_impl(
 
             device const uint8_t * b = kind == 2 ? x + (uint64_t) 108*(ib32/16) : x + (uint64_t) 28*(ib32/4);
 
+            // T3_FLOOR, the digits by floor instead of integer steps a digit: with t_k = floor(b 3^k / 256), exact in fp32
+            // (b 3^k < 2^16), digit n of a trit byte b is t_{n+1} - 3 t_n (ggml-common.h: ((b 3^n) & 255) 3 >> 8). The
+            // integer steps kept the M4 GPU busy at about 9 operations a weight (42 GB/s for a T3_2 matrix); this is
+            // about 4 (58 GB/s). Quad byte i: weights 4n + i (yl[n] lane i); pair bytes: weights 20 + n / 24 + n
+            // (n < 4), 28 / 29; the qh byte's digits 2 (c % 2), 2 (c % 2) + 1: weights 30, 31, from its t_m,
+            // m = 2 (c % 2) .. 2 (c % 2) + 2. Tried and slower: the digits of every byte value from a table in
+            // threadgroup memory (T3_2 [8192 x 2048] 113 us against 61: the lanes' reads conflict). Folding the
+            // activations instead (sum_k t_k (y_{k-1} - 3 y_k)) saves the digit step but cancels terms up to 242 times
+            // the result's, past test-backend-ops' tolerance on a single row.
+            const float hs = (c & 1) ? 9.0f/256 : 1.0f/256;
+
             for (short row = row0; row < row1 && first_row + row < args.ne01; row++) {
                 device const uint8_t * qs = kind == 2 ? b + 12 + 24*sb : b + 4;
                 device const uint8_t * qh = kind == 2 ? b +  4 +  2*sb : b + 2;
@@ -3605,22 +3615,37 @@ void kernel_mul_mv_u27_1_f32_impl(
 
                 const uint we = *((device const uint   *) (qs +  4*c));
                 const uint ee = *((device const ushort *) (qs + 16 + 2*c));
-                uint       he = qh[ch];
-                if (c & 1) {
-                    he = (he*9u) & 255u;
-                }
 
-                uint4 E = (uint4(we) >> sh) & 255u;
+                const float4 B = float4((uint4(we) >> sh) & 255u);
+                const float2 P = float2(ee & 255u, ee >> 8);
+                const float  H = (float) qh[ch]*hs;
 
-                float4 e[8];
-                U27_1_CHUNK(u27_1_step_e, 255u, E, (ee & 255u), (ee >> 8), he, e);
+                const float4 q1 = floor(B*(3.0f/256)), q2 = floor(B*(9.0f/256)), q3 = floor(B*(27.0f/256));
+                const float4 q4 = floor(B*(81.0f/256)), q5 = floor(B*(243.0f/256));
+                const float2 r1 = floor(P*(3.0f/256)), r2 = floor(P*(9.0f/256)), r3 = floor(P*(27.0f/256));
+                const float2 r4 = floor(P*(81.0f/256)), r5 = floor(P*(243.0f/256));
+                const float th0 = floor(H), th1 = floor(3.0f*H), th2 = floor(9.0f*H);
+
+                float4 e[5];
+                e[0] = q1; e[1] = fma(-3.0f, q1, q2); e[2] = fma(-3.0f, q2, q3); e[3] = fma(-3.0f, q3, q4); e[4] = fma(-3.0f, q4, q5);
+                float2 f[5];
+                f[0] = r1; f[1] = fma(-3.0f, r1, r2); f[2] = fma(-3.0f, r2, r3); f[3] = fma(-3.0f, r3, r4); f[4] = fma(-3.0f, r4, r5);
+                const float2 dh = float2(fma(-3.0f, th0, th1), fma(-3.0f, th1, th2));
 
                 for (short j = 0; j < nr1; ++j) {
-                    float s = 0.0f;
-                    for (short i = 0; i < 8; ++i) {
-                        s += dot(e[i], yl[8*j + i]);
+                    thread const float4 * yj = yl + 8*j;
+                    float4 s4 = 0.0f;
+                    for (short k = 0; k < 5; ++k) {
+                        s4 = fma(e[k], yj[k], s4);
                     }
-                    sumf[nr1*row + j] += d*(s - sumy[j]);
+                    // pair digit n of bytes 0 and 1 against (y 20 + n, y 24 + n), digit 4 against (y 28, y 29)
+                    float2 s2 = dh*yj[7].zw;
+                    s2 = fma(f[0], float2(yj[5].x, yj[6].x), s2);
+                    s2 = fma(f[1], float2(yj[5].y, yj[6].y), s2);
+                    s2 = fma(f[2], float2(yj[5].z, yj[6].z), s2);
+                    s2 = fma(f[3], float2(yj[5].w, yj[6].w), s2);
+                    s2 = fma(f[4], yj[7].xy, s2);
+                    sumf[nr1*row + j] += d*((s4.x + s4.y) + (s4.z + s4.w) + (s2.x + s2.y) - sumy[j]);
                 }
 
                 b += args.nb01;
