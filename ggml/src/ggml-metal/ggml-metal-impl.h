@@ -1341,6 +1341,7 @@ typedef struct {
 
 typedef struct {
     int32_t nrows;
+    int32_t ns;     // > 0: the input times signs[i % ns] (i the element of the contiguous input), the fused MUL
 } ggml_metal_kargs_fwht;
 
 typedef struct {

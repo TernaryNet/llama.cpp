@@ -13324,6 +13324,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U27_1, 128, 32, true, false, 1024));
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U81_1, 128, 8, false, true, 1024));
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U27_1, 128, 32, false, true, 512));
+    // a rotation of at most 256 points (the simdgroup FWHT kernels), the signs repeating 16 times over the input
+    test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U27_1, 128, 32, false, true, 256));
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_F32, 128, 32, false, true, 4096));
     test_cases.emplace_back(new test_qwen4_conv_step(4, 8192, true));
     test_cases.emplace_back(new test_qwen4_conv_step(4, 256, false));
