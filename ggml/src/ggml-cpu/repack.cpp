@@ -4924,7 +4924,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 }  // namespace ggml::cpu::repack
 
 static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
-    // fork: T3_2, T3_3, U27_1, U81_1, P5_1 (repack-fork.cpp)
+    // fork: T3_2, T3_3, U27_1, U81_1, U27_2, P5_1 (repack-fork.cpp)
     if (const ggml::cpu::tensor_traits * fork = ggml_repack_fork_get_traits(cur)) {
         return fork;
     }
@@ -5255,6 +5255,9 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
     ggml::cpu::tensor_traits * get_tensor_traits(const struct ggml_tensor * op) override {
         if (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) {
             if (op->src[0]->buffer && op->src[0]->buffer->buft == ggml_backend_cpu_repack_buffer_type()) {
+                // fork: a tensor here holds repacked bytes, or is a view of one: one the repack cannot serve (no traits,
+                // its op refused) must not fall through to the plain kernel, which would read them as blocks
+                GGML_ASSERT(op->src[0]->extra != nullptr && "a view of a repacked weight that the repack cannot serve");
                 return (ggml::cpu::tensor_traits *) op->src[0]->extra;
             }
         }

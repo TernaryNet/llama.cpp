@@ -1,4 +1,4 @@
-// Fork block types (T3_2, T3_3, U27_1, U81_1, P5_1) in the CPU_REPACK buffer against the same weights in a plain CPU buffer
+// Fork block types (T3_2, T3_3, U27_1, U81_1, U27_2, P5_1) in the CPU_REPACK buffer against the same weights in a plain CPU buffer
 // (the vec_dot path): MUL_MAT at 1..70 columns (the kernel's 4-column tiles and their remainders) and MUL_MAT_ID with
 // skipped slots (any id < 0), a broadcast or per-slot input, several tokens per expert and a per-channel per-expert
 // weight scale. Both copies are checked against a double reference: the base library's dequantized weights times the
@@ -8,7 +8,10 @@
 // An activation scale (MUL_MAT src[3], MUL_MAT_ID src[4]) leaves the CPU product as it is, plain or repacked, and the
 // repacked op must be accepted with it as without it (the loader places the weight with a probe op that has none).
 // A tensor whose row count is not a multiple of 16 must be refused by the repack buffer, and so must a view of a
-// repacked weight that does not start on a group of 16 rows.
+// repacked weight that does not start on a group of 16 rows or has another row stride (twice the weight's, or 0); views
+// that keep the weight's rows (a row range from a group, a column prefix) must give the plain product. A view the
+// repack refuses must not run on the plain kernel, which would read repacked bytes: `test-fork-repack --refused-view`
+// runs this program again to compute one on the CPU backend directly, and passes when that run aborts.
 // Exact cases: power-of-two weight scales and Q8_0 chunk scales (activations y 2^-e with a |y| = 127 in each chunk)
 // make every float operation exact, so the outputs must equal the reference bit for bit; they also run at 3 and 7
 // threads, where the slices of a column's chunks (decode) are uneven.
@@ -21,14 +24,24 @@
 
 #include <algorithm>
 #include <cmath>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <string>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/resource.h>
+#include <sys/wait.h>
+#endif
+
 static const double NMSE_TOL = 1e-10;
+
+// the repack's sub-block: 128 weights of a row
+static const int64_t SUB_K = 128;
 
 static ggml_backend_buffer_type_t find_repack_buft(ggml_backend_dev_t dev) {
     auto * reg = ggml_backend_dev_backend_reg(dev);
@@ -306,6 +319,73 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
     return res;
 }
 
+// a MUL_MAT on a view of a repacked weight (rows row0 .. row0 + rows of 64, the first ncols columns) and on the same
+// view of a plain copy, both against the double reference of those weights
+static result view_result_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, ggml_type type,
+                               int64_t K, int64_t row0, int64_t rows, int64_t ncols, std::mt19937 & rng) {
+    result res;
+    const int64_t M = 64, ntok = 4;
+    ggml_init_params ip = { 16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx_r = ggml_init(ip);
+    ggml_context * ctx_p = ggml_init(ip);
+    ggml_context * ctx_g = ggml_init(ip);
+    ggml_tensor * wr = ggml_new_tensor_2d(ctx_r, type, K, M);
+    ggml_tensor * wp = ggml_new_tensor_2d(ctx_p, type, K, M);
+    ggml_backend_buffer_t buf_r = ggml_backend_alloc_ctx_tensors_from_buft(ctx_r, repack_buft);
+    ggml_backend_buffer_t buf_p = ggml_backend_alloc_ctx_tensors_from_buft(ctx_p, ggml_backend_cpu_buffer_type());
+    if (wr->extra == nullptr) {
+        res.skipped = true;
+    } else {
+        std::vector<uint8_t> w(ggml_nbytes(wr));
+        fill_weights(w, type, 0, rng);
+        ggml_backend_tensor_set(wr, w.data(), 0, w.size());
+        ggml_backend_tensor_set(wp, w.data(), 0, w.size());
+        // the view's weights: rows row0 .., the first ncols columns (whole blocks) of each
+        const size_t rsz = ggml_row_size(type, K), vsz = ggml_row_size(type, ncols);
+        std::vector<uint8_t> wv((size_t) rows*vsz);
+        for (int64_t r = 0; r < rows; r++) {
+            memcpy(wv.data() + r*vsz, w.data() + (row0 + r)*rsz, vsz);
+        }
+        ggml_tensor * vr = ggml_view_2d(ctx_g, wr, ncols, rows, wr->nb[1], row0*wr->nb[1]);
+        ggml_tensor * vp = ggml_view_2d(ctx_g, wp, ncols, rows, wp->nb[1], row0*wp->nb[1]);
+        ggml_tensor * b  = ggml_new_tensor_2d(ctx_g, GGML_TYPE_F32, ncols, ntok);
+        ggml_tensor * or_ = ggml_mul_mat(ctx_g, vr, b);
+        ggml_tensor * op_ = ggml_mul_mat(ctx_g, vp, b);
+        const bool accepted = ggml_backend_dev_supports_op(ggml_backend_get_device(backend), or_);
+        ggml_cgraph * gf = ggml_new_graph(ctx_g);
+        ggml_build_forward_expand(gf, or_);
+        ggml_build_forward_expand(gf, op_);
+        ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
+        ggml_gallocr_alloc_graph(galloc, gf);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> bv(ggml_nelements(b));
+        for (auto & x : bv) {
+            x = nd(rng);
+        }
+        ggml_backend_tensor_set(b, bv.data(), 0, ggml_nbytes(b));
+        if (accepted) {
+            ggml_backend_graph_compute(backend, gf);
+            std::vector<float> vrv(ggml_nelements(or_)), vpv(ggml_nelements(op_));
+            ggml_backend_tensor_get(or_, vrv.data(), 0, ggml_nbytes(or_));
+            ggml_backend_tensor_get(op_, vpv.data(), 0, ggml_nbytes(op_));
+            std::vector<double> mag;
+            const std::vector<double> ref = reference(type, wv, ncols, rows, 0, bv, 1, ntok, 0, {}, {}, mag);
+            res.nmse = std::max(nmse_of(vrv, ref, mag), nmse_of(vpv, ref, mag));
+        } else {
+            printf("  the CPU device refuses the op on the view\n");
+            res.nmse = INFINITY;
+        }
+        res.ok = accepted && res.nmse <= NMSE_TOL;
+        ggml_gallocr_free(galloc);
+    }
+    ggml_backend_buffer_free(buf_r);
+    ggml_backend_buffer_free(buf_p);
+    ggml_free(ctx_r);
+    ggml_free(ctx_p);
+    ggml_free(ctx_g);
+    return res;
+}
+
 // a weight whose row count is not a multiple of 16 stays out of the repack: no traits, and the op on it is refused
 static result refused_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K,
                            int64_t M, int64_t E) {
@@ -327,8 +407,11 @@ static result refused_case(ggml_backend_t backend, ggml_backend_buffer_type_t re
     return res;
 }
 
-// a view of a repacked weight that starts inside a group of 16 rows: the op on it is refused
-static result view_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K) {
+// a view of a repacked weight from row row0, its row stride stride_mult times the weight's: the op on it must be
+// refused (refuse) or accepted. Stride 0 (no product can take it: ggml_mul_mat refuses a transposed weight): the view
+// gets no traits, and its initialization in the repack buffer survives (a modulo by its row stride would trap)
+static result view_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K,
+                        int64_t row0, int stride_mult, bool refuse) {
     result res;
     ggml_init_params ip = { 8*ggml_tensor_overhead(), nullptr, true };
     ggml_context * ctx_w = ggml_init(ip);
@@ -336,11 +419,16 @@ static result view_case(ggml_backend_t backend, ggml_backend_buffer_type_t repac
     ggml_tensor * w = ggml_new_tensor_2d(ctx_w, type, K, 48);
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, repack_buft);
     // as the graph allocator makes it: in the weight's (repack) buffer
-    ggml_tensor * v  = ggml_view_2d(ctx_i, w, K, 32, w->nb[1], 8*w->nb[1]);
+    ggml_tensor * v  = ggml_view_2d(ctx_i, w, K, 16, stride_mult*w->nb[1], row0*w->nb[1]);
     ggml_backend_view_init(v);
-    ggml_tensor * b  = ggml_new_tensor_2d(ctx_i, GGML_TYPE_F32, K, 2);
-    ggml_tensor * op = ggml_mul_mat(ctx_i, v, b);
-    res.ok = w->extra != nullptr && !ggml_backend_dev_supports_op(ggml_backend_get_device(backend), op);
+    if (stride_mult == 0) {
+        res.ok = w->extra != nullptr && v->extra == nullptr && refuse;
+    } else {
+        ggml_tensor * b  = ggml_new_tensor_2d(ctx_i, GGML_TYPE_F32, K, 2);
+        ggml_tensor * op = ggml_mul_mat(ctx_i, v, b);
+        res.ok = w->extra != nullptr && (v->extra == nullptr) == refuse &&
+                 ggml_backend_dev_supports_op(ggml_backend_get_device(backend), op) != refuse;
+    }
     res.nmse = res.ok ? 0.0 : INFINITY;
     ggml_backend_buffer_free(buf);
     ggml_free(ctx_w);
@@ -348,7 +436,56 @@ static result view_case(ggml_backend_t backend, ggml_backend_buffer_type_t repac
     return res;
 }
 
-int main() {
+// a child run without ggml's debugger backtrace (slow, and noise in a run meant to abort)
+static void setenv_no_backtrace() {
+#if defined(_WIN32)
+    _putenv_s("GGML_NO_BACKTRACE", "1");
+#else
+    setenv("GGML_NO_BACKTRACE", "1", 1);
+#endif
+}
+
+// --refused-view-child: the product on a view the repack refuses (from row 8), computed on the CPU backend directly
+// (as a CPU-only scheduler would place it): must abort; returns 1 if it does not
+static int compute_refused_view(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft) {
+#if !defined(_WIN32)
+    // no core file from the abort
+    const struct rlimit no_core = { 0, 0 };
+    setrlimit(RLIMIT_CORE, &no_core);
+#endif
+    const int64_t K = 1024;
+    ggml_init_params ip = { 16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx_w = ggml_init(ip);
+    ggml_context * ctx_g = ggml_init(ip);
+    ggml_tensor * w = ggml_new_tensor_2d(ctx_w, GGML_TYPE_U27_1, K, 48);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, repack_buft);
+    if (w->extra == nullptr) {
+        printf("SKIP: this build has no fork repack\n");
+        return 0;
+    }
+    std::mt19937 rng(1);
+    std::vector<uint8_t> wb(ggml_nbytes(w));
+    fill_weights(wb, GGML_TYPE_U27_1, 0, rng);
+    ggml_backend_tensor_set(w, wb.data(), 0, wb.size());
+    ggml_tensor * v  = ggml_view_2d(ctx_g, w, K, 32, w->nb[1], 8*w->nb[1]);
+    ggml_tensor * b  = ggml_new_tensor_2d(ctx_g, GGML_TYPE_F32, K, 2);
+    ggml_tensor * op = ggml_mul_mat(ctx_g, v, b);
+    ggml_cgraph * gf = ggml_new_graph(ctx_g);
+    ggml_build_forward_expand(gf, op);
+    ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
+    ggml_gallocr_alloc_graph(galloc, gf);
+    std::vector<float> bv(ggml_nelements(b), 1.0f);
+    ggml_backend_tensor_set(b, bv.data(), 0, ggml_nbytes(b));
+    ggml_backend_graph_compute(backend, gf);
+    printf("FAIL: the product on a refused view ran\n");
+    ggml_gallocr_free(galloc);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx_w);
+    ggml_free(ctx_g);
+    return 1;
+}
+
+int main(int argc, char ** argv) {
     ggml_backend_t backend = ggml_backend_cpu_init();
     ggml_backend_cpu_set_n_threads(backend, 4);
     ggml_backend_buffer_type_t repack_buft = find_repack_buft(ggml_backend_get_device(backend));
@@ -356,6 +493,30 @@ int main() {
         printf("SKIP: no CPU_REPACK buffer type\n");
         ggml_backend_free(backend);
         return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--refused-view-child") == 0) {
+        return compute_refused_view(backend, repack_buft);
+    }
+    if (argc > 1 && strcmp(argv[1], "--refused-view") == 0) {
+        // the child must die on SIGABRT (POSIX: directly, or as the shell's 128 + SIGABRT) or with abort()'s exit code
+        // 3 (Windows); a run that returns (1) or crashes another way fails
+        ggml_backend_free(backend);
+        if (std::system(nullptr) == 0) {
+            printf("SKIP: no command processor to run the child\n");
+            return 0;
+        }
+        setenv_no_backtrace();
+        const std::string cmd = "\"" + std::string(argv[0]) + "\" --refused-view-child";
+        int st = std::system(cmd.c_str());
+#if defined(_WIN32)
+        const bool aborted = st == 3;
+#else
+        const bool aborted = st != -1 && ((WIFSIGNALED(st) && WTERMSIG(st) == SIGABRT) ||
+                                          (WIFEXITED(st) && WEXITSTATUS(st) == 128 + SIGABRT));
+#endif
+        printf("%s: the product on a refused view %s (status %d)\n", aborted ? "OK" : "FAIL",
+               aborted ? "aborted" : "did not abort", st);
+        return aborted ? 0 : 1;
     }
     std::mt19937 rng(4321);
     struct tcase { ggml_type type; int64_t K; };
@@ -452,7 +613,17 @@ int main() {
         if (tn) {
             record("MUL_MAT M=40 refused", refused_case(backend, repack_buft, tc.type, tc.K, 40, 0));
             record("MUL_MAT_ID M=8 refused", refused_case(backend, repack_buft, tc.type, tc.K, 8, 6));
-            record("MUL_MAT view at row 8 refused", view_case(backend, repack_buft, tc.type, tc.K));
+            record("MUL_MAT view at row 8 refused", view_case(backend, repack_buft, tc.type, tc.K, 8, 1, true));
+            record("MUL_MAT view, twice the row stride, refused", view_case(backend, repack_buft, tc.type, tc.K, 0, 2, true));
+            record("MUL_MAT view, row stride 0, refused", view_case(backend, repack_buft, tc.type, tc.K, 0, 0, true));
+            record("MUL_MAT view at row 16 accepted", view_case(backend, repack_buft, tc.type, tc.K, 16, 1, false));
+            record("MUL_MAT view rows 16 .. 47", view_result_case(backend, repack_buft, tc.type, tc.K, 16, 32, tc.K, rng));
+            // a column prefix: whole blocks (T3_2's are 512 weights) and sub-blocks of 128
+            const int64_t half = tc.K/2;
+            if (half % SUB_K == 0 && half % ggml_blck_size(tc.type) == 0) {
+                record("MUL_MAT view, column prefix", view_result_case(backend, repack_buft, tc.type, tc.K, 0, 64, half, rng));
+                record("MUL_MAT view rows 16 .. 47, column prefix", view_result_case(backend, repack_buft, tc.type, tc.K, 16, 32, half, rng));
+            }
         }
         if (tn) {
             printf("%-6s K=%-5lld: %d / %d cases pass, worst nmse %.3g\n", ggml_type_name(tc.type), (long long) tc.K, tn - tf, tn, worst);

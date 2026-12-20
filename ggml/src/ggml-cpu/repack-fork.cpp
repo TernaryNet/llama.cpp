@@ -1,4 +1,4 @@
-// fork: CPU_REPACK for the base-3 types T3_2, T3_3, U27_1 and U81_1 and the five-level P5_1.
+// fork: CPU_REPACK for the base-3 types T3_2, T3_3, U27_1 and U81_1, the five-level P5_1 and the 5-bit U27_2.
 //
 // Layout. Rows are taken 16 at a time. A 16-row group holds, for each 128-weight sub-block of its rows in order, the
 // 16 rows' scales (T3_2: the grid codes k, 16 bytes; U27_1, U81_1: the fp16 d, 32 bytes; T3_3: the fp16 d[0] of the 16
@@ -98,8 +98,9 @@ static constexpr int P5            = 0;
 static constexpr int P5_CHUNK      = 152;
 static constexpr int P5_PART_BYTES = 4*P5_CHUNK;
 
-// U27_2 is NPARTS U5: one 5-bit code a weight (level + 13, 0..26). Its sub-block is the 32 scale bytes (as U27_1's) and
-// for each chunk c = 0..3 (U5_CHUNK bytes):
+// U27_2 is NPARTS U5: one 5-bit code a weight (level + 13, 0..26; a damaged file's field can hold 27..31, which every
+// path decodes as code - 13, as the reference does, and which the AVX2 int16 bound covers). Its sub-block is the 32
+// scale bytes (as U27_1's) and for each chunk c = 0..3 (U5_CHUNK bytes):
 //   nibbles  8 x 32 bytes  for q = 0..7, code vector q (64 codes, row r at 4r: row r's weights 32c + 4q .. 4q + 3) as
 //                          nibbles: byte j holds code j & 15, and code j + 32 & 15 in its high nibble
 //   bit 4    64 bytes      byte j: bit q is bit 4 of code j of vector q
@@ -1627,9 +1628,10 @@ static void group_dot_sme(int nc, const uint8_t * grp, int64_t nsub, const float
 #else  // GGML_FORK_REPACK_AVX2
 
 // AVX2: always the digit form (without VNNI, vpmaddubsw would saturate on group_dot's full bytes; on codes of at most
-// 26 it cannot). A 16-row vector is two ymm row halves, rows 0-3 and 8-11 (half 0), 4-7 and 12-15 (half 1): what
-// vpunpck{l,h}wd make of a vector of the 16 rows' (digit, digit) words. Digits as in the AVX-512 decode, on bytes
-// biased by 128 (x ^ 128 = x - 128 as int8; 3^n stays odd, so 3 (x ^ 128) = 3 x ^ 128 (mod 256)) for signed compares.
+// 26, or U27_2's 5-bit fields of at most 31, it cannot: the group depths G and their static_assert in chunk_dot2).
+// A 16-row vector is two ymm row halves, rows 0-3 and 8-11 (half 0), 4-7 and 12-15 (half 1): what vpunpck{l,h}wd make
+// of a vector of the 16 rows' (digit, digit) words. Digits as in the AVX-512 decode, on bytes biased by 128
+// (x ^ 128 = x - 128 as int8; 3^n stays odd, so 3 (x ^ 128) = 3 x ^ 128 (mod 256)) for signed compares.
 // Code vectors as the AVX-512 digit form's (act_chunk::yh); the integer chunk sums and the float order are its too.
 
 static inline __m256i add_digit2(__m256i acc, __m256i xb, int m) {
@@ -2487,9 +2489,15 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
     if (cur->ne[0] % SUB != 0 || cur->ne[1] % ROWS != 0) {
         return nullptr;
     }
-    // a view of a repacked weight must start on a group of 16 rows (from there its rows are the groups' rows)
-    if (cur->view_src != nullptr && cur->view_offs % (ROWS*cur->nb[1]) != 0) {
-        return nullptr;
+    // a view of a repacked weight: the rows of the weight it comes from (the same nb[1]), from a group of 16 rows, and
+    // its higher dimensions (where longer than 1) whole groups apart; anything else (another row stride, nb[1] == 0)
+    // has no traits
+    if (cur->view_src != nullptr) {
+        const size_t gb = ROWS*cur->view_src->nb[1];
+        if (gb == 0 || cur->nb[1] != cur->view_src->nb[1] || cur->view_offs % gb != 0 ||
+                (cur->ne[2] > 1 && cur->nb[2] % gb != 0) || (cur->ne[3] > 1 && cur->nb[3] % gb != 0)) {
+            return nullptr;
+        }
     }
     switch (cur->type) {
         case GGML_TYPE_T3_2:  return &t3_2;
