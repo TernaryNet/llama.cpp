@@ -303,7 +303,6 @@ static bool ggml_metal_fusion_check_fwht_signs(
               int                       idx,
               ggml_metal_fusion_mode    mode) {
     GGML_UNUSED(fusion);
-    GGML_UNUSED(mode);
 
     const ggml_tensor * mul = nodes[0];
     const ggml_tensor * rot = nodes[1];
@@ -311,7 +310,8 @@ static bool ggml_metal_fusion_check_fwht_signs(
         return false;
     }
     const ggml_tensor * reshape = rot->src[1];
-    if (reshape == nullptr || reshape->op != GGML_OP_RESHAPE || reshape->src[0] != mul ||
+    // an in-place MUL (a view of x) is a write the fused kernel drops: not fused
+    if (reshape == nullptr || reshape->op != GGML_OP_RESHAPE || reshape->src[0] != mul || mul->view_src != nullptr ||
             ((mul->flags | reshape->flags) & GGML_TENSOR_FLAG_OUTPUT)) {
         return false;
     }
@@ -333,6 +333,17 @@ static bool ggml_metal_fusion_check_fwht_signs(
             !ggml_are_same_shape(mul, x) || !ggml_is_contiguous(x) || !ggml_is_contiguous(signs) || !ggml_is_vector(signs) ||
             signs->ne[0] != x->ne[0] || signs->ne[0] % rot->src[1]->ne[0] != 0) {
         return false;
+    }
+    // inputs read late (the alloc deps may be missing: collected before a reorder, or no scheduler at all), as CUDA's:
+    // every row reads the signs, so no overlap of them with the output at all; x only exactly in place (a row of the
+    // transform is read whole before it is written, by one threadgroup)
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (ggml_metal_fusion_overlap(signs, rot)) {
+            return false;
+        }
+        if (ggml_metal_fusion_overlap(x, rot) && !(x->data == rot->data && ggml_nbytes(x) == ggml_nbytes(rot))) {
+            return false;
+        }
     }
     return true;
 }
@@ -356,8 +367,10 @@ static bool ggml_metal_fusion_check_hc_post_gate(
             sc->src[0] != sig || ggml_get_op_params_f32(sc, 1) != 0.0f || post->op != GGML_OP_DSV4_HC_POST || post->src[2] != sc) {
         return false;
     }
+    // in-place SIGMOID / SCALE (views of their input) are writes the fused kernel drops: not fused
     if (sig->src[0]->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 ||
-            !ggml_are_same_shape(sig->src[0], sc) || ((sig->flags | sc->flags) & GGML_TENSOR_FLAG_OUTPUT)) {
+            !ggml_are_same_shape(sig->src[0], sc) || ((sig->flags | sc->flags) & GGML_TENSOR_FLAG_OUTPUT) ||
+            sig->view_src != nullptr || sc->view_src != nullptr) {
         return false;
     }
     // the three nodes next to each other in the graph, as the pattern's raw ops: then the alloc deps
