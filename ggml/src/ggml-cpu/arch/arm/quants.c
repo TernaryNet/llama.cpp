@@ -4751,6 +4751,223 @@ static inline float32x4_t fork_dw2(const ggml_half * GGML_RESTRICT d) {
 
 #endif // __aarch64__ && __ARM_FEATURE_DOTPROD
 
+// P5_4 / T3_7 (640-weight blocks), NEON dotprod: a 640-weight block is five 128-weight sub-blocks of 4 chunks, each run
+// as T3_3's / P5_2's two sdot chains (see above); sub-block j takes scales d[2j], d[2j+1].
+// T3_7 sub-block j: table {qq[16j..16j+15], qp[8j..8j+7], qx[o..o+3]}, o = min(8j / 5, 4); weights 30 and 31 of chunk c
+// (trits m = 8j + 2c and m + 1 of qx, 5 a byte) are digits m mod 5 of table byte 24 + m / 5 - o ([j][c] tables).
+// P5_4 sub-block j: table {qs[32j..32j+31] & 0xFE (P5_1's A and B words of the 4 chunks), the 4 chunks' P << 3}; weights
+// 24..29 (S's base-5 digits, 14-bit fractions) take a third chain C of plain levels: S's digits come from 16-bit lanes,
+// (S << 2) 5^n mod 2^16 = x_n << 2 with x_n = 5^n S mod 2^14, the digit ((x_n << 2) * 5) >> 16, for the 4 chunks at
+// once; those lanes are zero in the A and B chains, and 256 * sum = 5 A - B + 256 C.
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+
+static const uint8_t fork_t37_tail_idx[5][4][16] = {
+    {{  0,   1,   2,   3,  16,  16,  16,  16,  17,  17,  17,  17,  16,  17,  24,  24},
+     {  4,   5,   6,   7,  18,  18,  18,  18,  19,  19,  19,  19,  18,  19,  24,  24},
+     {  8,   9,  10,  11,  20,  20,  20,  20,  21,  21,  21,  21,  20,  21,  24,  25},
+     { 12,  13,  14,  15,  22,  22,  22,  22,  23,  23,  23,  23,  22,  23,  25,  25}},
+    {{  0,   1,   2,   3,  16,  16,  16,  16,  17,  17,  17,  17,  16,  17,  24,  24},
+     {  4,   5,   6,   7,  18,  18,  18,  18,  19,  19,  19,  19,  18,  19,  25,  25},
+     {  8,   9,  10,  11,  20,  20,  20,  20,  21,  21,  21,  21,  20,  21,  25,  25},
+     { 12,  13,  14,  15,  22,  22,  22,  22,  23,  23,  23,  23,  22,  23,  25,  26}},
+    {{  0,   1,   2,   3,  16,  16,  16,  16,  17,  17,  17,  17,  16,  17,  24,  24},
+     {  4,   5,   6,   7,  18,  18,  18,  18,  19,  19,  19,  19,  18,  19,  24,  24},
+     {  8,   9,  10,  11,  20,  20,  20,  20,  21,  21,  21,  21,  20,  21,  25,  25},
+     { 12,  13,  14,  15,  22,  22,  22,  22,  23,  23,  23,  23,  22,  23,  25,  25}},
+    {{  0,   1,   2,   3,  16,  16,  16,  16,  17,  17,  17,  17,  16,  17,  24,  25},
+     {  4,   5,   6,   7,  18,  18,  18,  18,  19,  19,  19,  19,  18,  19,  25,  25},
+     {  8,   9,  10,  11,  20,  20,  20,  20,  21,  21,  21,  21,  20,  21,  25,  25},
+     { 12,  13,  14,  15,  22,  22,  22,  22,  23,  23,  23,  23,  22,  23,  26,  26}},
+    {{  0,   1,   2,   3,  16,  16,  16,  16,  17,  17,  17,  17,  16,  17,  26,  26},
+     {  4,   5,   6,   7,  18,  18,  18,  18,  19,  19,  19,  19,  18,  19,  26,  27},
+     {  8,   9,  10,  11,  20,  20,  20,  20,  21,  21,  21,  21,  20,  21,  27,  27},
+     { 12,  13,  14,  15,  22,  22,  22,  22,  23,  23,  23,  23,  22,  23,  27,  27}},
+};
+static const uint8_t fork_t37_tail_mul[5][4][2][16] = {
+    {{{ 81,  81,  81,  81,   1,   3,   9,  27,   1,   3,   9,  27,  81,  81,   1,   3}, {243, 243, 243, 243,   3,   9,  27,  81,   3,   9,  27,  81, 243, 243,   3,   9}},
+     {{ 81,  81,  81,  81,   1,   3,   9,  27,   1,   3,   9,  27,  81,  81,   9,  27}, {243, 243, 243, 243,   3,   9,  27,  81,   3,   9,  27,  81, 243, 243,  27,  81}},
+     {{ 81,  81,  81,  81,   1,   3,   9,  27,   1,   3,   9,  27,  81,  81,  81,   1}, {243, 243, 243, 243,   3,   9,  27,  81,   3,   9,  27,  81, 243, 243, 243,   3}},
+     {{ 81,  81,  81,  81,   1,   3,   9,  27,   1,   3,   9,  27,  81,  81,   3,   9}, {243, 243, 243, 243,   3,   9,  27,  81,   3,   9,  27,  81, 243, 243,   9,  27}}},
+    {{{ 81,  81,  81,  81,   1,   3,   9,  27,   1,   3,   9,  27,  81,  81,  27,  81}, {243, 243, 243, 243,   3,   9,  27,  81,   3,   9,  27,  81, 243, 243,  81, 243}},
+     {{ 81,  81,  81,  81,   1,   3,   9,  27,   1,   3,   9,  27,  81,  81,   1,   3}, {243, 243, 243, 243,   3,   9,  27,  81,   3,   9,  27,  81, 243, 243,   3,   9}},
+     {{ 81,  81,  81,  81,   1,   3,   9,  27,   1,   3,   9,  27,  81,  81,   9,  27}, {243, 243, 243, 243,   3,   9,  27,  81,   3,   9,  27,  81, 243, 243,  27,  81}},
+     {{ 81,  81,  81,  81,   1,   3,   9,  27,   1,   3,   9,  27,  81,  81,  81,   1}, {243, 243, 243, 243,   3,   9,  27,  81,   3,   9,  27,  81, 243, 243, 243,   3}}},
+    {{{ 81,  81,  81,  81,   1,   3,   9,  27,   1,   3,   9,  27,  81,  81,   3,   9}, {243, 243, 243, 243,   3,   9,  27,  81,   3,   9,  27,  81, 243, 243,   9,  27}},
+     {{ 81,  81,  81,  81,   1,   3,   9,  27,   1,   3,   9,  27,  81,  81,  27,  81}, {243, 243, 243, 243,   3,   9,  27,  81,   3,   9,  27,  81, 243, 243,  81, 243}},
+     {{ 81,  81,  81,  81,   1,   3,   9,  27,   1,   3,   9,  27,  81,  81,   1,   3}, {243, 243, 243, 243,   3,   9,  27,  81,   3,   9,  27,  81, 243, 243,   3,   9}},
+     {{ 81,  81,  81,  81,   1,   3,   9,  27,   1,   3,   9,  27,  81,  81,   9,  27}, {243, 243, 243, 243,   3,   9,  27,  81,   3,   9,  27,  81, 243, 243,  27,  81}}},
+    {{{ 81,  81,  81,  81,   1,   3,   9,  27,   1,   3,   9,  27,  81,  81,  81,   1}, {243, 243, 243, 243,   3,   9,  27,  81,   3,   9,  27,  81, 243, 243, 243,   3}},
+     {{ 81,  81,  81,  81,   1,   3,   9,  27,   1,   3,   9,  27,  81,  81,   3,   9}, {243, 243, 243, 243,   3,   9,  27,  81,   3,   9,  27,  81, 243, 243,   9,  27}},
+     {{ 81,  81,  81,  81,   1,   3,   9,  27,   1,   3,   9,  27,  81,  81,  27,  81}, {243, 243, 243, 243,   3,   9,  27,  81,   3,   9,  27,  81, 243, 243,  81, 243}},
+     {{ 81,  81,  81,  81,   1,   3,   9,  27,   1,   3,   9,  27,  81,  81,   1,   3}, {243, 243, 243, 243,   3,   9,  27,  81,   3,   9,  27,  81, 243, 243,   3,   9}}},
+    {{{ 81,  81,  81,  81,   1,   3,   9,  27,   1,   3,   9,  27,  81,  81,   9,  27}, {243, 243, 243, 243,   3,   9,  27,  81,   3,   9,  27,  81, 243, 243,  27,  81}},
+     {{ 81,  81,  81,  81,   1,   3,   9,  27,   1,   3,   9,  27,  81,  81,  81,   1}, {243, 243, 243, 243,   3,   9,  27,  81,   3,   9,  27,  81, 243, 243, 243,   3}},
+     {{ 81,  81,  81,  81,   1,   3,   9,  27,   1,   3,   9,  27,  81,  81,   3,   9}, {243, 243, 243, 243,   3,   9,  27,  81,   3,   9,  27,  81, 243, 243,   9,  27}},
+     {{ 81,  81,  81,  81,   1,   3,   9,  27,   1,   3,   9,  27,  81,  81,  27,  81}, {243, 243, 243, 243,   3,   9,  27,  81,   3,   9,  27,  81, 243, 243,  81, 243}}},
+};
+
+// 256 times the integer sum of codes times y of chunk c of T3_7 sub-block j, in lane c
+static inline int32x4_t fork_t37_sub_sumi(const block_t3_7 * GGML_RESTRICT x, const int j, const block_q8_0 * GGML_RESTRICT y) {
+    const uint8x16_t k80 = vdupq_n_u8(0x80);
+    const int o = (8*j)/5 < 4 ? (8*j)/5 : 4;
+    uint32_t qx4;
+    memcpy(&qx4, x->qx + o, 4);
+    uint8x16x2_t t;
+    t.val[0] = veorq_u8(vld1q_u8(x->qq + 16*j), k80);
+    t.val[1] = veorq_u8(vcombine_u8(vld1_u8(x->qp + 8*j), vcreate_u8((uint64_t) qx4)), k80);
+    int32x4_t a[4];
+    int32x4_t b[4];
+    for (int c = 0; c < 4; c++) {
+        const int8x16_t y0 = vld1q_s8(y[c].qs);
+        const int8x16_t y1 = vld1q_s8(y[c].qs + 16);
+        const uint8x16_t w  = fork_quad(t.val[0], c);
+        const uint8x16_t tl = vqtbl2q_u8(t, vld1q_u8(fork_t37_tail_idx[j][c]));
+        int32x4_t ac = vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(vmulq_u8(w, vld1q_u8(fork_quad_mul[0]))), y0);
+        int32x4_t bc = vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(vmulq_u8(w, vld1q_u8(fork_quad_mul[1]))), y0);
+        ac = vdotq_s32(ac, vreinterpretq_s8_u8(vmulq_u8(tl, vld1q_u8(fork_t37_tail_mul[j][c][0]))), y1);
+        bc = vdotq_s32(bc, vreinterpretq_s8_u8(vmulq_u8(tl, vld1q_u8(fork_t37_tail_mul[j][c][1]))), y1);
+        a[c] = ac;
+        b[c] = bc;
+        fork_chains_pair(a, b, c);
+    }
+    return fork_chains_sumi(a, b, 3);
+}
+
+// P5_4: weights 16..31 of chunk c from {the chunk's half of the A / B table, the P bytes}: B's digits 1, 2, nothing for
+// 24..29 (S's chain), P's digits 0, 1 (byte c of the P table); [x_n, x_{n+1}]
+static const uint8_t fork_p54_idx_hi[4][16] = {
+    { 4, 5, 6, 7,  4, 5, 6, 7, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 16, 16},
+    {12,13,14,15, 12,13,14,15, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 17, 17},
+    { 4, 5, 6, 7,  4, 5, 6, 7, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 18, 18},
+    {12,13,14,15, 12,13,14,15, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 19, 19},
+};
+static const uint8_t fork_p54_mul_hi[2][16] = {
+    { 5, 5, 5, 5,  25, 25, 25, 25, 0, 0, 0, 0, 0, 0,  1,  5},
+    {25,25,25,25, 125,125,125,125, 0, 0, 0, 0, 0, 0,  5, 25},
+};
+// S's digits of chunk c to lanes 8..13 (weights 24..29) from {digits 0..3 of the 4 chunks, digits 4, 5}: n * 4 + c
+static const uint8_t fork_p54_s_idx[4][16] = {
+    {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 4, 8, 12, 16, 20, 0xFF, 0xFF},
+    {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 1, 5, 9, 13, 17, 21, 0xFF, 0xFF},
+    {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 2, 6, 10, 14, 18, 22, 0xFF, 0xFF},
+    {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 3, 7, 11, 15, 19, 23, 0xFF, 0xFF},
+};
+static const int8_t fork_p54_s_off[16] = { 0, 0, 0, 0, 0, 0, 0, 0, -2, -2, -2, -2, -2, -2, 0, 0 };
+
+// 256 times the integer sum of codes times y of chunk c of P5_4 sub-block j, in lane c; qx32 is the block's qx copied to
+// 32 bytes (the last 4 zero), so a 4-byte load reaches every chunk's bits
+static inline int32x4_t fork_p54_sub_sumi(const block_p5_4 * GGML_RESTRICT x, const uint8_t * GGML_RESTRICT qx32, const int j,
+                                          const block_q8_0 * GGML_RESTRICT y) {
+    const uint8x16_t k80 = vdupq_n_u8(0x80);
+    const uint8x16_t kfe = vdupq_n_u8(0xFE);
+    const uint8_t * qs = x->qs + 32*j;
+    // X of the 4 chunks: bit 0 of the 8 code bytes (one multiply moves bit 0 of byte k to bit 56 + k), bits 11c.. of qx
+    uint16_t sv[4];
+    uint32_t pb = 0;
+    for (int c = 0; c < 4; c++) {
+        uint64_t ab;
+        memcpy(&ab, qs + 8*c, 8);
+        const uint32_t x0 = (uint32_t) (((ab & 0x0101010101010101ull) * 0x0102040810204080ull) >> 56);
+        const int bit = 11*(4*j + c);
+        uint32_t h;
+        memcpy(&h, qx32 + (bit >> 3), 4);
+        const uint32_t X = x0 | (((h >> (bit & 7)) & 0x7FFu) << 8);
+        sv[c] = (uint16_t) ((X & 0x3FFFu) << 2);
+        pb |= ((X >> 14) << 3) << (8*c);
+    }
+    uint8x16x3_t t;
+    t.val[0] = veorq_u8(vandq_u8(vld1q_u8(qs), kfe), k80);
+    t.val[1] = veorq_u8(vandq_u8(vld1q_u8(qs + 16), kfe), k80);
+    t.val[2] = veorq_u8(vcombine_u8(vcreate_u8((uint64_t) pb), vdup_n_u8(0)), k80);
+    // S's six digits of the 4 chunks
+    const uint16x4_t s4 = vld1_u16(sv);
+    uint16x4_t d[6];
+    uint16_t pw = 1;
+    for (int n = 0; n < 6; n++) {
+        d[n] = vshrn_n_u32(vmull_n_u16(vmul_n_u16(s4, pw), 5), 16);
+        pw = (uint16_t) (pw*5);
+    }
+    uint8x16x2_t ts;
+    ts.val[0] = vcombine_u8(vmovn_u16(vcombine_u16(d[0], d[1])), vmovn_u16(vcombine_u16(d[2], d[3])));
+    ts.val[1] = vcombine_u8(vmovn_u16(vcombine_u16(d[4], d[5])), vdup_n_u8(0));
+    const int8x16_t soff = vld1q_s8(fork_p54_s_off);
+    int32x4_t a[4];
+    int32x4_t b[4];
+    int32x4_t cs[4];
+    for (int c = 0; c < 4; c++) {
+        const int8x16_t y0 = vld1q_s8(y[c].qs);
+        const int8x16_t y1 = vld1q_s8(y[c].qs + 16);
+        const uint8x16_t half = t.val[c >> 1];
+        uint8x16x2_t th;
+        th.val[0] = half;
+        th.val[1] = t.val[2];
+        const uint8x16_t lo = vqtbl1q_u8(half, vld1q_u8(fork_p5_idx_lo[c & 1]));
+        const uint8x16_t hi = vqtbl2q_u8(th, vld1q_u8(fork_p54_idx_hi[c]));
+        a[c] = vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(vmulq_u8(lo, vld1q_u8(fork_p5_mul[0][0]))), y0);
+        b[c] = vdotq_s32(vdupq_n_s32(0), vreinterpretq_s8_u8(vmulq_u8(lo, vld1q_u8(fork_p5_mul[0][1]))), y0);
+        a[c] = vdotq_s32(a[c], vreinterpretq_s8_u8(vmulq_u8(hi, vld1q_u8(fork_p54_mul_hi[0]))), y1);
+        b[c] = vdotq_s32(b[c], vreinterpretq_s8_u8(vmulq_u8(hi, vld1q_u8(fork_p54_mul_hi[1]))), y1);
+        const int8x16_t sl = vaddq_s8(vreinterpretq_s8_u8(vqtbl2q_u8(ts, vld1q_u8(fork_p54_s_idx[c]))), soff);
+        cs[c] = vdotq_s32(vdupq_n_s32(0), sl, y1);
+        fork_chains_pair(a, b, c);
+    }
+    const int32x4_t csum = vpaddq_s32(vpaddq_s32(cs[0], cs[1]), vpaddq_s32(cs[2], cs[3]));
+    return vaddq_s32(fork_chains_sumi(a, b, 5), vshlq_n_s32(csum, 8));
+}
+
+#endif // __aarch64__ && __ARM_FEATURE_DOTPROD
+
+void ggml_vec_dot_p5_4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_P5_4 == 0);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    const block_p5_4 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_P5_4;
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    uint8_t qx32[32];
+    for (int i = 0; i < nb; i++) {
+        memcpy(qx32, x[i].qx, sizeof(x[i].qx));
+        memset(qx32 + sizeof(x[i].qx), 0, 32 - sizeof(x[i].qx));
+        for (int j = 0; j < QK_P5_4/128; j++) {
+            const block_q8_0 * GGML_RESTRICT yj = y + 20*i + 4*j;
+            acc = fork_sub_acc(acc, fork_p54_sub_sumi(&x[i], qx32, j, yj), yj, fork_dw2(x[i].d + 2*j));
+        }
+    }
+    *s = vaddvq_f32(acc);
+#else
+    ggml_vec_dot_p5_4_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_t3_7_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_T3_7 == 0);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    const block_t3_7 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_T3_7;
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (int i = 0; i < nb; i++) {
+        for (int j = 0; j < QK_T3_7/128; j++) {
+            const block_q8_0 * GGML_RESTRICT yj = y + 20*i + 4*j;
+            acc = fork_sub_acc(acc, fork_t37_sub_sumi(&x[i], j, yj), yj, fork_dw2(x[i].d + 2*j));
+        }
+    }
+    *s = vaddvq_f32(acc);
+#else
+    ggml_vec_dot_t3_7_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
 void ggml_vec_dot_t3_3_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     assert(n % QK_T3_3 == 0);

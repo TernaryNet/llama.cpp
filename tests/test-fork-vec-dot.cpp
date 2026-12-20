@@ -1,4 +1,4 @@
-// Fork block types (T3_3, P5_2, U27_1) x Q8_0: the CPU backend's vec_dot (SIMD where the build has it, else the
+// Fork block types (T3_3, P5_2, U27_1, P5_4, T3_7) x Q8_0: the CPU backend's vec_dot (SIMD where the build has it, else the
 // generic C) against a double-precision reference built from the base library's own dequantizers.
 //
 // The weights are random bytes, not quantizer output, so every byte value of every digit position is decoded (the
@@ -6,7 +6,7 @@
 // The activations are random Q8_0 blocks over the whole int8 range, -128 included. A dot product passes when it is
 // within TOL of the sum of |w * y|: rounding in the kernels' float accumulation is ~1e-7 of that sum, one wrong weight
 // is ~1/n of it (>= 1e-4 for the lengths here). Every case also runs on buffers offset by 1 and 2 bytes, since T3_3 and
-// P5_2 rows are only 2-byte aligned.
+// P5_2 rows are only 2-byte aligned. The 640-weight types (P5_4, T3_7) run at multiples of 640.
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -22,17 +22,20 @@ static const double TOL = 2e-6;
 
 struct fork_type {
     ggml_type type;
-    // byte offsets of the fp16 scales in a block (-1: none)
-    int fp16_scale_offset[2];
+    // byte offsets of the fp16 scales in a block (-1: none; up to ten, the 640-weight types' d[0..9])
+    int fp16_scale_offset[10];
 };
 
 static const fork_type k_types[] = {
-    { GGML_TYPE_T3_3,  {  0,  2 } },
-    { GGML_TYPE_P5_2,  { 38, 40 } },
-    { GGML_TYPE_U27_1, {  0, -1 } },
+    { GGML_TYPE_T3_3,  {  0,  2, -1, -1, -1, -1, -1, -1, -1, -1 } },
+    { GGML_TYPE_P5_2,  { 38, 40, -1, -1, -1, -1, -1, -1, -1, -1 } },
+    { GGML_TYPE_U27_1, {  0, -1, -1, -1, -1, -1, -1, -1, -1, -1 } },
+    { GGML_TYPE_P5_4,  {  0,  2,  4,  6,  8, 10, 12, 14, 16, 18 } },
+    { GGML_TYPE_T3_7,  {  0,  2,  4,  6,  8, 10, 12, 14, 16, 18 } },
 };
 
 static const int64_t k_lengths[] = { 512, 2304, 5120, 7168 };
+static const int64_t k_lengths_640[] = { 640, 2560, 5120, 7680 };
 
 // random Q8_0 blocks: d in [2^-10, 2^-4), qs over the whole int8 range; ext = true makes every qs -128 or 127
 static void fill_q8_0(std::vector<uint8_t> & buf, int64_t n, std::mt19937 & rng, bool ext) {
@@ -57,7 +60,7 @@ static void fill_weights(std::vector<uint8_t> & buf, const fork_type & ft, int64
     const int64_t nb = n / ggml_blck_size(ft.type);
     std::uniform_real_distribution<float> ud(-8.0f, 0.0f);
     for (int64_t i = 0; i < nb; i++) {
-        for (int k = 0; k < 2; k++) {
+        for (int k = 0; k < 10; k++) {
             if (ft.fp16_scale_offset[k] < 0) {
                 continue;
             }
@@ -117,7 +120,8 @@ int main(int argc, char ** argv) {
     for (const auto & ft : k_types) {
         int tfails = 0;
         int tcases = 0;
-        for (int64_t n : k_lengths) {
+        const bool b640 = ggml_blck_size(ft.type) == 640;
+        for (int64_t n : b640 ? k_lengths_640 : k_lengths) {
             if (n % ggml_blck_size(ft.type) != 0) {
                 continue;
             }
