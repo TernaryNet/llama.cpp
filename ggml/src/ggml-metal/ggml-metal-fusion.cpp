@@ -315,17 +315,15 @@ static bool ggml_metal_fusion_check_fwht_signs(
             ((mul->flags | reshape->flags) & GGML_TENSOR_FLAG_OUTPUT)) {
         return false;
     }
-    // the signed input is not written: nothing but the rotation may read it
+    // MUL, RESHAPE, MUL_MAT next to each other in the graph, as the pattern's raw ops: then the alloc deps
+    // (ggml_metal_fusion_add_alloc_deps) keep x and the signs alive until the MUL_MAT, which reads them late
     const int i_mul = node_idxs[idx];
     const int i_rot = node_idxs[idx + 1];
-    int i_reshape = -1;
-    for (int i = i_mul + 1; i < i_rot; i++) {
-        if (gf->nodes[i] == reshape) {
-            i_reshape = i;
-            break;
-        }
+    if (i_rot != i_mul + 2 || gf->nodes[i_mul + 1] != reshape) {
+        return false;
     }
-    if (i_reshape < 0 || ggml_node_get_use_count(gf, i_mul) != 1 || ggml_node_get_use_count(gf, i_reshape) != 1) {
+    // the signed input is not written: nothing but the rotation may read it
+    if (ggml_node_get_use_count(gf, i_mul) != 1 || ggml_node_get_use_count(gf, i_mul + 1) != 1) {
         return false;
     }
     // the signs repeat over the input: one run of whole rows of the transform
@@ -350,7 +348,6 @@ static bool ggml_metal_fusion_check_hc_post_gate(
               int                       idx,
               ggml_metal_fusion_mode    mode) {
     GGML_UNUSED(fusion);
-    GGML_UNUSED(mode);
 
     const ggml_tensor * sig  = nodes[0];
     const ggml_tensor * sc   = nodes[1];
@@ -363,8 +360,21 @@ static bool ggml_metal_fusion_check_hc_post_gate(
             !ggml_are_same_shape(sig->src[0], sc) || ((sig->flags | sc->flags) & GGML_TENSOR_FLAG_OUTPUT)) {
         return false;
     }
+    // the three nodes next to each other in the graph, as the pattern's raw ops: then the alloc deps
+    // (ggml_metal_fusion_add_alloc_deps) keep the sigmoid's input alive until the hc_post, which reads it late
+    if (node_idxs[idx + 1] != node_idxs[idx] + 1 || node_idxs[idx + 2] != node_idxs[idx] + 2) {
+        return false;
+    }
     // nothing but the chain reads the sigmoid and the scaled weights
-    return ggml_node_get_use_count(gf, node_idxs[idx]) == 1 && ggml_node_get_use_count(gf, node_idxs[idx + 1]) == 1;
+    if (ggml_node_get_use_count(gf, node_idxs[idx]) != 1 || ggml_node_get_use_count(gf, node_idxs[idx + 1]) != 1) {
+        return false;
+    }
+    // the hc_post kernel reads the weights' input in some threadgroups while others write the output: no overlap at
+    // all, not even an output exactly in place (which the generic memory check accepts)
+    if (mode == GGML_METAL_FUSION_FULL && ggml_metal_fusion_overlap(sig->src[0], post)) {
+        return false;
+    }
+    return true;
 }
 
 // MUL + SIN + SQR + MUL + ADD (snake activation)
