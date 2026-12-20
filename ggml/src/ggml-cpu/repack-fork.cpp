@@ -65,7 +65,7 @@
 #define GGML_FORK_REPACK_AVX2 1
 #include <immintrin.h>
 #elif defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
-// NEON with sdot: the base-3 types (T3_2, T3_3, U27_1, U81_1); P5_1 keeps the vec_dot path on ARM for now
+// NEON with sdot
 #define GGML_FORK_REPACK 1
 #define GGML_FORK_REPACK_NEON 1
 #include <arm_neon.h>
@@ -1051,6 +1051,130 @@ static void digit_tile_neon(const uint8x16_t W[4][8][4], int offset, const act_c
     }
 }
 
+// P5 (five levels): fraction bytes f (a code byte & 0xFE, or a pair byte P << 3), digit n = (5 x_n) >> 8 with
+// x_n = 5^n f mod 256. Biased, 5 (x_n - 128) - (x_{n+1} - 128) = 256 (d_n - 2), so the two chains give the codes' sum.
+// Weights 4q .. 4q+3 of a chunk: digit q of the A bytes (q < 3), digit q - 3 of the B bytes (q < 6), digit q - 6 of the
+// pair bytes; the activations are in order (act_row natural), so lane q of (y0, y1) as for the base-3 types.
+
+// the pair bytes P << 3 of row quad k of the P5 chunk at cd: bit 3 from bit 0 of the A byte, bit 4 from the B byte's,
+// bits 5..7 from the three masks (bit 4r + j of mask m is bit m of row r's pair j's high field)
+static inline uint8x16_t p5_pairs_neon(const uint8_t * cd, uint8x16_t a, uint8x16_t b, int k) {
+    static const uint8_t k_idx[16]  = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1 };
+    static const uint8_t k_bits[16] = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
+    const uint8x16_t one = vdupq_n_u8(1);
+    uint8x16_t p = vorrq_u8(vshlq_n_u8(vandq_u8(a, one), 3), vshlq_n_u8(vandq_u8(b, one), 4));
+    for (int m = 0; m < 3; m++) {
+        // the mask's bits 16k .. 16k+15 (two bytes: a wider read could pass the end of the tensor)
+        uint16_t v;
+        memcpy(&v, cd + 128 + 8*m + 2*k, sizeof(v));
+        const uint8x8_t  h  = vreinterpret_u8_u16(vdup_n_u16(v));
+        const uint8x16_t bm = vtstq_u8(vqtbl1q_u8(vcombine_u8(h, h), vld1q_u8(k_idx)), vld1q_u8(k_bits));
+        p = vorrq_u8(p, vandq_u8(bm, vdupq_n_u8((uint8_t) (0x20 << m))));
+    }
+    return p;
+}
+
+// one column of a P5 group, telescoped
+template <int SCALE>
+static void group_dot1_p5_neon(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out) {
+    constexpr size_t SCALE_BYTES = scale_bytes(SCALE);
+    constexpr size_t SB_BYTES    = SCALE_BYTES + P5_PART_BYTES;
+    const uint8x16_t kfe  = vdupq_n_u8(0xFE);
+    const uint8x16_t k80  = vdupq_n_u8(0x80);
+    const uint8x16_t five = vdupq_n_u8(5);
+    float32x4_t acc[4];
+    for (int k = 0; k < 4; k++) {
+        acc[k] = vdupq_n_f32(0.0f);
+    }
+    for (int64_t s = 0; s < nsub; s++) {
+        const uint8_t * sb = grp + s*SB_BYTES;
+        float32x4_t D[2][4];
+        sub_scales_neon<SCALE>(sb, D);
+        float32x4_t fsum[4];
+        for (int k = 0; k < 4; k++) {
+            fsum[k] = vdupq_n_f32(0.0f);
+        }
+        for (int c = 0; c < 4; c++) {
+            const act_chunk & ac = act[4*s + c];
+            int8x16_t y0, y1;
+            act_vecs(ac, y0, y1);
+            const uint8_t * cd = sb + SCALE_BYTES + P5_CHUNK*c;
+            for (int k = 0; k < 4; k++) {
+                const uint8x16_t a = vld1q_u8(cd + 16*k);
+                const uint8x16_t b = vld1q_u8(cd + 64 + 16*k);
+                // x_n - 128 as int8, n = 0..3 (A, B) and 0..2 (pairs)
+                uint8x16_t xa[4], xb[4], xp[3];
+                xa[0] = veorq_u8(vandq_u8(a, kfe), k80);
+                xb[0] = veorq_u8(vandq_u8(b, kfe), k80);
+                xp[0] = veorq_u8(p5_pairs_neon(cd, a, b, k), k80);
+                for (int n = 1; n < 4; n++) {
+                    xa[n] = vmulq_u8(xa[n - 1], five);
+                    xb[n] = vmulq_u8(xb[n - 1], five);
+                }
+                for (int n = 1; n < 3; n++) {
+                    xp[n] = vmulq_u8(xp[n - 1], five);
+                }
+                int32x4_t A = vdupq_n_s32(0);
+                int32x4_t B = vdupq_n_s32(0);
+                A = vdotq_laneq_s32(A, s8(xa[0]), y0, 0); B = vdotq_laneq_s32(B, s8(xa[1]), y0, 0);
+                A = vdotq_laneq_s32(A, s8(xa[1]), y0, 1); B = vdotq_laneq_s32(B, s8(xa[2]), y0, 1);
+                A = vdotq_laneq_s32(A, s8(xa[2]), y0, 2); B = vdotq_laneq_s32(B, s8(xa[3]), y0, 2);
+                A = vdotq_laneq_s32(A, s8(xb[0]), y0, 3); B = vdotq_laneq_s32(B, s8(xb[1]), y0, 3);
+                A = vdotq_laneq_s32(A, s8(xb[1]), y1, 0); B = vdotq_laneq_s32(B, s8(xb[2]), y1, 0);
+                A = vdotq_laneq_s32(A, s8(xb[2]), y1, 1); B = vdotq_laneq_s32(B, s8(xb[3]), y1, 1);
+                A = vdotq_laneq_s32(A, s8(xp[0]), y1, 2); B = vdotq_laneq_s32(B, s8(xp[1]), y1, 2);
+                A = vdotq_laneq_s32(A, s8(xp[1]), y1, 3); B = vdotq_laneq_s32(B, s8(xp[2]), y1, 3);
+                // the codes' sum, exact: (5 A - B) / 256
+                const int32x4_t S = vshrq_n_s32(vsubq_s32(vmulq_n_s32(A, 5), B), 8);
+                fsum[k] = vfmaq_n_f32(fsum[k], vcvtq_f32_s32(S), ac.d);
+            }
+            if (SCALE == SC_F16X2 && c == 1) {
+                for (int k = 0; k < 4; k++) {
+                    acc[k]  = vfmaq_f32(acc[k], fsum[k], D[0][k]);
+                    fsum[k] = vdupq_n_f32(0.0f);
+                }
+            }
+        }
+        for (int k = 0; k < 4; k++) {
+            acc[k] = vfmaq_f32(acc[k], fsum[k], D[1][k]);
+        }
+    }
+    for (int k = 0; k < 4; k++) {
+        vst1q_f32(out + 4*k, acc[k]);
+    }
+}
+
+// digit 0 of every fraction byte x (0..4): (x >= 52) + (x >= 103) + (x >= 154) + (x >= 205)
+static inline uint8x16_t p5_digit_neon(uint8x16_t x) {
+    uint8x16_t d = vsubq_u8(vdupq_n_u8(0), vcgeq_u8(x, vdupq_n_u8(52)));
+    d = vsubq_u8(d, vcgeq_u8(x, vdupq_n_u8(103)));
+    d = vsubq_u8(d, vcgeq_u8(x, vdupq_n_u8(154)));
+    return vsubq_u8(d, vcgeq_u8(x, vdupq_n_u8(205)));
+}
+
+// a P5 sub-block's digits (codes plus 2), W[c][q][k] as decode_sub_neon's, weights 4q .. 4q+3 in order
+template <int SCALE>
+static void decode_sub_p5_neon(const uint8_t * sb, uint8x16_t W[4][8][4]) {
+    const uint8x16_t kfe  = vdupq_n_u8(0xFE);
+    const uint8x16_t five = vdupq_n_u8(5);
+    for (int c = 0; c < 4; c++) {
+        const uint8_t * cd = sb + scale_bytes(SCALE) + P5_CHUNK*c;
+        for (int k = 0; k < 4; k++) {
+            const uint8x16_t a = vld1q_u8(cd + 16*k);
+            const uint8x16_t b = vld1q_u8(cd + 64 + 16*k);
+            uint8x16_t xa = vandq_u8(a, kfe), xb = vandq_u8(b, kfe), xp = p5_pairs_neon(cd, a, b, k);
+            for (int n = 0; n < 3; n++) {
+                W[c][n][k]     = p5_digit_neon(xa);
+                W[c][3 + n][k] = p5_digit_neon(xb);
+                xa = vmulq_u8(xa, five);
+                xb = vmulq_u8(xb, five);
+            }
+            W[c][6][k] = p5_digit_neon(xp);
+            W[c][7][k] = p5_digit_neon(vmulq_u8(xp, five));
+        }
+    }
+}
+
 // columns at which the digit form takes over (to be measured on hardware)
 static constexpr int DIGIT_MIN_NEON = 2;
 static constexpr int DIGIT_TILE_NEON  = 2;
@@ -1058,13 +1182,16 @@ static constexpr int DIGIT_BLOCK_NEON = 64;
 
 template <int NPARTS, int SCALE>
 static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chunk * const * act, float * const * out) {
-    static_assert(NPARTS >= 1 && NPARTS <= 4, "the NEON repack takes the base-3 types");
     constexpr size_t SCALE_BYTES = scale_bytes(SCALE);
     constexpr size_t SB_BYTES    = SCALE_BYTES + part_bytes(NPARTS) + pad_bytes(NPARTS);
     constexpr int offset = code_offset(NPARTS);
     if (nc < DIGIT_MIN_NEON) {
         for (int j = 0; j < nc; j++) {
-            group_dot1_neon<NPARTS, SCALE>(grp, nsub, act[j], out[j]);
+            if constexpr (NPARTS == P5) {
+                group_dot1_p5_neon<SCALE>(grp, nsub, act[j], out[j]);
+            } else {
+                group_dot1_neon<NPARTS, SCALE>(grp, nsub, act[j], out[j]);
+            }
         }
         return;
     }
@@ -1078,7 +1205,11 @@ static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chu
             const uint8_t * sb = grp + s*SB_BYTES;
             float32x4_t D[2][4];
             sub_scales_neon<SCALE>(sb, D);
-            decode_sub_neon<NPARTS, SCALE>(sb, W);
+            if constexpr (NPARTS == P5) {
+                decode_sub_p5_neon<SCALE>(sb, W);
+            } else {
+                decode_sub_neon<NPARTS, SCALE>(sb, W);
+            }
             int j0 = jb;
             for (; j0 + DIGIT_TILE_NEON <= je; j0 += DIGIT_TILE_NEON) {
                 digit_tile_neon<DIGIT_TILE_NEON, SCALE == SC_F16X2>(W, offset, act + j0, s, D, out + j0);
@@ -1688,9 +1819,7 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
     static const tensor_traits<1, SC_F16X2> t3_3(GGML_TYPE_T3_3);
     static const tensor_traits<3, SC_F16>   u27_1(GGML_TYPE_U27_1);
     static const tensor_traits<4, SC_F16>   u81_1(GGML_TYPE_U81_1);
-#if !defined(GGML_FORK_REPACK_NEON)
     static const tensor_traits<P5, SC_F16>   p5_1(GGML_TYPE_P5_1);
-#endif
     if (cur->ne[0] % SUB != 0 || cur->ne[1] % ROWS != 0) {
         return nullptr;
     }
@@ -1699,9 +1828,7 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
         case GGML_TYPE_T3_3:  return &t3_3;
         case GGML_TYPE_U27_1: return &u27_1;
         case GGML_TYPE_U81_1: return &u81_1;
-#if !defined(GGML_FORK_REPACK_NEON)
         case GGML_TYPE_P5_1:  return &p5_1;
-#endif
         default:              return nullptr;
     }
 }
