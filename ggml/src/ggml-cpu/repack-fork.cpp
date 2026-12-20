@@ -2244,6 +2244,28 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         }
     }
 
+    // MUL_MAT_ID: the outputs of group g already in outs (one a routed slot); for the last group of a weight padded to
+    // 16 rows, swap them for a scratch block of 16 rows a slot and keep them in real. Returns the rows to copy back
+    // (slot_tail_flush), 0 for none
+    static int64_t slot_tail(int64_t ne01, int64_t g, std::vector<float *> & outs, std::vector<float *> & real,
+                             std::vector<float> & tail) {
+        const int64_t rem = ne01 - g*ROWS;
+        if (rem >= ROWS) {
+            return 0;
+        }
+        real = outs;
+        tail.resize(outs.size()*ROWS);
+        for (size_t k = 0; k < outs.size(); k++) {
+            outs[k] = tail.data() + k*ROWS;
+        }
+        return rem;
+    }
+    static void slot_tail_flush(int64_t rem, const std::vector<float *> & real, const std::vector<float> & tail) {
+        for (size_t k = 0; k < real.size(); k++) {
+            memcpy(real[k], tail.data() + k*ROWS, (size_t) rem*sizeof(float));
+        }
+    }
+
     // from one 16-row group of a repacked weight to the next: 16 of the rows of the weight a view comes from (a column
     // prefix keeps the whole rows)
     static size_t group_bytes(const ggml_tensor * w) {
@@ -2465,7 +2487,8 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         const int64_t nchunk = ne00/QK8_0;
         const int64_t nsub   = ne00/SUB;
         const size_t  gbytes = group_bytes(src0);
-        const int64_t ngroup = ne01/ROWS;
+        // the last group of a 2-D weight padded to 16 rows included (MUL_MAT_ID on it: one expert)
+        const int64_t ngroup = (ne01 + ROWS - 1)/ROWS;
 
         act_chunk * act = convert_src1(params, src1);
         int64_t * counts = (int64_t *) GGML_PAD((uintptr_t) (act + ggml_nrows(src1)*nchunk), 64);
@@ -2515,7 +2538,8 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                 t1 = n_sme + params->ith*(nt - n_sme)/(nth - 1);
             }
             std::vector<const act_chunk *> acols;
-            std::vector<float *> outs;
+            std::vector<float *> outs, real;
+            std::vector<float> tail;
             const float * A = nullptr;
             int64_t last_e = -1;
             for (int64_t cur = t0; cur < t1; cur++) {
@@ -2536,10 +2560,14 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                     outs[k] = (float *) ((char *) dst->data + sl[0]*nb1 + sl[1]*nb2) + g*ROWS;
                 }
                 const uint8_t * w = (const uint8_t *) src0->data + e*nb02 + g*gbytes;
+                const int64_t rem = slot_tail(ne01, g, outs, real, tail);
                 if (A) {
                     group_dot_sme<NPARTS, SCALE>((int) cnt, w, nsub, A, outs.data());
                 } else {
                     group_dot_n<NPARTS, SCALE>((int) cnt, w, nsub, acols.data(), outs.data());
+                }
+                if (rem) {
+                    slot_tail_flush(rem, real, tail);
                 }
             }
             // the packed columns (up to the batch's tokens x K floats) are not kept past the op
@@ -2553,7 +2581,8 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         const int64_t g0 = (params->ith*ngroup)/params->nth;
         const int64_t g1 = ((params->ith + 1)*ngroup)/params->nth;
         std::vector<const act_chunk *> acols;
-        std::vector<float *> outs;
+        std::vector<float *> outs, real;
+        std::vector<float> tail;
         for (int64_t e = 0; e < n_as; e++) {
             const int64_t cnt = counts[e];
             if (cnt == 0 || g0 >= g1) {
@@ -2569,7 +2598,11 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                     acols[k] = act + ((id % ne11) + t*ne11)*nchunk;
                     outs[k]  = (float *) ((char *) dst->data + id*nb1 + t*nb2) + g*ROWS;
                 }
+                const int64_t rem = slot_tail(ne01, g, outs, real, tail);
                 group_dot_n<NPARTS, SCALE>((int) cnt, w + g*gbytes, nsub, acols.data(), outs.data());
+                if (rem) {
+                    slot_tail_flush(rem, real, tail);
+                }
             }
         }
     }

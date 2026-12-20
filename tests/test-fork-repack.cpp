@@ -115,6 +115,7 @@ struct case_opts {
     int  rerun = 0;     // compute the graph this many more times: the repacked output must repeat bit for bit
     bool inplace = false;   // repack from the weight's own bytes (copied raw into the repack buffer first)
     bool neighbour = false; // a second weight allocated just before, repacked after the weight under test
+    bool direct = false;    // the device may refuse the op (no graph places it), but computed directly it must be right
 };
 
 // the squared error over the squared sums of |w y| of each output (not the outputs themselves, which can cancel to
@@ -292,15 +293,28 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
         }
 
         ggml_tensor * or_ = E ? ggml_mul_mat_id_ext(ctx_g, wr, b, ids, ws, xs) : ggml_mul_mat_ext(ctx_g, wr, b, nullptr, xs);
+        // a canary right after the repacked product's output (the graph's tensors are allocated in creation order): a
+        // write past the output's last row lands in it
+        ggml_tensor * canary = ggml_new_tensor_1d(ctx_g, GGML_TYPE_F32, 64);
         ggml_tensor * op_ = E ? ggml_mul_mat_id_ext(ctx_g, wp, b, ids, ws, xs) : ggml_mul_mat_ext(ctx_g, wp, b, nullptr, xs);
         // the scheduler places the op by the weight's buffer: the CPU device must accept the op on repacked weights
         const bool accepted = ggml_backend_dev_supports_op(ggml_backend_get_device(backend), or_);
         ggml_cgraph * gf = ggml_new_graph(ctx_g);
         ggml_build_forward_expand(gf, or_);
         ggml_build_forward_expand(gf, op_);
-        ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
-        ggml_gallocr_alloc_graph(galloc, gf);
+        ggml_backend_buffer_t buf_g = ggml_backend_alloc_ctx_tensors_from_buft(ctx_g, ggml_backend_cpu_buffer_type());
+        // the bytes from the output's end to the canary's (the alignment gap included) hold a pattern
+        uint8_t * const out_end = (uint8_t *) or_->data + ggml_nbytes(or_);
+        const size_t guard = (size_t) ((uint8_t *) canary->data + ggml_nbytes(canary) - out_end);
+        memset(out_end, 0xA5, guard);
         ggml_backend_graph_compute(backend, gf);
+        bool canary_ok = true;
+        for (size_t i = 0; i < guard; i++) {
+            canary_ok = canary_ok && out_end[i] == 0xA5;
+        }
+        if (!canary_ok) {
+            printf("  the repacked product wrote past its output\n");
+        }
 
         std::vector<float> vr(ggml_nelements(or_)), vp(ggml_nelements(op_));
         ggml_backend_tensor_get(or_, vr.data(), 0, ggml_nbytes(or_));
@@ -308,7 +322,7 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
         std::vector<double> mag;
         const std::vector<double> ref = reference(type, w, K, M, E, bv, ne11, ntok, n_used, iv, sv, mag);
         res.nmse = std::max(nmse_of(vr, ref, mag), nmse_of(vp, ref, mag));
-        res.ok = accepted && res.nmse <= NMSE_TOL;
+        res.ok = (accepted || opts.direct) && canary_ok && res.nmse <= NMSE_TOL;
         if (opts.exact) {
             // one wrong weight in one output passes the nmse limit at large K; here every output is exact
             for (size_t i = 0; i < vr.size() && res.ok; i++) {
@@ -319,7 +333,7 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
                 }
             }
         }
-        if (!accepted) {
+        if (!accepted && !opts.direct) {
             printf("  the CPU device refuses the op on the repacked weight\n");
         }
         // the same inputs give the same bits (the SME builds split the groups between the SME and NEON paths)
@@ -332,7 +346,7 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
                 res.ok = false;
             }
         }
-        ggml_gallocr_free(galloc);
+        ggml_backend_buffer_free(buf_g);
     }
     ggml_backend_buffer_free(buf_r);
     ggml_backend_buffer_free(buf_p);
@@ -487,9 +501,9 @@ static void setenv_no_backtrace() {
 
 // a grown U27_1 weight and a U27_2 weight holding the same codes (built from the base dequantizer's levels: d times
 // code - 13) must repack to the same bytes, so every product on them is the same
-static result same_bytes_case(ggml_backend_buffer_type_t repack_buft, int64_t K, std::mt19937 & rng) {
+static result same_bytes_case(ggml_backend_buffer_type_t repack_buft, int64_t K, int64_t M, bool inplace,
+                              std::mt19937 & rng) {
     result res;
-    const int64_t M = 48;
     ggml_init_params ip = { 8*ggml_tensor_overhead(), nullptr, true };
     ggml_context * ctx_w = ggml_init(ip);
     ggml_tensor * wa = ggml_new_tensor_2d(ctx_w, GGML_TYPE_U27_1, K, M);
@@ -526,9 +540,22 @@ static result same_bytes_case(ggml_backend_buffer_type_t repack_buft, int64_t K,
             ggml_get_type_traits(GGML_TYPE_U27_2)->to_float(blk, wg.data(), 128);
             exact = exact && memcmp(wf.data(), wg.data(), sizeof(float)*128) == 0;
         }
-        ggml_backend_tensor_set(wa, a.data(), 0, a.size());
-        ggml_backend_tensor_set(wb, b.data(), 0, b.size());
-        const bool same = memcmp(wa->data, wb->data, ggml_nbytes(wb)) == 0;
+        if (inplace) {
+            // the rooms past the source bytes hold two different patterns: a repack that reads the padding from them
+            // instead of zeros gives two different buffers
+            memset(wa->data, 0x5A, ggml_backend_buffer_get_alloc_size(buf, wa));
+            memset(wb->data, 0xC3, ggml_backend_buffer_get_alloc_size(buf, wb));
+            memcpy(wa->data, a.data(), a.size());
+            memcpy(wb->data, b.data(), b.size());
+            ggml_backend_tensor_set(wa, wa->data, 0, a.size());
+            ggml_backend_tensor_set(wb, wb->data, 0, b.size());
+        } else {
+            ggml_backend_tensor_set(wa, a.data(), 0, a.size());
+            ggml_backend_tensor_set(wb, b.data(), 0, b.size());
+        }
+        // the whole room of each (a padded weight's zero rows included)
+        const size_t room = ggml_backend_buffer_get_alloc_size(buf, wb);
+        const bool same = room == ggml_backend_buffer_get_alloc_size(buf, wa) && memcmp(wa->data, wb->data, room) == 0;
         if (!exact) {
             printf("  the U27_1 levels do not convert exactly to U27_2\n");
         }
@@ -769,6 +796,22 @@ int main(int argc, char ** argv) {
                 o.neighbour = true;
                 record("MUL_MAT M=40 n=4 neighbour", run_case(backend, repack_buft, tc.type, tc.K, 40, 0, 0, 0, 4, false, rng, o));
             }
+            // MUL_MAT_ID on a one-expert stack padded to whole groups (the stack is two-dimensional, so the device
+            // refuses the op and no graph places it; computed directly on the CPU backend it must be right), at 4
+            // threads and at one (the SME path on SME builds)
+            case_opts od;
+            od.direct = true;
+            for (int nth : {4, 1}) {
+                ggml_backend_cpu_set_n_threads(backend, nth);
+                for (int64_t M : {40, 7}) {
+                    for (int64_t ntok : {5, 40}) {
+                        record(("MUL_MAT_ID E=1 M=" + std::to_string(M) + " tok=" + std::to_string(ntok) + " " +
+                                std::to_string(nth) + " threads").c_str(),
+                               run_case(backend, repack_buft, tc.type, tc.K, M, 1, 1, 1, ntok, false, rng, od));
+                    }
+                }
+            }
+            ggml_backend_cpu_set_n_threads(backend, 4);
             record("MUL_MAT view of all 40 rows", view_result_case(backend, repack_buft, tc.type, tc.K, 0, 40, tc.K, rng, 40));
             record("MUL_MAT view rows 0 .. 31 of 40", view_result_case(backend, repack_buft, tc.type, tc.K, 0, 32, tc.K, rng, 40));
             record("MUL_MAT view at row 8 refused", view_case(backend, repack_buft, tc.type, tc.K, 8, 1, true));
@@ -781,7 +824,13 @@ int main(int argc, char ** argv) {
                    view_case(backend, repack_buft, tc.type, tc.K, 16, 1, grown));
             record(grown ? "view in 3 dimensions: no traits" : "view in 3 dimensions: traits", view3d_case(repack_buft, tc.type, tc.K, grown));
             if (grown) {
-                record("repacked bytes = those of U27_2 with the same codes", same_bytes_case(repack_buft, tc.K, rng));
+                // the whole room, rows padded or not, in place too
+                for (int64_t M : {48, 40, 7, 260}) {
+                    for (bool inplace : {false, true}) {
+                        record(("repacked bytes = those of U27_2 with the same codes, M=" + std::to_string(M) +
+                                (inplace ? " in place" : "")).c_str(), same_bytes_case(repack_buft, tc.K, M, inplace, rng));
+                    }
+                }
             }
             record("MUL_MAT view rows 0 .. 31", view_result_case(backend, repack_buft, tc.type, tc.K, 0, 32, tc.K, rng));
             if (!grown) {
