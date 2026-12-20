@@ -289,7 +289,7 @@ static inline void t3_3_unpack_chunk(const block_t3_3 * GGML_RESTRICT x, int c, 
     q[31] = (int8_t) (t3_1_digit(s, p + 1) - 1);
 }
 
-void ggml_vec_dot_t3_3_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+void ggml_vec_dot_t3_3_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);
     UNUSED(bx);
