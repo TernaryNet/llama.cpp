@@ -1,4 +1,4 @@
-// Fork block types (T3_2, T3_3, P5_1, U27_1, U81_1) x Q8_0: the CPU backend's vec_dot (SIMD where the build has it, else the
+// Fork block types (T3_2, T3_3, P5_1, U27_1, U81_1, U27_2) x Q8_0: the CPU backend's vec_dot (SIMD where the build has it, else the
 // generic C) against a double-precision reference built from the base library's own dequantizers.
 //
 // The weights are random bytes, not quantizer output, so every byte value of every digit position is decoded (the
@@ -33,6 +33,7 @@ static const fork_type k_types[] = {
     { GGML_TYPE_P5_1,  { 38, -1 } },
     { GGML_TYPE_U27_1, {  0, -1 } },
     { GGML_TYPE_U81_1, {  0, -1 } },
+    { GGML_TYPE_U27_2, { 80, -1 } },
 };
 
 static const int64_t k_lengths[] = { 512, 2304, 5120, 7168 };

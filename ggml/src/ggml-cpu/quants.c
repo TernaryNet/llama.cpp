@@ -478,7 +478,7 @@ static inline void u27_2_unpack_chunk(const block_u27_2 * GGML_RESTRICT x, int c
 }
 
 // U27_2 (fork) x Q8_0, scalar: one U27_2 block (128 weights) against four Q8_0 blocks.
-void ggml_vec_dot_u27_2_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+void ggml_vec_dot_u27_2_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);
     UNUSED(bx);
