@@ -900,45 +900,6 @@ static __device__ __forceinline__ float vec_dot_t3_3_q8_1(
     return d * __low2float(by->ds) * sumi;
 }
 
-// T3_7 (fork): T3_3's chunk decode (the same 8 ints, the same lanes) for chunk c (0..19) of a 148-byte block: the quad
-// word at 20 + 4c (4-byte aligned), the pair bytes at 100 + 2c, weights 30, 31 from the side bytes at 140 + (2c+j) / 5
-template <bool signed_codes>
-static __device__ __forceinline__ void t3_7_decode_chunk(const uint8_t * __restrict__ b, const int c, int * __restrict__ v) {
-    const uint32_t W = *(const uint32_t *) (b + 20 + 4*c);
-    const uint32_t V = *(const uint16_t *) (b + 100 + 2*c);
-    uint32_t dw[8];
-    const uint32_t e = W & 0x00FF00FFu;
-    const uint32_t o = (W >> 8) & 0x00FF00FFu;
-    uint32_t prev = 0;
-#pragma unroll
-    for (int i = 0; i < 5; ++i) {
-        const uint32_t m = i == 0 ? 3u : (i == 1 ? 9u : (i == 2 ? 27u : (i == 3 ? 81u : 243u)));
-        const uint32_t p = __byte_perm(e*m, o*m, 0x7351);
-        dw[i] = p - 3u*prev;
-        prev = p;
-    }
-    const uint32_t x0 = V & 0xFFu;
-    const uint32_t x1 = (V >> 8) & 0xFFu;
-    dw[5] = __byte_perm(x0*(3u | (9u << 16)), x0*(27u | (81u << 16)), 0x7531) * 0xFFFFFD01u;
-    dw[6] = __byte_perm(x1*(3u | (9u << 16)), x1*(27u | (81u << 16)), 0x7531) * 0xFFFFFD01u;
-    // int 7: digit 4 of x0 and x1, then the chunk's two side trits
-    const int l0 = 2*c;
-    const int l1 = 2*c + 1;
-    const uint32_t s0 = b[140 + l0 / 5];
-    const uint32_t s1 = b[140 + l1 / 5];
-    const uint32_t m0 = l0 % 5 == 0 ? 1u : (l0 % 5 == 1 ? 3u : (l0 % 5 == 2 ? 9u : (l0 % 5 == 3 ? 27u : 81u)));
-    const uint32_t m1 = l1 % 5 == 0 ? 1u : (l1 % 5 == 1 ? 3u : (l1 % 5 == 2 ? 9u : (l1 % 5 == 3 ? 27u : 81u)));
-    const uint32_t t28 = (((x0*81u) & 0xFFu)*3u) >> 8;
-    const uint32_t t29 = (((x1*81u) & 0xFFu)*3u) >> 8;
-    const uint32_t t30 = (((s0*m0) & 0xFFu)*3u) >> 8;
-    const uint32_t t31 = (((s1*m1) & 0xFFu)*3u) >> 8;
-    dw[7] = t28 | (t29 << 8) | (t30 << 16) | (t31 << 24);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        v[i] = signed_codes ? (int) ((dw[i] + 0x7F7F7F7Fu) ^ 0x80808080u) : (int) dw[i];
-    }
-}
-
 static __device__ __forceinline__ float vec_dot_t3_7_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
