@@ -272,12 +272,16 @@ int main(int argc, char * argv[]) {
 
         if (qfns_cpu->from_float && qfns->to_float) {
             printf("%s\n", ggml_type_name(type));
+            // the largest size in whole blocks, for the inputs quantized once per type
+            const size_t largest_blk = largest - largest % (size_t) qfns->blck_size;
 
             ggml_quantize_init(type);
 
             if (params.op_quantize_row_q_reference) {
                 printf("  quantize_row_q_reference\n");
-                for (size_t size : params.test_sizes) {
+                for (size_t size_all : params.test_sizes) {
+                    // a whole number of the type's blocks (P5_4 / T3_7: 640 weights, not a divisor of the default sizes)
+                    const size_t size = size_all - size_all % (size_t) qfns->blck_size;
                     printf("    %zu values (%.2f MB)\n", size, 4*size/(float)(1024*1024));
                     auto quantize_fn = [&](void) -> float {
                         qfns->from_float_ref(test_data1, test_q1, size);
@@ -291,7 +295,9 @@ int main(int argc, char * argv[]) {
 
             if (params.op_quantize_row_q) {
                 printf("  quantize_row_q\n");
-                for (size_t size : params.test_sizes) {
+                for (size_t size_all : params.test_sizes) {
+                    // a whole number of the type's blocks (P5_4 / T3_7: 640 weights, not a divisor of the default sizes)
+                    const size_t size = size_all - size_all % (size_t) qfns->blck_size;
                     printf("    %zu values (%.2f MB)\n", size, 4*size/(float)(1024*1024));
                     auto quantize_fn = [&](void) -> float {
                         qfns_cpu->from_float(test_data1, test_q1, size);
@@ -305,8 +311,10 @@ int main(int argc, char * argv[]) {
 
             if (params.op_dequantize_row_q) {
                 printf("  dequantize_row_q\n");
-                qfns_cpu->from_float(test_data1, test_q1, largest);
-                for (size_t size : params.test_sizes) {
+                qfns_cpu->from_float(test_data1, test_q1, largest_blk);
+                for (size_t size_all : params.test_sizes) {
+                    // a whole number of the type's blocks (P5_4 / T3_7: 640 weights, not a divisor of the default sizes)
+                    const size_t size = size_all - size_all % (size_t) qfns->blck_size;
                     printf("    %zu values (%.2f MB)\n", size, 4*size/(float)(1024*1024));
                     auto quantize_fn = [&](void) -> float {
                         qfns->to_float(test_q1, test_out, size);
@@ -320,7 +328,9 @@ int main(int argc, char * argv[]) {
 
             if (params.op_quantize_row_q_dot) {
                 printf("  quantize_row_q_dot\n");
-                for (size_t size : params.test_sizes) {
+                for (size_t size_all : params.test_sizes) {
+                    // a whole number of the type's blocks (P5_4 / T3_7: 640 weights, not a divisor of the default sizes)
+                    const size_t size = size_all - size_all % (size_t) qfns->blck_size;
                     printf("    %zu values (%.2f MB)\n", size, 4*size/(float)(1024*1024));
                     auto quantize_fn = [&](void) -> float {
                         const auto * vdot = ggml_get_type_traits_cpu(qfns_cpu->vec_dot_type);
@@ -335,9 +345,11 @@ int main(int argc, char * argv[]) {
 
             if (params.op_vec_dot_q) {
                 printf("  vec_dot_q\n");
-                qfns_cpu->from_float(test_data1, test_q1, largest);
-                qfns_cpu->from_float(test_data2, test_q2, largest);
-                for (size_t size : params.test_sizes) {
+                qfns_cpu->from_float(test_data1, test_q1, largest_blk);
+                qfns_cpu->from_float(test_data2, test_q2, largest_blk);
+                for (size_t size_all : params.test_sizes) {
+                    // a whole number of the type's blocks (P5_4 / T3_7: 640 weights, not a divisor of the default sizes)
+                    const size_t size = size_all - size_all % (size_t) qfns->blck_size;
                     printf("    %zu values (%.2f MB)\n", size, 4*size/(float)(1024*1024));
                     auto quantize_fn = [&](void) -> float {
                         float result;

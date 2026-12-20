@@ -8448,6 +8448,9 @@ size_t ggml_quantize_chunk(
 
     GGML_ASSERT(start % type_traits[type].blck_size == 0);
     GGML_ASSERT(start % n_per_row == 0);
+    // fork: rows of whole blocks, checked in every build (ggml_row_size only asserts it, and a partial last block would
+    // write past nrows * row_size)
+    GGML_ASSERT(n_per_row % type_traits[type].blck_size == 0);
 
     ggml_quantize_init(type); // this is noop if already initialized
 

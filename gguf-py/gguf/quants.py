@@ -1454,11 +1454,19 @@ class T3_7(__Quant, qtype=GGMLQuantizationType.T3_7):
     def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
         n = blocks.shape[0]
         halves = blocks.reshape((n, 10, 64))
-        d = abs(halves).max(axis=-1, keepdims=True)
-        with np.errstate(divide="ignore"):
-            id = np.where(d == 0, 0, 1 / d)
-        t = (np_roundf(halves * id).clip(-1, 1) + 1).astype(np.int64).reshape((n, 20, 32))
-        enc = lambda q: ((q * 256 + 242) // 243).astype(np.uint8)
+        # as the C reference: a NaN never raises the group's scale, a value is
+        # clamped to [-1, 1] before rounding and a NaN quotient is level 0
+        a = np.abs(halves)
+        d = np.where(np.isnan(a), 0, a).max(axis=-1, keepdims=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            id = np.where(d > 0, 1 / d, 0)
+            v = (halves * id).clip(-1, 1)
+        v = np.where(np.isnan(v), 0, v)
+        t = (np_roundf(v) + 1).astype(np.int64).reshape((n, 20, 32))
+
+        def enc(q: np.ndarray) -> np.ndarray:
+            return ((q * 256 + 242) // 243).astype(np.uint8)
+
         quad = enc((t[:, :, cls._QUAD] * cls._P3).sum(axis=-1)).reshape((n, 80))
         pair = enc((t[:, :, cls._PAIR] * cls._P3).sum(axis=-1)).reshape((n, 40))
         side = enc((t[:, :, 30:32].reshape((n, 8, 5)) * cls._P3).sum(axis=-1))
@@ -1469,7 +1477,10 @@ class T3_7(__Quant, qtype=GGMLQuantizationType.T3_7):
     def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
         m = blocks.shape[0]
         d = blocks[:, :20].copy().view(np.float16).astype(np.float32).reshape((m, 10))
-        dig = lambda b: (((b[..., None].astype(np.uint16) * cls._PW3) & 0xFF) * 3) >> 8
+
+        def dig(b: np.ndarray) -> np.ndarray:
+            return (((b[..., None].astype(np.uint16) * cls._PW3) & 0xFF) * 3) >> 8
+
         t = np.empty((m, 20, 32), dtype=np.int64)
         t[:, :, cls._QUAD] = dig(blocks[:, 20:100].reshape((m, 20, 4)))
         t[:, :, cls._PAIR] = dig(blocks[:, 100:140].reshape((m, 20, 2)))
