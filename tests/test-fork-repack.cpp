@@ -16,7 +16,7 @@
 // A 2-D U27_1 grows in its repack (U27_2's groups, 82 bytes a block instead of 80): a view of it must start at its
 // first row, the repack must fit in the buffer's room for it (a neighbour weight allocated just before is repacked
 // last, so writing past its room overwrites the weight under test), and a repack of the tensor's own bytes (in place)
-// must work last group first.
+// must work last group first. Its repacked bytes must equal those of a U27_2 weight holding the same codes.
 // Exact cases: power-of-two weight scales and Q8_0 chunk scales (activations y 2^-e with a |y| = 127 in each chunk)
 // make every float operation exact, so the outputs must equal the reference bit for bit; they also run at 3 and 7
 // threads, where the slices of a column's chunks (decode) are uneven.
@@ -481,6 +481,61 @@ static void setenv_no_backtrace() {
 #endif
 }
 
+// a grown U27_1 weight and a U27_2 weight holding the same codes (built from the base dequantizer's levels: d times
+// code - 13) must repack to the same bytes, so every product on them is the same
+static result same_bytes_case(ggml_backend_buffer_type_t repack_buft, int64_t K, std::mt19937 & rng) {
+    result res;
+    const int64_t M = 48;
+    ggml_init_params ip = { 8*ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx_w = ggml_init(ip);
+    ggml_tensor * wa = ggml_new_tensor_2d(ctx_w, GGML_TYPE_U27_1, K, M);
+    ggml_tensor * wb = ggml_new_tensor_2d(ctx_w, GGML_TYPE_U27_2, K, M);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, repack_buft);
+    if (wa->extra == nullptr || wb->extra == nullptr) {
+        res.skipped = true;
+    } else {
+        std::vector<uint8_t> a(ggml_nbytes(wa)), b(ggml_nbytes(wb), 0);
+        fill_weights(a, GGML_TYPE_U27_1, 0, rng);
+        const int64_t nblk = (int64_t) a.size()/ggml_type_size(GGML_TYPE_U27_1);
+        const size_t sa = ggml_type_size(GGML_TYPE_U27_1), sb = ggml_type_size(GGML_TYPE_U27_2);
+        std::vector<float> wf(128), wg(128);
+        bool exact = true;
+        for (int64_t i = 0; i < nblk; i++) {
+            ggml_get_type_traits(GGML_TYPE_U27_1)->to_float(a.data() + i*sa, wf.data(), 128);
+            ggml_fp16_t dh;
+            memcpy(&dh, a.data() + i*sa, sizeof(dh));
+            const float d = ggml_fp16_to_fp32(dh);
+            uint8_t * blk = b.data() + i*sb;
+            for (int j = 0; j < 128; j++) {
+                const int level = (int) std::lround(wf[j]/d);
+                exact = exact && level >= -13 && level <= 13 && wf[j] == d*(float) level;
+                const int code = level + 13;
+                // code j at bits 5 j .. 5 j + 4 of the little-endian stream
+                for (int k = 0; k < 5; k++) {
+                    if (code >> k & 1) {
+                        blk[(5*j + k)/8] |= (uint8_t) (1u << ((5*j + k) % 8));
+                    }
+                }
+            }
+            memcpy(blk + 80, &dh, sizeof(dh));
+            // the U27_2 block reads back as the same weights
+            ggml_get_type_traits(GGML_TYPE_U27_2)->to_float(blk, wg.data(), 128);
+            exact = exact && memcmp(wf.data(), wg.data(), sizeof(float)*128) == 0;
+        }
+        ggml_backend_tensor_set(wa, a.data(), 0, a.size());
+        ggml_backend_tensor_set(wb, b.data(), 0, b.size());
+        const bool same = memcmp(wa->data, wb->data, ggml_nbytes(wb)) == 0;
+        if (!exact) {
+            printf("  the U27_1 levels do not convert exactly to U27_2\n");
+        }
+        res.ok = exact && same;
+        res.nmse = res.ok ? 0.0 : INFINITY;
+    }
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx_w);
+    return res;
+}
+
 // a view of a repacked weight in 3 dimensions (two of its 16-row groups as two matrices): its traits must be none
 // (refuse) or the weight's
 static result view3d_case(ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K, bool refuse) {
@@ -692,6 +747,9 @@ int main(int argc, char ** argv) {
             record(grown ? "MUL_MAT view at row 16 refused" : "MUL_MAT view at row 16 accepted",
                    view_case(backend, repack_buft, tc.type, tc.K, 16, 1, grown));
             record(grown ? "view in 3 dimensions: no traits" : "view in 3 dimensions: traits", view3d_case(repack_buft, tc.type, tc.K, grown));
+            if (grown) {
+                record("repacked bytes = those of U27_2 with the same codes", same_bytes_case(repack_buft, tc.K, rng));
+            }
             record("MUL_MAT view rows 0 .. 31", view_result_case(backend, repack_buft, tc.type, tc.K, 0, 32, tc.K, rng));
             if (!grown) {
                 record("MUL_MAT view rows 16 .. 47", view_result_case(backend, repack_buft, tc.type, tc.K, 16, 32, tc.K, rng));
