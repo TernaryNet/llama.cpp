@@ -436,6 +436,18 @@ static result view_case(ggml_backend_t backend, ggml_backend_buffer_type_t repac
     return res;
 }
 
+// whether this build repacks the fork types (a U27_1 weight in the repack buffer gets traits)
+static bool has_fork_repack(ggml_backend_buffer_type_t repack_buft) {
+    ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_U27_1, 128, 16);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, repack_buft);
+    const bool has = w->extra != nullptr;
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return has;
+}
+
 // a child run without ggml's debugger backtrace (slow, and noise in a run meant to abort)
 static void setenv_no_backtrace() {
 #if defined(_WIN32)
@@ -501,6 +513,10 @@ int main(int argc, char ** argv) {
         // the child must die on SIGABRT (POSIX: directly, or as the shell's 128 + SIGABRT) or with abort()'s exit code
         // 3 (Windows); a run that returns (1) or crashes another way fails
         ggml_backend_free(backend);
+        if (!has_fork_repack(repack_buft)) {
+            printf("SKIP: this build has no fork repack\n");
+            return 0;
+        }
         if (std::system(nullptr) == 0) {
             printf("SKIP: no command processor to run the child\n");
             return 0;
