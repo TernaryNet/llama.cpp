@@ -888,16 +888,22 @@ int ggml_metal_op_acc(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+static int ggml_metal_op_hc_post_gate(ggml_metal_op_t ctx, int idx, int n);
+
 int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
-    // the sigmoid and sqrt(softplus) TOPK_MOE fusions anchor at the gating unary node
+    // the sigmoid and sqrt(softplus) TOPK_MOE fusions anchor at the gating unary node, the hc_post gate at its sigmoid
     if (op->op == GGML_OP_UNARY && ctx->use_fusion() &&
         (ggml_get_unary_op(op) == GGML_UNARY_OP_SOFTPLUS || ggml_get_unary_op(op) == GGML_UNARY_OP_SIGMOID)) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TOPK_MOE) {
             return ggml_metal_op_topk_moe(ctx, idx);
+        }
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_HC_POST_GATE) {
+            ctx->count_fusions(fusion);
+            return ggml_metal_op_hc_post_gate(ctx, idx, n);
         }
     }
 
@@ -1638,7 +1644,23 @@ int ggml_metal_op_top_k_mask(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+static int ggml_metal_op_dsv4_hc_impl(ggml_metal_op_t ctx, int idx, const ggml_tensor * post_gate, float post_scale);
+
 int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
+    return ggml_metal_op_dsv4_hc_impl(ctx, idx, nullptr, 1.0f);
+}
+
+// SIGMOID -> SCALE -> DSV4_HC_POST from the SIGMOID at idx (GGML_METAL_FUSION_HC_POST_GATE): the hc_post kernel reads the
+// sigmoid's input as its post weights and makes scale*sigmoid of them
+static int ggml_metal_op_hc_post_gate(ggml_metal_op_t ctx, int idx, int n) {
+    const ggml_tensor * sig = ctx->node(idx);
+    const ggml_tensor * sc  = ctx->node(idx + 1);
+    ggml_metal_op_dsv4_hc_impl(ctx, idx + n - 1, sig->src[0], ggml_get_op_params_f32(sc, 0));
+    return n;
+}
+
+// post_gate: the fused weights' input (see ggml_metal_op_hc_post_gate), else nullptr
+static int ggml_metal_op_dsv4_hc_impl(ggml_metal_op_t ctx, int idx, const ggml_tensor * post_gate, float post_scale) {
     ggml_tensor * op = ctx->node(idx);
 
     ggml_metal_encoder_t enc = ctx->enc;
@@ -1723,7 +1745,7 @@ int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
             {
                 const ggml_tensor * x        = op->src[0];
                 const ggml_tensor * residual = op->src[1];
-                const ggml_tensor * post     = op->src[2];
+                const ggml_tensor * post     = post_gate ? post_gate : op->src[2];
                 const ggml_tensor * comb     = op->src[3];
 
                 GGML_ASSERT(x->type        == GGML_TYPE_F32);
@@ -1748,6 +1770,8 @@ int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
                     /*.nb_d0    =*/ op->nb[0],
                     /*.nb_d1    =*/ op->nb[1],
                     /*.nb_d2    =*/ op->nb[2],
+                    /*.post_sigmoid =*/ post_gate ? 1 : 0,
+                    /*.post_scale   =*/ post_scale,
                 };
 
                 ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
@@ -2580,19 +2604,22 @@ int ggml_metal_op_pool_1d(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
-int ggml_metal_op_fwht(ggml_metal_op_t ctx, int idx) {
+// the Hadamard-hinted MUL_MAT at idx; with fwht_src / signs (the fused MUL of the rotation's input, see
+// GGML_METAL_FUSION_FWHT_SIGNS) the transform reads fwht_src and multiplies by the signs as it loads
+static int ggml_metal_op_fwht_impl(ggml_metal_op_t ctx, int idx, const ggml_tensor * fwht_src, const ggml_tensor * signs) {
     ggml_tensor * op = ctx->node(idx);
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
-    ggml_tensor * src1 = op->src[1];
+    const ggml_tensor * src1 = fwht_src ? fwht_src : op->src[1];
 
-    const int64_t n = src1->ne[0];
-    const int64_t nrows = ggml_nrows(src1);
+    const int64_t n = op->src[1]->ne[0];
+    const int64_t nrows = ggml_nrows(op->src[1]);
 
     ggml_metal_kargs_fwht args = {
         /*.nrows = */ (int32_t) nrows,
+        /*.ns    = */ signs ? (int32_t) signs->ne[0] : 0,
     };
 
     auto pipeline = ggml_metal_library_get_pipeline_fwht(lib, n, src1->type);
@@ -2601,6 +2628,8 @@ int ggml_metal_op_fwht(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(src1), 1);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 2);
+    // without signs the kernel does not read buffer 3: bind the input there
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(signs ? signs : src1), 3);
 
     const int th_max = ggml_metal_pipeline_max_theads_per_threadgroup(pipeline);
     const int simd_size = 32;
@@ -2620,6 +2649,10 @@ int ggml_metal_op_fwht(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_dispatch_threadgroups(enc, n_tg, 1, 1, 32*sg_per_tg, 1, 1);
 
     return 1;
+}
+
+int ggml_metal_op_fwht(ggml_metal_op_t ctx, int idx) {
+    return ggml_metal_op_fwht_impl(ctx, idx, nullptr, nullptr);
 }
 
 int ggml_metal_op_pool_2d(ggml_metal_op_t ctx, int idx) {
@@ -4606,6 +4639,20 @@ int ggml_metal_op_bin(ggml_metal_op_t ctx, int idx) {
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_MOE_REDUCE) {
             ctx->count_fusions(fusion);
             return ggml_metal_op_moe_reduce(ctx, idx);
+        }
+
+        // the rotation of a weight's input: MUL (signs) -> RESHAPE -> Hadamard-hinted MUL_MAT as one transform, when the
+        // MUL_MAT runs on the FWHT kernels (else both nodes as usual)
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_FWHT_SIGNS) {
+            const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+            ggml_tensor * mul = ctx->node(idx);
+            if (ggml_metal_op_mul_mat_use_fwht(ctx->node(idx + n - 1), props_dev->max_theadgroup_memory_size)) {
+                ctx->count_fusions(fusion);
+                ggml_metal_op_fwht_impl(ctx, idx + n - 1, mul->src[0], mul->src[1]);
+                return n;
+            }
+            fusion = nullptr;
+            n_fuse = 1;
         }
     }
 
