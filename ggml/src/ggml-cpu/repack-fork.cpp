@@ -392,6 +392,8 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
     const size_t  rsz_dst = (size_t) nsub*sb_bytes/ROWS;
     GGML_ASSERT(K % SUB == 0 && nrows % ROWS == 0);
     GGML_ASSERT((size_t) nsub*sb_bytes == ROWS*rsz_dst && rsz_dst >= rsz);
+    // the room the buffer gave the tensor (ggml_repack_fork_alloc_size) holds the repacked layout
+    GGML_ASSERT(t->buffer == nullptr || ggml_backend_buffer_get_alloc_size(t->buffer, t) >= (size_t) nrows*rsz_dst);
 
     const uint16_t * lut = qh_lut();
     const uint8_t * src = (const uint8_t *) data;
