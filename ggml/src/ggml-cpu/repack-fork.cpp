@@ -1652,6 +1652,81 @@ static void group_dot1_t2(const uint8_t * grp, int64_t nsub, const act_chunk * a
     _mm256_storeu_ps(out,     _mm256_permute2f128_ps(acc[0], acc[1], 0x20));
     _mm256_storeu_ps(out + 8, _mm256_permute2f128_ps(acc[0], acc[1], 0x31));
 }
+
+// one P5 column with AVX-VNNI: the AVX-512 group_dot_p5's telescoping in base 5 (sum_n d_n y_n = (5 sum x_n y_n -
+// sum x_{n+1} y_n) / 256 on the fraction bytes), in the two row halves; the pair bytes as decode_chunk2_p5 builds them
+template <int SCALE>
+static void group_dot1_p5_t2(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out) {
+    constexpr size_t SCALE_BYTES = scale_bytes(SCALE);
+    constexpr size_t SB_BYTES    = SCALE_BYTES + P5_PART_BYTES;
+    const __m256i kfe = _mm256_set1_epi8((char) 0xFE);
+    const __m256i one = _mm256_set1_epi8(1);
+    auto times5 = [](__m256i x) { const __m256i x2 = _mm256_add_epi8(x, x); return _mm256_add_epi8(x, _mm256_add_epi8(x2, x2)); };
+    __m256 acc[2] = { _mm256_setzero_ps(), _mm256_setzero_ps() };
+    for (int64_t s = 0; s < nsub; s++) {
+        const uint8_t * sb = grp + s*SB_BYTES;
+        __m256 D[2][2];
+        sub_scales2<SCALE>(sb, D);
+        __m256 fsum[2] = { _mm256_setzero_ps(), _mm256_setzero_ps() };
+        for (int c = 0; c < 4; c++) {
+            const act_chunk & a = act[4*s + c];
+            const uint8_t * cd = sb + SCALE_BYTES + P5_CHUNK*c;
+            uint64_t pl[3];
+            memcpy(pl, cd + 128, sizeof(pl));
+            // the activations of weights 4q .. 4q+3 (act_row natural)
+            __m256i yq[8];
+            for (int q = 0; q < 8; q++) {
+                yq[q] = _mm256_set1_epi32(q < 5 ? a.y4[q] : a.yh[q - 5]);
+            }
+            for (int h = 0; h < 2; h++) {
+                const __m256i av = load_half(cd, h);
+                const __m256i bv = load_half(cd + 64, h);
+                __m256i p = _mm256_slli_epi16(_mm256_or_si256(_mm256_and_si256(av, one), _mm256_slli_epi16(_mm256_and_si256(bv, one), 1)), 3);
+                p = _mm256_or_si256(p, _mm256_and_si256(bits_to_bytes2((uint32_t) (pl[0] >> (32*h))), _mm256_set1_epi8(0x20)));
+                p = _mm256_or_si256(p, _mm256_and_si256(bits_to_bytes2((uint32_t) (pl[1] >> (32*h))), _mm256_set1_epi8(0x40)));
+                p = _mm256_or_si256(p, _mm256_and_si256(bits_to_bytes2((uint32_t) (pl[2] >> (32*h))), _mm256_set1_epi8((char) 0x80)));
+                __m256i A = _mm256_setzero_si256();
+                __m256i B = _mm256_setzero_si256();
+                __m256i x = _mm256_and_si256(av, kfe);
+                for (int n = 0; n < 3; n++) {
+                    const __m256i x1 = times5(x);
+                    A = _mm256_dpbusd_avx_epi32(A, x, yq[n]);
+                    B = _mm256_dpbusd_avx_epi32(B, x1, yq[n]);
+                    x = x1;
+                }
+                x = _mm256_and_si256(bv, kfe);
+                for (int n = 0; n < 3; n++) {
+                    const __m256i x1 = times5(x);
+                    A = _mm256_dpbusd_avx_epi32(A, x, yq[3 + n]);
+                    B = _mm256_dpbusd_avx_epi32(B, x1, yq[3 + n]);
+                    x = x1;
+                }
+                x = p;
+                for (int n = 0; n < 2; n++) {
+                    const __m256i x1 = times5(x);
+                    A = _mm256_dpbusd_avx_epi32(A, x, yq[6 + n]);
+                    B = _mm256_dpbusd_avx_epi32(B, x1, yq[6 + n]);
+                    x = x1;
+                }
+                // (5 A - B) / 256 is the digit sum; the codes are digit - 2
+                const __m256i S = _mm256_srai_epi32(_mm256_sub_epi32(_mm256_add_epi32(A, _mm256_slli_epi32(A, 2)), B), 8);
+                const __m256i tot = _mm256_sub_epi32(S, _mm256_set1_epi32(2*a.ysum));
+                fsum[h] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(tot), _mm256_set1_ps(a.d), fsum[h]);
+            }
+            if (SCALE == SC_F16X2 && c == 1) {
+                for (int h = 0; h < 2; h++) {
+                    acc[h]  = _mm256_fmadd_ps(fsum[h], D[0][h], acc[h]);
+                    fsum[h] = _mm256_setzero_ps();
+                }
+            }
+        }
+        for (int h = 0; h < 2; h++) {
+            acc[h] = _mm256_fmadd_ps(fsum[h], D[1][h], acc[h]);
+        }
+    }
+    _mm256_storeu_ps(out,     _mm256_permute2f128_ps(acc[0], acc[1], 0x20));
+    _mm256_storeu_ps(out + 8, _mm256_permute2f128_ps(acc[0], acc[1], 0x31));
+}
 #endif
 
 static constexpr int DIGIT_TILE2  = 2;
@@ -1666,8 +1741,10 @@ static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chu
 #if defined(__AVXVNNI__)
         if constexpr (NPARTS != P5) {
             group_dot1_t2<NPARTS, SCALE>(grp, nsub, act[0], out[0]);
-            return;
+        } else {
+            group_dot1_p5_t2<SCALE>(grp, nsub, act[0], out[0]);
         }
+        return;
 #endif
         group_dot1_2<NPARTS, SCALE>(grp, nsub, act[0], out[0]);
         return;
