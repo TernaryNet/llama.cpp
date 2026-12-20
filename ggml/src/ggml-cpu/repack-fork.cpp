@@ -2489,13 +2489,14 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
     if (cur->ne[0] % SUB != 0 || cur->ne[1] % ROWS != 0) {
         return nullptr;
     }
-    // a view of a repacked weight: the rows of the weight it comes from (the same nb[1]), from a group of 16 rows, and
-    // its higher dimensions (where longer than 1) whole groups apart; anything else (another row stride, nb[1] == 0)
-    // has no traits
+    // a view of a repacked weight: the rows of the weight it comes from (the same nb[1]; no wider: a column prefix at
+    // most), from a group of 16 rows, and its higher dimensions (where longer than 1) whole groups apart; anything else
+    // (another row stride, nb[1] == 0, rows running into the next row's sub-blocks) has no traits
     if (cur->view_src != nullptr) {
         const size_t gb = ROWS*cur->view_src->nb[1];
-        if (gb == 0 || cur->nb[1] != cur->view_src->nb[1] || cur->view_offs % gb != 0 ||
-                (cur->ne[2] > 1 && cur->nb[2] % gb != 0) || (cur->ne[3] > 1 && cur->nb[3] % gb != 0)) {
+        if (gb == 0 || cur->nb[1] != cur->view_src->nb[1] || cur->ne[0] > cur->view_src->ne[0] ||
+                cur->view_offs % gb != 0 || (cur->ne[2] > 1 && cur->nb[2] % gb != 0) ||
+                (cur->ne[3] > 1 && cur->nb[3] % gb != 0)) {
             return nullptr;
         }
     }

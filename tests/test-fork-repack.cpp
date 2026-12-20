@@ -8,7 +8,8 @@
 // An activation scale (MUL_MAT src[3], MUL_MAT_ID src[4]) leaves the CPU product as it is, plain or repacked, and the
 // repacked op must be accepted with it as without it (the loader places the weight with a probe op that has none).
 // A tensor whose row count is not a multiple of 16 must be refused by the repack buffer, and so must a view of a
-// repacked weight that does not start on a group of 16 rows or has another row stride (twice the weight's, or 0); views
+// repacked weight that does not start on a group of 16 rows, has another row stride (twice the weight's, or 0) or is
+// wider than the weight's rows; views
 // that keep the weight's rows (a row range from a group, a column prefix) must give the plain product. A view the
 // repack refuses must not run on the plain kernel, which would read repacked bytes: `test-fork-repack --refused-view`
 // runs this program again to compute one on the CPU backend directly, and passes when that run aborts.
@@ -411,7 +412,7 @@ static result refused_case(ggml_backend_t backend, ggml_backend_buffer_type_t re
 // refused (refuse) or accepted. Stride 0 (no product can take it: ggml_mul_mat refuses a transposed weight): the view
 // gets no traits, and its initialization in the repack buffer survives (a modulo by its row stride would trap)
 static result view_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K,
-                        int64_t row0, int stride_mult, bool refuse) {
+                        int64_t row0, int stride_mult, bool refuse, int64_t vcols = 0) {
     result res;
     ggml_init_params ip = { 8*ggml_tensor_overhead(), nullptr, true };
     ggml_context * ctx_w = ggml_init(ip);
@@ -419,12 +420,14 @@ static result view_case(ggml_backend_t backend, ggml_backend_buffer_type_t repac
     ggml_tensor * w = ggml_new_tensor_2d(ctx_w, type, K, 48);
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, repack_buft);
     // as the graph allocator makes it: in the weight's (repack) buffer
-    ggml_tensor * v  = ggml_view_2d(ctx_i, w, K, 16, stride_mult*w->nb[1], row0*w->nb[1]);
+    // vcols: the view's row length (default K; wider than the weight's rows must be refused)
+    const int64_t vk = vcols ? vcols : K;
+    ggml_tensor * v  = ggml_view_2d(ctx_i, w, vk, 16, stride_mult*w->nb[1], row0*w->nb[1]);
     ggml_backend_view_init(v);
     if (stride_mult == 0) {
         res.ok = w->extra != nullptr && v->extra == nullptr && refuse;
     } else {
-        ggml_tensor * b  = ggml_new_tensor_2d(ctx_i, GGML_TYPE_F32, K, 2);
+        ggml_tensor * b  = ggml_new_tensor_2d(ctx_i, GGML_TYPE_F32, vk, 2);
         ggml_tensor * op = ggml_mul_mat(ctx_i, v, b);
         res.ok = w->extra != nullptr && (v->extra == nullptr) == refuse &&
                  ggml_backend_dev_supports_op(ggml_backend_get_device(backend), op) != refuse;
@@ -632,6 +635,7 @@ int main(int argc, char ** argv) {
             record("MUL_MAT view at row 8 refused", view_case(backend, repack_buft, tc.type, tc.K, 8, 1, true));
             record("MUL_MAT view, twice the row stride, refused", view_case(backend, repack_buft, tc.type, tc.K, 0, 2, true));
             record("MUL_MAT view, row stride 0, refused", view_case(backend, repack_buft, tc.type, tc.K, 0, 0, true));
+            record("MUL_MAT view twice as wide as the rows, refused", view_case(backend, repack_buft, tc.type, tc.K, 0, 1, true, 2*tc.K));
             record("MUL_MAT view at row 16 accepted", view_case(backend, repack_buft, tc.type, tc.K, 16, 1, false));
             record("MUL_MAT view rows 16 .. 47", view_result_case(backend, repack_buft, tc.type, tc.K, 16, 32, tc.K, rng));
             // a column prefix: whole blocks (T3_2's are 512 weights) and sub-blocks of 128
