@@ -31,7 +31,8 @@
 // times d[1] (the order of the x86 vec_dot).
 // From a few columns on (DIGIT_MIN) a sub-block is instead decoded once to code bytes, 16 rows by 4 weights a vector,
 // and each column costs 8 vpdpbusd a chunk (group_dot_digits): the same integer sums and float order.
-// AVX2 always takes the digit form (group_dot_n of the AVX2 section), with vpmaddubsw (vpdpbusd with AVX-VNNI).
+// AVX2 takes the digit form (group_dot_n of the AVX2 section), with vpmaddubsw (vpdpbusd with AVX-VNNI); with AVX-VNNI
+// one column (decode) takes the telescoped form instead (group_dot1_t2).
 // P5_1 is the same in base 5: d_n = (5 x_n) >> 8 with x_n = 5^n f mod 256, so 256 d_n = 5 x_n - x_{n+1}, two vpdpbusd
 // chains for few columns (group_dot_p5); the digit form decodes in 16-bit lanes, where 5 x = (d_n << 8) | x_{n+1}.
 
@@ -1069,6 +1070,100 @@ static void group_dot1_2(const uint8_t * grp, int64_t nsub, const act_chunk * ac
     _mm256_storeu_ps(out + 8, _mm256_permute2f128_ps(acc[0], acc[1], 0x31));
 }
 
+#if defined(__AVXVNNI__)
+// one column with AVX-VNNI: the AVX-512 group_dot's telescoped digit sums (see the AVX-512 section) in the two row
+// halves, with no per-digit decode. vpdpbusd has no int16 stage, so the full bytes x_n = 3^n b (mod 256) cannot
+// saturate. Measured on a Golden Cove core, one column: 3-8 % faster than the digit form on T3_2, about even on U9;
+// from two columns on the digit form is faster, so this serves decode only. P5 keeps the digit form.
+static const int16_t k_qh_mul2[4] = {256, 768, 2304, 6912};
+
+// the pair or qh bytes (row r at 2r) of row half h -- rows 4h .. 4h+3 at 8h, rows 8+4h .. 11+4h at 16+8h -- as words
+static inline __m256i half_words2(const uint8_t * p, int h) {
+    int64_t lo, hi;
+    memcpy(&lo, p + 8*h, 8);
+    memcpy(&hi, p + 16 + 8*h, 8);
+    return _mm256_cvtepu8_epi16(_mm_set_epi64x(hi, lo));
+}
+
+template <int NPARTS, int SCALE>
+static void group_dot1_t2(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out) {
+    static_assert(NPARTS >= 1 && NPARTS <= 4, "base-3 parts only");
+    constexpr size_t SCALE_BYTES = scale_bytes(SCALE);
+    constexpr size_t SB_BYTES    = SCALE_BYTES + part_bytes(NPARTS) + pad_bytes(NPARTS);
+    constexpr int mult[4] = { part_mult(NPARTS, 0), part_mult(NPARTS, 1), part_mult(NPARTS, 2), part_mult(NPARTS, 3) };
+    constexpr int offset  = code_offset(NPARTS);
+    const __m256i three16 = _mm256_set1_epi16(3);
+    __m256 acc[2] = { _mm256_setzero_ps(), _mm256_setzero_ps() };
+    for (int64_t s = 0; s < nsub; s++) {
+        const uint8_t * sb = grp + s*SB_BYTES;
+        __m256 D[2][2];
+        sub_scales2<SCALE>(sb, D);
+        __m256 fsum[2] = { _mm256_setzero_ps(), _mm256_setzero_ps() };
+        for (int c = 0; c < 4; c++) {
+            const act_chunk & a = act[4*s + c];
+            __m256i tot[2] = { _mm256_set1_epi32(-offset*a.ysum), _mm256_set1_epi32(-offset*a.ysum) };
+            for (int p = 0; p < NPARTS; p++) {
+                const uint8_t * pd   = sb + SCALE_BYTES + p*PART_BYTES;
+                const uint8_t * quad = pd + 32 + 96*c;
+                for (int h = 0; h < 2; h++) {
+                    // quads: x_n = 3^n b (mod 256), n = 0..5
+                    __m256i x[6];
+                    x[0] = load_half(quad, h);
+                    for (int n = 1; n < 6; n++) {
+                        x[n] = times3_2(x[n - 1]);
+                    }
+                    // pairs: digits 0..4 of (b << 8) 3^n (mod 2^16); qh: digit c
+                    __m256i dp[5];
+                    __m256i xp = _mm256_slli_epi16(half_words2(quad + 64, h), 8);
+                    for (int n = 0; n < 5; n++) {
+                        dp[n] = _mm256_mulhi_epu16(xp, three16);
+                        if (n < 4) {
+                            xp = _mm256_add_epi16(xp, _mm256_add_epi16(xp, xp));
+                        }
+                    }
+                    const __m256i dq = _mm256_mulhi_epu16(_mm256_mullo_epi16(half_words2(pd, h), _mm256_set1_epi16(k_qh_mul2[c])), three16);
+                    __m256i A = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), x[0], _mm256_set1_epi32(a.y4[0]));
+                    __m256i B = _mm256_dpbusd_avx_epi32(_mm256_setzero_si256(), x[1], _mm256_set1_epi32(a.y4[0]));
+                    __m256i P = _mm256_dpwssd_avx_epi32(_mm256_setzero_si256(), dq, _mm256_set1_epi32(a.p[5]));
+                    for (int n = 1; n < 5; n++) {
+                        A = _mm256_dpbusd_avx_epi32(A, x[n], _mm256_set1_epi32(a.y4[n]));
+                        B = _mm256_dpbusd_avx_epi32(B, x[n + 1], _mm256_set1_epi32(a.y4[n]));
+                    }
+                    for (int n = 0; n < 5; n++) {
+                        P = _mm256_dpwssd_avx_epi32(P, dp[n], _mm256_set1_epi32(a.p[n]));
+                    }
+                    // (3 A - B) is a multiple of 256: the quads' digit sum
+                    __m256i S = _mm256_add_epi32(_mm256_srai_epi32(_mm256_sub_epi32(_mm256_add_epi32(A, _mm256_add_epi32(A, A)), B), 8), P);
+                    if (mult[p] == 3) {
+                        S = _mm256_add_epi32(S, _mm256_add_epi32(S, S));
+                    } else if (mult[p] == 9) {
+                        S = _mm256_add_epi32(S, _mm256_slli_epi32(S, 3));
+                    } else if (mult[p] == 27) {
+                        S = _mm256_sub_epi32(_mm256_sub_epi32(_mm256_slli_epi32(S, 5), _mm256_slli_epi32(S, 2)), S);
+                    }
+                    tot[h] = _mm256_add_epi32(tot[h], S);
+                }
+            }
+            const __m256 d8 = _mm256_set1_ps(a.d);
+            for (int h = 0; h < 2; h++) {
+                fsum[h] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(tot[h]), d8, fsum[h]);
+            }
+            if (SCALE == SC_F16X2 && c == 1) {
+                for (int h = 0; h < 2; h++) {
+                    acc[h]  = _mm256_fmadd_ps(fsum[h], D[0][h], acc[h]);
+                    fsum[h] = _mm256_setzero_ps();
+                }
+            }
+        }
+        for (int h = 0; h < 2; h++) {
+            acc[h] = _mm256_fmadd_ps(fsum[h], D[1][h], acc[h]);
+        }
+    }
+    _mm256_storeu_ps(out,     _mm256_permute2f128_ps(acc[0], acc[1], 0x20));
+    _mm256_storeu_ps(out + 8, _mm256_permute2f128_ps(acc[0], acc[1], 0x31));
+}
+#endif
+
 static constexpr int DIGIT_TILE2  = 2;
 static constexpr int DIGIT_BLOCK2 = 64;
 
@@ -1078,6 +1173,12 @@ static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chu
     constexpr size_t SB_BYTES    = SCALE_BYTES + part_bytes(NPARTS) + pad_bytes(NPARTS);
     constexpr int offset = code_offset(NPARTS);
     if (nc == 1) {
+#if defined(__AVXVNNI__)
+        if constexpr (NPARTS != P5) {
+            group_dot1_t2<NPARTS, SCALE>(grp, nsub, act[0], out[0]);
+            return;
+        }
+#endif
         group_dot1_2<NPARTS, SCALE>(grp, nsub, act[0], out[0]);
         return;
     }
