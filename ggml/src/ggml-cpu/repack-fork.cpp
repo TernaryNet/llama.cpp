@@ -390,15 +390,18 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
     // the repacked row: the source row, or more when the layout grows (a 2-D U27_1 in U27_2's groups, 82 bytes a
     // block instead of 80: ggml_repack_fork_alloc_size gave the tensor the room)
     const size_t  rsz_dst = (size_t) nsub*sb_bytes/ROWS;
-    GGML_ASSERT(K % SUB == 0 && nrows % ROWS == 0);
+    // a row count that is not a multiple of 16 only in two dimensions: the last group is padded with zero rows (the
+    // room is ggml_repack_fork_alloc_size's; their outputs are never written)
+    GGML_ASSERT(K % SUB == 0 && (nrows % ROWS == 0 || (t->ne[2] == 1 && t->ne[3] == 1)));
     GGML_ASSERT((size_t) nsub*sb_bytes == ROWS*rsz_dst && rsz_dst >= rsz);
     // the room the buffer gave the tensor (ggml_repack_fork_alloc_size) holds the repacked layout
-    GGML_ASSERT(t->buffer == nullptr || ggml_backend_buffer_get_alloc_size(t->buffer, t) >= (size_t) nrows*rsz_dst);
+    GGML_ASSERT(t->buffer == nullptr ||
+                ggml_backend_buffer_get_alloc_size(t->buffer, t) >= (size_t) ((nrows + ROWS - 1)/ROWS*ROWS)*rsz_dst);
 
     const uint16_t * lut = qh_lut();
     const uint8_t * src = (const uint8_t *) data;
     uint8_t * dst = (uint8_t *) t->data;
-    const int64_t ngroup = nrows/ROWS;
+    const int64_t ngroup = (nrows + ROWS - 1)/ROWS;
     // in place and grown, a group's destination runs into the next group's source: one thread, the last group first
     const bool backward = rsz_dst != rsz && src == dst;
     // groups are independent: split them over threads (an expert tensor is ~1 GB; one thread does ~1.5 GB/s)
@@ -408,8 +411,11 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
         std::vector<uint8_t> tmp(ROWS*rsz);
         for (int64_t i = g0; i < g1; i++) {
             const int64_t g = backward ? g1 - 1 - (i - g0) : i;
-            // the group's rows may alias its destination (data == t->data is allowed): work from a copy
-            memcpy(tmp.data(), src + g*ROWS*rsz, ROWS*rsz);
+            // the group's rows may alias its destination (data == t->data is allowed): work from a copy, zero rows
+            // past the last
+            const int64_t rows_g = std::min<int64_t>(ROWS, nrows - g*ROWS);
+            memcpy(tmp.data(), src + g*ROWS*rsz, rows_g*rsz);
+            memset(tmp.data() + rows_g*rsz, 0, (ROWS - rows_g)*rsz);
             uint8_t * gd = dst + g*ROWS*rsz_dst;
             for (int64_t s = 0; s < nsub; s++) {
                 uint8_t * sb = gd + s*sb_bytes;
@@ -2211,6 +2217,33 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         return (size_t) nsub*(scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS))/ROWS;
     }
 
+    // the outputs of group g of the product's i12-th matrix for its ne11 columns: the destination's rows, or for the
+    // last group of a weight padded to 16 rows, a scratch block of 16 rows a column. Returns the rows to copy from the
+    // scratch afterwards (flush_tail), 0 for none
+    static int64_t group_outs(ggml_tensor * dst, int64_t i12, int64_t g, std::vector<float *> & outs,
+                              std::vector<float> & tail) {
+        const int64_t rem = dst->ne[0] - g*ROWS;
+        const int64_t ne11 = (int64_t) outs.size();
+        if (rem >= ROWS) {
+            for (int64_t i11 = 0; i11 < ne11; i11++) {
+                outs[i11] = (float *) ((char *) dst->data + i11*dst->nb[1] + i12*dst->nb[2]) + g*ROWS;
+            }
+            return 0;
+        }
+        tail.resize((size_t) ne11*ROWS);
+        for (int64_t i11 = 0; i11 < ne11; i11++) {
+            outs[i11] = tail.data() + i11*ROWS;
+        }
+        return rem;
+    }
+    static void flush_tail(ggml_tensor * dst, int64_t i12, int64_t g, int64_t rem, const std::vector<float> & tail) {
+        const int64_t ne11 = (int64_t) tail.size()/ROWS;
+        for (int64_t i11 = 0; i11 < ne11; i11++) {
+            memcpy((float *) ((char *) dst->data + i11*dst->nb[1] + i12*dst->nb[2]) + g*ROWS, tail.data() + i11*ROWS,
+                   (size_t) rem*sizeof(float));
+        }
+    }
+
     // from one 16-row group of a repacked weight to the next: 16 of the rows of the weight a view comes from (a column
     // prefix keeps the whole rows)
     static size_t group_bytes(const ggml_tensor * w) {
@@ -2292,12 +2325,14 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         const int64_t nchunk = ne00/QK8_0;
         const int64_t nsub   = ne00/SUB;
         const size_t  gbytes = group_bytes(src0);
-        const int64_t ngroup = ne01/ROWS;
+        // the last group of a 2-D weight padded to 16 rows included
+        const int64_t ngroup = (ne01 + ROWS - 1)/ROWS;
         const int64_t r2     = ne12/ne02;
         const size_t  ncf    = sme_cols_floats(ne11, ne00);
         float * A = (float *) GGML_PAD((uintptr_t) (act + ggml_nrows(src1)*nchunk), 64);
         std::vector<const act_chunk *> acols(ne11);
         std::vector<float *> outs(ne11);
+        std::vector<float> tail;
 
         ggml_barrier(params->threadpool);
         const int64_t nq = (int64_t) ncf/ne00/4;  // column quads an i12
@@ -2328,13 +2363,14 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                 }
                 last_i12 = i12;
             }
-            for (int64_t i11 = 0; i11 < ne11; i11++) {
-                outs[i11] = (float *) ((char *) dst->data + i11*nb1 + i12*nb2) + g*ROWS;
-            }
+            const int64_t rem = group_outs(dst, i12, g, outs, tail);
             if (params->ith == 0) {
                 group_dot_sme<NPARTS, SCALE>((int) ne11, w, nsub, A + i12*ncf, outs.data());
             } else {
                 group_dot_n<NPARTS, SCALE>((int) ne11, w, nsub, acols.data(), outs.data());
+            }
+            if (rem) {
+                flush_tail(dst, i12, g, rem, tail);
             }
         }
     }
@@ -2390,22 +2426,25 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         const int64_t nchunk = ne00/QK8_0;
         const int64_t nsub   = ne00/SUB;
         const size_t  gbytes = group_bytes(src0);
-        const int64_t ngroup = ne01/ROWS;
+        // the last group of a 2-D weight padded to 16 rows included
+        const int64_t ngroup = (ne01 + ROWS - 1)/ROWS;
         const int64_t r2     = ne12/ne02;
         const int64_t g0 = (params->ith*ngroup)/params->nth;
         const int64_t g1 = ((params->ith + 1)*ngroup)/params->nth;
         std::vector<const act_chunk *> acols(ne11);
         std::vector<float *> outs(ne11);
+        std::vector<float> tail;
         for (int64_t i12 = 0; i12 < ne12; i12++) {
             const uint8_t * w = (const uint8_t *) src0->data + (i12/r2)*nb02;
             for (int64_t i11 = 0; i11 < ne11; i11++) {
                 acols[i11] = act + (i11 + i12*ne11)*nchunk;
             }
             for (int64_t g = g0; g < g1; g++) {
-                for (int64_t i11 = 0; i11 < ne11; i11++) {
-                    outs[i11] = (float *) ((char *) dst->data + i11*nb1 + i12*nb2) + g*ROWS;
-                }
+                const int64_t rem = group_outs(dst, i12, g, outs, tail);
                 group_dot_n<NPARTS, SCALE>((int) ne11, w + g*gbytes, nsub, acols.data(), outs.data());
+                if (rem) {
+                    flush_tail(dst, i12, g, rem, tail);
+                }
             }
         }
     }
@@ -2536,19 +2575,37 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
     }
 };
 
+// the types this repack takes
+static bool fork_repack_type(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_T3_2:
+        case GGML_TYPE_T3_3:
+        case GGML_TYPE_U27_1:
+        case GGML_TYPE_U81_1:
+        case GGML_TYPE_U27_2:
+        case GGML_TYPE_P5_1:
+            return true;
+        default:
+            return false;
+    }
+}
+
 // a 2-D U27_1 that the layout fits is repacked into U27_2's groups (82 bytes a block of 128 instead of 80): decided by
 // the tensor a view comes from, the one allocated
 static bool u27_1_is_grown(const struct ggml_tensor * cur) {
     const struct ggml_tensor * t = cur->view_src != nullptr ? cur->view_src : cur;
-    return t->type == GGML_TYPE_U27_1 && t->ne[2] == 1 && t->ne[3] == 1 && t->ne[0] % SUB == 0 && t->ne[1] % ROWS == 0;
+    return t->type == GGML_TYPE_U27_1 && t->ne[2] == 1 && t->ne[3] == 1 && t->ne[0] % SUB == 0;
 }
 
 }  // namespace ggml::cpu::repack_fork
 
 size_t ggml_repack_fork_alloc_size(const struct ggml_tensor * t) {
     using namespace ggml::cpu::repack_fork;
-    if (t->view_src == nullptr && u27_1_is_grown(t)) {
-        return (size_t) t->ne[1]*(size_t) (t->ne[0]/SUB)*sizeof(block_u27_2);
+    // a 2-D weight of these types: its rows padded to a multiple of 16 (the last group's zero rows), and a U27_1 grown
+    if (t->view_src == nullptr && fork_repack_type(t->type) && t->ne[0] % SUB == 0 && t->ne[2] == 1 && t->ne[3] == 1) {
+        const size_t rows = (size_t) ((t->ne[1] + ROWS - 1)/ROWS*ROWS);
+        const size_t row  = u27_1_is_grown(t) ? (size_t) (t->ne[0]/SUB)*sizeof(block_u27_2) : ggml_row_size(t->type, t->ne[0]);
+        return rows*row;
     }
     return ggml_nbytes(t);
 }
@@ -2563,8 +2620,17 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
     // a 2-D U27_1 (dense weights; expert stacks keep their parts) in U27_2's groups: about 3 times faster to decode
     static const tensor_traits<U5, SC_F16>  u27_1_u5(GGML_TYPE_U27_1);
     static const tensor_traits<P5, SC_F16>   p5_1(GGML_TYPE_P5_1);
-    if (cur->ne[0] % SUB != 0 || cur->ne[1] % ROWS != 0) {
+    if (cur->ne[0] % SUB != 0) {
         return nullptr;
+    }
+    // a row count that is not a multiple of 16: only a weight in two dimensions (its last group padded with zero rows:
+    // ggml_repack_fork_alloc_size), or a view of all of it
+    if (cur->ne[1] % ROWS != 0) {
+        const ggml_tensor * base = cur->view_src != nullptr ? cur->view_src : cur;
+        if (cur->ne[2] != 1 || cur->ne[3] != 1 || base->ne[2] != 1 || base->ne[3] != 1 ||
+                (cur->view_src != nullptr && (cur->view_offs != 0 || cur->ne[1] != base->ne[1]))) {
+            return nullptr;
+        }
     }
     // a view of a repacked weight: the rows of the weight it comes from (the same nb[1]; no wider: a column prefix at
     // most), from a group of 16 rows, and its higher dimensions (where longer than 1) whole groups apart; anything else

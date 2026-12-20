@@ -7,9 +7,11 @@
 // the extremes: every code at its maximum or minimum (or a mix) against activations that quantize to +-127.
 // An activation scale (MUL_MAT src[3], MUL_MAT_ID src[4]) leaves the CPU product as it is, plain or repacked, and the
 // repacked op must be accepted with it as without it (the loader places the weight with a probe op that has none).
-// A tensor whose row count is not a multiple of 16 must be refused by the repack buffer, and so must a view of a
-// repacked weight that does not start on a group of 16 rows, has another row stride (twice the weight's, or 0) or is
-// wider than the weight's rows; views
+// An expert stack (3-D) whose row count is not a multiple of 16 must be refused by the repack buffer. A 2-D weight with
+// such a row count (40, 24, 7) is repacked with its last group padded by zero rows: its products must be right on every
+// path (one column, several, the SME path's 33 and more), repacked in place and next to a neighbour, and so must those
+// on a view of all of it or of its first 32 rows. A view of a repacked weight that does not start on a group of 16
+// rows, has another row stride (twice the weight's, or 0) or is wider than the weight's rows must be refused; views
 // that keep the weight's rows (a row range from a group, a column prefix) must give the plain product. A view the
 // repack refuses must not run on the plain kernel, which would read repacked bytes: `test-fork-repack --refused-view`
 // runs this program again to compute one on the CPU backend directly, and passes when that run aborts.
@@ -344,9 +346,10 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
 // a MUL_MAT on a view of a repacked weight (rows row0 .. row0 + rows of 64, the first ncols columns) and on the same
 // view of a plain copy, both against the double reference of those weights
 static result view_result_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, ggml_type type,
-                               int64_t K, int64_t row0, int64_t rows, int64_t ncols, std::mt19937 & rng) {
+                               int64_t K, int64_t row0, int64_t rows, int64_t ncols, std::mt19937 & rng,
+                               int64_t M = 64) {
     result res;
-    const int64_t M = 64, ntok = 4;
+    const int64_t ntok = 4;
     ggml_init_params ip = { 16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
     ggml_context * ctx_r = ggml_init(ip);
     ggml_context * ctx_p = ggml_init(ip);
@@ -736,8 +739,30 @@ int main(int argc, char ** argv) {
         }
         // rows not a multiple of 16 (only in builds with the fork repack: without it every tensor is refused)
         if (tn) {
-            record("MUL_MAT M=40 refused", refused_case(backend, repack_buft, tc.type, tc.K, 40, 0));
             record("MUL_MAT_ID M=8 refused", refused_case(backend, repack_buft, tc.type, tc.K, 8, 6));
+            // a 2-D weight padded to whole groups of 16 rows
+            for (int64_t M : {40, 24, 7}) {
+                for (int64_t n : {1, 3, 9, 40}) {
+                    record(("MUL_MAT M=" + std::to_string(M) + " n=" + std::to_string(n)).c_str(),
+                           run_case(backend, repack_buft, tc.type, tc.K, M, 0, 0, 0, n, false, rng));
+                }
+            }
+            {
+                case_opts o;
+                o.exact = true;
+                record("MUL_MAT M=40 n=2 exact", run_case(backend, repack_buft, tc.type, tc.K, 40, 0, 0, 0, 2, false, rng, o));
+                ggml_backend_cpu_set_n_threads(backend, 7);
+                record("MUL_MAT M=40 n=40 exact 7 threads", run_case(backend, repack_buft, tc.type, tc.K, 40, 0, 0, 0, 40, false, rng, o));
+                ggml_backend_cpu_set_n_threads(backend, 4);
+                o.exact = false;
+                o.inplace = true;
+                record("MUL_MAT M=40 n=4 in place", run_case(backend, repack_buft, tc.type, tc.K, 40, 0, 0, 0, 4, false, rng, o));
+                o.inplace = false;
+                o.neighbour = true;
+                record("MUL_MAT M=40 n=4 neighbour", run_case(backend, repack_buft, tc.type, tc.K, 40, 0, 0, 0, 4, false, rng, o));
+            }
+            record("MUL_MAT view of all 40 rows", view_result_case(backend, repack_buft, tc.type, tc.K, 0, 40, tc.K, rng, 40));
+            record("MUL_MAT view rows 0 .. 31 of 40", view_result_case(backend, repack_buft, tc.type, tc.K, 0, 32, tc.K, rng, 40));
             record("MUL_MAT view at row 8 refused", view_case(backend, repack_buft, tc.type, tc.K, 8, 1, true));
             record("MUL_MAT view, twice the row stride, refused", view_case(backend, repack_buft, tc.type, tc.K, 0, 2, true));
             record("MUL_MAT view, row stride 0, refused", view_case(backend, repack_buft, tc.type, tc.K, 0, 0, true));
