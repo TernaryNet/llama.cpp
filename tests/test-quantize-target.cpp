@@ -888,6 +888,17 @@ static void test_type_flags_shape(testing & t, const fixture & f) {
     params.output_tensor_type   = GGML_TYPE_T3_7;
     const quant_run output = quantize(f.fname_model, f.fname_out, f.im, params);
 
+    // with a target the flags' pins get the same check (a copy of the checkpoint, so that nothing is scored)
+    const std::string fname = sibling_path(f, "flags_shape.bpw_state");
+    write_file(fname, read_file(f.fname_state));
+    llama_model_quantize_params target = base_params(f);
+    target.state_file           = fname.c_str();
+    target.token_embedding_type = GGML_TYPE_P5_4;
+    const quant_run target_embd = quantize(f.fname_model, f.fname_out, f.im, target);
+    target.token_embedding_type = GGML_TYPE_COUNT;
+    target.output_tensor_type   = GGML_TYPE_T3_7;
+    const quant_run target_output = quantize(f.fname_model, f.fname_out, f.im, target);
+
     t.assert_equal("quantize succeeds", 0u, fits.rc);
     t.assert_equal("--token-embedding-type sets the token embedding", std::string("q8_0"), type_name_of(fits, "token_embd.weight"));
     t.assert_equal("--output-tensor-type sets the output", std::string("q6_K"), type_name_of(fits, "output.weight"));
@@ -895,6 +906,10 @@ static void test_type_flags_shape(testing & t, const fixture & f) {
     t.assert_equal("the refusal names p5_4", (size_t) 1, count_matches(embd.log, "no tensor type fallback is defined for type p5_4"));
     t.assert_true("--output-tensor-type t3_7 on 256-wide rows is refused", output.rc != 0);
     t.assert_equal("the refusal names t3_7", (size_t) 1, count_matches(output.log, "no tensor type fallback is defined for type t3_7"));
+    t.assert_true("with a target, --token-embedding-type p5_4 is refused", target_embd.rc != 0);
+    t.assert_equal("with a target, the refusal names p5_4", (size_t) 1, count_matches(target_embd.log, "no tensor type fallback is defined for type p5_4"));
+    t.assert_true("with a target, --output-tensor-type t3_7 is refused", target_output.rc != 0);
+    t.assert_equal("with a target, the refusal names t3_7", (size_t) 1, count_matches(target_output.log, "no tensor type fallback is defined for type t3_7"));
 }
 
 static int run_tests(testing & t, const std::filesystem::path & dir) {

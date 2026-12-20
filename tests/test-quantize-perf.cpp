@@ -282,6 +282,9 @@ int main(int argc, char * argv[]) {
                 for (size_t size_all : params.test_sizes) {
                     // a whole number of the type's blocks (P5_4 / T3_7: 640 weights, not a divisor of the default sizes)
                     const size_t size = size_all - size_all % (size_t) qfns->blck_size;
+                    if (size == 0) {
+                        continue;
+                    }
                     printf("    %zu values (%.2f MB)\n", size, 4*size/(float)(1024*1024));
                     auto quantize_fn = [&](void) -> float {
                         qfns->from_float_ref(test_data1, test_q1, size);
@@ -298,6 +301,9 @@ int main(int argc, char * argv[]) {
                 for (size_t size_all : params.test_sizes) {
                     // a whole number of the type's blocks (P5_4 / T3_7: 640 weights, not a divisor of the default sizes)
                     const size_t size = size_all - size_all % (size_t) qfns->blck_size;
+                    if (size == 0) {
+                        continue;
+                    }
                     printf("    %zu values (%.2f MB)\n", size, 4*size/(float)(1024*1024));
                     auto quantize_fn = [&](void) -> float {
                         qfns_cpu->from_float(test_data1, test_q1, size);
@@ -315,6 +321,9 @@ int main(int argc, char * argv[]) {
                 for (size_t size_all : params.test_sizes) {
                     // a whole number of the type's blocks (P5_4 / T3_7: 640 weights, not a divisor of the default sizes)
                     const size_t size = size_all - size_all % (size_t) qfns->blck_size;
+                    if (size == 0) {
+                        continue;
+                    }
                     printf("    %zu values (%.2f MB)\n", size, 4*size/(float)(1024*1024));
                     auto quantize_fn = [&](void) -> float {
                         qfns->to_float(test_q1, test_out, size);
@@ -331,6 +340,9 @@ int main(int argc, char * argv[]) {
                 for (size_t size_all : params.test_sizes) {
                     // a whole number of the type's blocks (P5_4 / T3_7: 640 weights, not a divisor of the default sizes)
                     const size_t size = size_all - size_all % (size_t) qfns->blck_size;
+                    if (size == 0) {
+                        continue;
+                    }
                     printf("    %zu values (%.2f MB)\n", size, 4*size/(float)(1024*1024));
                     auto quantize_fn = [&](void) -> float {
                         const auto * vdot = ggml_get_type_traits_cpu(qfns_cpu->vec_dot_type);
@@ -350,6 +362,9 @@ int main(int argc, char * argv[]) {
                 for (size_t size_all : params.test_sizes) {
                     // a whole number of the type's blocks (P5_4 / T3_7: 640 weights, not a divisor of the default sizes)
                     const size_t size = size_all - size_all % (size_t) qfns->blck_size;
+                    if (size == 0) {
+                        continue;
+                    }
                     printf("    %zu values (%.2f MB)\n", size, 4*size/(float)(1024*1024));
                     auto quantize_fn = [&](void) -> float {
                         float result;
