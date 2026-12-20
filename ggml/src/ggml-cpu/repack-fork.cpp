@@ -98,8 +98,20 @@ static constexpr int P5            = 0;
 static constexpr int P5_CHUNK      = 152;
 static constexpr int P5_PART_BYTES = 4*P5_CHUNK;
 
+// U27_2 is NPARTS U5: one 5-bit code a weight (level + 13, 0..26). Its sub-block is the 32 scale bytes (as U27_1's) and
+// for each chunk c = 0..3 (U5_CHUNK bytes):
+//   nibbles  8 x 32 bytes  for q = 0..7, code vector q (64 codes, row r at 4r: row r's weights 32c + 4q .. 4q + 3) as
+//                          nibbles: byte j holds code j & 15, and code j + 32 & 15 in its high nibble
+//   bit 4    64 bytes      byte j: bit q is bit 4 of code j of vector q
+// Each architecture reads its code vectors straight off it: NEON's row quads are bytes 0-15 / 16-31 of the low, then the
+// high nibbles; AVX-512's 64 codes are the low nibbles, then the high; AVX2's row halves (rows 0-3 and 8-11, 4-7 and
+// 12-15) are the low and high nibbles of bytes 0-15, then of 16-31.
+static constexpr int U5            = 5;
+static constexpr int U5_CHUNK      = 8*32 + 64;
+static constexpr int U5_PART_BYTES = 4*U5_CHUNK;
+
 static constexpr size_t part_bytes(int nparts) {
-    return nparts == P5 ? P5_PART_BYTES : nparts*PART_BYTES;
+    return nparts == P5 ? P5_PART_BYTES : nparts == U5 ? U5_PART_BYTES : nparts*PART_BYTES;
 }
 
 // bytes after a sub-block's parts that keep the plain stride: U81_1's two pad bytes a row (108 bytes a block)
@@ -109,7 +121,7 @@ static constexpr size_t pad_bytes(int nparts) {
 
 // code = digit sum - offset: T3 -1..1, U9 -4..4, U27 -13..13, U81 -40..40, P5 -2..2
 static constexpr int code_offset(int nparts) {
-    return nparts == P5 ? 2 : nparts == 1 ? 1 : nparts == 2 ? 4 : nparts == 3 ? 13 : 40;
+    return nparts == P5 ? 2 : nparts == 1 ? 1 : nparts == 2 ? 4 : nparts == 3 || nparts == U5 ? 13 : 40;
 }
 
 // the multiplier of base-3 part p of an NPARTS-part code: 3^(NPARTS - 1 - p) (part a is the most significant)
@@ -212,6 +224,11 @@ static void get_sub(ggml_type type, const uint8_t * row, int64_t s, sub_src & o)
             o.qh[2] = blk + offsetof(block_u27_1, qhc);
             o.qs[2] = blk + offsetof(block_u27_1, qsc);
         } break;
+        case GGML_TYPE_U27_2: {
+            const uint8_t * blk = row + s*sizeof(block_u27_2);
+            o.scale = blk + offsetof(block_u27_2, d);
+            o.qs[0] = blk + offsetof(block_u27_2, q);
+        } break;
         case GGML_TYPE_U81_1: {
             const uint8_t * blk = row + s*sizeof(block_u81_1);
             o.scale = blk + offsetof(block_u81_1, d);
@@ -298,6 +315,36 @@ static void repack_p5_row(uint8_t * pd, int r, const uint8_t * qs) {
     }
 }
 
+// the 128 codes (0..31) of a U27_2 block's little-endian 5-bit stream
+static void u27_2_codes(const uint8_t * q, uint8_t codes[128]) {
+    for (int j = 0; j < 128; j++) {
+        const int p = 5*j;
+        const uint32_t v = (uint32_t) q[p >> 3] | ((uint32_t) q[(p >> 3) + 1] << 8);
+        codes[j] = (uint8_t) ((v >> (p & 7)) & 31u);
+    }
+}
+
+// row r's 128 codes into a U5 sub-block part (see U5_CHUNK)
+static void repack_u5_row(uint8_t * pd, int r, const uint8_t codes[128]) {
+    for (int c = 0; c < 4; c++) {
+        uint8_t * cd = pd + U5_CHUNK*c;
+        for (int q = 0; q < 8; q++) {
+            uint8_t * nib = cd + 32*q;
+            for (int i = 0; i < 4; i++) {
+                const int j = 4*r + i;
+                const uint8_t u = codes[32*c + 4*q + i];
+                if (j < 32) {
+                    nib[j] = (uint8_t) ((nib[j] & 0xF0) | (u & 15));
+                } else {
+                    nib[j - 32] = (uint8_t) ((nib[j - 32] & 0x0F) | ((u & 15) << 4));
+                }
+                uint8_t & h = cd[256 + j];
+                h = (uint8_t) ((h & ~(1 << q)) | (((u >> 4) & 1) << q));
+            }
+        }
+    }
+}
+
 static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * data, size_t data_size) {
     GGML_ASSERT(data_size == ggml_nbytes(t));
     const int64_t K     = t->ne[0];
@@ -342,6 +389,12 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
                     }
                     if (td.nparts == P5) {
                         repack_p5_row(sb + sc_bytes, r, ss.qs[0]);
+                    }
+                    if (td.nparts == U5) {
+                        uint8_t codes[128];
+                        u27_2_codes(ss.qs[0], codes);
+                        repack_u5_row(sb + sc_bytes, r, codes);
+                        continue;
                     }
                     for (int p = 0; p < td.nparts; p++) {
                         uint8_t * pd = sb + sc_bytes + p*PART_BYTES;
@@ -739,6 +792,26 @@ static void decode_sub_p5(const uint8_t * sb, __m512i W[4][8]) {
 typedef void (*digit_tile_fn)(const __m512i W[4][8], int, const act_chunk * const *, int64_t, const __m512 *, float * const *);
 
 static constexpr int DIGIT_TILE  = 8;
+// U5: code vector q of chunk c = its nibble array's low nibbles (codes 0-31), then the high (32-63), with bit 4 from the
+// bit-4 bytes (bit q of each byte). 16-bit shifts are safe here: after the mask, bit 4 of a byte only ever comes from
+// its own byte for the shifts 4 - q (q <= 4) and q - 4 (q > 4).
+template <int SCALE>
+static void decode_sub_u5(const uint8_t * sb, __m512i W[4][8]) {
+    const __m256i lo4 = _mm256_set1_epi8(0x0F);
+    const __m512i b4  = _mm512_set1_epi8(0x10);
+    for (int c = 0; c < 4; c++) {
+        const uint8_t * cd = sb + scale_bytes(SCALE) + U5_CHUNK*c;
+        const __m512i   hb = _mm512_loadu_si512((const void *) (cd + 256));
+        for (int q = 0; q < 8; q++) {
+            const __m256i nib = _mm256_loadu_si256((const __m256i *) (cd + 32*q));
+            const __m512i n = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_and_si256(nib, lo4)),
+                                                 _mm256_and_si256(_mm256_srli_epi16(nib, 4), lo4), 1);
+            const __m512i h = q <= 4 ? _mm512_sll_epi16(hb, _mm_cvtsi32_si128(4 - q)) : _mm512_srl_epi16(hb, _mm_cvtsi32_si128(q - 4));
+            W[c][q] = _mm512_or_si512(n, _mm512_and_si512(h, b4));
+        }
+    }
+}
+
 static constexpr int DIGIT_BLOCK = 64;  // columns sharing one decode of the group (their activations stay in L2)
 
 template <int NPARTS, int SCALE>
@@ -763,6 +836,8 @@ static void group_dot_digits(int nc, const uint8_t * grp, int64_t nsub, const ac
             sub_scales<SCALE>(sb, D);
             if constexpr (NPARTS == P5) {
                 decode_sub_p5<SCALE>(sb, W);
+            } else if constexpr (NPARTS == U5) {
+                decode_sub_u5<SCALE>(sb, W);
             } else {
                 decode_sub<NPARTS, SCALE>(sb, W);
             }
@@ -792,17 +867,22 @@ static constexpr group_dot_fn group_dot_of() {
 
 template <int NPARTS, int SCALE>
 static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chunk * const * act, float * const * out) {
-    static const group_dot_fn fns[4] = {
-        group_dot_of<NPARTS, SCALE, 1>(), group_dot_of<NPARTS, SCALE, 2>(),
-        group_dot_of<NPARTS, SCALE, 3>(), group_dot_of<NPARTS, SCALE, 4>(),
-    };
-    if (nc >= (NPARTS == P5 ? DIGIT_MIN_P5 : DIGIT_MIN[NPARTS == P5 ? 0 : NPARTS - 1])) {
+    if constexpr (NPARTS == U5) {
+        // U5's codes cost a few operations a vector to unpack: the digit form from one column
         group_dot_digits<NPARTS, SCALE>(nc, grp, nsub, act, out);
-        return;
-    }
-    for (int j0 = 0; j0 < nc; j0 += 4) {
-        const int n = nc - j0 < 4 ? nc - j0 : 4;
-        fns[n - 1](grp, nsub, act + j0, out + j0);
+    } else {
+        static const group_dot_fn fns[4] = {
+            group_dot_of<NPARTS, SCALE, 1>(), group_dot_of<NPARTS, SCALE, 2>(),
+            group_dot_of<NPARTS, SCALE, 3>(), group_dot_of<NPARTS, SCALE, 4>(),
+        };
+        if (nc >= (NPARTS == P5 ? DIGIT_MIN_P5 : DIGIT_MIN[NPARTS == P5 ? 0 : NPARTS - 1])) {
+            group_dot_digits<NPARTS, SCALE>(nc, grp, nsub, act, out);
+            return;
+        }
+        for (int j0 = 0; j0 < nc; j0 += 4) {
+            const int n = nc - j0 < 4 ? nc - j0 : 4;
+            fns[n - 1](grp, nsub, act + j0, out + j0);
+        }
     }
 }
 
@@ -1183,12 +1263,87 @@ static void decode_sub_p5_neon(const uint8_t * sb, uint8x16_t W[4][8][4]) {
     }
 }
 
+// U5: row quad k of code vector q of chunk c = the low (k < 2) or high nibbles of bytes 16 (k % 2) .. of its nibble array, with
+// bit 4 from bit q of bit-4 bytes 16k .. 16k+15 (shifted to bit 4 by 4 - q, a negative count shifting right)
+static inline uint8x16_t u5_codes_neon(const uint8_t * cd, int q, int k, uint8x16_t hb) {
+    const uint8x16_t nib = vld1q_u8(cd + 32*q + 16*(k & 1));
+    const uint8x16_t n   = k < 2 ? vandq_u8(nib, vdupq_n_u8(0x0F)) : vshrq_n_u8(nib, 4);
+    const uint8x16_t h   = vandq_u8(vshlq_u8(hb, vdupq_n_s8((int8_t) (4 - q))), vdupq_n_u8(0x10));
+    return vorrq_u8(n, h);
+}
+
+template <int SCALE>
+static void decode_sub_u5_neon(const uint8_t * sb, uint8x16_t W[4][8][4]) {
+    for (int c = 0; c < 4; c++) {
+        const uint8_t * cd = sb + scale_bytes(SCALE) + U5_CHUNK*c;
+        for (int k = 0; k < 4; k++) {
+            const uint8x16_t hb = vld1q_u8(cd + 256 + 16*k);
+            for (int q = 0; q < 8; q++) {
+                W[c][q][k] = u5_codes_neon(cd, q, k, hb);
+            }
+        }
+    }
+}
+
+// one column of a U5 group: each row quad's 8 code vectors unpacked into registers and used at once (the digit form's
+// sums and float order)
+template <int SCALE>
+static void group_dot1_u5_neon(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out) {
+    constexpr size_t SB_BYTES = scale_bytes(SCALE) + U5_PART_BYTES;
+    constexpr int offset = code_offset(U5);
+    float32x4_t acc[4];
+    for (int k = 0; k < 4; k++) {
+        acc[k] = vdupq_n_f32(0.0f);
+    }
+    for (int64_t s = 0; s < nsub; s++) {
+        const uint8_t * sb = grp + s*SB_BYTES;
+        float32x4_t D[2][4];
+        sub_scales_neon<SCALE>(sb, D);
+        float32x4_t fsum[4];
+        for (int k = 0; k < 4; k++) {
+            fsum[k] = vdupq_n_f32(0.0f);
+        }
+        for (int c = 0; c < 4; c++) {
+            const act_chunk & a = act[4*s + c];
+            int8x16_t y0, y1;
+            act_vecs(a, y0, y1);
+            const uint8_t * cd = sb + scale_bytes(SCALE) + U5_CHUNK*c;
+            for (int k = 0; k < 4; k++) {
+                const uint8x16_t hb = vld1q_u8(cd + 256 + 16*k);
+                int32x4_t t = vdupq_n_s32(-offset*a.ysum);
+                t = vdotq_laneq_s32(t, s8(u5_codes_neon(cd, 0, k, hb)), y0, 0);
+                t = vdotq_laneq_s32(t, s8(u5_codes_neon(cd, 1, k, hb)), y0, 1);
+                t = vdotq_laneq_s32(t, s8(u5_codes_neon(cd, 2, k, hb)), y0, 2);
+                t = vdotq_laneq_s32(t, s8(u5_codes_neon(cd, 3, k, hb)), y0, 3);
+                t = vdotq_laneq_s32(t, s8(u5_codes_neon(cd, 4, k, hb)), y1, 0);
+                t = vdotq_laneq_s32(t, s8(u5_codes_neon(cd, 5, k, hb)), y1, 1);
+                t = vdotq_laneq_s32(t, s8(u5_codes_neon(cd, 6, k, hb)), y1, 2);
+                t = vdotq_laneq_s32(t, s8(u5_codes_neon(cd, 7, k, hb)), y1, 3);
+                fsum[k] = vfmaq_n_f32(fsum[k], vcvtq_f32_s32(t), a.d);
+            }
+            if (SCALE == SC_F16X2 && c == 1) {
+                for (int k = 0; k < 4; k++) {
+                    acc[k]  = vfmaq_f32(acc[k], fsum[k], D[0][k]);
+                    fsum[k] = vdupq_n_f32(0.0f);
+                }
+            }
+        }
+        for (int k = 0; k < 4; k++) {
+            acc[k] = vfmaq_f32(acc[k], fsum[k], D[1][k]);
+        }
+    }
+    for (int k = 0; k < 4; k++) {
+        vst1q_f32(out + 4*k, acc[k]);
+    }
+}
+
 // columns at which the digit form takes over, measured on Neoverse V2 (Graviton4), T-Qwen4 [2048 -> 512], 8 experts:
 // one-part types (T3, P5) 3 (two columns: telescoped 697 / 970 us against the digit form's 869 / 1010), more parts 2
 // (U27_1, two columns: 1791 digit against 2099 telescoped; U81_1 2249 against 2779)
 static constexpr int digit_min_neon(int nparts) {
     return nparts == P5 || nparts == 1 ? 3 : 2;
 }
+// (U5 takes its unpacked codes from one column: group_dot1_u5_neon, then the digit form)
 static constexpr int DIGIT_TILE_NEON  = 2;
 static constexpr int DIGIT_BLOCK_NEON = 64;
 
@@ -1197,7 +1352,12 @@ static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chu
     constexpr size_t SCALE_BYTES = scale_bytes(SCALE);
     constexpr size_t SB_BYTES    = SCALE_BYTES + part_bytes(NPARTS) + pad_bytes(NPARTS);
     constexpr int offset = code_offset(NPARTS);
-    if (nc < digit_min_neon(NPARTS)) {
+    if constexpr (NPARTS == U5) {
+        if (nc == 1) {
+            group_dot1_u5_neon<SCALE>(grp, nsub, act[0], out[0]);
+            return;
+        }
+    } else if (nc < digit_min_neon(NPARTS)) {
         for (int j = 0; j < nc; j++) {
             if constexpr (NPARTS == P5) {
                 group_dot1_p5_neon<SCALE>(grp, nsub, act[j], out[j]);
@@ -1219,6 +1379,8 @@ static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chu
             sub_scales_neon<SCALE>(sb, D);
             if constexpr (NPARTS == P5) {
                 decode_sub_p5_neon<SCALE>(sb, W);
+            } else if constexpr (NPARTS == U5) {
+                decode_sub_u5_neon<SCALE>(sb, W);
             } else {
                 decode_sub_neon<NPARTS, SCALE>(sb, W);
             }
@@ -1334,6 +1496,8 @@ static void panel_sme(const uint8_t * grp, int64_t nsub, float * P) {
         sub_scales_neon<SCALE>(sb, D);
         if constexpr (NPARTS == P5) {
             decode_sub_p5_neon<SCALE>(sb, W);
+        } else if constexpr (NPARTS == U5) {
+            decode_sub_u5_neon<SCALE>(sb, W);
         } else {
             decode_sub_neon<NPARTS, SCALE>(sb, W);
         }
@@ -1538,11 +1702,32 @@ static inline void decode_chunk2_p5(const uint8_t * sb, int c, __m256i Wc[8][2])
     }
 }
 
+// U5: row half h of code vector q = the low nibbles of bytes 16h .. 16h+15 of its nibble array (rows 4h .. 4h+3), then their
+// high nibbles (rows 8+4h .. 11+4h), with bit 4 from bytes 16h .. and 32+16h .. of the bit-4 bytes (see decode_sub_u5)
+template <int SCALE>
+static inline void decode_chunk2_u5(const uint8_t * sb, int c, __m256i Wc[8][2]) {
+    const uint8_t * cd  = sb + scale_bytes(SCALE) + U5_CHUNK*c;
+    const __m128i   lo4 = _mm_set1_epi8(0x0F);
+    const __m256i   b4  = _mm256_set1_epi8(0x10);
+    for (int h = 0; h < 2; h++) {
+        const __m256i hb = _mm256_loadu2_m128i((const __m128i *) (cd + 256 + 32 + 16*h), (const __m128i *) (cd + 256 + 16*h));
+        for (int q = 0; q < 8; q++) {
+            const __m128i nib = _mm_loadu_si128((const __m128i *) (cd + 32*q + 16*h));
+            const __m256i n = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(nib, 4), lo4), _mm_and_si128(nib, lo4));
+            const __m256i x = q <= 4 ? _mm256_sll_epi16(hb, _mm_cvtsi32_si128(4 - q)) : _mm256_srl_epi16(hb, _mm_cvtsi32_si128(q - 4));
+            Wc[q][h] = _mm256_or_si256(n, _mm256_and_si256(x, b4));
+        }
+    }
+}
+
 // chunk c of a sub-block, as 8 code vectors of two row halves
 template <int NPARTS, int SCALE>
 static inline void decode_chunk2(const uint8_t * sb, int c, __m256i Wc[8][2]) {
     if constexpr (NPARTS == P5) {
         decode_chunk2_p5<SCALE>(sb, c, Wc);
+        return;
+    } else if constexpr (NPARTS == U5) {
+        decode_chunk2_u5<SCALE>(sb, c, Wc);
         return;
     }
     constexpr size_t SCALE_BYTES = scale_bytes(SCALE);
@@ -1639,9 +1824,10 @@ static inline void chunk_dot2(const __m256i Wc[8][2], const act_chunk * const * 
         }
     }
 #else
-    // int16 sums of G vpmaddubsw stay below 2^15: |y| <= 127, codes <= 2, 8, 26, 80 (two products a vpmaddubsw lane)
-    constexpr int G = NPARTS == 4 ? 1 : NPARTS == 3 ? 4 : 8;
-    static_assert(G*2*127*(NPARTS == P5 ? 4 : NPARTS == 1 ? 2 : NPARTS == 2 ? 8 : NPARTS == 3 ? 26 : 80) < 32768,
+    // int16 sums of G vpmaddubsw stay below 2^15: |y| <= 127, codes <= 2, 8, 26, 80 (two products a vpmaddubsw lane);
+    // U5's 5-bit fields reach 31 (27 .. 31 are never written, but a field can hold them): 4 x 2 x 31 x 127 < 2^15
+    constexpr int G = NPARTS == 4 ? 1 : NPARTS == 3 || NPARTS == U5 ? 4 : 8;
+    static_assert(G*2*127*(NPARTS == P5 ? 4 : NPARTS == 1 ? 2 : NPARTS == 2 ? 8 : NPARTS == 3 ? 26 : NPARTS == U5 ? 31 : 80) < 32768,
                   "the vpmaddubsw int16 sums of a group overflow");
     const __m256i ones = _mm256_set1_epi16(1);
     for (int q0 = 0; q0 < 8; q0 += G) {
@@ -1919,12 +2105,13 @@ static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chu
     constexpr int offset = code_offset(NPARTS);
     if (nc == 1) {
 #if defined(__AVXVNNI__)
-        if constexpr (NPARTS != P5) {
-            group_dot1_t2<NPARTS, SCALE>(grp, nsub, act[0], out[0]);
-        } else {
+        if constexpr (NPARTS == P5) {
             group_dot1_p5_t2<SCALE>(grp, nsub, act[0], out[0]);
+            return;
+        } else if constexpr (NPARTS != U5) {
+            group_dot1_t2<NPARTS, SCALE>(grp, nsub, act[0], out[0]);
+            return;
         }
-        return;
 #endif
         group_dot1_2<NPARTS, SCALE>(grp, nsub, act[0], out[0]);
         return;
@@ -2107,7 +2294,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         };
         if (ncols >= params->nth) {
             for (int64_t col = params->ith; col < ncols; col += params->nth) {
-                act_row(col_x(col), act + col*nchunk, K, NPARTS == P5);
+                act_row(col_x(col), act + col*nchunk, K, NPARTS == P5 || NPARTS == U5);
             }
         } else {
             // fewer columns than threads (decode): every thread converts its slice of each column's chunks, instead of
@@ -2115,7 +2302,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
             const int64_t c0 = (params->ith*nchunk)/params->nth;
             const int64_t c1 = ((params->ith + 1)*nchunk)/params->nth;
             for (int64_t col = 0; col < ncols && c0 < c1; col++) {
-                act_row(col_x(col) + c0*QK8_0, act + col*nchunk + c0, (c1 - c0)*QK8_0, NPARTS == P5);
+                act_row(col_x(col) + c0*QK8_0, act + col*nchunk + c0, (c1 - c0)*QK8_0, NPARTS == P5 || NPARTS == U5);
             }
         }
         return act;
@@ -2295,6 +2482,7 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
     static const tensor_traits<1, SC_F16X2> t3_3(GGML_TYPE_T3_3);
     static const tensor_traits<3, SC_F16>   u27_1(GGML_TYPE_U27_1);
     static const tensor_traits<4, SC_F16>   u81_1(GGML_TYPE_U81_1);
+    static const tensor_traits<U5, SC_F16>  u27_2(GGML_TYPE_U27_2);
     static const tensor_traits<P5, SC_F16>   p5_1(GGML_TYPE_P5_1);
     if (cur->ne[0] % SUB != 0 || cur->ne[1] % ROWS != 0) {
         return nullptr;
@@ -2308,6 +2496,7 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
         case GGML_TYPE_T3_3:  return &t3_3;
         case GGML_TYPE_U27_1: return &u27_1;
         case GGML_TYPE_U81_1: return &u81_1;
+        case GGML_TYPE_U27_2: return &u27_2;
         case GGML_TYPE_P5_1:  return &p5_1;
         default:              return nullptr;
     }

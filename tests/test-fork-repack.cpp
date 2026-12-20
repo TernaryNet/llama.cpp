@@ -56,6 +56,8 @@ static void fill_weights(std::vector<uint8_t> & w, ggml_type type, int wmode, st
     std::vector<size_t> so;
     if (type == GGML_TYPE_U27_1 || type == GGML_TYPE_U81_1) {
         so = {0};
+    } else if (type == GGML_TYPE_U27_2) {
+        so = {80};
     } else if (type == GGML_TYPE_T3_3) {
         so = {0, 2};
     } else if (type == GGML_TYPE_P5_1) {
@@ -362,6 +364,7 @@ int main() {
         { GGML_TYPE_T3_3, 2560 }, { GGML_TYPE_T3_3, 640 }, { GGML_TYPE_T3_3, 128 },
         { GGML_TYPE_U27_1, 1024 }, { GGML_TYPE_U27_1, 128 },
         { GGML_TYPE_U81_1, 2048 }, { GGML_TYPE_U81_1, 128 },
+        { GGML_TYPE_U27_2, 1024 }, { GGML_TYPE_U27_2, 128 },
         { GGML_TYPE_P5_1, 2560 }, { GGML_TYPE_P5_1, 640 }, { GGML_TYPE_P5_1, 128 },
     };
     int fails = 0, cases = 0, skips = 0;
