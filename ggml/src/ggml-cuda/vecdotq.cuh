@@ -3,6 +3,7 @@
 #include "common.cuh"
 
 #include <cstdint>
+#include <type_traits>
 
 static __device__ __forceinline__ int get_int_b1(const void * x, const int & i32) {
     const uint8_t * x8 = (const uint8_t *) x;
@@ -114,6 +115,7 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
 
 #define VDR_U27_1_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
 #define VDR_U27_1_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
+#define VDR_U27_2_Q8_1_MMVQ 1  // fork: as U27_1
 #define VDR_U81_1_Q8_1_MMVQ 1  // fork: as U27_1
 #define VDR_U81_1_Q8_1_MMQ  4
 
@@ -1082,12 +1084,53 @@ static __device__ __forceinline__ uint32_t u81_1_decode_chunk(const block_u81_1 
 }
 
 // the chunk decode of the two types with three and four parts, by block type
+// U27_2 (fork): the 8 dp4a operands of chunk c (0..3) of a block: the codes -13..13 as int8 lanes. Operand i (weights
+// 4i..4i+3 of the chunk) is bits 20i..20i+19 of the chunk's 160 bits, four 5-bit fields of code + 13: they are spread
+// to byte lanes, and (v + 0x73737373) ^ 0x80808080 turns lanes 0..26 into int8 -13..13 (no carry between lanes). A block
+// is 2-byte aligned (82 bytes), so the ten 16-bit words of the chunk are loaded one by one. Returns the scale (fp16) in
+// the low 16 bits, as u27_1_decode_chunk.
+static __device__ __forceinline__ uint32_t u27_2_spread(const uint32_t f) {
+    const uint32_t y = (f & 0x000003FFu) | ((f << 6) & 0x03FF0000u);
+    return (y & 0x001F001Fu) | ((y << 3) & 0x1F001F00u);
+}
+
+static __device__ __forceinline__ uint32_t u27_2_decode_chunk(const block_u27_2 * __restrict__ bx, const int c, int * __restrict__ v) {
+    const uint16_t * b16 = (const uint16_t *) bx;
+    const uint32_t q0 = b16[10*c + 0] | ((uint32_t) b16[10*c + 1] << 16);
+    const uint32_t q1 = b16[10*c + 2] | ((uint32_t) b16[10*c + 3] << 16);
+    const uint32_t q2 = b16[10*c + 4] | ((uint32_t) b16[10*c + 5] << 16);
+    const uint32_t q3 = b16[10*c + 6] | ((uint32_t) b16[10*c + 7] << 16);
+    const uint32_t q4 = b16[10*c + 8] | ((uint32_t) b16[10*c + 9] << 16);
+    uint32_t f[8];
+    f[0] = q0;
+    f[1] = (q0 >> 20) | (q1 << 12);
+    f[2] = q1 >> 8;
+    f[3] = (q1 >> 28) | (q2 << 4);
+    f[4] = (q2 >> 16) | (q3 << 16);
+    f[5] = q3 >> 4;
+    f[6] = (q3 >> 24) | (q4 << 8);
+    f[7] = q4 >> 12;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        v[i] = (int) ((u27_2_spread(f[i]) + 0x73737373u) ^ 0x80808080u);
+    }
+    return (uint32_t) b16[40];
+}
+
 static __device__ __forceinline__ uint32_t trit_parts_decode_chunk(const block_u27_1 * __restrict__ bx, const int c, int * __restrict__ v) {
     return u27_1_decode_chunk(bx, c, v);
+}
+static __device__ __forceinline__ uint32_t trit_parts_decode_chunk(const block_u27_2 * __restrict__ bx, const int c, int * __restrict__ v) {
+    return u27_2_decode_chunk(bx, c, v);
 }
 static __device__ __forceinline__ uint32_t trit_parts_decode_chunk(const block_u81_1 * __restrict__ bx, const int c, int * __restrict__ v) {
     return u81_1_decode_chunk(bx, c, v);
 }
+
+// the block of the types that trit_parts_decode_chunk decodes
+template <ggml_type type>
+using trit_parts_block_t = typename std::conditional<type == GGML_TYPE_U81_1, block_u81_1,
+        typename std::conditional<type == GGML_TYPE_U27_2, block_u27_2, block_u27_1>::type>::type;
 
 static __device__ __forceinline__ float vec_dot_u81_1_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
@@ -1118,6 +1161,26 @@ static __device__ __forceinline__ float vec_dot_u27_1_q8_1(
 
     int v[8];
     const uint32_t w0 = u27_1_decode_chunk(bx, iqs, v);
+
+    int sumi = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        sumi = ggml_cuda_dp4a(v[i], get_int_b4(by->qs, i), sumi);
+    }
+    const float d = __half2float(__ushort_as_half((unsigned short) (w0 & 0xFFFFu)));
+    return d*__low2float(by->ds) * ((float) sumi);
+}
+
+static __device__ __forceinline__ float vec_dot_u27_2_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    // U27_2 (fork, group 128): iqs selects the 32-weight chunk (0..3), against one q8_1 block. dp4a on the signed codes:
+    // the integer sum is exact, as for Q8_0 (no offset term).
+    const block_u27_2 * bx = (const block_u27_2 *) vbq + kbx;
+    const block_q8_1 * by = bq8_1 + iqs;
+
+    int v[8];
+    const uint32_t w0 = u27_2_decode_chunk(bx, iqs, v);
 
     int sumi = 0;
 #pragma unroll
