@@ -2015,6 +2015,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     case GGML_TYPE_Q8_0:
                     case GGML_TYPE_TQ2_0:
                     case GGML_TYPE_U27_1:
+                    case GGML_TYPE_U27_2:
                     case GGML_TYPE_U81_1:
                     case GGML_TYPE_T3_2:
                     case GGML_TYPE_P5_1:

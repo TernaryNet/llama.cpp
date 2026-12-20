@@ -840,6 +840,42 @@ void dequantize_u27_1(device const block_u27_1 * xb, short il, thread type4x4 & 
 }
 
 template <typename type4x4>
+void dequantize_u27_2(device const block_u27_2 * xb, short il, thread type4x4 & reg) {
+    // il is 0...7 for QK_U27_2 = 128 => chunk of 32 is il/2, its first or second 16 weights il%2
+    const short c = il/2;
+    const short h = il%2;
+    const float d = xb->d;
+
+    // the 160 bits of the chunk; float4 i of it (weights 4i..4i+3) is bits 20i..20i+19, four 5-bit fields
+    device const ushort * q = xb->q + 10*c;
+
+    const uint q0 = (uint) q[0] | ((uint) q[1] << 16);
+    const uint q1 = (uint) q[2] | ((uint) q[3] << 16);
+    const uint q2 = (uint) q[4] | ((uint) q[5] << 16);
+    const uint q3 = (uint) q[6] | ((uint) q[7] << 16);
+    const uint q4 = (uint) q[8] | ((uint) q[9] << 16);
+
+    const uint4 s5 = uint4(0u, 5u, 10u, 15u);
+
+    float4x4 reg_f;
+
+    // the code -13..13 (exact in fp32) times d: one fp32 product, as dequantize_row_u27_2
+    if (h == 0) {
+        reg_f[0] = (float4((uint4(q0) >> s5) & 31u) - 13.0f) * d;
+        reg_f[1] = (float4((uint4((q0 >> 20) | (q1 << 12)) >> s5) & 31u) - 13.0f) * d;
+        reg_f[2] = (float4((uint4(q1 >> 8) >> s5) & 31u) - 13.0f) * d;
+        reg_f[3] = (float4((uint4((q1 >> 28) | (q2 << 4)) >> s5) & 31u) - 13.0f) * d;
+    } else {
+        reg_f[0] = (float4((uint4((q2 >> 16) | (q3 << 16)) >> s5) & 31u) - 13.0f) * d;
+        reg_f[1] = (float4((uint4(q3 >> 4) >> s5) & 31u) - 13.0f) * d;
+        reg_f[2] = (float4((uint4((q3 >> 24) | (q4 << 8)) >> s5) & 31u) - 13.0f) * d;
+        reg_f[3] = (float4((uint4(q4 >> 12) >> s5) & 31u) - 13.0f) * d;
+    }
+
+    reg = (type4x4) reg_f;
+}
+
+template <typename type4x4>
 void dequantize_u81_1(device const block_u81_1 * xb, short il, thread type4x4 & reg) {
     // il is 0...7 for QK_U81_1 = 128 => chunk of 32 is il/2, its first or second 16 weights il%2
     const short c = il/2;
