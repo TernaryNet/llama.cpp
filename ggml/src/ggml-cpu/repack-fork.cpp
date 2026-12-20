@@ -1246,8 +1246,27 @@ static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chu
 // columns from which the SME thread takes a product or an expert (Apple M4: T3_2 / P5_1 / U27_1 [2048 -> 512] at 16
 // columns 1545 / 1665 / 2128 us against the NEON digit form's 1526 / 1119 / 1463, at 32 1736 / 1855 / 2275 against
 // 1884 / 2012 / 2370). The SME unit is shared by a cluster's cores and one thread keeps it busy, so one thread (the
-// first) takes the SME path while the others take groups in the NEON digit form, from a shared counter.
+// first) takes the SME path while the others take groups in the NEON digit form. The split is fixed for a given thread
+// count (sme_share), so outputs are bitwise reproducible for a given thread count; another thread count changes which
+// groups take the SME path, and so their float order.
 static constexpr int SME_MIN = 32;
+
+// one thread on the SME unit does about the work of SME_SPEED threads in the NEON digit form (M4, [2048 -> 2048] x 512
+// columns: 4.4 against ~20 ms a thread); with nth threads it takes this share of nt tasks
+static constexpr int SME_SPEED = 5;
+static int64_t sme_share(int64_t nt, int nth) {
+    return nth <= 1 ? nt : nt*SME_SPEED/(SME_SPEED + nth - 1);
+}
+
+// the SME code takes a 512-bit streaming vector (16 floats: the 16-row tiles, the 16-column blocks); the architecture
+// allows 128 .. 2048 bits, set per process on Linux. Any other length takes the NEON paths.
+__arm_locally_streaming static uint64_t sme_vector_words() {
+    return svcntsw();
+}
+static bool sme_ok() {
+    static const bool ok = sme_vector_words() == 16;
+    return ok;
+}
 
 // weight t of a chunk in the digit form's order (lane t of act_vecs's y0, y1) as 4 column floats a vector, 4 columns
 // at a time: A[(b*K + t)*16 + j % 16] for the columns of block b; columns nc .. of the last block are zero. Columns
@@ -1960,7 +1979,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
             case GGML_OP_MUL_MAT:
                 size = act;
 #if defined(GGML_FORK_REPACK_SME)
-                if (src1->ne[1] >= SME_MIN) {
+                if (src1->ne[1] >= SME_MIN && sme_ok()) {
                     size += sme_cols_floats(src1->ne[1], src1->ne[0])*src1->ne[2]*sizeof(float) + 64;
                 }
 #endif
@@ -2001,8 +2020,12 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
   private:
 #if defined(GGML_FORK_REPACK_SME)
     // the SME path's columns as float blocks of 16 (pack_sme), in this thread's buffer: once per product (or expert)
-    static const float * pack_thread(int nc, const act_chunk * const * act, int64_t nchunk) {
+    static std::vector<float> & pack_buf() {
         static thread_local std::vector<float> buf;
+        return buf;
+    }
+    static const float * pack_thread(int nc, const act_chunk * const * act, int64_t nchunk) {
+        std::vector<float> & buf = pack_buf();
         const int n16 = (nc + 15)/16*16;
         buf.resize((size_t) n16*nchunk*QK8_0);
         pack_sme(nc, act, nchunk, buf.data(), 0, n16);
@@ -2012,8 +2035,8 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
     // floats of one i12's packed columns, and the SME path's extra work buffer for MUL_MAT
     static size_t sme_cols_floats(int64_t ne11, int64_t K) { return (size_t) (ne11 + 15)/16*16*K; }
 
-    // MUL_MAT with at least SME_MIN columns: the columns packed once (by all threads), then the groups from a counter:
-    // the first thread by SME, the others in the digit form
+    // MUL_MAT with at least SME_MIN columns: the columns packed once (by all threads), then the groups: the first
+    // sme_share of them by SME on the first thread, the rest in the digit form split over the others
     void forward_mul_mat_sme(ggml_compute_params * params, ggml_tensor * op, act_chunk * act) {
         const ggml_tensor * src0 = op->src[0];
         const ggml_tensor * src1 = op->src[1];
@@ -2038,13 +2061,18 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
             }
             pack_sme((int) ne11, acols.data(), nchunk, A + i12*ncf, (int) (4*q), (int) (4*q + 4));
         }
-        if (params->ith == 0) {
-            ggml_threadpool_chunk_set(params->threadpool, params->nth);
-        }
         ggml_barrier(params->threadpool);
 
+        const int     nth   = params->nth;
+        const int64_t nt    = ne12*ngroup;
+        const int64_t n_sme = sme_share(nt, nth);
+        int64_t t0 = 0, t1 = n_sme;
+        if (params->ith > 0) {
+            t0 = n_sme + (params->ith - 1)*(nt - n_sme)/(nth - 1);
+            t1 = n_sme + params->ith*(nt - n_sme)/(nth - 1);
+        }
         int64_t last_i12 = -1;
-        for (int64_t cur = params->ith; cur < ne12*ngroup; cur = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+        for (int64_t cur = t0; cur < t1; cur++) {
             const int64_t i12 = cur/ngroup, g = cur % ngroup;
             const uint8_t * w = (const uint8_t *) src0->data + (i12/r2)*nb02 + g*ROWS*nb01;
             if (i12 != last_i12) {
@@ -2105,7 +2133,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
 
         act_chunk * act = convert_src1(params, src1);
 #if defined(GGML_FORK_REPACK_SME)
-        if (ne11 >= SME_MIN) {
+        if (ne11 >= SME_MIN && sme_ok()) {
             forward_mul_mat_sme(params, op, act);
             return;
         }
@@ -2173,31 +2201,37 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                     counts[e]++;
                 }
             }
-#if defined(GGML_FORK_REPACK_SME)
-            ggml_threadpool_chunk_set(params->threadpool, params->nth);
-#endif
         }
         ggml_barrier(params->threadpool);
 
 #if defined(GGML_FORK_REPACK_SME)
-        // an expert with SME_MIN columns or more (the prompt): the (expert, group) pairs from a counter, the first
-        // thread taking those experts by SME (its packed columns kept while it stays on the expert)
-        std::vector<int32_t> busy;
-        int64_t cmax = 0;
+        // experts with SME_MIN columns or more (the prompt): their (expert, group) tasks, in expert order, the first
+        // sme_share of them by SME on the first thread (its packed columns kept while it stays on an expert); the other
+        // threads split the rest and the tasks of the smaller experts, in the digit form
+        std::vector<int32_t> big, small;
         for (int64_t e = 0; e < n_as; e++) {
-            if (counts[e] > 0) {
-                busy.push_back((int32_t) e);
-                cmax = std::max(cmax, counts[e]);
+            if (counts[e] >= SME_MIN) {
+                big.push_back((int32_t) e);
+            } else if (counts[e] > 0) {
+                small.push_back((int32_t) e);
             }
         }
-        if (cmax >= SME_MIN) {
+        if (!big.empty() && sme_ok()) {
+            const int     nth   = params->nth;
+            const int64_t nbig  = (int64_t) big.size()*ngroup;
+            const int64_t nt    = nbig + (int64_t) small.size()*ngroup;
+            const int64_t n_sme = sme_share(nbig, nth);
+            int64_t t0 = 0, t1 = nth == 1 ? nt : n_sme;
+            if (params->ith > 0) {
+                t0 = n_sme + (params->ith - 1)*(nt - n_sme)/(nth - 1);
+                t1 = n_sme + params->ith*(nt - n_sme)/(nth - 1);
+            }
             std::vector<const act_chunk *> acols;
             std::vector<float *> outs;
             const float * A = nullptr;
             int64_t last_e = -1;
-            const int64_t ntask = (int64_t) busy.size()*ngroup;
-            for (int64_t cur = params->ith; cur < ntask; cur = ggml_threadpool_chunk_add(params->threadpool, 1)) {
-                const int64_t e = busy[cur/ngroup], g = cur % ngroup, cnt = counts[e];
+            for (int64_t cur = t0; cur < t1; cur++) {
+                const int64_t e = cur < nbig ? big[cur/ngroup] : small[(cur - nbig)/ngroup], g = cur % ngroup, cnt = counts[e];
                 if (e != last_e) {
                     acols.resize(cnt);
                     outs.resize(cnt);
@@ -2205,7 +2239,8 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                         const int32_t * sl = slots + 2*(e*cap + k);
                         acols[k] = act + ((sl[0] % ne11) + sl[1]*ne11)*nchunk;
                     }
-                    A = params->ith == 0 && cnt >= SME_MIN ? pack_thread((int) cnt, acols.data(), nchunk) : nullptr;
+                    // the SME tasks are the first thread's before n_sme (with one thread: every big expert's)
+                    A = params->ith == 0 && cur < n_sme ? pack_thread((int) cnt, acols.data(), nchunk) : nullptr;
                     last_e = e;
                 }
                 for (int64_t k = 0; k < cnt; k++) {
@@ -2218,6 +2253,10 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                 } else {
                     group_dot_n<NPARTS, SCALE>((int) cnt, w, nsub, acols.data(), outs.data());
                 }
+            }
+            // the packed columns (up to the batch's tokens x K floats) are not kept past the op
+            if (params->ith == 0) {
+                std::vector<float>().swap(pack_buf());
             }
             return;
         }
