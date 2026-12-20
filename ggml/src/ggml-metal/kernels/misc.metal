@@ -846,6 +846,9 @@ kernel void kernel_dsv4_hc_post_nocomb_f32(
     float post_lane = 0.0f;
     if (tiisg < hc) {
         post_lane = *(device const float *) (post + tiisg*args.nb_p0 + it*args.nb_p1);
+        if (args.post_sigmoid) {
+            post_lane = args.post_scale*(1.0f/(1.0f + exp(-post_lane)));
+        }
     }
 
     float post_reg[hc];
@@ -884,6 +887,9 @@ kernel void kernel_dsv4_hc_post_f32(
     float coeff_lane = 0.0f;
     if (tiisg < hc) {
         coeff_lane = *(device const float *) (post + tiisg*args.nb_p0 + it*args.nb_p1);
+        if (args.post_sigmoid) {
+            coeff_lane = args.post_scale*(1.0f/(1.0f + exp(-coeff_lane)));
+        }
     } else if (tiisg < hc + hc*hc) {
         const ushort idx  = tiisg - hc;
         const ushort idst = idx & 3;

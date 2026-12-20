@@ -888,16 +888,22 @@ int ggml_metal_op_acc(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+static int ggml_metal_op_hc_post_gate(ggml_metal_op_t ctx, int idx, int n);
+
 int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
-    // the sigmoid and sqrt(softplus) TOPK_MOE fusions anchor at the gating unary node
+    // the sigmoid and sqrt(softplus) TOPK_MOE fusions anchor at the gating unary node, the hc_post gate at its sigmoid
     if (op->op == GGML_OP_UNARY && ctx->use_fusion() &&
         (ggml_get_unary_op(op) == GGML_UNARY_OP_SOFTPLUS || ggml_get_unary_op(op) == GGML_UNARY_OP_SIGMOID)) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TOPK_MOE) {
             return ggml_metal_op_topk_moe(ctx, idx);
+        }
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_HC_POST_GATE) {
+            ctx->count_fusions(fusion);
+            return ggml_metal_op_hc_post_gate(ctx, idx, n);
         }
     }
 
@@ -1638,7 +1644,23 @@ int ggml_metal_op_top_k_mask(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+static int ggml_metal_op_dsv4_hc_impl(ggml_metal_op_t ctx, int idx, const ggml_tensor * post_gate, float post_scale);
+
 int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
+    return ggml_metal_op_dsv4_hc_impl(ctx, idx, nullptr, 1.0f);
+}
+
+// SIGMOID -> SCALE -> DSV4_HC_POST from the SIGMOID at idx (GGML_METAL_FUSION_HC_POST_GATE): the hc_post kernel reads the
+// sigmoid's input as its post weights and makes scale*sigmoid of them
+static int ggml_metal_op_hc_post_gate(ggml_metal_op_t ctx, int idx, int n) {
+    const ggml_tensor * sig = ctx->node(idx);
+    const ggml_tensor * sc  = ctx->node(idx + 1);
+    ggml_metal_op_dsv4_hc_impl(ctx, idx + n - 1, sig->src[0], ggml_get_op_params_f32(sc, 0));
+    return n;
+}
+
+// post_gate: the fused weights' input (see ggml_metal_op_hc_post_gate), else nullptr
+static int ggml_metal_op_dsv4_hc_impl(ggml_metal_op_t ctx, int idx, const ggml_tensor * post_gate, float post_scale) {
     ggml_tensor * op = ctx->node(idx);
 
     ggml_metal_encoder_t enc = ctx->enc;
@@ -1723,7 +1745,7 @@ int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
             {
                 const ggml_tensor * x        = op->src[0];
                 const ggml_tensor * residual = op->src[1];
-                const ggml_tensor * post     = op->src[2];
+                const ggml_tensor * post     = post_gate ? post_gate : op->src[2];
                 const ggml_tensor * comb     = op->src[3];
 
                 GGML_ASSERT(x->type        == GGML_TYPE_F32);
@@ -1748,6 +1770,8 @@ int ggml_metal_op_dsv4_hc(ggml_metal_op_t ctx, int idx) {
                     /*.nb_d0    =*/ op->nb[0],
                     /*.nb_d1    =*/ op->nb[1],
                     /*.nb_d2    =*/ op->nb[2],
+                    /*.post_sigmoid =*/ post_gate ? 1 : 0,
+                    /*.post_scale   =*/ post_scale,
                 };
 
                 ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);

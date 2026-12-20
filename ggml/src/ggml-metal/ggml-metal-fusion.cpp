@@ -339,6 +339,34 @@ static bool ggml_metal_fusion_check_fwht_signs(
     return true;
 }
 
+// SIGMOID -> SCALE -> DSV4_HC_POST: scale_out*sigmoid(x) as the hc_post weights, made by the hc_post kernel (as
+// CUDA's ggml_cuda_match_hc_post_gate). The hc_post reads the SCALE as its src[2], not as src[0] / src[1], so this is not
+// an elision chain: the checks live here (unsafe = true).
+static bool ggml_metal_fusion_check_hc_post_gate(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(mode);
+
+    const ggml_tensor * sig  = nodes[0];
+    const ggml_tensor * sc   = nodes[1];
+    const ggml_tensor * post = nodes[2];
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sc->op != GGML_OP_SCALE ||
+            sc->src[0] != sig || ggml_get_op_params_f32(sc, 1) != 0.0f || post->op != GGML_OP_DSV4_HC_POST || post->src[2] != sc) {
+        return false;
+    }
+    if (sig->src[0]->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 ||
+            !ggml_are_same_shape(sig->src[0], sc) || ((sig->flags | sc->flags) & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    // nothing but the chain reads the sigmoid and the scaled weights
+    return ggml_node_get_use_count(gf, node_idxs[idx]) == 1 && ggml_node_get_use_count(gf, node_idxs[idx + 1]) == 1;
+}
+
 // MUL + SIN + SQR + MUL + ADD (snake activation)
 static bool ggml_metal_fusion_check_snake(
         const ggml_metal_fusion       * fusion,
@@ -891,6 +919,8 @@ static const std::vector<ggml_op> ops_ssm_conv_silu = { GGML_OP_SSM_CONV, GGML_O
 
 static const std::vector<ggml_op> ops_fwht_signs = { GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
 
+static const std::vector<ggml_op> ops_hc_post_gate = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
 static const std::vector<ggml_op> ops_moe_reduce_2 = {
     GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_ADD
 };
@@ -972,6 +1002,8 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
 
     { GGML_METAL_FUSION_FWHT_SIGNS, ops_fwht_signs, {}, true, ggml_metal_fusion_check_fwht_signs },
+
+    { GGML_METAL_FUSION_HC_POST_GATE, ops_hc_post_gate, {}, true, ggml_metal_fusion_check_hc_post_gate },
 };
 
 // ---- alloc deps -----------------------------------------------------------
