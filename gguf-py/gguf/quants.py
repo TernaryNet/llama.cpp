@@ -890,8 +890,9 @@ class U27_1(__Quant, qtype=GGMLQuantizationType.U27_1):
                     byte[32 * c + 4 * i + k], digit[32 * c + 4 * i + k] = b, n
         return byte, digit
 
-    @classmethod
-    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+    @staticmethod
+    def find_codes(blocks: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        # the codes (-13..13, float32) and the scale (float32) of every block
         n_blocks = blocks.shape[0]
         x = blocks.astype(np.float32)
         amax = np.abs(x).max(axis=-1)
@@ -931,6 +932,13 @@ class U27_1(__Quant, qtype=GGMLQuantizationType.U27_1):
                 best[better], bd[better], bq[better] = err[better], dc[better], qk[better]
             q[rest], d[rest] = bq, bd
 
+        return q, d
+
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+        q, d = cls.find_codes(blocks)
+
         u = (q + 13).astype(np.int64)
         byte, digit = cls._slots()
         out = np.empty((n_blocks, 80), dtype=np.uint8)
@@ -944,17 +952,60 @@ class U27_1(__Quant, qtype=GGMLQuantizationType.U27_1):
         return out
 
     @classmethod
+    def unpack_codes(cls, blocks: np.ndarray) -> np.ndarray:
+        # the codes + 13 (0..26) of every block, in weight order
+        byte, digit = cls._slots()
+        pw = np.array([1, 3, 9, 27, 81], dtype=np.uint16)[digit]
+        t = [(((blocks[:, p[byte]].astype(np.uint16) * pw) & 0xFF) * 3) >> 8 for p in cls._PARTS]
+        return (9 * t[0] + 3 * t[1] + t[2]).astype(np.uint8)
+
+    @classmethod
     def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
         d, _ = np.hsplit(blocks, [2])
 
         d = d.view(np.float16).astype(np.float32)
 
-        byte, digit = cls._slots()
-        pw = np.array([1, 3, 9, 27, 81], dtype=np.uint16)[digit]
-        t = [(((blocks[:, p[byte]].astype(np.uint16) * pw) & 0xFF) * 3) >> 8 for p in cls._PARTS]
-        codes = 9 * t[0].astype(np.int32) + 3 * t[1].astype(np.int32) + t[2].astype(np.int32) - 13
+        codes = cls.unpack_codes(blocks).astype(np.int32) - 13
 
         return d * codes.astype(np.float32)
+
+
+class U27_2(__Quant, qtype=GGMLQuantizationType.U27_2):
+    # fork (id 71): the 128 27-level weights of U27_1 in 82 bytes: the codes + 13 (0..26) as 5-bit fields in weight
+    # order, a little-endian bit stream of 80 bytes (weight j is bits 5j..5j+4), then d (f16). Quantizer: the scale and
+    # the codes of U27_1, so both types dequantize to the same floats.
+    @staticmethod
+    def pack(u: np.ndarray, d: np.ndarray) -> np.ndarray:
+        # u: the codes + 13 (n_blocks, 128); d: the scale as two bytes (n_blocks, 2)
+        n_blocks = u.shape[0]
+        bits = ((u.astype(np.uint8)[:, :, None] >> np.arange(5, dtype=np.uint8)) & 1).reshape(n_blocks, 640)
+        out = np.empty((n_blocks, 82), dtype=np.uint8)
+        out[:, :80] = np.packbits(bits, axis=-1, bitorder="little")
+        out[:, 80:] = d
+        return out
+
+    @classmethod
+    def from_u27_1(cls, blocks: np.ndarray) -> np.ndarray:
+        # the U27_2 blocks holding the weights of U27_1 blocks (n_blocks, 80): lossless
+        return cls.pack(U27_1.unpack_codes(blocks), blocks[:, 0:2])
+
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+        q, d = U27_1.find_codes(blocks)
+        return cls.pack((q + 13).astype(np.uint8), d.astype(np.float16).view(np.uint8).reshape(n_blocks, 2))
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+        codes, d = np.hsplit(blocks, [80])
+
+        d = d.view(np.float16).astype(np.float32)
+
+        bits = np.unpackbits(codes, axis=-1, bitorder="little").reshape(n_blocks, 128, 5)
+        u = (bits << np.arange(5, dtype=np.uint8)).sum(axis=-1, dtype=np.int32)
+
+        return d * (u - 13).astype(np.float32)
 
 
 class U81_1(__Quant, qtype=GGMLQuantizationType.U81_1):

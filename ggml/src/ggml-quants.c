@@ -559,6 +559,77 @@ static inline void u27_1_pack_part(const int * GGML_RESTRICT t, uint8_t * GGML_R
     }
 }
 
+// the scale and the 128 codes (-13..13) of one block of U27_1 / U27_2 (see quantize_row_u27_1_ref)
+static float u27_1_block_codes(const float * GGML_RESTRICT xb, int * GGML_RESTRICT q) {
+    float amax = 0.0f;
+    for (int j = 0; j < QK_U27_1; j++) {
+        const float a = fabsf(xb[j]);
+        if (a > amax) amax = a;
+    }
+    float d = 0.0f;
+    int found = 0;
+    if (!(amax > 0.0f)) {
+        for (int j = 0; j < QK_U27_1; j++) {
+            q[j] = signbit(xb[j]) ? -1 : 0;
+        }
+        found = 1;
+    }
+    for (int m = 13; m >= 1 && !found; m--) {
+        const float da = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(amax / (float) m));
+        if (!(da > 0.0f) || !isfinite(da)) {
+            continue;
+        }
+        // +d first; -d reproduces the -0.0 of a negative-scale block's zero codes
+        for (int sgn = 0; sgn < 2 && !found; sgn++) {
+            const float dm = sgn ? -da : da;
+            const float id = 1.0f/dm;
+            int exact = 1;
+            for (int j = 0; j < QK_U27_1; j++) {
+                int v = (int) roundf(xb[j]*id);
+                v = v < -13 ? -13 : (v > 13 ? 13 : v);
+                q[j] = v;
+                const float r = (float) v * dm;
+                if (!(r == xb[j] && !signbit(r) == !signbit(xb[j]))) {
+                    exact = 0;
+                    break;
+                }
+            }
+            if (exact) {
+                d = dm;
+                found = 1;
+            }
+        }
+    }
+    if (!found) {
+        static const float ks[6] = {13.0f, 13.5f, 14.0f, 14.5f, 15.0f, 16.0f};
+        float best_err = INFINITY;
+        for (int c = 0; c < 6; c++) {
+            const float id = ks[c] / amax;
+            int qc[QK_U27_1];
+            float sxq = 0.0f, sqq = 0.0f;
+            for (int j = 0; j < QK_U27_1; j++) {
+                int v = (int) roundf(xb[j]*id);
+                v = v < -13 ? -13 : (v > 13 ? 13 : v);
+                qc[j] = v;
+                sxq += xb[j]*v;
+                sqq += (float) (v*v);
+            }
+            const float dc = sqq > 0.0f ? sxq/sqq : 0.0f;
+            float err = 0.0f;
+            for (int j = 0; j < QK_U27_1; j++) {
+                const float e = xb[j] - dc*qc[j];
+                err += e*e;
+            }
+            if (err < best_err) {
+                best_err = err;
+                d = dc;
+                memcpy(q, qc, sizeof(qc));
+            }
+        }
+    }
+    return d;
+}
+
 // U27_1 reference quantizer. Per block, with amax = max |x|:
 //  1. exact candidates: for m = 13, 12, ..., 1 and then each sign: d = +-fp16(amax / m), code = round(x / d) clipped to
 //     -13..13; the first whose codes * d reproduce every x bit for bit (signed zeros included) wins (a candidate stops
@@ -572,74 +643,8 @@ void quantize_row_u27_1_ref(const float * GGML_RESTRICT x, block_u27_1 * GGML_RE
     assert(k % QK_U27_1 == 0);
     const int64_t nb = k / QK_U27_1;
     for (int64_t i = 0; i < nb; i++) {
-        const float * xb = x + i*QK_U27_1;
-        float amax = 0.0f;
-        for (int j = 0; j < QK_U27_1; j++) {
-            const float a = fabsf(xb[j]);
-            if (a > amax) amax = a;
-        }
         int q[QK_U27_1];
-        float d = 0.0f;
-        int found = 0;
-        if (!(amax > 0.0f)) {
-            for (int j = 0; j < QK_U27_1; j++) {
-                q[j] = signbit(xb[j]) ? -1 : 0;
-            }
-            found = 1;
-        }
-        for (int m = 13; m >= 1 && !found; m--) {
-            const float da = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(amax / (float) m));
-            if (!(da > 0.0f) || !isfinite(da)) {
-                continue;
-            }
-            // +d first; -d reproduces the -0.0 of a negative-scale block's zero codes
-            for (int sgn = 0; sgn < 2 && !found; sgn++) {
-                const float dm = sgn ? -da : da;
-                const float id = 1.0f/dm;
-                int exact = 1;
-                for (int j = 0; j < QK_U27_1; j++) {
-                    int v = (int) roundf(xb[j]*id);
-                    v = v < -13 ? -13 : (v > 13 ? 13 : v);
-                    q[j] = v;
-                    const float r = (float) v * dm;
-                    if (!(r == xb[j] && !signbit(r) == !signbit(xb[j]))) {
-                        exact = 0;
-                        break;
-                    }
-                }
-                if (exact) {
-                    d = dm;
-                    found = 1;
-                }
-            }
-        }
-        if (!found) {
-            static const float ks[6] = {13.0f, 13.5f, 14.0f, 14.5f, 15.0f, 16.0f};
-            float best_err = INFINITY;
-            for (int c = 0; c < 6; c++) {
-                const float id = ks[c] / amax;
-                int qc[QK_U27_1];
-                float sxq = 0.0f, sqq = 0.0f;
-                for (int j = 0; j < QK_U27_1; j++) {
-                    int v = (int) roundf(xb[j]*id);
-                    v = v < -13 ? -13 : (v > 13 ? 13 : v);
-                    qc[j] = v;
-                    sxq += xb[j]*v;
-                    sqq += (float) (v*v);
-                }
-                const float dc = sqq > 0.0f ? sxq/sqq : 0.0f;
-                float err = 0.0f;
-                for (int j = 0; j < QK_U27_1; j++) {
-                    const float e = xb[j] - dc*qc[j];
-                    err += e*e;
-                }
-                if (err < best_err) {
-                    best_err = err;
-                    d = dc;
-                    memcpy(q, qc, sizeof(q));
-                }
-            }
-        }
+        const float d = u27_1_block_codes(x + i*QK_U27_1, q);
         y[i].d = GGML_FP32_TO_FP16(d);
         int ta[QK_U27_1];
         int tb[QK_U27_1];
@@ -675,6 +680,67 @@ size_t quantize_u27_1(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
     GGML_UNUSED(quant_weights);
     quantize_row_u27_1_ref(src, dst, nrow*n_per_row);
     return nrow * ggml_row_size(GGML_TYPE_U27_1, n_per_row);
+}
+
+// U27_2 (fork): the 32 codes (-13..13) of chunk c of a block, in weight order (see ggml-common.h)
+static inline void u27_2_unpack_chunk(const block_u27_2 * GGML_RESTRICT x, int c, int8_t * GGML_RESTRICT q) {
+    uint32_t w[6];
+    for (int j = 0; j < 5; j++) {
+        w[j] = (uint32_t) x->q[10*c + 2*j] | ((uint32_t) x->q[10*c + 2*j + 1] << 16);
+    }
+    w[5] = 0;
+    for (int r = 0; r < 32; r++) {
+        const int p  = 5*r;
+        const int sh = p & 31;
+        uint32_t v = w[p >> 5] >> sh;
+        if (sh > 27) {
+            v |= w[(p >> 5) + 1] << (32 - sh);
+        }
+        q[r] = (int8_t) ((int) (v & 31u) - 13);
+    }
+}
+
+// U27_2 reference quantizer: the scale and the codes of U27_1's (so a row quantized to either type dequantizes to the
+// same floats), packed as 5-bit fields
+void quantize_row_u27_2_ref(const float * GGML_RESTRICT x, block_u27_2 * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_U27_2 == 0);
+    const int64_t nb = k / QK_U27_2;
+    for (int64_t i = 0; i < nb; i++) {
+        int q[QK_U27_2];
+        const float d = u27_1_block_codes(x + i*QK_U27_2, q);
+        y[i].d = GGML_FP32_TO_FP16(d);
+        memset(y[i].q, 0, sizeof(y[i].q));
+        for (int j = 0; j < QK_U27_2; j++) {
+            const uint32_t u = (uint32_t) (q[j] + 13);
+            const int p  = 5*j;
+            const int sh = p & 15;
+            y[i].q[p >> 4] |= (uint16_t) (u << sh);
+            if (sh > 11) {
+                y[i].q[(p >> 4) + 1] |= (uint16_t) (u >> (16 - sh));
+            }
+        }
+    }
+}
+
+void dequantize_row_u27_2(const block_u27_2 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    assert(k % QK_U27_2 == 0);
+    const int64_t nb = k / QK_U27_2;
+    for (int64_t i = 0; i < nb; i++) {
+        const float d = GGML_FP16_TO_FP32(x[i].d);
+        for (int c = 0; c < 4; c++) {
+            int8_t q[32];
+            u27_2_unpack_chunk(&x[i], c, q);
+            for (int r = 0; r < 32; r++) {
+                y[i*QK_U27_2 + 32*c + r] = (float) q[r] * d;
+            }
+        }
+    }
+}
+
+size_t quantize_u27_2(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_u27_2_ref(src, dst, nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_U27_2, n_per_row);
 }
 
 // U81_1 (fork): the 32 codes (-40..40) of chunk c of a block, in weight order: parts a, b, c as U27_1, part e in qse / qhe
@@ -6767,6 +6833,10 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_U27_1:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_u27_1, data, nb);
+            } break;
+        case GGML_TYPE_U27_2:
+            {
+                VALIDATE_ROW_DATA_D_F16_IMPL(block_u27_2, data, nb);
             } break;
         case GGML_TYPE_U81_1:
             {

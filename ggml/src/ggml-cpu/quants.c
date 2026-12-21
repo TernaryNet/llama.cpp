@@ -35,6 +35,10 @@ void quantize_row_u27_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, i
     quantize_row_u27_1_ref(x, y, k);
 }
 
+void quantize_row_u27_2(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_u27_2_ref(x, y, k);
+}
+
 void quantize_row_u81_1(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_u81_1_ref(x, y, k);
 }
@@ -443,6 +447,53 @@ void ggml_vec_dot_u27_1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, 
         for (int c = 0; c < 4; c++) {
             int8_t q[32];
             u27_1_unpack_chunk(&x[i], c, q);
+            const int8_t * GGML_RESTRICT qy = y[4*i + c].qs;
+            int sumi = 0;
+            for (int r = 0; r < 32; r++) {
+                sumi += q[r] * qy[r];
+            }
+            sumb += GGML_CPU_FP16_TO_FP32(y[4*i + c].d) * (float) sumi;
+        }
+        sumf += GGML_CPU_FP16_TO_FP32(x[i].d) * sumb;
+    }
+    *s = sumf;
+}
+
+// U27_2 (fork): the 32 codes (-13..13) of chunk c of a block, in weight order (see ggml-common.h)
+static inline void u27_2_unpack_chunk(const block_u27_2 * GGML_RESTRICT x, int c, int8_t * GGML_RESTRICT q) {
+    uint32_t w[6];
+    for (int j = 0; j < 5; j++) {
+        w[j] = (uint32_t) x->q[10*c + 2*j] | ((uint32_t) x->q[10*c + 2*j + 1] << 16);
+    }
+    w[5] = 0;
+    for (int r = 0; r < 32; r++) {
+        const int p  = 5*r;
+        const int sh = p & 31;
+        uint32_t v = w[p >> 5] >> sh;
+        if (sh > 27) {
+            v |= w[(p >> 5) + 1] << (32 - sh);
+        }
+        q[r] = (int8_t) ((int) (v & 31u) - 13);
+    }
+}
+
+// U27_2 (fork) x Q8_0, scalar: one U27_2 block (128 weights) against four Q8_0 blocks.
+void ggml_vec_dot_u27_2_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    assert(n % QK_U27_2 == 0);
+    const block_u27_2 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_U27_2;
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        float sumb = 0.0f;
+        for (int c = 0; c < 4; c++) {
+            int8_t q[32];
+            u27_2_unpack_chunk(&x[i], c, q);
             const int8_t * GGML_RESTRICT qy = y[4*i + c].qs;
             int sumi = 0;
             for (int r = 0; r < 32; r++) {

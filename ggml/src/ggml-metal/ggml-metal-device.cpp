@@ -1054,7 +1054,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     return res;
 }
 
-// the mat-vec of the fork's block types (U27_1, U81_1, T3_2, T3_1, P5_1): rows of fewer than 32 chunks are split over the
+// the mat-vec of the fork's block types (U27_1, U27_2, U81_1, T3_2, T3_1, P5_1): rows of fewer than 32 chunks are split over the
 // lanes of a simdgroup. A product of few rows is bound by the length of a thread's loop and not by the GPU, so its
 // simdgroups take fewer rows each.
 static void ggml_metal_part_mv_shape(int64_t ne00, int64_t n_rows, int & nr0, bool & split) {
@@ -1277,6 +1277,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                 nr0 = N_R0_TQ2_0;
             } break;
         case GGML_TYPE_U27_1:
+        case GGML_TYPE_U27_2:
             {
                 nsg = N_SG_U27_1;
                 ggml_metal_part_mv_shape(ne00, ne01, nr0, split);
@@ -1321,6 +1322,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
     // these kernels take two rows of src1 a thread (the weights of a chunk are decoded once)
     switch (tsrc0) {
         case GGML_TYPE_U27_1:
+        case GGML_TYPE_U27_2:
         case GGML_TYPE_U81_1:
         case GGML_TYPE_T3_2:
         case GGML_TYPE_T3_1:
@@ -1634,6 +1636,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 nr0 = N_R0_TQ2_0;
             } break;
         case GGML_TYPE_U27_1:
+        case GGML_TYPE_U27_2:
             {
                 nsg = N_SG_U27_1;
                 ggml_metal_part_mv_shape(ne00, (int64_t) ne01*op->src[2]->ne[0]*op->src[2]->ne[1], nr0, split);

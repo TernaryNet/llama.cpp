@@ -13094,6 +13094,7 @@ static const ggml_type all_types[] = {
     GGML_TYPE_Q8_0,
     GGML_TYPE_Q1_0,
     GGML_TYPE_U27_1,
+    GGML_TYPE_U27_2,
     GGML_TYPE_U81_1,
     GGML_TYPE_U9_1,
     GGML_TYPE_T3_1,
@@ -13118,6 +13119,7 @@ static const ggml_type base_types[] = {
     GGML_TYPE_Q8_0, // for I8MM tests
     GGML_TYPE_Q1_0,
     GGML_TYPE_U27_1,
+    GGML_TYPE_U27_2,
     GGML_TYPE_U81_1,
     GGML_TYPE_U9_1,
     GGML_TYPE_T3_1,
@@ -13139,6 +13141,7 @@ static const ggml_type other_types[] = {
     GGML_TYPE_Q8_0,
     GGML_TYPE_Q1_0,
     GGML_TYPE_U27_1,
+    GGML_TYPE_U27_2,
     GGML_TYPE_U81_1,
     GGML_TYPE_U9_1,
     GGML_TYPE_T3_1,
@@ -13378,24 +13381,30 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n_tokens : {1, 3}) {
         for (bool tail : {false, true}) {
             test_cases.emplace_back(new test_qwen4_hc_post_norm(GGML_TYPE_U27_1, 2048, n_tokens, tail, true));
+            test_cases.emplace_back(new test_qwen4_hc_post_norm(GGML_TYPE_U27_2, 2048, n_tokens, tail, true));
             test_cases.emplace_back(new test_qwen4_hc_post_norm(GGML_TYPE_Q4_K, 2048, n_tokens, tail, false));
             test_cases.emplace_back(new test_qwen4_hc_post_norm(GGML_TYPE_Q8_0, 1024, n_tokens, tail, true));
             test_cases.emplace_back(new test_qwen4_hc_post_norm(GGML_TYPE_F32, 4096, n_tokens, tail, true));
             test_cases.emplace_back(new test_qwen4_hc_post_norm(GGML_TYPE_Q4_K, 512, n_tokens, tail, true));
         }
         test_cases.emplace_back(new test_qwen4_hc_post_norm(GGML_TYPE_U27_1, 2048, n_tokens, true, true, 8));
+        test_cases.emplace_back(new test_qwen4_hc_post_norm(GGML_TYPE_U27_2, 2048, n_tokens, true, true, 8));
         test_cases.emplace_back(new test_qwen4_hc_post_norm(GGML_TYPE_Q4_K, 1024, n_tokens, true, false, 3));
         test_cases.emplace_back(new test_qwen4_hc_post_norm(GGML_TYPE_Q4_K, 512, n_tokens, true, true, 8));
     }
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U27_1, 128, 32, false, false));
+    test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U27_2, 128, 32, false, false));
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_Q4_K, 128, 32, true, true));
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_F32, 128, 8, false, false));
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_Q4_K, 64, 32, false, false));
     // the rotation of the weight's input behind the gated rows: one kernel at 1024 points, two at other sizes
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U27_1, 128, 32, false, true, 1024));
+    test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U27_2, 128, 32, false, true, 1024));
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U27_1, 128, 32, true, false, 1024));
+    test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U27_2, 128, 32, true, false, 1024));
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U81_1, 128, 8, false, true, 1024));
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U27_1, 128, 32, false, true, 512));
+    test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U27_2, 128, 32, false, true, 512));
     // a rotation of at most 256 points (the simdgroup FWHT kernels), the signs repeating 16 times over the input
     for (int64_t rot_n : {64, 128, 256, 1024}) {
         for (int64_t n_tok : {1, 3}) {
@@ -13415,8 +13424,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qwen4_conv_step(4, 8192, true, 64));
     for (int64_t n_tokens : {1, 3}) {
         test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_U27_1, 2048, 256, n_tokens));
+        test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_U27_2, 2048, 256, n_tokens));
         test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q4_K,  2048, 256, n_tokens));
         test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_U27_1, 512,  128, n_tokens));
+        test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_U27_2, 512,  128, n_tokens));
         test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q5_K,  512,  256, n_tokens));
         test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q4_K,  96,   256, n_tokens));
         test_cases.emplace_back(new test_qwen4_hc_mix(GGML_TYPE_Q8_0,  512,  256, n_tokens));
@@ -14993,7 +15004,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_0, GGML_TYPE_F32, 64, n, 256, {3, 2}, {2, 1}));
         for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
-                                 GGML_TYPE_Q8_0, GGML_TYPE_Q1_0, GGML_TYPE_U27_1, GGML_TYPE_U81_1, GGML_TYPE_U9_1, GGML_TYPE_T3_1, GGML_TYPE_Q2_0, GGML_TYPE_MXFP4, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
+                                 GGML_TYPE_Q8_0, GGML_TYPE_Q1_0, GGML_TYPE_U27_1, GGML_TYPE_U27_2, GGML_TYPE_U81_1, GGML_TYPE_U9_1, GGML_TYPE_T3_1, GGML_TYPE_Q2_0, GGML_TYPE_MXFP4, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
                                  GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_TQ2_0,
                                  GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,
                                  GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
@@ -15656,7 +15667,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_tier_overlap(GGML_TYPE_T3_3, GGML_TYPE_P5_0, 512, 16,  640, n_tok, 2560, true));
         test_cases.emplace_back(new test_tier_overlap(GGML_TYPE_T3_3, GGML_TYPE_P5_0, 512, 16, 2560, n_tok,  640, false));
     }
-    for (ggml_type type_a : {GGML_TYPE_T3_2, GGML_TYPE_U27_1, GGML_TYPE_P5_1, GGML_TYPE_U9_1}) {
+    for (ggml_type type_a : {GGML_TYPE_T3_2, GGML_TYPE_U27_1, GGML_TYPE_U27_2, GGML_TYPE_P5_1, GGML_TYPE_U9_1}) {
         for (int pattern = 0; pattern < 5; ++pattern) {
             for (int64_t n : {1, 4, 16, 64, 257}) {
                 test_cases.emplace_back(new test_mul_mat_id_skip(type_a, 32, 8, false,  512, n, 2048, pattern));
@@ -15677,11 +15688,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t n : {2, 3, 4}) {
         for (int64_t k : {512, 1024, 2048}) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_U27_1, GGML_TYPE_F32, 1027, n, k, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_U27_2, GGML_TYPE_F32, 1027, n, k, {1, 1}, {1, 1}));
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_U81_1, GGML_TYPE_F32, 1027, n, k, {1, 1}, {1, 1}));
         }
-        for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_U27_1, GGML_TYPE_U81_1, GGML_TYPE_T3_2}) {
+        for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_U27_1, GGML_TYPE_U27_2, GGML_TYPE_U81_1, GGML_TYPE_T3_2}) {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 260, n, 8192, {1, 1}, {1, 1}));
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 67,  n, 2048, {1, 1}, {1, 1}));
+        }
+    }
+    // rows of an odd number of blocks (K = 384): with 82-byte blocks every second row of U27_2 starts 2 bytes off a
+    // 4-byte boundary
+    for (ggml_type type_a : {GGML_TYPE_U27_1, GGML_TYPE_U27_2}) {
+        for (int64_t n : {1, 3, 64}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1027, n, 384, {1, 1}, {1, 1}));
         }
     }
     // the two tensors of a split Qwen4 head (40,960 rows of U81_1, 207,360 of U27_1, K = 2048): one token, the few
@@ -15690,6 +15709,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_U81_1, GGML_TYPE_F32, 40960, n, 2048, {1, 1}, {1, 1}));
         if (n <= 4 || n == 16) {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_U27_1, GGML_TYPE_F32, 207360, n, 2048, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_U27_2, GGML_TYPE_F32, 207360, n, 2048, {1, 1}, {1, 1}));
         }
     }
     for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
@@ -17198,7 +17218,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     // Linear attention: qkv+gate 12288 x 2048, beta/alpha 64 x 2048, out 2048 x 4096. Full attention: q 8192 x 2048,
     // k and v 512 x 2048. Shared expert: 512 x 2048 and 2048 x 512. Head: 248320 x 2048.
     // Experts: 256 stacks, top-8, 512 x 2048 and 2048 x 512; pattern 0 skips about 2/3 of the slots (the tiered stacks).
-    for (ggml_type type_a : {GGML_TYPE_U27_1, GGML_TYPE_T3_2, GGML_TYPE_P5_1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K}) {
+    for (ggml_type type_a : {GGML_TYPE_U27_1, GGML_TYPE_U27_2, GGML_TYPE_T3_2, GGML_TYPE_P5_1, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K}) {
         for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{260, 8192}, {8192, 256}, {12288, 2048}, {64, 2048}, {2048, 4096},
                                                                     {8192, 2048}, {512, 2048}, {2048, 512}, {248320, 2048}}) {
             if (k % ggml_blck_size(type_a) != 0) {

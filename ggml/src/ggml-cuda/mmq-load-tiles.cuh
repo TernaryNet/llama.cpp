@@ -345,8 +345,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
     // fork: as Q1_0 (Q8_0-layout int8 tiles, one scale per 32: the block's scale four times), each thread decoding one
     // 32-weight chunk of the three parts (U81_1: four parts, same block geometry) into signed codes
-    using block_t = typename std::conditional<type == GGML_TYPE_U81_1, block_u81_1, block_u27_1>::type;
-    static_assert(QK_U81_1 == QK_U27_1 && QI_U81_1 == QI_U27_1, "U81_1 has the chunks of U27_1");
+    using block_t = trit_parts_block_t<type>;
+    static_assert(QK_U81_1 == QK_U27_1 && QI_U81_1 == QI_U27_1 && QK_U27_2 == QK_U27_1 && QI_U27_2 == QI_U27_1, "U81_1 and U27_2 have the chunks of U27_1");
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
     constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);

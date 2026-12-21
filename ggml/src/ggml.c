@@ -723,6 +723,14 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_u27_1,
         .from_float_ref           = (ggml_from_float_t) quantize_row_u27_1_ref,
     },
+    [GGML_TYPE_U27_2] = {
+        .type_name                = "u27_2",
+        .blck_size                = QK_U27_2,
+        .type_size                = sizeof(block_u27_2),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_u27_2,
+        .from_float_ref           = (ggml_from_float_t) quantize_row_u27_2_ref,
+    },
     [GGML_TYPE_U81_1] = {
         .type_name                = "u81_1",
         .blck_size                = QK_U81_1,
@@ -8436,6 +8444,7 @@ size_t ggml_quantize_chunk(
         case GGML_TYPE_Q1_0:    result = quantize_q1_0   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_T3_2:    result = quantize_t3_2   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_U27_1:    result = quantize_u27_1   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
+        case GGML_TYPE_U27_2:    result = quantize_u27_2   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_U81_1:    result = quantize_u81_1   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_U9_1:    result = quantize_u9_1   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;
         case GGML_TYPE_T3_1:    result = quantize_t3_1   (src + start, (char *) dst + start_row * row_size, nrows, n_per_row, imatrix); break;

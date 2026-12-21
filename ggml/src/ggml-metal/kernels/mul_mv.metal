@@ -3484,7 +3484,7 @@ static inline float4 u27_1_step_e(thread uint4 & m) {
         w[4] = STEP(M); w[5] = STEP(m5); w[6] = STEP(m6); w[7] = STEP(m7); \
     }
 
-// kind: 0 = U27_1 (80-byte blocks of 128), 1 = U81_1 (108, 128), 2 = T3_2 (108-byte blocks of four 128-weight
+// kind: 5 = U27_2 (82-byte blocks of 128: 5-bit codes), 0 = U27_1 (80-byte blocks of 128), 1 = U81_1 (108, 128), 2 = T3_2 (108-byte blocks of four 128-weight
 // sub-blocks, each one part with a scale from the grid), 3 = T3_1 (28, 128: one part), 4 = P5_1 (40, 128: base-5 digits)
 // nr1: the rows of src1 a thread takes (1, 2): the weights of a chunk are decoded once for both
 template<int kind, int nr0, int nr1, typename args_t>
@@ -3586,6 +3586,44 @@ void kernel_mul_mv_u27_1_f32_impl(
                         s4 = fma(w[i], yl[8*j + i], s4);
                     }
                     sumf[nr1*row + j] += d*((s4.x + s4.y) + (s4.z + s4.w) - 2.0f*sumy[j]);
+                }
+
+                b += args.nb01;
+            }
+        } else if (kind == 5) {
+            // U27_2: the codes plus 13 as 5-bit fields in weight order, the 160 bits of the chunk in ten 16-bit words
+            // (a block is 2-byte aligned); float4 i of the chunk is bits 20i..20i+19; the scale follows the codes
+            device const uint8_t * b = x + (uint64_t) 82*(ib32/4);
+
+            for (short row = row0; row < row1 && first_row + row < args.ne01; row++) {
+                const float d = (float) *((device const half *) (b + 80));
+
+                device const ushort * q = (device const ushort *) (b + 20*c);
+
+                const uint q0 = (uint) q[0] | ((uint) q[1] << 16);
+                const uint q1 = (uint) q[2] | ((uint) q[3] << 16);
+                const uint q2 = (uint) q[4] | ((uint) q[5] << 16);
+                const uint q3 = (uint) q[6] | ((uint) q[7] << 16);
+                const uint q4 = (uint) q[8] | ((uint) q[9] << 16);
+
+                const uint4 s5 = uint4(0u, 5u, 10u, 15u);
+
+                float4 w[8];
+                w[0] = float4((uint4(q0) >> s5) & 31u);
+                w[1] = float4((uint4((q0 >> 20) | (q1 << 12)) >> s5) & 31u);
+                w[2] = float4((uint4(q1 >> 8) >> s5) & 31u);
+                w[3] = float4((uint4((q1 >> 28) | (q2 << 4)) >> s5) & 31u);
+                w[4] = float4((uint4((q2 >> 16) | (q3 << 16)) >> s5) & 31u);
+                w[5] = float4((uint4(q3 >> 4) >> s5) & 31u);
+                w[6] = float4((uint4((q3 >> 24) | (q4 << 8)) >> s5) & 31u);
+                w[7] = float4((uint4(q4 >> 12) >> s5) & 31u);
+
+                for (short j = 0; j < nr1; ++j) {
+                    float s = 0.0f;
+                    for (short i = 0; i < 8; ++i) {
+                        s += dot(w[i], yl[8*j + i]);
+                    }
+                    sumf[nr1*row + j] += d*(s - 13.0f*sumy[j]);
                 }
 
                 b += args.nb01;
@@ -3787,6 +3825,19 @@ kernel void kernel_mul_mv_u27_1_f32(
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
 
     kernel_mul_mv_u27_1_f32_disp_mv<0, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+}
+
+[[host_name("kernel_mul_mv_u27_2_f32")]]
+kernel void kernel_mul_mv_u27_2_f32(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+
+    kernel_mul_mv_u27_1_f32_disp_mv<5, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
 }
 
 [[host_name("kernel_mul_mv_u81_1_f32")]]
@@ -4027,6 +4078,7 @@ template [[host_name("kernel_mul_mv_id_iq4_nl_f32")]]  kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_iq4_xs_f32")]]  kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq4_xs_f32_impl <N_R0_IQ4_XS>>>;
 template [[host_name("kernel_mul_mv_id_tq2_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq2_0_f32_impl  <N_R0_TQ2_0>>>;
 template [[host_name("kernel_mul_mv_id_u27_1_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_u27_1_f32_disp<0, ggml_metal_kargs_mul_mv>>>;
+template [[host_name("kernel_mul_mv_id_u27_2_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_u27_1_f32_disp<5, ggml_metal_kargs_mul_mv>>>;
 template [[host_name("kernel_mul_mv_id_u81_1_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_u27_1_f32_disp<1, ggml_metal_kargs_mul_mv>>>;
 template [[host_name("kernel_mul_mv_id_t3_2_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_u27_1_f32_disp<2, ggml_metal_kargs_mul_mv>>>;
 template [[host_name("kernel_mul_mv_id_p5_1_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_u27_1_f32_disp<4, ggml_metal_kargs_mul_mv>>>;

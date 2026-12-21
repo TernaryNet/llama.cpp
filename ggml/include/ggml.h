@@ -268,7 +268,9 @@ extern "C" {
         GGML_TYPE_T3_2    = 67, // fork: ternary on a fixed 8-bit scale grid, 512-weight blocks in 108 bytes (1.6875 bpw)
         GGML_TYPE_U81_1   = 68, // fork: 81-level, 128-weight blocks in 108 bytes (6.75 bpw)
         GGML_TYPE_T3_3    = 69, // fork: ternary, 128-weight blocks with a scale per 64 in 30 bytes (1.875 bpw)
-        GGML_TYPE_COUNT   = 70,
+        // 70: reserved
+        GGML_TYPE_U27_2   = 71, // fork: 27-level, 128-weight blocks in 82 bytes (5.125 bpw): 5-bit codes in weight order
+        GGML_TYPE_COUNT   = 72,
     };
 
     // [TAG_GGML_PREC]
