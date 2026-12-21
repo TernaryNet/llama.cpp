@@ -731,6 +731,7 @@ class T3_1(__Quant, qtype=GGMLQuantizationType.T3_1):
 
         return d * (q.astype(np.float32) - 1)
 
+
 class T3_3(__Quant, qtype=GGMLQuantizationType.T3_3):
     # fork (id 69): 128 ternary weights with a scale per 64 in 30 bytes: d[0], d[1] (f16), then T3_1's qh[2] and qs[24]
     # (the same trit bytes and weight order, T3_1._slots); weights 0..63 take d[0], 64..127 d[1].
@@ -1198,16 +1199,16 @@ class T3_2(__Quant, qtype=GGMLQuantizationType.T3_2):
         for s in range(4):
             for c in range(4):
                 for i in range(8):
-                    for l in range(4):
+                    for j in range(4):
                         if i <= 4:
-                            b, n = 12 + 24 * s + 4 * c + l, i
+                            b, n = 12 + 24 * s + 4 * c + j, i
                         elif i <= 6:
-                            b, n = 12 + 24 * s + 16 + 2 * c + (i - 5), l
-                        elif l < 2:
-                            b, n = 12 + 24 * s + 16 + 2 * c + l, 4
+                            b, n = 12 + 24 * s + 16 + 2 * c + (i - 5), j
+                        elif j < 2:
+                            b, n = 12 + 24 * s + 16 + 2 * c + j, 4
                         else:
-                            b, n = 4 + 2 * s + c // 2, 2 * (c % 2) + l - 2
-                        w = 128 * s + 32 * c + 4 * i + l
+                            b, n = 4 + 2 * s + c // 2, 2 * (c % 2) + j - 2
+                        w = 128 * s + 32 * c + 4 * i + j
                         byte[w], digit[w] = b, n
         return byte, digit
 
@@ -1287,6 +1288,7 @@ class Q2_0(__Quant, qtype=GGMLQuantizationType.Q2_0):
         qs = (qs & 0x03).reshape((n_blocks, -1)).astype(np.int8) - np.int8(1)
 
         return (d * qs.astype(np.float32))
+
 
 class P5_0(__Quant, qtype=GGMLQuantizationType.P5_0):
     # fork (id 60): 64 weights in {-2..2} * d (f16), 24-byte blocks: d, then two 32-weight halves of 11 bytes; byte k of
