@@ -5533,6 +5533,7 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     const int64_t n_tokens;
     const bool    identity;
     const bool    gated;
+    const bool    inplace; // gated, the sigmoid in place and its input read again: a backend that fuses must not here
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5540,14 +5541,14 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR4(n_embd, n_tokens, identity, gated);
+        return VARS_TO_STR5(n_embd, n_tokens, identity, gated, inplace);
     }
 
     // gated: post = 2*sigmoid(post/hc), as qwen4exp builds it, so backends can fuse the chain
     bool run_whole_graph() override { return gated; }
 
-    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false)
-        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated) {}
+    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false, bool inplace = false)
+        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), inplace(inplace) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, n_tokens);
@@ -5559,7 +5560,11 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
         ggml_tensor * post = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, n_tokens);
         ggml_set_name(post, "post");
 
-        if (gated) {
+        ggml_tensor * gate_in = nullptr;
+        if (gated && inplace) {
+            gate_in = ggml_scale(ctx, post, 1.0f / (float) hc);
+            post    = ggml_scale(ctx, ggml_sigmoid_inplace(ctx, gate_in), 2.0f);
+        } else if (gated) {
             post = ggml_scale(ctx, ggml_sigmoid(ctx, ggml_scale(ctx, post, 1.0f / (float) hc)), 2.0f);
         }
 
@@ -5570,6 +5575,10 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
         }
 
         out = ggml_dsv4_hc_post(ctx, x, residual, post, comb);
+        if (gate_in != nullptr) {
+            // the sigmoid's input after the sigmoid wrote it
+            out = ggml_add(ctx, out, ggml_reshape_3d(ctx, gate_in, 1, hc, n_tokens));
+        }
         ggml_set_name(out, "out");
         return out;
     }
@@ -6002,6 +6011,7 @@ struct test_hadamard_input : public test_case {
     const int64_t n_tok;
     const bool    reuse;
     const bool    signs_node;
+    const bool    inplace; // the MUL in place and the input read again: no fusion
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -6009,11 +6019,12 @@ struct test_hadamard_input : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR5(rot_n, n, n_tok, reuse, signs_node);
+        return VARS_TO_STR6(rot_n, n, n_tok, reuse, signs_node, inplace);
     }
 
-    test_hadamard_input(int64_t rot_n = 128, int64_t n = 512, int64_t n_tok = 1, bool reuse = false, bool signs_node = false)
-        : rot_n(rot_n), n(n), n_tok(n_tok), reuse(reuse), signs_node(signs_node) {}
+    test_hadamard_input(int64_t rot_n = 128, int64_t n = 512, int64_t n_tok = 1, bool reuse = false, bool signs_node = false,
+                        bool inplace = false)
+        : rot_n(rot_n), n(n), n_tok(n_tok), reuse(reuse), signs_node(signs_node), inplace(inplace) {}
 
     // the whole graph at once, so that a backend that fuses the group runs it fused
     bool run_whole_graph() override { return true; }
@@ -6053,12 +6064,16 @@ struct test_hadamard_input : public test_case {
         }
         ggml_tensor * had = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rot_n, rot_n);
         ggml_set_name(had, "had");
-        ggml_tensor * m   = ggml_mul(ctx, x, signs);
+        ggml_tensor * m   = inplace ? ggml_mul_inplace(ctx, x, signs) : ggml_mul(ctx, x, signs);
         ggml_tensor * rot = ggml_mul_mat(ctx, had, ggml_reshape_2d(ctx, m, rot_n, n * n_tok / rot_n));
         ggml_mul_mat_set_hint(rot, GGML_HINT_SRC0_IS_HADAMARD);
         ggml_tensor * out = ggml_reshape_2d(ctx, rot, n, n_tok);
         if (reuse) {
             out = ggml_add(ctx, out, m);
+        }
+        if (inplace) {
+            // the input after the MUL wrote it
+            out = ggml_add(ctx, out, x);
         }
         ggml_set_name(out, "out");
         return out;
@@ -13368,6 +13383,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 21, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true));
+    test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, true));   // the sigmoid in place: no fusion
+    test_cases.emplace_back(new test_dsv4_hc_post(2560, 21, false, true, true));
     test_cases.emplace_back(new test_dsv4_hc_post(4096, 1));             // DeepSeek-V4-Flash decode
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 1, true, true)); // Qwen4-Exp decode
     // qwen4exp fused groups (CUDA runs each as one or two kernels at decode)
@@ -13413,6 +13430,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_hadamard_input(128, 512, 3, true));         // the signed input read twice: no fusion
     test_cases.emplace_back(new test_hadamard_input(256, 1024, 3, false, true)); // the signs a node of the graph
+    test_cases.emplace_back(new test_hadamard_input(128, 512, 3, false, false, true)); // the MUL in place: no fusion
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U27_1, 128, 32, false, true, 256));
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_F32, 128, 32, false, true, 4096));
     test_cases.emplace_back(new test_qwen4_conv_step(4, 8192, true));

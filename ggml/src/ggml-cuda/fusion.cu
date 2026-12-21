@@ -2174,7 +2174,9 @@ static bool ggml_cuda_match_hc_post_gate(const ggml_cgraph * cgraph, int i) {
     const ggml_tensor * sigmoid   = cgraph->nodes[i];
     const ggml_tensor * scale_out = cgraph->nodes[i + 1];
 
+    // the two nodes are not written: in-place ones (views of their input) are writes that others see
     return ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID && ggml_check_edges(cgraph, i, {{1, 0, 0}, {2, 2, 1}}) &&
+           sigmoid->view_src == nullptr && scale_out->view_src == nullptr &&
            ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
            sigmoid->src[0]->type == GGML_TYPE_F32 && scale_out->type == GGML_TYPE_F32 &&
            ggml_are_same_shape(sigmoid->src[0], scale_out);
@@ -2655,8 +2657,10 @@ static int ggml_cuda_try_fuse_hadamard_input(ggml_backend_cuda_context * cuda_ct
         mul = cgraph->nodes[i];
         const ggml_tensor * reshape = cgraph->nodes[i + 1];
         i_rot = i + 2;
-        // the signed input is not written: nothing but the rotation may read it
+        // the signed input is not written: nothing but the rotation may read it, and an in-place MUL (a view of its
+        // input) is a write that others see
         if (reshape->op != GGML_OP_RESHAPE || reshape->src[0] != mul || cgraph->nodes[i_rot]->src[1] != reshape ||
+                mul->view_src != nullptr ||
                 ggml_node_get_use_count(cgraph, i) != 1 || ggml_node_get_use_count(cgraph, i + 1) != 1 ||
                 ((mul->flags | reshape->flags) & GGML_TENSOR_FLAG_OUTPUT)) {
             return -1;
