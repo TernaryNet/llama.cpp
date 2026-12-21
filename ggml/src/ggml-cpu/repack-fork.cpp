@@ -1,4 +1,4 @@
-// fork: CPU_REPACK for the base-3 types T3_2, T3_3 and U27_1 and the five-level P5_2.
+// fork: CPU_REPACK for the base-3 types T3_2, T3_3 and U27_1, the five-level P5_2, and P5_4 / T3_7 in their layouts.
 //
 // Layout. Rows are taken 16 at a time. A 16-row group holds, for each 128-weight sub-block of its rows in order, the
 // 16 rows' scales (T3_2: the grid codes k, 16 bytes; U27_1: the fp16 d, 32 bytes; T3_3: the fp16 d[0] of the 16 rows,
@@ -352,7 +352,8 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
     const uint8_t * src = (const uint8_t *) data;
     uint8_t * dst = (uint8_t *) t->data;
     const int64_t ngroup = nrows/ROWS;
-    // in place and longer, a group's destination runs into the next group's source: one thread, the last group first
+    // in place and longer, a group's destination runs into the next group's source: one thread, the last group first (the
+    // loader never passes the tensor's own bytes; this keeps a repack from data == t->data, as the tests do, correct)
     const bool backward = rsz_dst != rsz && src == dst;
     // groups are independent: split them over threads (an expert tensor is ~1 GB; one thread does ~1.5 GB/s)
     const int64_t nth = backward ? 1 : std::max<int64_t>(1, std::min<int64_t>({ (int64_t) std::thread::hardware_concurrency()/2,

@@ -11,7 +11,8 @@
 // P5_4 / T3_7 are repacked as P5_2 / T3_3, rows a little longer than their source rows: the repack must fit the buffer's
 // room (a neighbour weight allocated just before is repacked after the weight under test, so writing past its room
 // overwrites the weight under test), a repack of the tensor's own bytes (in place) must work last group first, and a
-// view of such a weight gets no traits.
+// view of such a weight gets no traits. They must repack to the same bytes as P5_2 / T3_3 holding the same codes and
+// scales, and their products must equal those bit for bit.
 // Builds without the fork repack (neither AVX-512 VNNI nor AVX2 + FMA + F16C) report SKIP.
 
 #include "ggml.h"
@@ -303,6 +304,89 @@ static result refused_case(ggml_backend_t backend, ggml_backend_buffer_type_t re
     return res;
 }
 
+// P5_4 / T3_7 and their twins P5_2 / T3_3 holding the same codes and scales: both quantized by the base library's
+// reference quantizer from the same lattice weights (code * d, one code of every 64 at +-lim, so both pick d and the
+// codes back), they must repack to byte-identical buffers, and their products (MUL_MAT, or MUL_MAT_ID with E experts) must
+// be equal bit for bit
+static result twin_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, ggml_type type, ggml_type twin,
+                        int lim, int64_t K, int64_t M, int64_t E, std::mt19937 & rng) {
+    result res;
+    const int64_t nmat = E ? E : 1, n = K*M*nmat, ntok = 9, n_used = 2;
+    ggml_init_params ip = { 16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx_w = ggml_init(ip);
+    ggml_context * ctx_g = ggml_init(ip);
+    ggml_tensor * wa = E ? ggml_new_tensor_3d(ctx_w, type, K, M, E) : ggml_new_tensor_2d(ctx_w, type, K, M);
+    ggml_tensor * wb = E ? ggml_new_tensor_3d(ctx_w, twin, K, M, E) : ggml_new_tensor_2d(ctx_w, twin, K, M);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, repack_buft);
+    if (wa->extra == nullptr || wb->extra == nullptr) {
+        res.skipped = true;
+    } else {
+        std::uniform_int_distribution<int> code_d(-lim, lim);
+        std::uniform_real_distribution<float> ud(-8.0f, -2.0f);
+        std::vector<float> x(n), xa(n), xb(n);
+        for (int64_t g = 0; g < n/64; g++) {
+            const float d = ggml_fp16_to_fp32(ggml_fp32_to_fp16(std::exp2(ud(rng))));
+            for (int i = 0; i < 64; i++) {
+                x[64*g + i] = (float) code_d(rng) * d;
+            }
+            x[64*g + (int) (rng() % 64)] = (float) ((rng() & 1) ? lim : -lim) * d;
+        }
+        std::vector<uint8_t> qa(ggml_nbytes(wa)), qb(ggml_nbytes(wb));
+        ggml_get_type_traits(type)->from_float_ref(x.data(), qa.data(), n);
+        ggml_get_type_traits(twin)->from_float_ref(x.data(), qb.data(), n);
+        ggml_get_type_traits(type)->to_float(qa.data(), xa.data(), n);
+        ggml_get_type_traits(twin)->to_float(qb.data(), xb.data(), n);
+        const bool lattice = memcmp(xa.data(), x.data(), n*sizeof(float)) == 0 && memcmp(xb.data(), x.data(), n*sizeof(float)) == 0;
+        if (!lattice) {
+            printf("  the two quantizations do not hold the same weights\n");
+        }
+        ggml_backend_tensor_set(wa, qa.data(), 0, qa.size());
+        ggml_backend_tensor_set(wb, qb.data(), 0, qb.size());
+        const size_t room = ggml_backend_buffer_get_alloc_size(buf, wa);
+        const bool same_bytes = room == ggml_backend_buffer_get_alloc_size(buf, wb) && memcmp(wa->data, wb->data, room) == 0;
+        if (!same_bytes) {
+            printf("  the repacked buffers differ\n");
+        }
+        ggml_tensor * b   = E ? ggml_new_tensor_3d(ctx_g, GGML_TYPE_F32, K, 1, ntok) : ggml_new_tensor_2d(ctx_g, GGML_TYPE_F32, K, ntok);
+        ggml_tensor * ids = E ? ggml_new_tensor_2d(ctx_g, GGML_TYPE_I32, n_used, ntok) : nullptr;
+        ggml_tensor * oa  = E ? ggml_mul_mat_id(ctx_g, wa, b, ids) : ggml_mul_mat(ctx_g, wa, b);
+        ggml_tensor * ob  = E ? ggml_mul_mat_id(ctx_g, wb, b, ids) : ggml_mul_mat(ctx_g, wb, b);
+        ggml_cgraph * gf = ggml_new_graph(ctx_g);
+        ggml_build_forward_expand(gf, oa);
+        ggml_build_forward_expand(gf, ob);
+        ggml_gallocr_t galloc = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
+        ggml_gallocr_alloc_graph(galloc, gf);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<float> bv(ggml_nelements(b));
+        for (auto & v : bv) {
+            v = nd(rng);
+        }
+        ggml_backend_tensor_set(b, bv.data(), 0, ggml_nbytes(b));
+        if (E) {
+            std::vector<int32_t> iv(n_used*ntok);
+            for (auto & v : iv) {
+                v = (int32_t) (rng() % E);
+            }
+            ggml_backend_tensor_set(ids, iv.data(), 0, ggml_nbytes(ids));
+        }
+        ggml_backend_graph_compute(backend, gf);
+        std::vector<float> va(ggml_nelements(oa)), vb(ggml_nelements(ob));
+        ggml_backend_tensor_get(oa, va.data(), 0, ggml_nbytes(oa));
+        ggml_backend_tensor_get(ob, vb.data(), 0, ggml_nbytes(ob));
+        const bool same_out = memcmp(va.data(), vb.data(), va.size()*sizeof(float)) == 0;
+        if (!same_out) {
+            printf("  the products differ\n");
+        }
+        res.ok = lattice && same_bytes && same_out;
+        res.nmse = res.ok ? 0.0 : INFINITY;
+        ggml_gallocr_free(galloc);
+    }
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx_w);
+    ggml_free(ctx_g);
+    return res;
+}
+
 // a view of a weight (all its 48 rows) in the repack buffer: no traits for it (P5_4 / T3_7)
 static result view_refused_case(ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K) {
     result res;
@@ -405,6 +489,11 @@ int main() {
             // a P5_4 / T3_7 view: the repacked rows are longer than nb[1], so no view of one gets traits
             if (tc.type == GGML_TYPE_P5_4 || tc.type == GGML_TYPE_T3_7) {
                 record("view without traits", view_refused_case(repack_buft, tc.type, tc.K));
+                const bool p5 = tc.type == GGML_TYPE_P5_4;
+                const ggml_type twin = p5 ? GGML_TYPE_P5_2 : GGML_TYPE_T3_3;
+                const int lim = p5 ? 2 : 1;
+                record("bit for bit with the twin type, MUL_MAT", twin_case(backend, repack_buft, tc.type, twin, lim, tc.K, 48, 0, rng));
+                record("bit for bit with the twin type, MUL_MAT_ID", twin_case(backend, repack_buft, tc.type, twin, lim, tc.K, 32, 4, rng));
             }
         }
         if (tn) {
