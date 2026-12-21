@@ -1812,11 +1812,11 @@ struct ggml_cuda_q8_1_cache {
     ~ggml_cuda_q8_1_cache() {
         for (slot & s : slots) {
             if (s.q8 != nullptr) {
-                cudaFree(s.q8);
+                CUDA_CHECK(cudaFree(s.q8));
             }
         }
         for (void * p : retired) {
-            cudaFree(p);
+            CUDA_CHECK(cudaFree(p));
         }
     }
 };
