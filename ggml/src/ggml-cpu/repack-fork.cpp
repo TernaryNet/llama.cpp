@@ -1473,7 +1473,9 @@ static int64_t sme_share(int64_t nt, int nth) {
 }
 
 // the SME code takes a 512-bit streaming vector (16 floats: the 16-row tiles, the 16-column blocks); the architecture
-// allows 128 .. 2048 bits, set per process on Linux. Any other length takes the NEON paths.
+// allows 128 .. 2048 bits. sme_ok() reads the length once, on the first thread that asks, and any other length takes
+// the NEON paths. On Linux the length is per thread (prctl PR_SME_SET_VL): mopa_sme checks it again on its own thread
+// and aborts on another length (a thread whose length changed after that first read).
 __arm_locally_streaming static uint64_t sme_vector_words() {
     return svcntsw();
 }
@@ -1584,6 +1586,7 @@ static constexpr int64_t SME_KB = 512;
 template <int NB>
 __arm_new("za") __arm_locally_streaming
 static void mopa_sme(const float * P, const float * A, int64_t K, float * const * out, int nvalid) {
+    GGML_ASSERT(svcntsw() == 16);
     const svbool_t pg = svptrue_b32();
     const svfloat32_t z = svdup_n_f32(0.0f);
     const float * A0 = A;
