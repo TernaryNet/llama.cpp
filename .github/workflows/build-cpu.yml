@@ -45,6 +45,46 @@ env:
   LLAMA_ARG_LOG_TIMESTAMPS: 1
 
 jobs:
+
+  ubuntu-arm64-dotprod:
+    # the fork types' aarch64 kernels (vec_dot and the 16-row repack) need dotprod: the arm64 entry of the ubuntu job
+    # builds without it (GGML_NATIVE=OFF), where the repack tests skip. This job builds with it and requires that they
+    # run.
+    runs-on: ubuntu-26.04-arm
+
+    steps:
+      - name: Clone
+        id: checkout
+        uses: actions/checkout@v6
+
+      - name: Build Dependencies
+        id: build_depends
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential
+
+      - name: Build
+        id: cmake_build
+        run: |
+          cmake -B build \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod \
+            -DLLAMA_FATAL_WARNINGS=ON
+          time cmake --build build --config Release -j $(nproc) --target test-fork-vec-dot test-fork-repack
+
+      - name: Test
+        id: cmake_test
+        run: |
+          cd build
+          ctest -R "test-fork" --output-on-failure --timeout 900
+          # the kernels must have run: a test that skips (no fork repack in this build) fails the job
+          out=$(./bin/test-fork-repack 2>/dev/null | tail -n 1)
+          echo "$out"
+          case "$out" in
+            OK*) ;;
+            *) echo "test-fork-repack did not run its cases (no dotprod kernels in this build?)"; exit 1 ;;
+          esac
+
   ubuntu:
     strategy:
       matrix:
