@@ -10,7 +10,7 @@
 // ext (fork): the rotation of a weight's input in one kernel. signs: if not null, the input is first multiplied by
 // signs[e % n_signs] (e the element's index in src, n_signs a multiple of N: the MUL of build_hadamard_input). y: if
 // not null, the q8_1 form of the output goes there as well (ggml_cuda_q8_1_cache layout, 32 consecutive elements a
-// block: the 32 lanes of a warp hold one such block per register).
+// block: each 32 lanes of a warp hold one such block per register, so a warp of 64 lanes holds two).
 template <int N, typename T, bool ext = false>
 __launch_bounds__(4*ggml_cuda_get_physical_warp_size(), 1)
 __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, const float scale,
@@ -84,11 +84,11 @@ __global__ void fwht_cuda(const T * src, float * dst, const int64_t n_rows, cons
     }
 
     if constexpr (ext) {
-        static_assert(warp_size == QK8_1, "fwht_cuda: a q8_1 block per warp register");
+        static_assert(warp_size % QK8_1 == 0, "fwht_cuda: whole q8_1 blocks per warp register");
         if (y != nullptr) {
 #pragma unroll
             for (int i = 0; i < el_w; ++i) {
-                ggml_cuda_q8_1_emit_lane(y, r * el_w + i, lane, reg[i]);
+                ggml_cuda_q8_1_emit_lane(y, r * (N / QK8_1) + i * (warp_size / QK8_1) + lane / QK8_1, lane % QK8_1, reg[i]);
             }
         }
     }
@@ -200,11 +200,11 @@ __global__ void fwht_cuda_block(const T * src, float * dst, const int64_t n_rows
     }
 
     if constexpr (ext) {
-        static_assert(warp_size == QK8_1, "fwht_cuda_block: a q8_1 block per warp register");
+        static_assert(warp_size % QK8_1 == 0, "fwht_cuda_block: whole q8_1 blocks per warp register");
         if (y != nullptr) {
 #pragma unroll
             for (int i = 0; i < NE; ++i) {
-                ggml_cuda_q8_1_emit_lane(y, r * (N / QK8_1) + i * (NT / QK8_1) + tid / warp_size, lane, reg[i]);
+                ggml_cuda_q8_1_emit_lane(y, r * (N / QK8_1) + i * (NT / QK8_1) + tid / QK8_1, tid % QK8_1, reg[i]);
             }
         }
     }
@@ -303,6 +303,11 @@ static __global__ void rms_norm_mul_silu_fwht_f32(const float * x, const float *
 }
 
 bool ggml_cuda_rms_norm_mul_silu_fwht_supported(const ggml_tensor * rms_norm, const ggml_tensor * rot, const ggml_tensor * signs) {
+    // a warp of the kernel norms one row of FWHT_GDN_OUT_COLS values, 4 a lane: 32 lanes. With wider warps the two
+    // kernels run one after the other.
+    if (ggml_cuda_get_physical_warp_size() != WARP_SIZE) {
+        return false;
+    }
     const ggml_tensor * x = rms_norm->src[0];
     constexpr int64_t   n = (GGML_CUDA_FWHT_BLOCK_NT / WARP_SIZE) * FWHT_GDN_OUT_COLS;
     // whole rows of the transform a token, the signs one run of such rows
@@ -327,7 +332,10 @@ void ggml_cuda_op_rms_norm_mul_silu_fwht(ggml_backend_cuda_context & ctx, const 
     const dim3 block_dims(GGML_CUDA_FWHT_BLOCK_NT, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params{ blocks_num, block_dims, 0, ctx.stream() };
     const float scale = 1 / sqrtf(n);
-    if (silu) {
+    if constexpr (ggml_cuda_get_physical_warp_size() != WARP_SIZE) {
+        // not reached: ggml_cuda_rms_norm_mul_silu_fwht_supported is false, and the kernel is not made
+        GGML_ABORT("the fused norm and FWHT need warps of 32 lanes");
+    } else if (silu) {
         ggml_cuda_kernel_launch(rms_norm_mul_silu_fwht_f32<n, true>, launch_params,
                 (const float *) x->data, (const float *) gamma->data, (const float *) z->data, (float *) rot->data, (block_q8_1 *) dst_q8_1,
                 (int64_t) (x->nb[1] / sizeof(float)), (int) gamma->ne[1], (int64_t) (gamma->nb[1] / sizeof(float)), eps,

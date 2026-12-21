@@ -1220,6 +1220,10 @@ static __global__ void mul_mat_vec_q_moe(
 // then the shuffle tree; the lanes mul_mat_vec_q has idle add +0), so the result is the same float.
 // Grid: (ceil(nrows_x / (128 / tpr)), nchannels_dst, nsamples_dst), block (warp_size, 4).
 static constexpr __host__ __device__ bool mmvq_rows_layout(ggml_type type) {
+    // the kernels of this layout are written for warps of 32 lanes: not made where a warp has 64
+    if (ggml_cuda_get_physical_warp_size() != 32) {
+        return false;
+    }
     switch (type) {
         // measured on the H100 (isolated op, us): 8192 x 256 Q4_K 3.73 -> 1.98, U27_1 8.09 -> 2.54; 8 experts of
         // 2048 x 512 T3_2 11.9 -> 3.1, P5_1 6.3 -> 3.1, Q4_K 6.5 -> 4.8. Not Q8_0: its 32-weight blocks take 4 threads
@@ -2307,12 +2311,15 @@ static void mul_mat_vec_q_tier_launch(
         const dim3 block_nums((nrows_x + rpb - 1) / rpb, nchannels_dst, ncols_dst);
         const dim3 block_dims(32, MMVQ_ROWS_NWARPS, 1);
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
-        ggml_cuda_kernel_launch(mul_mat_vec_q_tier<type_lo, type_hi, c_tpr, c_glu, c_seq>, launch_params,
-            up_lo, up_hi, gate_lo, gate_hi, vy, ids_lo, ids_hi, dst, (uint32_t) ncols_x, (uint32_t) nrows_x,
-            (uint32_t) stride_row_lo, (uint32_t) stride_channel_lo, (uint32_t) stride_row_hi, (uint32_t) stride_channel_hi,
-            nchannels_y_fd, (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
-            map_lo, map_hi, (uint32_t) stride_map_lo, (uint32_t) stride_map_hi,
-            (uint32_t) stride_col_y, (uint32_t) stride_col_dst, (uint32_t) ids_stride);
+        // warps of 32 lanes only (the callers check the device): the kernel is not made where a warp has 64
+        if constexpr (ggml_cuda_get_physical_warp_size() == 32) {
+            ggml_cuda_kernel_launch(mul_mat_vec_q_tier<type_lo, type_hi, c_tpr, c_glu, c_seq>, launch_params,
+                up_lo, up_hi, gate_lo, gate_hi, vy, ids_lo, ids_hi, dst, (uint32_t) ncols_x, (uint32_t) nrows_x,
+                (uint32_t) stride_row_lo, (uint32_t) stride_channel_lo, (uint32_t) stride_row_hi, (uint32_t) stride_channel_hi,
+                nchannels_y_fd, (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
+                map_lo, map_hi, (uint32_t) stride_map_lo, (uint32_t) stride_map_hi,
+                (uint32_t) stride_col_y, (uint32_t) stride_col_dst, (uint32_t) ids_stride);
+        }
     };
 
     if (ncols_dst > 1) {
