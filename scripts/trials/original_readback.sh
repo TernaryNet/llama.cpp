@@ -12,6 +12,13 @@
 #                    then set beside
 #   source.json      {"repo": "<owner>/<name>", "revision": "<40 hex>"}: the model on the Hub
 #   engine_env.json  optional, {"GGML_...": "<value>", ...}: the settings the fork serves the model with
+#   readback_args.json  optional, ["-c", "8192", "-b", "8192", "-ub", "2048"]: the read-back's context and batches
+#                    (-c, -b, -ub, -fa, each once with its value), for a read made as another one was (the fork's
+#                    batching moves its arithmetic)
+#
+# A checkpoint in the lab's own layout (params.json and no config.json, e.g. Mistral Large 5) is converted with
+# --mistral-format, as scripts/nemochonk/gpu_run.sh converts it (the lab's MXFP8 rounding, MXFP4 experts kept), with
+# the packages scripts/nemochonk/requirements.txt pins, and its report in OUT_DIR/convert_report.json.
 #
 # OUT_DIR gets
 #   readback_fork_original.json  llama-readback's output: per prompt its id, its ids and the top 20 of every position
@@ -40,6 +47,7 @@ echo '{}' > "$summary"
 sequences="$work/readback.json"
 source_file="$work/source.json"
 engine_env="$work/engine_env.json"
+readback_args="$work/readback_args.json"
 model="${TRIAL_MODEL_DIR:-$work/model}"
 gguf="$work/original-bf16.gguf"
 result="$out/readback_fork_original.json"
@@ -125,6 +133,26 @@ EOF
 ) || finish '"engine_env.json holds something that is not an engine setting"'
 fi
 note engine_env "$(printf '%s\n' "${serve_env[@]}" | python3 -c 'import json,sys; print(json.dumps([l for l in sys.stdin.read().splitlines() if l]))')"
+# The read-back's context and batches: flag and value pairs, each flag once.
+read_args=()
+if [ -f "$readback_args" ]; then
+    mapfile -t read_args < <(python3 - "$readback_args" <<'ARGS'
+import json, sys
+args = json.load(open(sys.argv[1]))
+kinds = {"-c": "int", "-b": "int", "-ub": "int", "-fa": ("on", "off", "auto")}
+ok = isinstance(args, list) and len(args) % 2 == 0 and all(isinstance(a, str) for a in args)
+ok = ok and len(set(args[0::2])) == len(args[0::2])
+for flag, value in zip(args[0::2], args[1::2]) if ok else []:
+    kind = kinds.get(flag)
+    if kind is None or (kind == "int" and not (value.isdigit() and int(value) > 0)) or (kind != "int" and value not in kind):
+        ok = False
+if not ok:
+    sys.exit("readback_args.json: flag and value pairs of -c, -b, -ub and -fa, each once")
+print("\n".join(args))
+ARGS
+) || finish '"readback_args.json is not flag and value pairs of -c, -b, -ub and -fa"'
+fi
+note readback_args "$(printf '%s\n' "${read_args[@]}" | python3 -c 'import json,sys; print(json.dumps([l for l in sys.stdin.read().splitlines() if l]))')"
 
 # --- the steps -------------------------------------------------------------------------------------------------------
 # the options the flow's engine stage builds this fork with
@@ -136,11 +164,17 @@ build() {
     cmake --build "$work/build" -j "$jobs" --target llama-readback
 }
 
-# the converter's packages, as this tree pins them, in an environment of the script's own
+# the converter's packages, as this tree pins them, in an environment of the script's own (a lab-layout checkpoint's:
+# those the port's script pins)
 setup_python() {
+    local pins="$fork/requirements/requirements-convert_hf_to_gguf.txt" extra=()
+    if [ "$lab_layout" = 1 ]; then
+        pins="$fork/scripts/nemochonk/requirements.txt"
+        extra=(--extra-index-url https://download.pytorch.org/whl/cpu)
+    fi
     python3 -m venv "$work/venv" &&
     "$work/venv/bin/python" -m pip install -q --upgrade pip &&
-    "$work/venv/bin/python" -m pip install -q -r "$fork/requirements/requirements-convert_hf_to_gguf.txt"
+    "$work/venv/bin/python" -m pip install -q "${extra[@]}" -r "$pins"
 }
 
 # every file of the model at the revision, each held to the Hub's own hash of it (an LFS file's sha256, another's git
@@ -190,6 +224,12 @@ EOF
 # the model at BF16 by this tree's converter, as the flow converts an original for its gates (`--plain --outtype
 # bf16`): the text part, a draft's layers left out where the converter writes them
 convert() {
+    if [ "$lab_layout" = 1 ]; then
+        # as scripts/nemochonk/gpu_run.sh converts it: the lab's MXFP8 rounding, MXFP4 experts kept, draft left out
+        NEMOCHONK_REPORT="$out/convert_report.json" PYTHONPATH="$fork/gguf-py" \
+            "$py" "$fork/convert_hf_to_gguf.py" --mistral-format --outtype bf16 --outfile "$gguf" "$model"
+        return
+    fi
     local no_draft
     no_draft=$("$py" - "$fork" "$model" <<'EOF'
 import pathlib, sys
@@ -213,10 +253,10 @@ read_back() {
     # (the settings are plain NAME=value words, checked above: a step's shell has no arrays of the script's)
     # shellcheck disable=SC2086
     env $serve_env_words LD_LIBRARY_PATH="$bin" "$bin/llama-readback" -m "$gguf" --readback "$sequences" \
-        -o "$result" --top 20 -ngl 999
+        -o "$result" --top 20 -ngl 999 $read_args_words
 }
 
-export fork out work jobs summary nvcc GEN GGML_CUDA model gguf sequences result repo revision
+export fork out work jobs summary nvcc GEN GGML_CUDA model gguf sequences result repo revision lab_layout
 export -f note build setup_python download convert read_back
 
 if [ -n "$TRIAL_BIN" ]; then
@@ -227,6 +267,16 @@ else
     bin="$work/build/bin"
 fi
 export bin
+if [ -n "$TRIAL_MODEL_DIR" ]; then
+    note model_from "\"$TRIAL_MODEL_DIR (TRIAL_MODEL_DIR)\""
+else
+    step download 5400 download || finish '"no model"'
+fi
+# A checkpoint in the lab's own layout (params.json, no config.json) is converted as the port's script converts it.
+lab_layout=0
+if [ -f "$model/params.json" ] && [ ! -f "$model/config.json" ]; then lab_layout=1; fi
+note lab_layout "$lab_layout"
+export lab_layout
 if [ -n "$TRIAL_PYTHON" ]; then
     py=$TRIAL_PYTHON
 else
@@ -234,11 +284,6 @@ else
     py="$work/venv/bin/python"
 fi
 export py
-if [ -n "$TRIAL_MODEL_DIR" ]; then
-    note model_from "\"$TRIAL_MODEL_DIR (TRIAL_MODEL_DIR)\""
-else
-    step download 5400 download || finish '"no model"'
-fi
 if [ -n "$TRIAL_GGUF" ]; then
     gguf=$(readlink -f "$TRIAL_GGUF")
     note gguf_from "\"$gguf (TRIAL_GGUF)\""
@@ -248,7 +293,7 @@ else
 fi
 note gguf_sha256 "\"$(sha256sum "$gguf" | cut -d' ' -f1)\""
 note gguf_bytes "$(stat -c %s "$gguf")"
-export serve_env_words="${serve_env[*]}"
+export serve_env_words="${serve_env[*]}" read_args_words="${read_args[*]}"
 step read 3600 read_back || finish '"no read-back"'
 note readback_sha256 "\"$(sha256sum "$result" | cut -d' ' -f1)\""
 
