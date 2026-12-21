@@ -223,7 +223,13 @@ __launch_bounds__(GGML_CUDA_FWHT_BLOCK_NT, 1)
 static __global__ void rms_norm_mul_silu_fwht_f32(const float * x, const float * mul, const float * z, float * dst, block_q8_1 * y,
         const int64_t stride_row, const int mul_nrows, const int64_t mul_stride_row, const float eps,
         const int nrows_tok, const int64_t z_stride_tok, const float scale, const float * signs, const int64_t n_signs) {
-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    // written for warps of 32 lanes. A build with wider warps makes the kernel as well, but the callers check the device
+    // and do not launch it there.
+    constexpr int warp_size = WARP_SIZE;
+    if constexpr (ggml_cuda_get_physical_warp_size() != warp_size) {
+        NO_DEVICE_CODE;
+        return;
+    }
     constexpr int NT        = GGML_CUDA_FWHT_BLOCK_NT;
     constexpr int NE        = N / NT;
     constexpr int ncols     = FWHT_GDN_OUT_COLS;
@@ -303,9 +309,9 @@ static __global__ void rms_norm_mul_silu_fwht_f32(const float * x, const float *
 }
 
 bool ggml_cuda_rms_norm_mul_silu_fwht_supported(const ggml_tensor * rms_norm, const ggml_tensor * rot, const ggml_tensor * signs) {
-    // a warp of the kernel norms one row of FWHT_GDN_OUT_COLS values, 4 a lane: 32 lanes. With wider warps the two
-    // kernels run one after the other.
-    if (ggml_cuda_get_physical_warp_size() != WARP_SIZE) {
+    // a warp of the kernel norms one row of FWHT_GDN_OUT_COLS values, 4 a lane: 32 lanes. On a device with wider warps
+    // the two kernels run one after the other.
+    if (ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size != WARP_SIZE) {
         return false;
     }
     const ggml_tensor * x = rms_norm->src[0];
@@ -332,10 +338,7 @@ void ggml_cuda_op_rms_norm_mul_silu_fwht(ggml_backend_cuda_context & ctx, const 
     const dim3 block_dims(GGML_CUDA_FWHT_BLOCK_NT, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params{ blocks_num, block_dims, 0, ctx.stream() };
     const float scale = 1 / sqrtf(n);
-    if constexpr (ggml_cuda_get_physical_warp_size() != WARP_SIZE) {
-        // not reached: ggml_cuda_rms_norm_mul_silu_fwht_supported is false, and the kernel is not made
-        GGML_ABORT("the fused norm and FWHT need warps of 32 lanes");
-    } else if (silu) {
+    if (silu) {
         ggml_cuda_kernel_launch(rms_norm_mul_silu_fwht_f32<n, true>, launch_params,
                 (const float *) x->data, (const float *) gamma->data, (const float *) z->data, (float *) rot->data, (block_q8_1 *) dst_q8_1,
                 (int64_t) (x->nb[1] / sizeof(float)), (int) gamma->ne[1], (int64_t) (gamma->nb[1] / sizeof(float)), eps,

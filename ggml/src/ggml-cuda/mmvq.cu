@@ -1220,10 +1220,6 @@ static __global__ void mul_mat_vec_q_moe(
 // then the shuffle tree; the lanes mul_mat_vec_q has idle add +0), so the result is the same float.
 // Grid: (ceil(nrows_x / (128 / tpr)), nchannels_dst, nsamples_dst), block (warp_size, 4).
 static constexpr __host__ __device__ bool mmvq_rows_layout(ggml_type type) {
-    // the kernels of this layout are written for warps of 32 lanes: not made where a warp has 64
-    if (ggml_cuda_get_physical_warp_size() != 32) {
-        return false;
-    }
     switch (type) {
         // measured on the H100 (isolated op, us): 8192 x 256 Q4_K 3.73 -> 1.98, U27_1 8.09 -> 2.54; 8 experts of
         // 2048 x 512 T3_2 11.9 -> 3.1, P5_1 6.3 -> 3.1, Q4_K 6.5 -> 4.8. Not Q8_0: its 32-weight blocks take 4 threads
@@ -1324,12 +1320,17 @@ static __global__ void mul_mat_vec_q_rows(
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr = get_vdr_mmvq(type);
-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    // written for warps of 32 lanes. A build with wider warps makes the kernel as well, but the callers check the device
+    // and do not launch it there.
+    constexpr int warp_size = WARP_SIZE;
+    if constexpr (ggml_cuda_get_physical_warp_size() != warp_size) {
+        NO_DEVICE_CODE;
+        return;
+    }
     constexpr int nwarps = MMVQ_ROWS_NWARPS;
     constexpr int tw  = tpr >> fold; // threads a row
     constexpr int rows_per_cuda_block = nwarps*warp_size / tw;
     static_assert(tpr == 16 || tpr == 32 || tpr == 64, "mul_mat_vec_q_rows: threads per row");
-    static_assert(warp_size == 32, "mul_mat_vec_q_rows: warp size");
     static_assert(tpr % (qi/vdr) == 0, "mul_mat_vec_q_rows: a block of weights per thread group");
     static_assert(fold >= 0 && tw >= 8 && (fold == 0 || tw <= warp_size), "mul_mat_vec_q_rows: fold");
 
@@ -1513,11 +1514,16 @@ static __global__ void mul_mat_vec_q_tier(
     const float   * GGML_CUDA_RESTRICT map_hi  = map_hi_ptr;
     float         * GGML_CUDA_RESTRICT dst     = dst_ptr;
 
-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    // written for warps of 32 lanes. A build with wider warps makes the kernel as well, but the callers check the device
+    // and do not launch it there.
+    constexpr int warp_size = WARP_SIZE;
+    if constexpr (ggml_cuda_get_physical_warp_size() != warp_size) {
+        NO_DEVICE_CODE;
+        return;
+    }
     constexpr int nwarps = MMVQ_ROWS_NWARPS;
     constexpr int rows_per_cuda_block = nwarps*warp_size / tpr;
     static_assert(tpr == 16 || tpr == 32 || tpr == 64, "mul_mat_vec_q_tier: threads per row");
-    static_assert(warp_size == 32, "mul_mat_vec_q_tier: warp size");
     static_assert(mmvq_tier_chunk32<type_lo> && mmvq_tier_chunk32<type_hi>, "mul_mat_vec_q_tier: 32 weights a thread");
     static_assert(!seq || tpr <= warp_size, "mul_mat_vec_q_tier: seq runs a row in one warp");
 
@@ -2311,15 +2317,12 @@ static void mul_mat_vec_q_tier_launch(
         const dim3 block_nums((nrows_x + rpb - 1) / rpb, nchannels_dst, ncols_dst);
         const dim3 block_dims(32, MMVQ_ROWS_NWARPS, 1);
         const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
-        // warps of 32 lanes only (the callers check the device): the kernel is not made where a warp has 64
-        if constexpr (ggml_cuda_get_physical_warp_size() == 32) {
-            ggml_cuda_kernel_launch(mul_mat_vec_q_tier<type_lo, type_hi, c_tpr, c_glu, c_seq>, launch_params,
-                up_lo, up_hi, gate_lo, gate_hi, vy, ids_lo, ids_hi, dst, (uint32_t) ncols_x, (uint32_t) nrows_x,
-                (uint32_t) stride_row_lo, (uint32_t) stride_channel_lo, (uint32_t) stride_row_hi, (uint32_t) stride_channel_hi,
-                nchannels_y_fd, (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
-                map_lo, map_hi, (uint32_t) stride_map_lo, (uint32_t) stride_map_hi,
-                (uint32_t) stride_col_y, (uint32_t) stride_col_dst, (uint32_t) ids_stride);
-        }
+        ggml_cuda_kernel_launch(mul_mat_vec_q_tier<type_lo, type_hi, c_tpr, c_glu, c_seq>, launch_params,
+            up_lo, up_hi, gate_lo, gate_hi, vy, ids_lo, ids_hi, dst, (uint32_t) ncols_x, (uint32_t) nrows_x,
+            (uint32_t) stride_row_lo, (uint32_t) stride_channel_lo, (uint32_t) stride_row_hi, (uint32_t) stride_channel_hi,
+            nchannels_y_fd, (uint32_t) stride_channel_y, (uint32_t) stride_channel_dst,
+            map_lo, map_hi, (uint32_t) stride_map_lo, (uint32_t) stride_map_hi,
+            (uint32_t) stride_col_y, (uint32_t) stride_col_dst, (uint32_t) ids_stride);
     };
 
     if (ncols_dst > 1) {
@@ -2565,12 +2568,17 @@ static __global__ void mul_mat_vec_q_hc_mix(
     constexpr int qk  = ggml_cuda_type_traits<type>::qk;
     constexpr int qi  = ggml_cuda_type_traits<type>::qi;
     constexpr int vdr = get_vdr_mmvq(type);
-    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    // written for warps of 32 lanes. A build with wider warps makes the kernel as well, but the callers check the device
+    // and do not launch it there.
+    constexpr int warp_size = WARP_SIZE;
+    if constexpr (ggml_cuda_get_physical_warp_size() != warp_size) {
+        NO_DEVICE_CODE;
+        return;
+    }
     // threads a row: 16 as mul_mat_vec_q_rows has them, or 8 when the upper 8 of those have no weights (their sums are
     // +0 and the first step of its reduction adds them: x + 0)
     constexpr int rows_per_pass    = MMVQ_HC_MIX_NWARPS*warp_size / tpr;
     constexpr int streams_per_pass = rows_per_pass / warp_size;
-    static_assert(warp_size == 32, "mul_mat_vec_q_hc_mix: warp size");
     static_assert(tpr == 8 || tpr == 16, "mul_mat_vec_q_hc_mix: threads per row");
     static_assert(tpr % (qi/vdr) == 0, "mul_mat_vec_q_hc_mix: a block of weights per thread group");
 
