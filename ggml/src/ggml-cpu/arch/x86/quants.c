@@ -4448,6 +4448,66 @@ void ggml_vec_dot_u9_1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
 }
 
+#if defined(__AVX2__)
+// U27_2: the 32 five-bit codes of a 32-weight chunk (the 20 bytes at p) as bytes, in weight order. Code k is at bit 5 k
+// of the little-endian stream: in the 16-bit word of its bytes 5 k / 8 and 5 k / 8 + 1, at bit s = 5 k % 8, which a
+// multiply by 2^(7 - s) moves to bit 7. Lane 0 reads bytes 0..15 of the chunk (codes 0..15), lane 1 bytes 4..19
+// (codes 16..31), so no load leaves the chunk; code 31 needs only its first byte (the second index is 0x80: zero).
+static inline __m256i u27_2_codes(const uint8_t * GGML_RESTRICT p) {
+    // word k of lane 0 / 1: codes 0..7 / 16..23 (a), 8..15 / 24..31 (b); lane 1's index 0 is the chunk's byte 4
+    static const int8_t idx_a[32] = {
+        0, 1, 0, 1, 1, 2, 1, 2, 2, 3, 3, 4, 3, 4, 4, 5,
+        6, 7, 6, 7, 7, 8, 7, 8, 8, 9, 9, 10, 9, 10, 10, 11,
+    };
+    static const int8_t idx_b[32] = {
+        5, 6, 5, 6, 6, 7, 6, 7, 7, 8, 8, 9, 8, 9, 9, 10,
+        11, 12, 11, 12, 12, 13, 12, 13, 13, 14, 14, 15, 14, 15, 15, -128,
+    };
+    const __m256i v   = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i *) p)),
+                                                _mm_loadu_si128((const __m128i *) (p + 4)), 1);
+    const __m256i mul = _mm256_setr_epi16(128, 4, 32, 1, 8, 64, 2, 16, 128, 4, 32, 1, 8, 64, 2, 16);
+    const __m256i m31 = _mm256_set1_epi16(31);
+    const __m256i a = _mm256_and_si256(_mm256_srli_epi16(_mm256_mullo_epi16(
+                          _mm256_shuffle_epi8(v, _mm256_loadu_si256((const __m256i *) idx_a)), mul), 7), m31);
+    const __m256i b = _mm256_and_si256(_mm256_srli_epi16(_mm256_mullo_epi16(
+                          _mm256_shuffle_epi8(v, _mm256_loadu_si256((const __m256i *) idx_b)), mul), 7), m31);
+    // per lane: a's 8 codes, then b's: codes 0..15 in lane 0, 16..31 in lane 1
+    return _mm256_packus_epi16(a, b);
+}
+#endif // __AVX2__
+
+void ggml_vec_dot_u27_2_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__AVX2__)
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    assert(n % QK_U27_2 == 0);
+    const block_u27_2 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_U27_2;
+    const __m256i k13 = _mm256_set1_epi8(13);
+    __m256 acc = _mm256_setzero_ps();
+    for (int i = 0; i < nb; i++) {
+        const uint8_t * GGML_RESTRICT q = (const uint8_t *) x[i].q;
+        const float dx = GGML_CPU_FP16_TO_FP32(x[i].d);
+        for (int c = 0; c < 4; c++) {
+            const block_q8_0 * GGML_RESTRICT yc = &y[4*i + c];
+            // the level, code - 13 (-13..18 for any 5-bit code, as the reference reads it)
+            const __m256i w = _mm256_sub_epi8(u27_2_codes(q + 20*c), k13);
+            const __m256i yv = _mm256_loadu_si256((const __m256i *) yc->qs);
+            // y first: its absolute value is taken (|-128| reads as the unsigned byte 128) and w takes y's signs (w is
+            // never -128); the other way round, a y of -128 under a negative w would keep its sign
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(dx * GGML_CPU_FP16_TO_FP32(yc->d)), mul_sum_i8_pairs_float(yv, w), acc);
+        }
+    }
+    *s = hsum_float_8(acc);
+#else
+    ggml_vec_dot_u27_2_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
 void ggml_vec_dot_u27_1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
 #if defined(__AVX2__)
     assert(nrc == 1);

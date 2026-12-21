@@ -4796,6 +4796,66 @@ void ggml_vec_dot_p5_1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
 }
 
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+// U27_2: the 32 five-bit codes of a 32-weight chunk (the 20 bytes at p) as levels, code - 13, in weight order. Code k is
+// at bit 5 k of the little-endian stream: in the 16-bit word of its bytes 5 k / 8 and 5 k / 8 + 1, at bit 5 k % 8.
+// Codes 0..15 come from bytes 0..15 of the chunk, 16..31 from bytes 4..19 (no load leaves the chunk); code 31 needs only
+// its first byte (the second index is out of the table: zero).
+static const uint8_t fork_u27_2_idx[4][16] = {
+    {  0,  1,  0,  1,  1,  2,  1,  2,  2,  3,  3,  4,  3,  4,  4,  5 },
+    {  5,  6,  5,  6,  6,  7,  6,  7,  7,  8,  8,  9,  8,  9,  9, 10 },
+    {  6,  7,  6,  7,  7,  8,  7,  8,  8,  9,  9, 10,  9, 10, 10, 11 },
+    { 11, 12, 11, 12, 12, 13, 12, 13, 13, 14, 14, 15, 14, 15, 15, 0xFF },
+};
+static const int16_t fork_u27_2_shr[8] = { 0, -5, -2, -7, -4, -1, -6, -3 };
+static inline int8x16x2_t fork_u27_2_levels(const uint8_t * GGML_RESTRICT p) {
+    const uint8x16_t lo = vld1q_u8(p);
+    const uint8x16_t hi = vld1q_u8(p + 4);
+    const int16x8_t  sh = vld1q_s16(fork_u27_2_shr);
+    const uint16x8_t w0 = vshlq_u16(vreinterpretq_u16_u8(vqtbl1q_u8(lo, vld1q_u8(fork_u27_2_idx[0]))), sh);
+    const uint16x8_t w1 = vshlq_u16(vreinterpretq_u16_u8(vqtbl1q_u8(lo, vld1q_u8(fork_u27_2_idx[1]))), sh);
+    const uint16x8_t w2 = vshlq_u16(vreinterpretq_u16_u8(vqtbl1q_u8(hi, vld1q_u8(fork_u27_2_idx[2]))), sh);
+    const uint16x8_t w3 = vshlq_u16(vreinterpretq_u16_u8(vqtbl1q_u8(hi, vld1q_u8(fork_u27_2_idx[3]))), sh);
+    const uint8x16_t m31 = vdupq_n_u8(31);
+    const uint8x16_t k13 = vdupq_n_u8(13);
+    // the low byte of each word: codes 0..15, then 16..31
+    const uint8x16_t c0 = vandq_u8(vuzp1q_u8(vreinterpretq_u8_u16(w0), vreinterpretq_u8_u16(w1)), m31);
+    const uint8x16_t c1 = vandq_u8(vuzp1q_u8(vreinterpretq_u8_u16(w2), vreinterpretq_u8_u16(w3)), m31);
+    int8x16x2_t r;
+    r.val[0] = vreinterpretq_s8_u8(vsubq_u8(c0, k13));
+    r.val[1] = vreinterpretq_s8_u8(vsubq_u8(c1, k13));
+    return r;
+}
+#endif // __aarch64__ && __ARM_FEATURE_DOTPROD
+
+void ggml_vec_dot_u27_2_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_U27_2 == 0);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    const block_u27_2 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_U27_2;
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (int i = 0; i < nb; i++) {
+        const uint8_t * GGML_RESTRICT q = (const uint8_t *) x[i].q;
+        const float dx = GGML_CPU_FP16_TO_FP32(x[i].d);
+        for (int c = 0; c < 4; c++) {
+            const block_q8_0 * GGML_RESTRICT yc = &y[4*i + c];
+            const int8x16x2_t w = fork_u27_2_levels(q + 20*c);
+            const int32x4_t sumi = vdotq_s32(vdotq_s32(vdupq_n_s32(0), w.val[0], vld1q_s8(yc->qs)), w.val[1], vld1q_s8(yc->qs + 16));
+            acc = vfmaq_f32(acc, vcvtq_f32_s32(sumi), vdupq_n_f32(dx * GGML_CPU_FP16_TO_FP32(yc->d)));
+        }
+    }
+    *s = vaddvq_f32(acc);
+#else
+    ggml_vec_dot_u27_2_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
 void ggml_vec_dot_u27_1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     assert(n % QK_U27_1 == 0);
