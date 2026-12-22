@@ -44,6 +44,14 @@
 // node: token counts below, at and above the block size and its multiples, with and without a gate per channel,
 // with snapshots that end blocks early, and as a replay.
 //
+// FLASH_ATTN_EXT with 64 queries or more runs in tiles: sums of products (small matrix products), a vector exp and a
+// running softmax, whose float order differs from build to build. Its outputs are compared with a double reference
+// (NMSE) and must not depend, bit for bit, on the thread count: the threads split the queries, and a thread's tiles
+// start where its share does, so a query meets other queries in its tile at every count. Keys and values in half and
+// in single precision, causal masks with and without earlier context and with hidden keys, no mask, fewer key heads
+// than query heads, several sequences, a logit soft cap, and head sizes that are and are not a whole number of
+// vectors of each width (an aarch64 build takes the tiles for the sizes that are).
+//
 // Two builds of the CPU backend can be compared with `--hashes` (a line per case with a hash of all its outputs:
 // the cases whose lines differ are the ones that changed; between a build with and one without a fused
 // multiply-add, or with another exp, those of the hyper-connection sums differ by the rule above) or `--dump <file>` (every output of every case).
@@ -1026,6 +1034,152 @@ static void test_gdn_padded(int64_t S, int64_t Hk, int64_t Hv, int64_t T, int64_
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// FLASH_ATTN_EXT
+
+struct fa_case {
+    int64_t D;      // head size (of q, k and v)
+    int64_t H;      // heads of q
+    int64_t Hkv;    // heads of k and v (H is a multiple)
+    int64_t N;      // queries
+    int64_t NKV;    // keys (at least N)
+    int64_t B;      // sequences
+    bool    f16;    // k and v in half precision
+    int     mask;   // 0 none, 1 causal (query i sees the keys up to NKV - N + i), 2 causal with every third key before the diagonal hidden
+    float   softcap;
+
+    std::vector<float> q, k, v;
+
+    std::string name(const char * what) const {
+        return format("flash_attn %s D=%lld H=%lld Hkv=%lld N=%lld NKV=%lld B=%lld kv=%s mask=%d softcap=%g",
+                what, (long long) D, (long long) H, (long long) Hkv, (long long) N, (long long) NKV, (long long) B,
+                f16 ? "f16" : "f32", mask, (double) softcap);
+    }
+
+    bool hidden(int64_t ik, int64_t iq) const {
+        const int64_t last = NKV - N + iq;
+        return mask != 0 && (ik > last || (mask == 2 && ik < last && ik % 3 == 1));
+    }
+
+    // one scale for every head size, a power of two: the same float on every build
+    float scale() const {
+        return 0.125f;
+    }
+};
+
+static std::vector<float> fa_run(const fa_case & c, int nth) {
+    graph g((c.q.size() + c.k.size() + c.v.size())*sizeof(float) + c.NKV*c.N*sizeof(ggml_fp16_t) + c.D*c.H*c.N*c.B*sizeof(float));
+
+    ggml_tensor * q = g.tensor(c.q, c.D, c.N, c.H, c.B);
+    ggml_tensor * k;
+    ggml_tensor * v;
+    if (c.f16) {
+        k = ggml_new_tensor_4d(g.ctx, GGML_TYPE_F16, c.D, c.NKV, c.Hkv, c.B);
+        v = ggml_new_tensor_4d(g.ctx, GGML_TYPE_F16, c.D, c.NKV, c.Hkv, c.B);
+        ggml_fp32_to_fp16_row(c.k.data(), (ggml_fp16_t *) k->data, (int64_t) c.k.size());
+        ggml_fp32_to_fp16_row(c.v.data(), (ggml_fp16_t *) v->data, (int64_t) c.v.size());
+    } else {
+        k = g.tensor(c.k, c.D, c.NKV, c.Hkv, c.B);
+        v = g.tensor(c.v, c.D, c.NKV, c.Hkv, c.B);
+    }
+
+    ggml_tensor * mask = nullptr;
+    if (c.mask != 0) {
+        mask = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F16, c.NKV, c.N);
+        std::vector<float> m(c.NKV*c.N);
+        for (int64_t iq = 0; iq < c.N; iq++) {
+            for (int64_t ik = 0; ik < c.NKV; ik++) {
+                m[ik + c.NKV*iq] = c.hidden(ik, iq) ? -INFINITY : 0.0f;
+            }
+        }
+        ggml_fp32_to_fp16_row(m.data(), (ggml_fp16_t *) mask->data, (int64_t) m.size());
+    }
+
+    return g.run(ggml_flash_attn_ext(g.ctx, q, k, v, mask, c.scale(), 0.0f, c.softcap), nth);
+}
+
+// out[d, h, iq, b] = sum over the keys of softmax(scale * k.q (soft-capped), over the visible keys) * v[d]
+static std::vector<double> fa_reference(const fa_case & c) {
+    // the keys and values the op reads: rounded to half precision
+    std::vector<float> k = c.k, v = c.v;
+    if (c.f16) {
+        std::vector<ggml_fp16_t> h(std::max(k.size(), v.size()));
+        ggml_fp32_to_fp16_row(c.k.data(), h.data(), (int64_t) k.size());
+        ggml_fp16_to_fp32_row(h.data(), k.data(), (int64_t) k.size());
+        ggml_fp32_to_fp16_row(c.v.data(), h.data(), (int64_t) v.size());
+        ggml_fp16_to_fp32_row(h.data(), v.data(), (int64_t) v.size());
+    }
+
+    std::vector<double> out(c.D*c.H*c.N*c.B, 0.0);
+    std::vector<double> sc(c.NKV);
+    for (int64_t b = 0; b < c.B; b++) {
+        for (int64_t h = 0; h < c.H; h++) {
+            const int64_t hkv = h/(c.H/c.Hkv);
+            for (int64_t iq = 0; iq < c.N; iq++) {
+                const float * qv = c.q.data() + c.D*(iq + c.N*(h + c.H*b));
+                double top = -INFINITY;
+                for (int64_t ik = 0; ik < c.NKV; ik++) {
+                    if (c.hidden(ik, iq)) {
+                        sc[ik] = -INFINITY;
+                        continue;
+                    }
+                    const float * kv = k.data() + c.D*(ik + c.NKV*(hkv + c.Hkv*b));
+                    double dot = 0.0;
+                    for (int64_t d = 0; d < c.D; d++) {
+                        dot += (double) qv[d]*kv[d];
+                    }
+                    double x = dot*c.scale();
+                    if (c.softcap != 0.0f) {
+                        x = c.softcap*tanh(x/c.softcap);
+                    }
+                    sc[ik] = x;
+                    top = std::max(top, x);
+                }
+                double sum = 0.0;
+                for (int64_t ik = 0; ik < c.NKV; ik++) {
+                    sc[ik] = exp(sc[ik] - top);
+                    sum += sc[ik];
+                }
+                double * o = out.data() + c.D*(h + c.H*(iq + c.N*b));
+                for (int64_t ik = 0; ik < c.NKV; ik++) {
+                    const float * vv = v.data() + c.D*(ik + c.NKV*(hkv + c.Hkv*b));
+                    const double w = sc[ik]/sum;
+                    for (int64_t d = 0; d < c.D; d++) {
+                        o[d] += w*vv[d];
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+static void test_flash_attn(int64_t D, int64_t H, int64_t Hkv, int64_t N, int64_t NKV, int64_t B, bool f16, int mask, float softcap) {
+    fa_case c = { D, H, Hkv, N, NKV, B, f16, mask, softcap, {}, {}, {} };
+    c.q = randn(D*N*H*B);
+    c.k = randn(D*NKV*Hkv*B);
+    c.v = randn(D*NKV*Hkv*B);
+    case_begin(c.name("random"));
+
+    const std::vector<float> out1 = fa_run(c, 1);
+
+    // against the double reference
+    {
+        const std::vector<double> ref = fa_reference(c);
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < ref.size(); i++) {
+            num += (out1[i] - ref[i])*(out1[i] - ref[i]);
+            den += ref[i]*ref[i];
+        }
+        check(num/den < 1e-9, c.name("NMSE against the double reference"));
+    }
+
+    // the thread count
+    for (int nth : THREADS) {
+        check(same_bits(fa_run(c, nth), out1), c.name("bits against one thread") + " threads=" + std::to_string(nth));
+    }
+}
+
 int main(int argc, char ** argv) {
     ggml_time_init();
     ggml_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
@@ -1129,6 +1283,23 @@ int main(int argc, char ** argv) {
         test_gdn_padded(64,  2, 4, 3, 2, kda);
         test_gdn_padded(256, 1, 2, 2, 1, kda);
     }
+
+    // (after every other case: the cases above keep their random values, and their hashes, from build to build)
+    //              D  H Hkv   N  NKV B  f16    mask softcap
+    test_flash_attn( 64, 2, 2,  64,  64, 1, true,  1, 0.0f);
+    test_flash_attn(128, 3, 3, 130, 130, 1, true,  1, 0.0f);
+    test_flash_attn(128, 2, 2,  96, 200, 1, true,  1, 0.0f);
+    test_flash_attn(128, 4, 4, 256, 256, 1, true,  2, 0.0f);
+    test_flash_attn( 64, 1, 1,  70,  70, 2, false, 1, 0.0f);
+    test_flash_attn( 32, 2, 1,  64, 100, 1, true,  0, 0.0f);
+    test_flash_attn(256, 2, 1,  65,  65, 2, true,  2, 0.0f);
+    test_flash_attn( 64, 2, 2,  80, 150, 1, true,  1, 4.0f);
+    // head sizes of 4, 8 and 16 floats a vector: whole vectors of some widths only
+    test_flash_attn( 36, 2, 2,  67,  67, 1, true,  1, 0.0f);
+    test_flash_attn( 72, 2, 2,  67,  90, 1, false, 2, 0.0f);
+    test_flash_attn( 80, 1, 1, 129, 129, 1, true,  1, 0.0f);
+    // fewer queries than a tile: one query at a time
+    test_flash_attn(128, 2, 2,  17,  40, 1, true,  1, 0.0f);
 
     case_end();
 
