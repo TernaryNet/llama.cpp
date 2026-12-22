@@ -1,0 +1,825 @@
+// CPU paths of DSV4_HC_POST, RMS_NORM and GATED_DELTA_NET against references that write out the order of their float
+// operations, bit for bit (memcmp), at thread counts from 1 to 16.
+//
+// DSV4_HC_POST without `comb` rounds the product x*post before it adds the residual (no fused multiply-add): the
+// reference does the same with a volatile product, so the outputs must be equal on every compiler and vector width.
+// With `comb` the op is a scalar loop over the source streams, and whether a term of its sum is a fused multiply-add
+// is the compiler's choice: every output element must be the sum in stream order with each product either rounded
+// or fused. Shapes: rows that are not a multiple of any vector width or of the op's piece of 256 elements, 1 to 4
+// streams, 1 to 5 tokens, contiguous and strided (permuted) inputs; thread splits fall inside rows.
+//
+// RMS_NORM sums the squares of a row in element order in double precision: the reference is that loop. Shapes with
+// few rows in dimension 1 and many in the others (the split is over all rows), in place, and followed by a MUL
+// (which the CPU backend may fuse).
+//
+// GATED_DELTA_NET's dot products are vector code whose order of additions depends on the vector width, so its exact
+// cases use values that make every operation exact (small integers, one-hot keys, power-of-two betas, gates of 0
+// and -inf): any order of additions then gives the same bits as the scalar reference. They cover head sizes that
+// are and are not whole vector steps, fewer key heads than value heads, several sequences, a per-channel gate, and
+// the replay of pending tokens with and without `keep`. With random values the outputs are compared with a double
+// reference (NMSE) and must not depend, bit for bit, on the thread count, on how the tokens are split over nodes,
+// on whether the first tokens run as a replay, or on the number of state snapshots that are kept.
+// A head size that is a whole number of vector steps may run through a row kernel of its own, and any other size
+// through the vector functions (ggml_vec_dot_f32, ggml_vec_mad_f32, ...) one row at a time. The two must agree in
+// the order of their additions: a case padded with one zero element per row and column takes the other path and
+// has to give the same bits.
+//
+// Two builds of the CPU backend can be compared with `--hashes` (a line per case with a hash of all its outputs:
+// the cases whose lines differ are the ones that changed) or `--dump <file>` (every output of every case).
+// `--all` prints every failed check, not the first 40.
+
+#include "ggml.h"
+#include "ggml-cpu.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+
+static int n_fail = 0;
+static int n_pass = 0;
+
+// failed checks per op (the first word of a check)
+static std::map<std::string, int> n_fail_op;
+
+// --all: every failed check is printed
+static bool print_all = false;
+
+// --dump: every output of every graph that is run
+static FILE * dump_file = nullptr;
+
+// --hashes: a line per case with a hash (FNV-1a) of the outputs of all its graphs
+static bool        print_hashes = false;
+static uint64_t    case_hash    = 0;
+static std::string case_label;
+
+static const int THREADS[] = { 1, 2, 3, 5, 8, 16 };
+
+static void check(bool ok, const std::string & what) {
+    if (ok) {
+        n_pass++;
+    } else {
+        n_fail++;
+        n_fail_op[what.substr(0, what.find(' '))]++;
+        if (print_all || n_fail <= 40) {
+            printf("FAIL: %s\n", what.c_str());
+        }
+    }
+}
+
+static void case_end() {
+    if (print_hashes && !case_label.empty()) {
+        printf("%016llx %s\n", (unsigned long long) case_hash, case_label.c_str());
+    }
+    case_label.clear();
+}
+
+// the graphs that are run from here on belong to this case
+static void case_begin(const std::string & label) {
+    case_end();
+    case_label = label;
+    case_hash  = 14695981039346656037ull;
+}
+
+static std::string format(const char * fmt, ...) {
+    char buf[512];
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    return buf;
+}
+
+static bool same_bits(const std::vector<float> & a, const std::vector<float> & b) {
+    return a.size() == b.size() && memcmp(a.data(), b.data(), a.size()*sizeof(float)) == 0;
+}
+
+// a product that is rounded to float before anything is added to it
+static float mul_rounded(float a, float b) {
+    volatile float p = a*b;
+    return p;
+}
+
+struct graph {
+    ggml_context * ctx;
+
+    explicit graph(size_t n_bytes) {
+        ggml_init_params ip = { 64u*1024*1024 + 4*n_bytes, nullptr, false };
+        ctx = ggml_init(ip);
+    }
+    ~graph() {
+        ggml_free(ctx);
+    }
+
+    ggml_tensor * tensor(const std::vector<float> & v, int64_t n0, int64_t n1 = 1, int64_t n2 = 1, int64_t n3 = 1) {
+        ggml_tensor * t = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, n0, n1, n2, n3);
+        GGML_ASSERT((int64_t) v.size() == n0*n1*n2*n3);
+        memcpy(t->data, v.data(), v.size()*sizeof(float));
+        return t;
+    }
+
+    // zero_first: for an op that leaves a part of its output unwritten
+    std::vector<float> run(ggml_tensor * out, int n_threads, bool zero_first = false) {
+        ggml_cgraph * gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        if (zero_first) {
+            memset(out->data, 0, ggml_nbytes(out));
+        }
+        ggml_graph_compute_with_ctx(ctx, gf, n_threads);
+        const float * d = (const float *) out->data;
+        if (dump_file) {
+            fwrite(d, sizeof(float), ggml_nelements(out), dump_file);
+        }
+        if (print_hashes) {
+            const unsigned char * p = (const unsigned char *) d;
+            for (size_t i = 0; i < ggml_nbytes(out); i++) {
+                case_hash = (case_hash ^ p[i]) * 1099511628211ull;
+            }
+        }
+        return std::vector<float>(d, d + ggml_nelements(out));
+    }
+};
+
+static std::mt19937 rng(1234);
+
+// A bell-shaped random value of unit variance (the sum of four uniform ones), made with operations that give the
+// same float on every build: no library function, no multiply next to an add. The cases then have the same inputs
+// everywhere, and the hashes of the ops whose results do not depend on the build can be compared across builds.
+static float rand_bell() {
+    int32_t s = 0;
+    for (int i = 0; i < 4; i++) {
+        s += (int32_t) (rng() >> 10);
+    }
+    // sqrt(3) / 2^22
+    return (float) (s - (1 << 23)) * 4.1295309e-07f;
+}
+
+static std::vector<float> randn(int64_t n, float mean = 0.0f, float sd = 1.0f) {
+    std::vector<float> v(n);
+    for (auto & x : v) {
+        x = mean + mul_rounded(sd, rand_bell());
+    }
+    return v;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// DSV4_HC_POST
+
+// x [n_embd, hc, T]; strided: the tensor is stored as [hc, n_embd, T] and permuted
+static ggml_tensor * hc_stream_tensor(graph & g, const std::vector<float> & x, int64_t n_embd, int64_t hc, int64_t T, bool strided) {
+    if (!strided) {
+        return ggml_reshape_3d(g.ctx, g.tensor(x, n_embd, hc, T), n_embd, hc, T);
+    }
+    std::vector<float> xp(x.size());
+    for (int64_t t = 0; t < T; t++) {
+        for (int64_t h = 0; h < hc; h++) {
+            for (int64_t i = 0; i < n_embd; i++) {
+                xp[h + hc*(i + n_embd*t)] = x[i + n_embd*(h + hc*t)];
+            }
+        }
+    }
+    ggml_tensor * t = ggml_reshape_3d(g.ctx, g.tensor(xp, hc, n_embd, T), hc, n_embd, T);
+    return ggml_permute(g.ctx, t, 1, 0, 2, 3);
+}
+
+static void test_hc_post(int64_t n_embd, int64_t hc, int64_t T, bool with_comb, bool strided) {
+    const std::string name = format("hc_post n_embd=%lld hc=%lld T=%lld comb=%d strided=%d",
+                                    (long long) n_embd, (long long) hc, (long long) T, with_comb, strided);
+    case_begin(name);
+
+    std::vector<float> x    = randn(n_embd*T);
+    std::vector<float> res  = randn(n_embd*hc*T);
+    std::vector<float> post = randn(hc*T, 1.0f, 0.5f);
+    std::vector<float> comb = randn(hc*hc*T, 0.25f, 0.3f);
+    for (size_t i = 0; i < res.size(); i += 5) {
+        res[i] = (i % 2) ? 0.0f : -0.0f;
+    }
+    for (size_t i = 0; i < x.size(); i += 11) {
+        x[i] = (i % 2) ? 0.0f : -0.0f;
+    }
+
+    // the values an output element may have: one without comb; with comb the sum over the source streams with each
+    // product either rounded before it is added or fused with the add
+    const int64_t n_cand = with_comb ? (int64_t) 1 << hc : 1;
+    std::vector<float> ref(n_embd*hc*T*n_cand);
+    for (int64_t t = 0; t < T; t++) {
+        for (int64_t d = 0; d < hc; d++) {
+            for (int64_t i = 0; i < n_embd; i++) {
+                float * c = ref.data() + n_cand*(i + n_embd*(d + hc*t));
+                c[0] = mul_rounded(x[i + n_embd*t], post[d + hc*t]);
+                if (with_comb) {
+                    int64_t n = 1;
+                    for (int64_t s = 0; s < hc; s++) {
+                        const float rv = res[i + n_embd*(s + hc*t)];
+                        const float cv = comb[d + hc*(s + hc*t)];
+                        for (int64_t e = 0; e < n; e++) {
+                            c[n + e] = fmaf(rv, cv, c[e]);
+                            c[e]     = c[e] + mul_rounded(rv, cv);
+                        }
+                        n *= 2;
+                    }
+                } else {
+                    c[0] = c[0] + res[i + n_embd*(d + hc*t)];
+                }
+            }
+        }
+    }
+
+    for (int nth : THREADS) {
+        graph g(8*(x.size() + res.size()));
+        ggml_tensor * xt;
+        if (strided) {
+            std::vector<float> xp(x.size());
+            for (int64_t t = 0; t < T; t++) {
+                for (int64_t i = 0; i < n_embd; i++) {
+                    xp[t + T*i] = x[i + n_embd*t];
+                }
+            }
+            xt = ggml_permute(g.ctx, ggml_reshape_2d(g.ctx, g.tensor(xp, T, n_embd), T, n_embd), 1, 0, 2, 3);
+        } else {
+            xt = ggml_reshape_2d(g.ctx, g.tensor(x, n_embd, T), n_embd, T);
+        }
+        ggml_tensor * out = ggml_dsv4_hc_post(g.ctx, xt, hc_stream_tensor(g, res, n_embd, hc, T, strided),
+                ggml_reshape_2d(g.ctx, g.tensor(post, hc, T), hc, T),
+                with_comb ? ggml_reshape_3d(g.ctx, g.tensor(comb, hc, hc, T), hc, hc, T) : nullptr);
+        const std::vector<float> got = g.run(out, nth);
+        bool ok = (int64_t) got.size() == n_embd*hc*T;
+        for (size_t e = 0; ok && e < got.size(); e++) {
+            bool hit = false;
+            for (int64_t k = 0; k < n_cand; k++) {
+                hit = hit || memcmp(&got[e], &ref[e*n_cand + k], sizeof(float)) == 0;
+            }
+            ok = hit;
+        }
+        check(ok, name + format(" threads=%d", nth));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// RMS_NORM
+
+// mode 0: rms_norm; 1: rms_norm in place; 2: rms_norm * w with w [n0, n1]; 3: w * rms_norm with w of the full shape
+static void test_rms_norm(int64_t n0, int64_t n1, int64_t n2, int64_t n3, int mode) {
+    const std::string name = format("rms_norm [%lld, %lld, %lld, %lld] mode=%d",
+                                    (long long) n0, (long long) n1, (long long) n2, (long long) n3, mode);
+    case_begin(name);
+
+    const float eps = 1e-6f;
+
+    std::vector<float> x = randn(n0*n1*n2*n3, 0.1f, 2.0f);
+    std::vector<float> w = randn(mode == 3 ? n0*n1*n2*n3 : n0*n1, 1.0f, 0.5f);
+
+    std::vector<float> ref(x.size());
+    for (int64_t r = 0; r < n1*n2*n3; r++) {
+        const float * xr = x.data() + r*n0;
+        double sum = 0.0;
+        for (int64_t i = 0; i < n0; i++) {
+            sum += (double) (xr[i] * xr[i]);
+        }
+        const float mean  = sum/n0;
+        const float scale = 1.0f/sqrtf(mean + eps);
+        const float * wr = mode == 3 ? w.data() + r*n0 : w.data() + (r % n1)*n0;
+        for (int64_t i = 0; i < n0; i++) {
+            float v = xr[i] * scale;
+            if (mode >= 2) {
+                v = v * wr[i];
+            }
+            ref[r*n0 + i] = v;
+        }
+    }
+
+    for (int nth : THREADS) {
+        graph g(8*(x.size() + w.size()));
+        ggml_tensor * xt = g.tensor(x, n0, n1, n2, n3);
+        ggml_tensor * out;
+        if (mode == 0) {
+            out = ggml_rms_norm(g.ctx, xt, eps);
+        } else if (mode == 1) {
+            out = ggml_rms_norm_inplace(g.ctx, xt, eps);
+        } else if (mode == 2) {
+            out = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, xt, eps), g.tensor(w, n0, n1));
+        } else {
+            out = ggml_mul(g.ctx, g.tensor(w, n0, n1, n2, n3), ggml_rms_norm(g.ctx, xt, eps));
+        }
+        check(same_bits(g.run(out, nth), ref), name + format(" threads=%d", nth));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// GATED_DELTA_NET
+
+struct gdn_case {
+    int64_t S, Hk, Hv, T, B;
+    bool    kda;
+    std::vector<float> q, k, v, g, beta, state;
+
+    // replay of P pending tokens, n_rep[b] of them run
+    int64_t P = 0;
+    bool    keep = false;
+    std::vector<float>   pk, pv, pgb;
+    std::vector<int32_t> n_rep;
+
+    // state snapshots in the output (more than one: the deprecated ggml_gated_delta_net)
+    int64_t K = 1;
+
+    int64_t g0() const { return kda ? S : 1; }
+};
+
+// attn [S, Hv, T, B] then the state output [S, S, Hv, B], in double
+static std::vector<double> gdn_reference(const gdn_case & c) {
+    const int64_t S = c.S, Hk = c.Hk, Hv = c.Hv, T = c.T, B = c.B, G = c.g0();
+    const float scale = 1.0f / sqrtf((float) S);
+
+    std::vector<double> out(S*Hv*T*B + S*S*Hv*B);
+    std::vector<double> M(S*S);
+
+    auto token = [&](const float * k_d, const float * v_d, const float * g_d, float beta, const float * q_d, double * attn) {
+        for (int64_t j = 0; j < S; j++) {
+            double * row = M.data() + j*S;
+            double sum = 0.0;
+            for (int64_t i = 0; i < S; i++) {
+                row[i] *= (double) expf(g_d[c.kda ? i : 0]);
+                sum += row[i] * k_d[i];
+            }
+            const double delta = ((double) v_d[j] - sum) * beta;
+            double o = 0.0;
+            for (int64_t i = 0; i < S; i++) {
+                row[i] += k_d[i] * delta;
+                if (q_d) {
+                    o += row[i] * q_d[i];
+                }
+            }
+            if (attn) {
+                attn[j] = (double) ((float) o * scale);
+            }
+        }
+    };
+
+    for (int64_t b = 0; b < B; b++) {
+        for (int64_t h = 0; h < Hv; h++) {
+            const int64_t hk = h % Hk;
+            for (int64_t e = 0; e < S*S; e++) {
+                M[e] = c.state[e + S*S*(h + Hv*b)];
+            }
+            std::vector<double> kept = M;
+            if (c.P > 0) {
+                for (int64_t t = 0; t < c.n_rep[b]; t++) {
+                    token(c.pk.data() + S*(hk + Hk*(t + c.P*b)), c.pv.data() + S*(h + Hv*(t + c.P*b)),
+                          c.pgb.data() + G*(h + Hv*(t + 2*c.P*b)), c.pgb[G*(h + Hv*(c.P + t + 2*c.P*b))], nullptr, nullptr);
+                }
+                kept = M;
+            }
+            for (int64_t t = 0; t < T; t++) {
+                token(c.k.data() + S*(hk + Hk*(t + T*b)), c.v.data() + S*(h + Hv*(t + T*b)),
+                      c.g.data() + G*(h + Hv*(t + T*b)), c.beta[h + Hv*(t + T*b)],
+                      c.q.data() + S*(hk + Hk*(t + T*b)), out.data() + S*(h + Hv*(t + T*b)));
+            }
+            const std::vector<double> & so = c.keep ? kept : M;
+            for (int64_t e = 0; e < S*S; e++) {
+                out[S*Hv*T*B + e + S*S*(h + Hv*b)] = so[e];
+            }
+        }
+    }
+
+    return out;
+}
+
+static std::vector<float> gdn_run(const gdn_case & c, int nth) {
+    size_t n = c.q.size() + c.k.size() + c.v.size() + c.g.size() + c.beta.size() + 3*c.state.size() + c.pk.size() + c.pv.size() + c.pgb.size();
+    graph g(8*n);
+    ggml_tensor * q  = g.tensor(c.q, c.S, c.Hk, c.T, c.B);
+    ggml_tensor * k  = g.tensor(c.k, c.S, c.Hk, c.T, c.B);
+    ggml_tensor * v  = g.tensor(c.v, c.S, c.Hv, c.T, c.B);
+    ggml_tensor * gt = g.tensor(c.g, c.g0(), c.Hv, c.T, c.B);
+    ggml_tensor * bt = g.tensor(c.beta, 1, c.Hv, c.T, c.B);
+    ggml_tensor * st = g.tensor(c.state, c.S, c.S, c.Hv, c.B);
+    ggml_tensor * out;
+    if (c.P > 0) {
+        ggml_tensor * pk  = g.tensor(c.pk,  c.S,    c.Hk, c.P,   c.B);
+        ggml_tensor * pv  = g.tensor(c.pv,  c.S,    c.Hv, c.P,   c.B);
+        ggml_tensor * pgb = g.tensor(c.pgb, c.g0(), c.Hv, 2*c.P, c.B);
+        ggml_tensor * nr  = ggml_new_tensor_1d(g.ctx, GGML_TYPE_I32, c.B);
+        memcpy(nr->data, c.n_rep.data(), c.B*sizeof(int32_t));
+        out = ggml_gated_delta_net_ext(g.ctx, q, k, v, gt, bt, st, pk, pv, pgb, nr, c.keep);
+    } else if (c.K > 1) {
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable: 4996)
+#else
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+        out = ggml_gated_delta_net(g.ctx, q, k, v, gt, bt, st, c.K);
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#else
+#pragma GCC diagnostic pop
+#endif
+    } else {
+        out = ggml_gated_delta_net_ext(g.ctx, q, k, v, gt, bt, st, nullptr, nullptr, nullptr, nullptr, false);
+    }
+    // with fewer tokens than snapshots the older snapshots are not written
+    return g.run(out, nth, c.K > 1);
+}
+
+// exact: every value and every partial sum is a small dyadic number
+static gdn_case gdn_make(int64_t S, int64_t Hk, int64_t Hv, int64_t T, int64_t B, bool kda, int64_t P, bool keep, bool exact) {
+    gdn_case c;
+    c.S = S; c.Hk = Hk; c.Hv = Hv; c.T = T; c.B = B; c.kda = kda; c.P = P; c.keep = keep;
+    const int64_t G = c.g0();
+
+    auto ints = [&](int64_t n, int lim) {
+        std::vector<float> v(n);
+        for (auto & x : v) {
+            x = (float) ((int) (rng() % (2*lim + 1)) - lim);
+        }
+        return v;
+    };
+    // a key per (head, token): one-hot of either sign, or of unit norm
+    auto keys = [&](int64_t n_vec) {
+        std::vector<float> v(n_vec*S, 0.0f);
+        for (int64_t e = 0; e < n_vec; e++) {
+            if (exact) {
+                const int64_t at = rng() % S;
+                v[e*S + at] = (rng() % 2) ? 1.0f : -1.0f;
+            } else {
+                double nrm = 0.0;
+                for (int64_t i = 0; i < S; i++) {
+                    v[e*S + i] = rand_bell();
+                    nrm += (double) v[e*S + i]*v[e*S + i];
+                }
+                for (int64_t i = 0; i < S; i++) {
+                    v[e*S + i] = (float) (v[e*S + i]/sqrt(nrm));
+                }
+            }
+        }
+        return v;
+    };
+    auto gates = [&](int64_t n) {
+        std::vector<float> v(n);
+        for (auto & x : v) {
+            if (exact) {
+                x = (rng() % 4 == 0) ? -std::numeric_limits<float>::infinity() : 0.0f;
+            } else {
+                x = -0.5f*(float) (rng() % 1000)/1000.0f;
+            }
+        }
+        return v;
+    };
+    auto betas = [&](int64_t n) {
+        std::vector<float> v(n);
+        for (auto & x : v) {
+            if (exact) {
+                const float b[3] = { 1.0f, 0.5f, 0.25f };
+                x = b[rng() % 3];
+            } else {
+                x = 0.1f + 0.8f*(float) (rng() % 1000)/1000.0f;
+            }
+        }
+        return v;
+    };
+
+    c.q     = exact ? ints(S*Hk*T*B, 2) : keys(Hk*T*B);
+    c.k     = keys(Hk*T*B);
+    c.v     = exact ? ints(S*Hv*T*B, 4) : randn(S*Hv*T*B);
+    c.g     = gates(G*Hv*T*B);
+    c.beta  = betas(Hv*T*B);
+    c.state = exact ? ints(S*S*Hv*B, 3) : randn(S*S*Hv*B, 0.0f, 0.2f);
+    if (P > 0) {
+        c.pk = keys(Hk*P*B);
+        c.pv = exact ? ints(S*Hv*P*B, 4) : randn(S*Hv*P*B);
+        // the gates of the P tokens, then their betas in element 0
+        c.pgb.assign(G*Hv*2*P*B, 0.0f);
+        for (int64_t b = 0; b < B; b++) {
+            std::vector<float> gg = gates(G*Hv*P);
+            std::vector<float> bb = betas(Hv*P);
+            for (int64_t e = 0; e < G*Hv*P; e++) {
+                c.pgb[e + G*Hv*2*P*b] = gg[e];
+            }
+            for (int64_t e = 0; e < Hv*P; e++) {
+                c.pgb[G*(e + Hv*P) + G*Hv*2*P*b] = bb[e];
+            }
+        }
+        // all of them in the first sequence, none in the second, any number in the others
+        c.n_rep.resize(B);
+        for (int64_t b = 0; b < B; b++) {
+            c.n_rep[b] = (int32_t) (b == 0 ? P : b == 1 ? 0 : rng() % (P + 1));
+        }
+    }
+
+    return c;
+}
+
+static std::string gdn_name(const gdn_case & c, const char * kind) {
+    char what[256];
+    snprintf(what, sizeof(what), "gated_delta_net %s S=%lld Hk=%lld Hv=%lld T=%lld B=%lld kda=%d P=%lld keep=%d",
+             kind, (long long) c.S, (long long) c.Hk, (long long) c.Hv, (long long) c.T, (long long) c.B, c.kda, (long long) c.P, c.keep);
+    return what;
+}
+
+static void test_gdn_exact(int64_t S, int64_t Hk, int64_t Hv, int64_t T, int64_t B, bool kda, int64_t P, bool keep) {
+    const gdn_case c = gdn_make(S, Hk, Hv, T, B, kda, P, keep, true);
+    case_begin(gdn_name(c, "exact"));
+    const std::vector<double> refd = gdn_reference(c);
+    std::vector<float> ref(refd.size());
+    bool exact = true;
+    for (size_t i = 0; i < refd.size(); i++) {
+        ref[i] = (float) refd[i];
+        exact = exact && (double) ref[i] == refd[i];
+    }
+    check(exact, gdn_name(c, "exact (the reference itself is not exact)"));
+    for (int nth : THREADS) {
+        check(same_bits(gdn_run(c, nth), ref), gdn_name(c, "exact") + " threads=" + std::to_string(nth));
+    }
+}
+
+// tokens [t0, t1) of a case as a case of their own, from a given state
+static gdn_case gdn_slice(const gdn_case & c, int64_t t0, int64_t t1, const std::vector<float> & state) {
+    gdn_case s;
+    s.S = c.S; s.Hk = c.Hk; s.Hv = c.Hv; s.T = t1 - t0; s.B = c.B; s.kda = c.kda;
+    const int64_t G = c.g0();
+    auto cut = [&](const std::vector<float> & v, int64_t per_tok) {
+        std::vector<float> r;
+        for (int64_t b = 0; b < c.B; b++) {
+            r.insert(r.end(), v.begin() + per_tok*(t0 + c.T*b), v.begin() + per_tok*(t1 + c.T*b));
+        }
+        return r;
+    };
+    s.q = cut(c.q, c.S*c.Hk);
+    s.k = cut(c.k, c.S*c.Hk);
+    s.v = cut(c.v, c.S*c.Hv);
+    s.g = cut(c.g, G*c.Hv);
+    s.beta = cut(c.beta, c.Hv);
+    s.state = state;
+    return s;
+}
+
+static void test_gdn_random(int64_t S, int64_t Hk, int64_t Hv, int64_t T, int64_t B, bool kda) {
+    const gdn_case c = gdn_make(S, Hk, Hv, T, B, kda, 0, false, false);
+    case_begin(gdn_name(c, "random"));
+    const int64_t n_attn  = S*Hv*T*B;
+    const int64_t n_state = S*S*Hv*B;
+
+    const std::vector<float> out1 = gdn_run(c, 1);
+
+    // against the double reference
+    {
+        const std::vector<double> ref = gdn_reference(c);
+        double num = 0.0, den = 0.0;
+        for (size_t i = 0; i < ref.size(); i++) {
+            num += (out1[i] - ref[i])*(out1[i] - ref[i]);
+            den += ref[i]*ref[i];
+        }
+        check(num/den < 1e-9, gdn_name(c, "random, NMSE against the double reference"));
+    }
+
+    // the thread count
+    for (int nth : THREADS) {
+        check(same_bits(gdn_run(c, nth), out1), gdn_name(c, "random, bits against one thread") + " threads=" + std::to_string(nth));
+    }
+
+    if (T < 2) {
+        return;
+    }
+
+    // the tokens split over two nodes: [0, T1) then [T1, T) from the state the first node returns
+    for (int64_t T1 = 1; T1 < T; T1 += (T > 4 ? T/2 : 1)) {
+        const std::vector<float> a = gdn_run(gdn_slice(c, 0, T1, c.state), 3);
+        const std::vector<float> state_a(a.begin() + S*Hv*T1*B, a.end());
+        const std::vector<float> b = gdn_run(gdn_slice(c, T1, T, state_a), 2);
+
+        std::vector<float> joined(n_attn + n_state);
+        for (int64_t bb = 0; bb < B; bb++) {
+            memcpy(joined.data() + S*Hv*T*bb,              a.data() + S*Hv*T1*bb,       S*Hv*T1*sizeof(float));
+            memcpy(joined.data() + S*Hv*(T1 + T*bb),       b.data() + S*Hv*(T - T1)*bb, S*Hv*(T - T1)*sizeof(float));
+        }
+        memcpy(joined.data() + n_attn, b.data() + S*Hv*(T - T1)*B, n_state*sizeof(float));
+        check(same_bits(joined, out1), gdn_name(c, "random, bits of a split at token") + " " + std::to_string(T1));
+
+        // the first T1 tokens as a replay before the others: the outputs of the others and the final state (keep
+        // off) or the state after the replay (keep on)
+        for (bool keep : { false, true }) {
+            gdn_case r = gdn_slice(c, T1, T, c.state);
+            const int64_t G = c.g0();
+            r.P = T1;
+            r.keep = keep;
+            r.n_rep.assign(B, (int32_t) T1);
+            r.pk.resize(S*Hk*T1*B);
+            r.pv.resize(S*Hv*T1*B);
+            r.pgb.assign(G*Hv*2*T1*B, 0.0f);
+            for (int64_t bb = 0; bb < B; bb++) {
+                memcpy(r.pk.data() + S*Hk*T1*bb, c.k.data() + S*Hk*T*bb, S*Hk*T1*sizeof(float));
+                memcpy(r.pv.data() + S*Hv*T1*bb, c.v.data() + S*Hv*T*bb, S*Hv*T1*sizeof(float));
+                memcpy(r.pgb.data() + G*Hv*2*T1*bb, c.g.data() + G*Hv*T*bb, G*Hv*T1*sizeof(float));
+                for (int64_t e = 0; e < Hv*T1; e++) {
+                    r.pgb[G*(e + Hv*T1) + G*Hv*2*T1*bb] = c.beta[e + Hv*T*bb];
+                }
+            }
+            const std::vector<float> ro = gdn_run(r, 5);
+            std::vector<float> want(S*Hv*(T - T1)*B + n_state);
+            memcpy(want.data(), b.data(), S*Hv*(T - T1)*B*sizeof(float));
+            if (keep) {
+                memcpy(want.data() + S*Hv*(T - T1)*B, state_a.data(), n_state*sizeof(float));
+            } else {
+                memcpy(want.data() + S*Hv*(T - T1)*B, out1.data() + n_attn, n_state*sizeof(float));
+            }
+            check(same_bits(ro, want), gdn_name(c, "random, bits of a replay of the first tokens") + " n=" + std::to_string(T1) + " keep=" + std::to_string(keep));
+        }
+    }
+}
+
+// K state snapshots: snapshot s is the state s tokens back, the final state of a node that runs the first T - s tokens
+static void test_gdn_snapshots(int64_t S, int64_t Hk, int64_t Hv, int64_t T, int64_t B, bool kda, int64_t K) {
+    gdn_case c = gdn_make(S, Hk, Hv, T, B, kda, 0, false, false);
+    case_begin(gdn_name(c, "snapshots") + format(" K=%lld", (long long) K));
+
+    const int64_t n_attn  = S*Hv*T*B;
+    const int64_t n_state = S*S*Hv*B;
+
+    const std::vector<float> one = gdn_run(c, 1);
+
+    std::vector<std::vector<float>> back;
+    for (int64_t s = 1; s < std::min(K, T); s++) {
+        const std::vector<float> part = gdn_run(gdn_slice(c, 0, T - s, c.state), 2);
+        back.emplace_back(part.begin() + S*Hv*(T - s)*B, part.end());
+    }
+
+    c.K = K;
+    for (int nth : { 1, 3, 8 }) {
+        const std::vector<float> out = gdn_run(c, nth);
+        bool ok = (int64_t) out.size() == n_attn + K*n_state && memcmp(out.data(), one.data(), (n_attn + n_state)*sizeof(float)) == 0;
+        for (size_t s = 1; ok && s <= back.size(); s++) {
+            ok = memcmp(out.data() + n_attn + s*n_state, back[s - 1].data(), n_state*sizeof(float)) == 0;
+        }
+        check(ok, gdn_name(c, "snapshots, bits against nodes that keep one") + format(" K=%lld threads=%d", (long long) K, nth));
+    }
+}
+
+// The case with one more element in every row and column of the state and in every vector, all of them zero. The
+// larger head size is no whole number of vector steps, so it runs through the vector functions, which add the
+// product of the last element after the sum of the others: no sum changes. The state must have the same bits, and
+// so must the attention scores once the scale 1/sqrt(S) is taken out of them (exact for S a power of 4).
+static void test_gdn_padded(int64_t S, int64_t Hk, int64_t Hv, int64_t T, int64_t B, bool kda) {
+    const gdn_case c = gdn_make(S, Hk, Hv, T, B, kda, 0, false, false);
+    case_begin(gdn_name(c, "padded"));
+
+    const int64_t S1 = S + 1;
+
+    // n vectors of S elements as vectors of S1
+    auto pad = [&](const std::vector<float> & v, int64_t n) {
+        std::vector<float> r(n*S1, 0.0f);
+        for (int64_t e = 0; e < n; e++) {
+            memcpy(r.data() + e*S1, v.data() + e*S, S*sizeof(float));
+        }
+        return r;
+    };
+
+    gdn_case p;
+    p.S = S1; p.Hk = Hk; p.Hv = Hv; p.T = T; p.B = B; p.kda = kda;
+    p.q     = pad(c.q, Hk*T*B);
+    p.k     = pad(c.k, Hk*T*B);
+    p.v     = pad(c.v, Hv*T*B);
+    p.g     = kda ? pad(c.g, Hv*T*B) : c.g;
+    p.beta  = c.beta;
+    p.state = pad(c.state, S*Hv*B);
+    p.state.resize(S1*S1*Hv*B, 0.0f);
+    // the rows of a head are S1 apart now: move them, from the last head down
+    for (int64_t e = Hv*B - 1; e >= 0; e--) {
+        memmove(p.state.data() + e*S1*S1, p.state.data() + e*S*S1, S*S1*sizeof(float));
+        memset(p.state.data() + e*S1*S1 + S*S1, 0, S1*sizeof(float));
+    }
+
+    const float scale  = 1.0f / sqrtf((float) S);
+    const float scale1 = 1.0f / sqrtf((float) S1);
+    GGML_ASSERT(scale*scale*(float) S == 1.0f);
+
+    for (int nth : { 1, 4 }) {
+        const std::vector<float> a = gdn_run(c, nth);
+        const std::vector<float> b = gdn_run(p, nth);
+
+        bool attn_ok = true, state_ok = true, zero_ok = true;
+        for (int64_t e = 0; e < Hv*T*B; e++) {
+            for (int64_t j = 0; j < S; j++) {
+                const float want = mul_rounded(a[e*S + j]/scale, scale1);
+                attn_ok = attn_ok && memcmp(&b[e*S1 + j], &want, sizeof(float)) == 0;
+            }
+            zero_ok = zero_ok && b[e*S1 + S] == 0.0f;
+        }
+        const float * sa = a.data() + S*Hv*T*B;
+        const float * sb = b.data() + S1*Hv*T*B;
+        for (int64_t e = 0; e < Hv*B; e++) {
+            for (int64_t j = 0; j < S1; j++) {
+                if (j < S) {
+                    state_ok = state_ok && memcmp(sb + e*S1*S1 + j*S1, sa + e*S*S + j*S, S*sizeof(float)) == 0;
+                }
+                for (int64_t i = (j < S ? S : 0); i < S1; i++) {
+                    zero_ok = zero_ok && sb[e*S1*S1 + j*S1 + i] == 0.0f;
+                }
+            }
+        }
+        check(attn_ok,  gdn_name(c, "padded, bits of the attention scores") + format(" threads=%d", nth));
+        check(state_ok, gdn_name(c, "padded, bits of the state") + format(" threads=%d", nth));
+        check(zero_ok,  gdn_name(c, "padded, the padding stays zero") + format(" threads=%d", nth));
+    }
+}
+
+int main(int argc, char ** argv) {
+    ggml_time_init();
+    ggml_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--dump") == 0 && i + 1 < argc) {
+            dump_file = fopen(argv[++i], "wb");
+            if (!dump_file) {
+                printf("cannot write %s\n", argv[i]);
+                return 2;
+            }
+        } else if (strcmp(argv[i], "--hashes") == 0) {
+            print_hashes = true;
+        } else if (strcmp(argv[i], "--all") == 0) {
+            print_all = true;
+        } else {
+            printf("usage: %s [--all] [--hashes] [--dump <file>]\n", argv[0]);
+            return 2;
+        }
+    }
+
+    for (int64_t n_embd : { 1, 7, 255, 256, 257, 700, 2048 }) {
+        for (int64_t hc : { 1, 3, 4 }) {
+            for (int64_t T : { 1, 2, 5 }) {
+                for (bool strided : { false, true }) {
+                    test_hc_post(n_embd, hc, T, false, strided);
+                    test_hc_post(n_embd, hc, T, true,  strided);
+                }
+            }
+        }
+    }
+
+    for (int mode = 0; mode < 4; mode++) {
+        test_rms_norm(5, 1, 1, 1, mode);
+        test_rms_norm(64, 3, 1, 1, mode);
+        test_rms_norm(33, 4, 7, 1, mode);
+        test_rms_norm(300, 4, 9, 1, mode);
+        test_rms_norm(2048, 4, 3, 1, mode);
+        test_rms_norm(17, 2, 3, 2, mode);
+        test_rms_norm(1, 5, 5, 1, mode);
+        test_rms_norm(129, 37, 1, 1, mode);
+    }
+
+    for (int64_t S : { 5, 16, 24, 32, 64, 100, 128 }) {
+        for (bool kda : { false, true }) {
+            test_gdn_exact(S, 2, 2, 1, 1, kda, 0, false);
+            test_gdn_exact(S, 2, 6, 3, 1, kda, 0, false);
+            test_gdn_exact(S, 1, 2, 5, 2, kda, 0, false);
+            test_gdn_exact(S, 2, 4, 2, 2, kda, 3, false);
+            test_gdn_exact(S, 2, 4, 2, 2, kda, 3, true);
+            test_gdn_exact(S, 1, 1, 1, 3, kda, 2, true);
+
+            test_gdn_random(S, 2, 2, 1, 1, kda);
+            test_gdn_random(S, 2, 6, 4, 1, kda);
+            test_gdn_random(S, 1, 3, 9, 2, kda);
+        }
+    }
+    // the head sizes of the models, and a longer run of tokens
+    test_gdn_random(128, 4, 8, 33, 1, false);
+    test_gdn_random(256, 2, 2, 5, 1, false);
+    test_gdn_random(256, 1, 2, 3, 2, true);
+
+    for (bool kda : { false, true }) {
+        // fewer tokens than snapshots, as many, more
+        for (int64_t T : { 1, 2, 3, 7 }) {
+            test_gdn_snapshots(64, 2, 4, T, 2, kda, 3);
+        }
+        test_gdn_snapshots(24, 1, 2, 4, 1, kda, 2);
+
+        test_gdn_padded(64,  2, 4, 3, 2, kda);
+        test_gdn_padded(256, 1, 2, 2, 1, kda);
+    }
+
+    case_end();
+
+    if (dump_file) {
+        fclose(dump_file);
+    }
+
+    if (n_fail == 0) {
+        printf("OK: %d checks pass\n", n_pass);
+        return 0;
+    }
+    printf("FAILED: %d of %d checks (", n_fail, n_fail + n_pass);
+    const char * sep = "";
+    for (const auto & it : n_fail_op) {
+        printf("%s%s %d", sep, it.first.c_str(), it.second);
+        sep = ", ";
+    }
+    printf(")\n");
+    return 1;
+}
