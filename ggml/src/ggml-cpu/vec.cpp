@@ -497,6 +497,67 @@ void ggml_vec_silu_f32(const int n, float * y, const float * x) {
     }
 }
 
+// fork: tanh and the sigmoid with the vector forms of vec.h, a whole vector at a time and the last elements through a padded
+// copy (SVE: under a predicate), so an element's result does not depend on where it is in its row
+template <int N, typename F>
+static inline void ggml_vec_map_f32(const int n, float * y, const float * x, const F & map) {
+    int i = 0;
+    for (; i + N <= n; i += N) {
+        map(y + i, x + i);
+    }
+    if (i < n) {
+        float tx[N] = { 0.0f };
+        float ty[N];
+        for (int j = 0; i + j < n; ++j) {
+            tx[j] = x[i + j];
+        }
+        map(ty, tx);
+        for (int j = 0; i + j < n; ++j) {
+            y[i + j] = ty[j];
+        }
+    }
+}
+
+void ggml_vec_tanh_f32(const int n, float * y, const float * x) {
+#if defined(__ARM_FEATURE_SVE) && defined(__aarch64__)
+    for (int i = 0; i < n; i += (int) svcntw()) {
+        const svbool_t pg = svwhilelt_b32_s32(i, n);
+        svst1_f32(pg, y + i, ggml_v_tanhf(pg, svld1_f32(pg, x + i)));
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    ggml_vec_map_f32<4>(n, y, x, [](float * r, const float * v) { vst1q_f32(r, ggml_v_tanhf(vld1q_f32(v))); });
+#elif defined(__AVX512F__) && defined(__AVX512DQ__)
+    ggml_vec_map_f32<16>(n, y, x, [](float * r, const float * v) { _mm512_storeu_ps(r, ggml_v_tanhf(_mm512_loadu_ps(v))); });
+#elif defined(__AVX2__) && defined(__FMA__)
+    ggml_vec_map_f32<8>(n, y, x, [](float * r, const float * v) { _mm256_storeu_ps(r, ggml_v_tanhf(_mm256_loadu_ps(v))); });
+#else
+    for (int i = 0; i < n; ++i) {
+        y[i] = tanhf(x[i]);
+    }
+#endif
+}
+
+void ggml_vec_sigmoid_f32(const int n, float * y, const float * x) {
+#if defined(__ARM_FEATURE_SVE) && defined(__aarch64__)
+    for (int i = 0; i < n; i += (int) svcntw()) {
+        const svbool_t pg = svwhilelt_b32_s32(i, n);
+        svst1_f32(pg, y + i, ggml_v_sigmoid(pg, svld1_f32(pg, x + i)));
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    ggml_vec_map_f32<4>(n, y, x, [](float * r, const float * v) { vst1q_f32(r, ggml_v_sigmoid(vld1q_f32(v))); });
+#elif defined(__AVX512F__) && defined(__AVX512DQ__)
+    ggml_vec_map_f32<16>(n, y, x, [](float * r, const float * v) { _mm512_storeu_ps(r, ggml_v_sigmoid(_mm512_loadu_ps(v))); });
+#elif defined(__AVX2__) && defined(__FMA__)
+    ggml_vec_map_f32<8>(n, y, x, [](float * r, const float * v) { _mm256_storeu_ps(r, ggml_v_sigmoid(_mm256_loadu_ps(v))); });
+#elif defined(__SSE2__)
+    ggml_vec_map_f32<4>(n, y, x, [](float * r, const float * v) { _mm_storeu_ps(r, ggml_v_sigmoid(_mm_loadu_ps(v))); });
+#else
+    for (int i = 0; i < n; ++i) {
+        y[i] = 1.f / (1.f + expf(-x[i]));
+    }
+#endif
+}
+
 void ggml_vec_swiglu_f32(const int n, float * y, const float * x, const float * g) {
     int i = 0;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
