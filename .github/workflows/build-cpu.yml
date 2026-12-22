@@ -206,7 +206,8 @@ jobs:
             esac
           }
           check "$CASE_GROUPS"
-          check "$CASE_FILTER"
+          # the filter may hold several texts separated by |
+          check "${CASE_FILTER//|/}"
           check "$ROUNDS"
           check "$BUDGET_MS"
           check "$THREAD_COUNTS"
