@@ -4254,6 +4254,81 @@ static const uint16_t k_p5_1_mul[32] = {
       256,   256,   256,   256,  1280,  1280,  1280,  1280
 };
 
+// T3_7: as a T3_3 part, but weights 30 and 31 of chunk c are digits (2c) mod 5 and (2c + 1) mod 5 of qx[(2c) / 5] and
+// qx[(2c + 1) / 5]. The C window is the 4 bytes ending at qx[o + 1], o = min((2c) / 5, 6) (inside the block): variant
+// k_t3_7_sv[c] of the shuffle reads qx[o] or qx[o + 1] for those two weights, k_t3_7_mv[c] of the multipliers their digits
+static const uint8_t k_t3_7_off[20] = { 0, 0, 0, 1, 1, 2, 2, 2, 3, 3, 4, 4, 4, 5, 5, 6, 6, 6, 6, 6 };
+static const uint8_t k_t3_7_sv[20]  = { 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 2, 2 };
+static const uint8_t k_t3_7_mv[20]  = { 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4 };
+static const uint8_t k_t3_7_shuf[3][64] = {
+    {
+        0x00, 0x80, 0x01, 0x80, 0x02, 0x80, 0x03, 0x80, 0x00, 0x80, 0x01, 0x80, 0x02, 0x80, 0x03, 0x80,
+        0x00, 0x80, 0x01, 0x80, 0x02, 0x80, 0x03, 0x80, 0x00, 0x80, 0x01, 0x80, 0x02, 0x80, 0x03, 0x80,
+        0x00, 0x80, 0x01, 0x80, 0x02, 0x80, 0x03, 0x80, 0x0A, 0x80, 0x0A, 0x80, 0x0A, 0x80, 0x0A, 0x80,
+        0x03, 0x80, 0x03, 0x80, 0x03, 0x80, 0x03, 0x80, 0x02, 0x80, 0x03, 0x80, 0x0E, 0x80, 0x0E, 0x80
+    },
+    {
+        0x00, 0x80, 0x01, 0x80, 0x02, 0x80, 0x03, 0x80, 0x00, 0x80, 0x01, 0x80, 0x02, 0x80, 0x03, 0x80,
+        0x00, 0x80, 0x01, 0x80, 0x02, 0x80, 0x03, 0x80, 0x00, 0x80, 0x01, 0x80, 0x02, 0x80, 0x03, 0x80,
+        0x00, 0x80, 0x01, 0x80, 0x02, 0x80, 0x03, 0x80, 0x0A, 0x80, 0x0A, 0x80, 0x0A, 0x80, 0x0A, 0x80,
+        0x03, 0x80, 0x03, 0x80, 0x03, 0x80, 0x03, 0x80, 0x02, 0x80, 0x03, 0x80, 0x0E, 0x80, 0x0F, 0x80
+    },
+    {
+        0x00, 0x80, 0x01, 0x80, 0x02, 0x80, 0x03, 0x80, 0x00, 0x80, 0x01, 0x80, 0x02, 0x80, 0x03, 0x80,
+        0x00, 0x80, 0x01, 0x80, 0x02, 0x80, 0x03, 0x80, 0x00, 0x80, 0x01, 0x80, 0x02, 0x80, 0x03, 0x80,
+        0x00, 0x80, 0x01, 0x80, 0x02, 0x80, 0x03, 0x80, 0x0A, 0x80, 0x0A, 0x80, 0x0A, 0x80, 0x0A, 0x80,
+        0x03, 0x80, 0x03, 0x80, 0x03, 0x80, 0x03, 0x80, 0x02, 0x80, 0x03, 0x80, 0x0F, 0x80, 0x0F, 0x80
+    },
+};
+static const uint16_t k_t3_7_mul[5][32] = {
+    {
+          256,   256,   256,   256,   768,   768,   768,   768,
+         2304,  2304,  2304,  2304,  6912,  6912,  6912,  6912,
+        20736, 20736, 20736, 20736,   256,   768,  2304,  6912,
+          256,   768,  2304,  6912, 20736, 20736,   256,   768
+    },
+    {
+          256,   256,   256,   256,   768,   768,   768,   768,
+         2304,  2304,  2304,  2304,  6912,  6912,  6912,  6912,
+        20736, 20736, 20736, 20736,   256,   768,  2304,  6912,
+          256,   768,  2304,  6912, 20736, 20736,  2304,  6912
+    },
+    {
+          256,   256,   256,   256,   768,   768,   768,   768,
+         2304,  2304,  2304,  2304,  6912,  6912,  6912,  6912,
+        20736, 20736, 20736, 20736,   256,   768,  2304,  6912,
+          256,   768,  2304,  6912, 20736, 20736, 20736,   256
+    },
+    {
+          256,   256,   256,   256,   768,   768,   768,   768,
+         2304,  2304,  2304,  2304,  6912,  6912,  6912,  6912,
+        20736, 20736, 20736, 20736,   256,   768,  2304,  6912,
+          256,   768,  2304,  6912, 20736, 20736,   768,  2304
+    },
+    {
+          256,   256,   256,   256,   768,   768,   768,   768,
+         2304,  2304,  2304,  2304,  6912,  6912,  6912,  6912,
+        20736, 20736, 20736, 20736,   256,   768,  2304,  6912,
+          256,   768,  2304,  6912, 20736, 20736,  6912, 20736
+    },
+};
+
+// P5_4: the source bytes of a chunk are word A & 0xFE (0..3), word B & 0xFE (4..7), S (8..9, 14 bits), P << 3 (10).
+// Weights 24..29 are S's base-5 digits: in a 16-bit lane mullo(S, 5^n << 2) is ((S * 5^n) mod 2^14) << 2, and mulhi_epu16
+// of that by 5 the digit, as 5^n << 8 and the mulhi do for a fraction byte
+static const uint8_t k_p5_4_shuf[64] = {
+    0x00, 0x80, 0x01, 0x80, 0x02, 0x80, 0x03, 0x80, 0x00, 0x80, 0x01, 0x80, 0x02, 0x80, 0x03, 0x80,
+    0x00, 0x80, 0x01, 0x80, 0x02, 0x80, 0x03, 0x80, 0x04, 0x80, 0x05, 0x80, 0x06, 0x80, 0x07, 0x80,
+    0x04, 0x80, 0x05, 0x80, 0x06, 0x80, 0x07, 0x80, 0x04, 0x80, 0x05, 0x80, 0x06, 0x80, 0x07, 0x80,
+    0x08, 0x09, 0x08, 0x09, 0x08, 0x09, 0x08, 0x09, 0x08, 0x09, 0x08, 0x09, 0x0A, 0x80, 0x0A, 0x80
+};
+static const uint16_t k_p5_4_mul[32] = {
+      256,   256,   256,   256,  1280,  1280,  1280,  1280,
+     6400,  6400,  6400,  6400,   256,   256,   256,   256,
+     1280,  1280,  1280,  1280,  6400,  6400,  6400,  6400,
+        4,    20,   100,   500,  2500, 12500,   256,  1280
+};
+
 // chunk c of the part of block x (of the given type) with members qs_m and qh_m
 #define FORK_PART3(type, x, qs_m, qh_m, c) part3_chunk((const uint8_t *) (x), offsetof(type, qs_m), offsetof(type, qh_m), c)
 
@@ -4274,6 +4349,28 @@ static inline __m128i p5_1_chunk_src(const uint8_t * GGML_RESTRICT qs, const uin
     const uint32_t f = ((x & 0x007u) << 5) | ((x & 0x038u) << 10) | ((x & 0x1C0u) << 15) | ((x & 0xE00u) << 20) |
                        ((a & 0x01010101u) << 3) | ((b & 0x01010101u) << 4);
     return _mm_set_epi32(0, (int) f, (int) (b & 0xFEFEFEFEu), (int) (a & 0xFEFEFEFEu));
+}
+
+// the source bytes of chunk c of a P5_4 block: X (19 bits) from bit 0 of the chunk's 8 code bytes (gathered by one
+// multiply: bit 0 of byte k lands on bit 56 + k) and bits 11c..11c+10 of qx; S = X & 0x3FFF, P = X >> 14. qx32 is the
+// block's qx copied to 32 bytes (the last 4 zero), so a 4-byte load reaches every chunk's bits
+static inline __m128i p5_4_chunk_src(const uint8_t * GGML_RESTRICT qs, const uint8_t * GGML_RESTRICT qx32, const int c) {
+    uint64_t ab;
+    memcpy(&ab, qs + 8*c, 8);
+    const uint32_t x0 = (uint32_t) (((ab & 0x0101010101010101ull) * 0x0102040810204080ull) >> 56);
+    const int bit = 11*c;
+    uint32_t h;
+    memcpy(&h, qx32 + (bit >> 3), 4);
+    const uint32_t X = x0 | (((h >> (bit & 7)) & 0x7FFu) << 8);
+    const uint32_t S = X & 0x3FFFu;
+    const uint32_t P = X >> 14;
+    return _mm_set_epi64x((long long) (S | ((P << 3) << 16)), (long long) (ab & 0xFEFEFEFEFEFEFEFEull));
+}
+
+// the block's qx copied to 32 bytes for p5_4_chunk_src
+static inline void p5_4_qx32(const block_p5_4 * GGML_RESTRICT x, uint8_t * GGML_RESTRICT qx32) {
+    memcpy(qx32, x->qx, sizeof(x->qx));
+    memset(qx32 + sizeof(x->qx), 0, 32 - sizeof(x->qx));
 }
 
 // The integer sums are exact; the float part is not in the order of the generic functions. A chunk's products are
@@ -4307,6 +4404,23 @@ static inline fork_v32 p5_1_chunk(const uint8_t * GGML_RESTRICT qs, const uint64
     const __m512i b = _mm512_shuffle_epi8(_mm512_broadcast_i32x4(p5_1_chunk_src(qs, h, c)),
                                           _mm512_loadu_si512((const void *) k_p5_1_shuf));
     return _mm512_mulhi_epu16(_mm512_mullo_epi16(b, _mm512_loadu_si512((const void *) k_p5_1_mul)), _mm512_set1_epi16(5));
+}
+
+// the 32 digits (0..2) of chunk c of a T3_7 block
+static inline fork_v32 t3_7_chunk(const block_t3_7 * GGML_RESTRICT x, const int c) {
+    __m512i v = _mm512_set1_epi32(fork_load_i32(x->qq + 4*c));
+    v = _mm512_mask_mov_epi32(v, 0x7C00, _mm512_set1_epi32(fork_load_i32(x->qp + 2*c - 2)));
+    v = _mm512_mask_mov_epi32(v, 0x8000, _mm512_set1_epi32(fork_load_i32(x->qx + k_t3_7_off[c] - 2)));
+    const __m512i b = _mm512_shuffle_epi8(v, _mm512_loadu_si512((const void *) k_t3_7_shuf[k_t3_7_sv[c]]));
+    return _mm512_mulhi_epu16(_mm512_mullo_epi16(b, _mm512_loadu_si512((const void *) k_t3_7_mul[k_t3_7_mv[c]])),
+                              _mm512_set1_epi16(3));
+}
+
+// the 32 digits (0..4) of chunk c of a P5_4 block
+static inline fork_v32 p5_4_chunk(const block_p5_4 * GGML_RESTRICT x, const uint8_t * GGML_RESTRICT qx32, const int c) {
+    const __m512i b = _mm512_shuffle_epi8(_mm512_broadcast_i32x4(p5_4_chunk_src(x->qs, qx32, c)),
+                                          _mm512_loadu_si512((const void *) k_p5_4_shuf));
+    return _mm512_mulhi_epu16(_mm512_mullo_epi16(b, _mm512_loadu_si512((const void *) k_p5_4_mul)), _mm512_set1_epi16(5));
 }
 
 
@@ -4370,6 +4484,36 @@ static inline fork_v32 p5_1_chunk(const uint8_t * GGML_RESTRICT qs, const uint64
     const fork_v32 r = {
         _mm256_mulhi_epu16(_mm256_mullo_epi16(b_lo, _mm256_loadu_si256((const __m256i *) k_p5_1_mul)), m),
         _mm256_mulhi_epu16(_mm256_mullo_epi16(b_hi, _mm256_loadu_si256((const __m256i *) (k_p5_1_mul + 16))), m),
+    };
+    return r;
+}
+
+// the 32 digits (0..2) of chunk c of a T3_7 block
+static inline fork_v32 t3_7_chunk(const block_t3_7 * GGML_RESTRICT x, const int c) {
+    const __m256i a  = _mm256_set1_epi32(fork_load_i32(x->qq + 4*c));
+    const __m256i hb = _mm256_blend_epi32(a, _mm256_set1_epi32(fork_load_i32(x->qp + 2*c - 2)), 0x7C);
+    const __m256i h  = _mm256_blend_epi32(hb, _mm256_set1_epi32(fork_load_i32(x->qx + k_t3_7_off[c] - 2)), 0x80);
+    const __m256i m  = _mm256_set1_epi16(3);
+    const uint8_t  * shuf = k_t3_7_shuf[k_t3_7_sv[c]];
+    const uint16_t * mul  = k_t3_7_mul[k_t3_7_mv[c]];
+    const __m256i b_lo = _mm256_shuffle_epi8(a, _mm256_loadu_si256((const __m256i *) shuf));
+    const __m256i b_hi = _mm256_shuffle_epi8(h, _mm256_loadu_si256((const __m256i *) (shuf + 32)));
+    const fork_v32 r = {
+        _mm256_mulhi_epu16(_mm256_mullo_epi16(b_lo, _mm256_loadu_si256((const __m256i *) mul)), m),
+        _mm256_mulhi_epu16(_mm256_mullo_epi16(b_hi, _mm256_loadu_si256((const __m256i *) (mul + 16))), m),
+    };
+    return r;
+}
+
+// the 32 digits (0..4) of chunk c of a P5_4 block
+static inline fork_v32 p5_4_chunk(const block_p5_4 * GGML_RESTRICT x, const uint8_t * GGML_RESTRICT qx32, const int c) {
+    const __m256i src = _mm256_broadcastsi128_si256(p5_4_chunk_src(x->qs, qx32, c));
+    const __m256i m   = _mm256_set1_epi16(5);
+    const __m256i b_lo = _mm256_shuffle_epi8(src, _mm256_loadu_si256((const __m256i *) k_p5_4_shuf));
+    const __m256i b_hi = _mm256_shuffle_epi8(src, _mm256_loadu_si256((const __m256i *) (k_p5_4_shuf + 32)));
+    const fork_v32 r = {
+        _mm256_mulhi_epu16(_mm256_mullo_epi16(b_lo, _mm256_loadu_si256((const __m256i *) k_p5_4_mul)), m),
+        _mm256_mulhi_epu16(_mm256_mullo_epi16(b_hi, _mm256_loadu_si256((const __m256i *) (k_p5_4_mul + 16))), m),
     };
     return r;
 }
@@ -4630,6 +4774,66 @@ void ggml_vec_dot_t3_3_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     *s = fork_acc_sum(acc);
 #else
     ggml_vec_dot_t3_3_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_p5_4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__AVX2__)
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    assert(n % QK_P5_4 == 0);
+    const block_p5_4 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_P5_4;
+    fork_acc acc = fork_acc_zero();
+    uint8_t qx32[32];
+    for (int i = 0; i < nb; i++) {
+        p5_4_qx32(&x[i], qx32);
+        for (int j = 0; j < QK_P5_4/64; j++) {
+            fork_acc accb = fork_acc_zero();
+            for (int c = 2*j; c < 2*j + 2; c++) {
+                // the code -2..2; chunk c takes d[c / 2]
+                const fork_v32 q = fork_v32_addk(p5_4_chunk(&x[i], qx32, c), -2);
+                accb = fork_v32_dot_acc(q, &y[20*i + c], accb);
+            }
+            acc = fork_acc_fmadd(accb, GGML_CPU_FP16_TO_FP32(x[i].d[j]), acc);
+        }
+    }
+    *s = fork_acc_sum(acc);
+#else
+    ggml_vec_dot_p5_4_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_t3_7_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__AVX2__)
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    assert(n % QK_T3_7 == 0);
+    const block_t3_7 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_T3_7;
+    fork_acc acc = fork_acc_zero();
+    for (int i = 0; i < nb; i++) {
+        for (int j = 0; j < QK_T3_7/64; j++) {
+            fork_acc accb = fork_acc_zero();
+            for (int c = 2*j; c < 2*j + 2; c++) {
+                // the code -1..1; chunk c takes d[c / 2]
+                const fork_v32 q = fork_v32_addk(t3_7_chunk(&x[i], c), -1);
+                accb = fork_v32_dot_acc(q, &y[20*i + c], accb);
+            }
+            acc = fork_acc_fmadd(accb, GGML_CPU_FP16_TO_FP32(x[i].d[j]), acc);
+        }
+    }
+    *s = fork_acc_sum(acc);
+#else
+    ggml_vec_dot_t3_7_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif
 }
 
