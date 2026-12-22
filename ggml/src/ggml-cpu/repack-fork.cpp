@@ -142,11 +142,11 @@ static constexpr size_t scale_bytes(int sc) {
 
 // a 32-weight chunk of one activation column, from its Q8_0 block
 struct act_chunk {
-    int32_t y4[5];    // y[4n .. 4n+3] (the quads' activations), n = 0..4
+    int32_t y4[8];    // y[4n .. 4n+3] (the quads' activations), n = 0..4; then the digit form's weights 20 .. 31:
+                      // (20, 24, 21, 25), (22, 26, 23, 27), (28 .. 31); P5: 20 .. 31 in order
     int32_t p[6];     // int16 pairs: the pair slot's digits 0..4 ((y[20+n], y[24+n]), then (y[28], y[29])), qh (y[30], y[31])
     int32_t ysum;     // sum of y[0..31]
     float   d;        // the Q8_0 scale
-    int32_t yh[3];    // the digit form's weights 20 .. 31: (20, 24, 21, 25), (22, 26, 23, 27), (28 .. 31); P5: 20 .. 31
 };
 static_assert(sizeof(act_chunk) == 64, "act_chunk is a cache line");
 
@@ -154,14 +154,14 @@ static inline int32_t pk16(int lo, int hi) {
     return (int32_t) ((uint32_t) (uint16_t) (int16_t) lo | ((uint32_t) (uint16_t) (int16_t) hi << 16));
 }
 
-// natural: yh holds y[20..31] in order (P5) instead of the trit types' digit-form order
+// natural: y4[5..7] hold y[20..31] in order (P5) instead of the trit types' digit-form order
 static void act_row(const float * x, act_chunk * a, int64_t K, bool natural) {
     for (int64_t g = 0; g < K/QK8_0; g++) {
         block_q8_0 b;
         quantize_row_q8_0(x + g*QK8_0, &b, QK8_0);
         act_chunk & c = a[g];
         const int8_t * y = b.qs;
-        memcpy(c.y4, y, sizeof(c.y4));
+        memcpy(c.y4, y, 20);
         for (int n = 0; n < 4; n++) {
             c.p[n] = pk16(y[20 + n], y[24 + n]);
         }
@@ -178,7 +178,7 @@ static void act_row(const float * x, act_chunk * a, int64_t K, bool natural) {
         for (int i = 0; i < 12; i++) {
             yh[i] = y[natural ? 20 + i : yh_order[i]];
         }
-        memcpy(c.yh, yh, sizeof(c.yh));
+        memcpy(c.y4 + 5, yh, sizeof(yh));
     }
 }
 
@@ -619,7 +619,7 @@ static void group_dot(const uint8_t * grp, int64_t nsub, const act_chunk * const
 // ----------------------------------------------------------------------------------------------------------------------
 // digit form, for many columns: a sub-block is decoded once to its codes plus the offset as bytes, then every column is
 // 8 vpdpbusd a chunk. W[c][q] lane r holds row r's weights 32c + 4q .. 32c + 4q + 3 for q < 5, then (20, 24, 21, 25),
-// (22, 26, 23, 27), (28 .. 31) (act_chunk::yh). Every digit is (x >= 86) + (x >= 171) = (3 x) >> 8 of x = 3^n b mod 256
+// (22, 26, 23, 27), (28 .. 31) (act_chunk::y4[5..7]). Every digit is (x >= 86) + (x >= 171) = (3 x) >> 8 of x = 3^n b mod 256
 // in bytes, added in times the part's multiplier; pair and qh bytes of two chunks share a vector, and their (digit,
 // digit) words are put side by side with vpermt2w. The integer chunk sums and the float order are group_dot's.
 
@@ -722,7 +722,7 @@ static void digit_tile(const __m512i W[4][8], int offset, const act_chunk * cons
             const __m512i w = W[c][q];
             for (int j = 0; j < NT; j++) {
                 const act_chunk & a = act[j][4*s + c];
-                tot[j] = _mm512_dpbusd_epi32(tot[j], w, _mm512_set1_epi32(q < 5 ? a.y4[q] : a.yh[q - 5]));
+                tot[j] = _mm512_dpbusd_epi32(tot[j], w, _mm512_set1_epi32(a.y4[q]));
             }
         }
         for (int j = 0; j < NT; j++) {
@@ -808,7 +808,7 @@ static void group_dot_p5(const uint8_t * grp, int64_t nsub, const act_chunk * co
                 __m512i A = _mm512_setzero_si512();
                 __m512i B = _mm512_setzero_si512();
                 for (int q = 0; q < 8; q++) {
-                    const __m512i yq = _mm512_set1_epi32(q < 5 ? ac.y4[q] : ac.yh[q - 5]);
+                    const __m512i yq = _mm512_set1_epi32(ac.y4[q]);
                     A = _mm512_dpbusd_epi32(A, x[q][0], yq);
                     B = _mm512_dpbusd_epi32(B, x[q][1], yq);
                 }
@@ -993,15 +993,15 @@ static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chu
 // odd, so (b ^ 128) 3^n = x_n + 128 (mod 256), and 3 (x_n - 128) - (x_{n+1} - 128) = 256 (d_n - 1). The two chains
 // then give a part's sum of (d - 1) y exactly, which is the part's code: no activation-sum offset. The pair and qh
 // bytes go in as per-row lanes (P0, P1, P0, P1) and (P0, P1, Q0, Q1) with a multiplier per byte, against the digit
-// form's activation order (act_chunk::yh): weights (20, 24, 21, 25), (22, 26, 23, 27), (28, 29, 30, 31).
+// form's activation order (act_chunk::y4[5..7]): weights (20, 24, 21, 25), (22, 26, 23, 27), (28, 29, 30, 31).
 // Many columns: the digit form, the codes plus the offset as bytes (at most 80, so int8), 8 vectors a chunk per row
 // quad, one sdot by element each per column.
 
-// a chunk's activations as two vectors: y[0..15] (lanes = digits 0..3 of the quads), then y[16..19] and act_chunk::yh
+// a chunk's activations as two vectors: y[0..15] (lanes = digits 0..3 of the quads), then y[16..19] and the digit
+// form's weights 20 .. 31
 static inline void act_vecs(const act_chunk & a, int8x16_t & y0, int8x16_t & y1) {
     y0 = vld1q_s8((const int8_t *) a.y4);
-    const int32_t t[4] = { a.y4[4], a.yh[0], a.yh[1], a.yh[2] };
-    y1 = vld1q_s8((const int8_t *) t);
+    y1 = vld1q_s8((const int8_t *) (a.y4 + 4));
 }
 
 // the 16 rows' scales of a sub-block as row quads: D[0][k] for chunks 0, 1 and D[1][k] for chunks 2, 3
@@ -1040,6 +1040,34 @@ static const uint8_t k_pq_mul[4][2][16] = {
 
 static inline int8x16_t s8(uint8x16_t v) { return vreinterpretq_s8_u8(v); }
 
+// One level of a telescoped sum, the 4 row quads side by side: A += x y, x *= m, B += x y, against lane LANE of y.
+// A row quad's sums are chains of dot products, each waiting for the one before it, and its x is a chain of
+// multiplies. Written a level at a time over the 4 quads, a core has 8 dot products and 4 multiplies to run at any
+// time, however far ahead it looks (written quad by quad it has one quad's chains until it reaches the next quad).
+template <int LANE>
+static inline void telescope_level_neon(uint8x16_t x[4], uint8x16_t m, int8x16_t y, int32x4_t A[4], int32x4_t B[4]) {
+    for (int k = 0; k < 4; k++) {
+        A[k] = vdotq_laneq_s32(A[k], s8(x[k]), y, LANE);
+    }
+    for (int k = 0; k < 4; k++) {
+        x[k] = vmulq_u8(x[k], m);
+    }
+    for (int k = 0; k < 4; k++) {
+        B[k] = vdotq_laneq_s32(B[k], s8(x[k]), y, LANE);
+    }
+}
+
+// the same for bytes with a multiplier a lane: A += (x ma) y, B += (x mb) y
+template <int LANE>
+static inline void scaled_level_neon(const uint8x16_t x[4], uint8x16_t ma, uint8x16_t mb, int8x16_t y, int32x4_t A[4], int32x4_t B[4]) {
+    for (int k = 0; k < 4; k++) {
+        A[k] = vdotq_laneq_s32(A[k], s8(vmulq_u8(x[k], ma)), y, LANE);
+    }
+    for (int k = 0; k < 4; k++) {
+        B[k] = vdotq_laneq_s32(B[k], s8(vmulq_u8(x[k], mb)), y, LANE);
+    }
+}
+
 // one column: out[0..15] = the 16 rows' dot products, telescoped (no per-digit decode)
 template <int NPARTS, int SCALE>
 static void group_dot1_neon(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out) {
@@ -1071,32 +1099,29 @@ static void group_dot1_neon(const uint8_t * grp, int64_t nsub, const act_chunk *
             for (int p = 0; p < NPARTS; p++) {
                 const uint8_t * pd   = sb + SCALE_BYTES + p*PART_BYTES;
                 const uint8_t * quad = pd + 32 + 96*c;
+                // quads: x_n - 128 = (b ^ 128) 3^n as int8, n = 0..5; pairs and qh: per-row lanes (P0, P1, P0, P1)
+                // and (P0, P1, Q0, Q1), biased. The 4 row quads go level by level (see telescope_level_neon)
+                uint8x16_t x[4], pp[4], pq[4];
+                int32x4_t  A[4], B[4];
                 for (int k = 0; k < 4; k++) {
-                    // quads: x_n - 128 = (b ^ 128) 3^n as int8, n = 0..5
-                    uint8x16_t x[6];
-                    x[0] = veorq_u8(vld1q_u8(quad + 16*k), k80);
-                    for (int n = 1; n < 6; n++) {
-                        x[n] = vmulq_u8(x[n - 1], three);
-                    }
-                    int32x4_t A = vdupq_n_s32(0);
-                    int32x4_t B = vdupq_n_s32(0);
-                    A = vdotq_laneq_s32(A, s8(x[0]), y0, 0); B = vdotq_laneq_s32(B, s8(x[1]), y0, 0);
-                    A = vdotq_laneq_s32(A, s8(x[1]), y0, 1); B = vdotq_laneq_s32(B, s8(x[2]), y0, 1);
-                    A = vdotq_laneq_s32(A, s8(x[2]), y0, 2); B = vdotq_laneq_s32(B, s8(x[3]), y0, 2);
-                    A = vdotq_laneq_s32(A, s8(x[3]), y0, 3); B = vdotq_laneq_s32(B, s8(x[4]), y0, 3);
-                    A = vdotq_laneq_s32(A, s8(x[4]), y1, 0); B = vdotq_laneq_s32(B, s8(x[5]), y1, 0);
-                    // pairs and qh: per-row lanes (P0, P1, P0, P1) and (P0, P1, Q0, Q1), biased
+                    x[k] = veorq_u8(vld1q_u8(quad + 16*k), k80);
                     const uint16x8_t pw = row_words(quad + 64, k);
-                    const uint8x16_t pp = veorq_u8(vreinterpretq_u8_u16(vzip1q_u16(pw, pw)), k80);
-                    const uint8x16_t pq = veorq_u8(vreinterpretq_u8_u16(vzip1q_u16(pw, row_words(pd, k))), k80);
-                    A = vdotq_laneq_s32(A, s8(vmulq_u8(pp, vld1q_u8(k_pp_mul[0][0]))), y1, 1);
-                    B = vdotq_laneq_s32(B, s8(vmulq_u8(pp, vld1q_u8(k_pp_mul[1][0]))), y1, 1);
-                    A = vdotq_laneq_s32(A, s8(vmulq_u8(pp, vld1q_u8(k_pp_mul[0][1]))), y1, 2);
-                    B = vdotq_laneq_s32(B, s8(vmulq_u8(pp, vld1q_u8(k_pp_mul[1][1]))), y1, 2);
-                    A = vdotq_laneq_s32(A, s8(vmulq_u8(pq, vld1q_u8(k_pq_mul[c][0]))), y1, 3);
-                    B = vdotq_laneq_s32(B, s8(vmulq_u8(pq, vld1q_u8(k_pq_mul[c][1]))), y1, 3);
+                    pp[k] = veorq_u8(vreinterpretq_u8_u16(vzip1q_u16(pw, pw)), k80);
+                    pq[k] = veorq_u8(vreinterpretq_u8_u16(vzip1q_u16(pw, row_words(pd, k))), k80);
+                    A[k]  = vdupq_n_s32(0);
+                    B[k]  = vdupq_n_s32(0);
+                }
+                telescope_level_neon<0>(x, three, y0, A, B);
+                telescope_level_neon<1>(x, three, y0, A, B);
+                telescope_level_neon<2>(x, three, y0, A, B);
+                telescope_level_neon<3>(x, three, y0, A, B);
+                telescope_level_neon<0>(x, three, y1, A, B);
+                scaled_level_neon<1>(pp, vld1q_u8(k_pp_mul[0][0]), vld1q_u8(k_pp_mul[1][0]), y1, A, B);
+                scaled_level_neon<2>(pp, vld1q_u8(k_pp_mul[0][1]), vld1q_u8(k_pp_mul[1][1]), y1, A, B);
+                scaled_level_neon<3>(pq, vld1q_u8(k_pq_mul[c][0]), vld1q_u8(k_pq_mul[c][1]), y1, A, B);
+                for (int k = 0; k < 4; k++) {
                     // the part's sum of (d - 1) y, exact: (3 A - B) / 256
-                    const int32x4_t S = vshrq_n_s32(vsubq_s32(vmulq_n_s32(A, 3), B), 8);
+                    const int32x4_t S = vshrq_n_s32(vsubq_s32(vmulq_n_s32(A[k], 3), B[k]), 8);
                     tot[k] = vmlaq_n_s32(tot[k], S, mult[p]);
                 }
             }
@@ -1193,8 +1218,23 @@ static void decode_sub_neon(const uint8_t * sb, uint8x16_t W[4][8][4]) {
     }
 }
 
+// one level of the digit form: code vectors q of the 4 row quads against lane q of every column's activations. The
+// 4 NT sums are separate registers, so their dot products are written (and run) side by side
+template <int NT, int Q>
+static inline void digit_level_neon(const uint8x16_t Wc[8][4], const int8x16_t * y, int32x4_t t[NT][4]) {
+    for (int k = 0; k < 4; k++) {
+        const int8x16_t w = s8(Wc[Q][k]);
+        for (int j = 0; j < NT; j++) {
+            t[j][k] = vdotq_laneq_s32(t[j][k], w, y[j], Q & 3);
+        }
+    }
+}
+
 // NT columns against a decoded sub-block s: column j's 16 sums at o + 16 j += (sum over chunks of sumi * d8) * D (D[0]
-// for chunks 0, 1 and D[1] for chunks 2, 3 when HALVES)
+// for chunks 0, 1 and D[1] for chunks 2, 3 when HALVES).
+// A chunk's 4 NT integer sums are 8 dot products each, every one waiting for the one before it. They are taken level
+// by level over all the sums, not sum by sum: a core then has 4 NT of them to run at any time, however far ahead it
+// looks.
 template <int NT, bool HALVES>
 static void digit_tile_neon(const uint8x16_t W[4][8][4], int offset, const act_chunk * const * act, int64_t s,
                             const float32x4_t D[2][4], float * o) {
@@ -1205,21 +1245,27 @@ static void digit_tile_neon(const uint8x16_t W[4][8][4], int offset, const act_c
         }
     }
     for (int c = 0; c < 4; c++) {
+        int8x16_t y0[NT], y1[NT];
+        int32x4_t t[NT][4];
         for (int j = 0; j < NT; j++) {
             const act_chunk & a = act[j][4*s + c];
-            int8x16_t y0, y1;
-            act_vecs(a, y0, y1);
+            act_vecs(a, y0[j], y1[j]);
             for (int k = 0; k < 4; k++) {
-                int32x4_t t = vdupq_n_s32(-offset*a.ysum);
-                t = vdotq_laneq_s32(t, s8(W[c][0][k]), y0, 0);
-                t = vdotq_laneq_s32(t, s8(W[c][1][k]), y0, 1);
-                t = vdotq_laneq_s32(t, s8(W[c][2][k]), y0, 2);
-                t = vdotq_laneq_s32(t, s8(W[c][3][k]), y0, 3);
-                t = vdotq_laneq_s32(t, s8(W[c][4][k]), y1, 0);
-                t = vdotq_laneq_s32(t, s8(W[c][5][k]), y1, 1);
-                t = vdotq_laneq_s32(t, s8(W[c][6][k]), y1, 2);
-                t = vdotq_laneq_s32(t, s8(W[c][7][k]), y1, 3);
-                fsum[j][k] = vfmaq_n_f32(fsum[j][k], vcvtq_f32_s32(t), a.d);
+                t[j][k] = vdupq_n_s32(-offset*a.ysum);
+            }
+        }
+        digit_level_neon<NT, 0>(W[c], y0, t);
+        digit_level_neon<NT, 1>(W[c], y0, t);
+        digit_level_neon<NT, 2>(W[c], y0, t);
+        digit_level_neon<NT, 3>(W[c], y0, t);
+        digit_level_neon<NT, 4>(W[c], y1, t);
+        digit_level_neon<NT, 5>(W[c], y1, t);
+        digit_level_neon<NT, 6>(W[c], y1, t);
+        digit_level_neon<NT, 7>(W[c], y1, t);
+        for (int j = 0; j < NT; j++) {
+            const float d = act[j][4*s + c].d;
+            for (int k = 0; k < 4; k++) {
+                fsum[j][k] = vfmaq_n_f32(fsum[j][k], vcvtq_f32_s32(t[j][k]), d);
             }
         }
         if (HALVES && c == 1) {
@@ -1286,33 +1332,29 @@ static void group_dot1_p5_neon(const uint8_t * grp, int64_t nsub, const act_chun
             int8x16_t y0, y1;
             act_vecs(ac, y0, y1);
             const uint8_t * cd = sb + SCALE_BYTES + P5_CHUNK*c;
+            // x_n - 128 as int8, n = 0..3 (A, B bytes) and 0..2 (pairs); the 4 row quads level by level
+            uint8x16_t xa[4], xb[4], xp[4];
+            int32x4_t  A[4], B[4];
             for (int k = 0; k < 4; k++) {
                 const uint8x16_t a = vld1q_u8(cd + 16*k);
                 const uint8x16_t b = vld1q_u8(cd + 64 + 16*k);
-                // x_n - 128 as int8, n = 0..3 (A, B) and 0..2 (pairs)
-                uint8x16_t xa[4], xb[4], xp[3];
-                xa[0] = veorq_u8(vandq_u8(a, kfe), k80);
-                xb[0] = veorq_u8(vandq_u8(b, kfe), k80);
-                xp[0] = veorq_u8(p5_pairs_neon(cd, a, b, k), k80);
-                for (int n = 1; n < 4; n++) {
-                    xa[n] = vmulq_u8(xa[n - 1], five);
-                    xb[n] = vmulq_u8(xb[n - 1], five);
-                }
-                for (int n = 1; n < 3; n++) {
-                    xp[n] = vmulq_u8(xp[n - 1], five);
-                }
-                int32x4_t A = vdupq_n_s32(0);
-                int32x4_t B = vdupq_n_s32(0);
-                A = vdotq_laneq_s32(A, s8(xa[0]), y0, 0); B = vdotq_laneq_s32(B, s8(xa[1]), y0, 0);
-                A = vdotq_laneq_s32(A, s8(xa[1]), y0, 1); B = vdotq_laneq_s32(B, s8(xa[2]), y0, 1);
-                A = vdotq_laneq_s32(A, s8(xa[2]), y0, 2); B = vdotq_laneq_s32(B, s8(xa[3]), y0, 2);
-                A = vdotq_laneq_s32(A, s8(xb[0]), y0, 3); B = vdotq_laneq_s32(B, s8(xb[1]), y0, 3);
-                A = vdotq_laneq_s32(A, s8(xb[1]), y1, 0); B = vdotq_laneq_s32(B, s8(xb[2]), y1, 0);
-                A = vdotq_laneq_s32(A, s8(xb[2]), y1, 1); B = vdotq_laneq_s32(B, s8(xb[3]), y1, 1);
-                A = vdotq_laneq_s32(A, s8(xp[0]), y1, 2); B = vdotq_laneq_s32(B, s8(xp[1]), y1, 2);
-                A = vdotq_laneq_s32(A, s8(xp[1]), y1, 3); B = vdotq_laneq_s32(B, s8(xp[2]), y1, 3);
+                xa[k] = veorq_u8(vandq_u8(a, kfe), k80);
+                xb[k] = veorq_u8(vandq_u8(b, kfe), k80);
+                xp[k] = veorq_u8(p5_pairs_neon(cd, a, b, k), k80);
+                A[k]  = vdupq_n_s32(0);
+                B[k]  = vdupq_n_s32(0);
+            }
+            telescope_level_neon<0>(xa, five, y0, A, B);
+            telescope_level_neon<1>(xa, five, y0, A, B);
+            telescope_level_neon<2>(xa, five, y0, A, B);
+            telescope_level_neon<3>(xb, five, y0, A, B);
+            telescope_level_neon<0>(xb, five, y1, A, B);
+            telescope_level_neon<1>(xb, five, y1, A, B);
+            telescope_level_neon<2>(xp, five, y1, A, B);
+            telescope_level_neon<3>(xp, five, y1, A, B);
+            for (int k = 0; k < 4; k++) {
                 // the codes' sum, exact: (5 A - B) / 256
-                const int32x4_t S = vshrq_n_s32(vsubq_s32(vmulq_n_s32(A, 5), B), 8);
+                const int32x4_t S = vshrq_n_s32(vsubq_s32(vmulq_n_s32(A[k], 5), B[k]), 8);
                 fsum[k] = vfmaq_n_f32(fsum[k], vcvtq_f32_s32(S), ac.d);
             }
             if (SCALE == SC_F16X2 && c == 1) {
@@ -1384,6 +1426,14 @@ static void decode_sub_u5_neon(const uint8_t * sb, uint8x16_t W[4][8][4]) {
     }
 }
 
+// code vectors Q of the 4 row quads of a U5 chunk against lane Q of one column, side by side (see digit_level_neon)
+template <int Q>
+static inline void u5_level_neon(const uint8_t * cd, const uint8x16_t hb[4], int8x16_t y, int32x4_t t[4]) {
+    for (int k = 0; k < 4; k++) {
+        t[k] = vdotq_laneq_s32(t[k], s8(u5_codes_neon(cd, Q, k, hb[k])), y, Q & 3);
+    }
+}
+
 // one column of a U5 group: each row quad's 8 code vectors unpacked into registers and used at once (the digit form's
 // sums and float order)
 template <int SCALE>
@@ -1407,18 +1457,22 @@ static void group_dot1_u5_neon(const uint8_t * grp, int64_t nsub, const act_chun
             int8x16_t y0, y1;
             act_vecs(a, y0, y1);
             const uint8_t * cd = sb + scale_bytes(SCALE) + U5_CHUNK*c;
+            uint8x16_t hb[4];
+            int32x4_t  t[4];
             for (int k = 0; k < 4; k++) {
-                const uint8x16_t hb = vld1q_u8(cd + 256 + 16*k);
-                int32x4_t t = vdupq_n_s32(-offset*a.ysum);
-                t = vdotq_laneq_s32(t, s8(u5_codes_neon(cd, 0, k, hb)), y0, 0);
-                t = vdotq_laneq_s32(t, s8(u5_codes_neon(cd, 1, k, hb)), y0, 1);
-                t = vdotq_laneq_s32(t, s8(u5_codes_neon(cd, 2, k, hb)), y0, 2);
-                t = vdotq_laneq_s32(t, s8(u5_codes_neon(cd, 3, k, hb)), y0, 3);
-                t = vdotq_laneq_s32(t, s8(u5_codes_neon(cd, 4, k, hb)), y1, 0);
-                t = vdotq_laneq_s32(t, s8(u5_codes_neon(cd, 5, k, hb)), y1, 1);
-                t = vdotq_laneq_s32(t, s8(u5_codes_neon(cd, 6, k, hb)), y1, 2);
-                t = vdotq_laneq_s32(t, s8(u5_codes_neon(cd, 7, k, hb)), y1, 3);
-                fsum[k] = vfmaq_n_f32(fsum[k], vcvtq_f32_s32(t), a.d);
+                hb[k] = vld1q_u8(cd + 256 + 16*k);
+                t[k]  = vdupq_n_s32(-offset*a.ysum);
+            }
+            u5_level_neon<0>(cd, hb, y0, t);
+            u5_level_neon<1>(cd, hb, y0, t);
+            u5_level_neon<2>(cd, hb, y0, t);
+            u5_level_neon<3>(cd, hb, y0, t);
+            u5_level_neon<4>(cd, hb, y1, t);
+            u5_level_neon<5>(cd, hb, y1, t);
+            u5_level_neon<6>(cd, hb, y1, t);
+            u5_level_neon<7>(cd, hb, y1, t);
+            for (int k = 0; k < 4; k++) {
+                fsum[k] = vfmaq_n_f32(fsum[k], vcvtq_f32_s32(t[k]), a.d);
             }
             if (SCALE == SC_F16X2 && c == 1) {
                 for (int k = 0; k < 4; k++) {
@@ -1443,7 +1497,12 @@ static constexpr int digit_min_neon(int nparts) {
     return nparts == P5 || nparts == 1 ? 3 : 2;
 }
 // (U5 takes its unpacked codes from one column: group_dot1_u5_neon, then the digit form)
-static constexpr int DIGIT_TILE_NEON  = 2;
+// The columns of a tile: 4, that is 16 integer sums side by side (the last columns of a block go in tiles of 2 and 1).
+// A build can set another width to time it.
+#ifndef FORK_NEON_TILE
+#define FORK_NEON_TILE 4
+#endif
+static constexpr int DIGIT_TILE_NEON  = FORK_NEON_TILE;
 
 // whether nc columns take the digit form
 template <int NPARTS>
@@ -1481,6 +1540,11 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                     int j0 = jb;
                     for (; j0 + DIGIT_TILE_NEON <= je; j0 += DIGIT_TILE_NEON) {
                         digit_tile_neon<DIGIT_TILE_NEON, SCALE == SC_F16X2>(W, offset, act + j0, s, D, acc[g - gb][j0 - jb]);
+                    }
+                    if constexpr (DIGIT_TILE_NEON > 2) {
+                        for (; j0 + 2 <= je; j0 += 2) {
+                            digit_tile_neon<2, SCALE == SC_F16X2>(W, offset, act + j0, s, D, acc[g - gb][j0 - jb]);
+                        }
                     }
                     if (j0 < je) {
                         digit_tile_neon<1, SCALE == SC_F16X2>(W, offset, act + j0, s, D, acc[g - gb][j0 - jb]);
@@ -1752,7 +1816,7 @@ static void group_dot_sme(int nc, const uint8_t * grp, int64_t nsub, const float
 // A 16-row vector is two ymm row halves, rows 0-3 and 8-11 (half 0), 4-7 and 12-15 (half 1): what vpunpck{l,h}wd make
 // of a vector of the 16 rows' (digit, digit) words. Digits as in the AVX-512 decode, on bytes biased by 128
 // (x ^ 128 = x - 128 as int8; 3^n stays odd, so 3 (x ^ 128) = 3 x ^ 128 (mod 256)) for signed compares.
-// Code vectors as the AVX-512 digit form's (act_chunk::yh); the integer chunk sums and the float order are its too.
+// Code vectors as the AVX-512 digit form's (act_chunk::y4[5..7]); the integer chunk sums and the float order are its too.
 
 static inline __m256i add_digit2(__m256i acc, __m256i xb, int m) {
     // x >= 86, x >= 171
@@ -1939,7 +2003,7 @@ static inline void chunk_dot2(const __m256i Wc[8][2], const act_chunk * const * 
 #if defined(__AVXVNNI__)
     for (int q = 0; q < 8; q++) {
         for (int j = 0; j < NT; j++) {
-            const __m256i yb = _mm256_set1_epi32(q < 5 ? a[j]->y4[q] : a[j]->yh[q - 5]);
+            const __m256i yb = _mm256_set1_epi32(a[j]->y4[q]);
             for (int h = 0; h < 2; h++) {
                 tot[j][h] = _mm256_dpbusd_avx_epi32(tot[j][h], Wc[q][h], yb);
             }
@@ -1959,7 +2023,7 @@ static inline void chunk_dot2(const __m256i Wc[8][2], const act_chunk * const * 
         }
         for (int q = q0; q < q0 + G; q++) {
             for (int j = 0; j < NT; j++) {
-                const __m256i yb = _mm256_set1_epi32(q < 5 ? a[j]->y4[q] : a[j]->yh[q - 5]);
+                const __m256i yb = _mm256_set1_epi32(a[j]->y4[q]);
                 for (int h = 0; h < 2; h++) {
                     s16[j][h] = _mm256_add_epi16(s16[j][h], _mm256_maddubs_epi16(Wc[q][h], yb));
                 }
@@ -2164,7 +2228,7 @@ static void group_dot1_p5_t2(const uint8_t * grp, int64_t nsub, const act_chunk 
             // the activations of weights 4q .. 4q+3 (act_row natural)
             __m256i yq[8];
             for (int q = 0; q < 8; q++) {
-                yq[q] = _mm256_set1_epi32(q < 5 ? a.y4[q] : a.yh[q - 5]);
+                yq[q] = _mm256_set1_epi32(a.y4[q]);
             }
             for (int h = 0; h < 2; h++) {
                 const __m256i av = load_half(cd, h);
