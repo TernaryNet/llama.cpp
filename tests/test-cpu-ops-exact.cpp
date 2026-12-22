@@ -23,6 +23,10 @@
 // through the vector functions (ggml_vec_dot_f32, ggml_vec_mad_f32, ...) one row at a time. The two must agree in
 // the order of their additions: a case padded with one zero element per row and column takes the other path and
 // has to give the same bits.
+// A node may take its tokens through the state in blocks (several tokens through a few rows at a time). The same
+// tokens run one node at a time, each from the state the one before returned, must give the bits of the single
+// node: token counts below, at and above the block size and its multiples, with and without a gate per channel,
+// with snapshots that end blocks early, and as a replay.
 //
 // Two builds of the CPU backend can be compared with `--hashes` (a line per case with a hash of all its outputs:
 // the cases whose lines differ are the ones that changed) or `--dump <file>` (every output of every case).
@@ -636,6 +640,57 @@ static void test_gdn_random(int64_t S, int64_t Hk, int64_t Hv, int64_t T, int64_
     }
 }
 
+// The tokens of a case one node at a time (blocks of one token), each from the state the node before returned:
+// the outputs and the final state must be those of the node that runs them all
+static void test_gdn_token_by_token(int64_t S, int64_t Hk, int64_t Hv, int64_t T, int64_t B, bool kda) {
+    const gdn_case c = gdn_make(S, Hk, Hv, T, B, kda, 0, false, false);
+    case_begin(gdn_name(c, "token by token"));
+
+    const int64_t n_attn  = S*Hv*T*B;
+    const int64_t n_state = S*S*Hv*B;
+
+    std::vector<float> state = c.state;
+    std::vector<float> joined(n_attn + n_state);
+    for (int64_t t = 0; t < T; t++) {
+        const std::vector<float> o = gdn_run(gdn_slice(c, t, t + 1, state), 1 + (int) (t % 3));
+        for (int64_t bb = 0; bb < B; bb++) {
+            memcpy(joined.data() + S*Hv*(t + T*bb), o.data() + S*Hv*bb, S*Hv*sizeof(float));
+        }
+        state.assign(o.begin() + S*Hv*B, o.end());
+    }
+    memcpy(joined.data() + n_attn, state.data(), n_state*sizeof(float));
+
+    for (int nth : { 1, 4 }) {
+        check(same_bits(gdn_run(c, nth), joined), gdn_name(c, "token by token, bits of one node") + " threads=" + std::to_string(nth));
+    }
+
+    // all the tokens but the last as a replay (no outputs), then the last
+    if (T > 1) {
+        gdn_case r = gdn_slice(c, T - 1, T, c.state);
+        const int64_t G  = c.g0();
+        const int64_t T1 = T - 1;
+        r.P = T1;
+        r.n_rep.assign(B, (int32_t) T1);
+        r.pk.resize(S*Hk*T1*B);
+        r.pv.resize(S*Hv*T1*B);
+        r.pgb.assign(G*Hv*2*T1*B, 0.0f);
+        for (int64_t bb = 0; bb < B; bb++) {
+            memcpy(r.pk.data() + S*Hk*T1*bb, c.k.data() + S*Hk*T*bb, S*Hk*T1*sizeof(float));
+            memcpy(r.pv.data() + S*Hv*T1*bb, c.v.data() + S*Hv*T*bb, S*Hv*T1*sizeof(float));
+            memcpy(r.pgb.data() + G*Hv*2*T1*bb, c.g.data() + G*Hv*T*bb, G*Hv*T1*sizeof(float));
+            for (int64_t e = 0; e < Hv*T1; e++) {
+                r.pgb[G*(e + Hv*T1) + G*Hv*2*T1*bb] = c.beta[e + Hv*T*bb];
+            }
+        }
+        std::vector<float> want(S*Hv*B + n_state);
+        for (int64_t bb = 0; bb < B; bb++) {
+            memcpy(want.data() + S*Hv*bb, joined.data() + S*Hv*(T1 + T*bb), S*Hv*sizeof(float));
+        }
+        memcpy(want.data() + S*Hv*B, state.data(), n_state*sizeof(float));
+        check(same_bits(gdn_run(r, 3), want), gdn_name(c, "token by token, bits of a replay of all but the last"));
+    }
+}
+
 // K state snapshots: snapshot s is the state s tokens back, the final state of a node that runs the first T - s tokens
 static void test_gdn_snapshots(int64_t S, int64_t Hk, int64_t Hv, int64_t T, int64_t B, bool kda, int64_t K) {
     gdn_case c = gdn_make(S, Hk, Hv, T, B, kda, 0, false, false);
@@ -794,11 +849,25 @@ int main(int argc, char ** argv) {
     test_gdn_random(256, 1, 2, 3, 2, true);
 
     for (bool kda : { false, true }) {
+        // blocks of tokens against single tokens: around the block size and its multiples
+        for (int64_t T : { 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 50 }) {
+            test_gdn_token_by_token(64, 2, 4, T, 1, kda);
+        }
+        test_gdn_token_by_token(128, 2, 4, 35, 2, kda);
+        test_gdn_token_by_token(256, 1, 1, 18, 1, kda);
+        test_gdn_token_by_token(100, 1, 2, 19, 1, kda);
+    }
+
+    for (bool kda : { false, true }) {
         // fewer tokens than snapshots, as many, more
         for (int64_t T : { 1, 2, 3, 7 }) {
             test_gdn_snapshots(64, 2, 4, T, 2, kda, 3);
         }
         test_gdn_snapshots(24, 1, 2, 4, 1, kda, 2);
+        // more tokens than a block: the snapshots end blocks early
+        test_gdn_snapshots(64, 1, 2, 40, 1, kda, 3);
+        test_gdn_snapshots(64, 1, 2, 37, 1, kda, 20);
+        test_gdn_snapshots(64, 1, 2, 18, 1, kda, 20);
 
         test_gdn_padded(64,  2, 4, 3, 2, kda);
         test_gdn_padded(256, 1, 2, 2, 1, kda);
