@@ -72,6 +72,11 @@
 // fork: the builds that get the float kernels the fork adds for aarch64
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(_MSC_VER)
 #define SGEMM_FORK_AARCH64
+// fork: BF16 weights through the BF16 dot instruction. SGEMM_FORK_NO_BFDOT keeps a build that has the instruction
+// on the kernel of one that has not (to compare the two: their last bits differ).
+#if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC) && !defined(SGEMM_FORK_NO_BFDOT)
+#define SGEMM_FORK_BFDOT
+#endif
 #endif
 
 #if defined(__riscv_v)
@@ -163,6 +168,14 @@ inline __m256 madd(__m256bh a, __m256bh b, __m256 c) {
     return _mm256_dpbf16_ps(c, a, b);
 }
 #endif
+#endif
+
+#if defined(SGEMM_FORK_BFDOT)
+// fork: eight BF16 by eight BF16 into four F32 sums, two products a sum
+template <>
+inline float32x4_t madd(bfloat16x8_t a, bfloat16x8_t b, float32x4_t c) {
+    return vbfdotq_f32(c, a, b);
+}
 #endif
 
 #if defined(__ARM_FEATURE_FMA)
@@ -319,6 +332,18 @@ template <> inline float32x4_t load(const ggml_fp16_t *p) {
     return vcvt_f32_f16(vld1_f16((const float16_t *)p));
 }
 #endif // _MSC_VER
+#if defined(SGEMM_FORK_AARCH64)
+// fork: a BF16 value is the upper half of an F32 one: four of them, each above 16 zero bits
+template <> inline float32x4_t load(const ggml_bf16_t *p) {
+    const uint16x8_t x = vcombine_u16(vld1_u16((const uint16_t *)p), vdup_n_u16(0));
+    return vreinterpretq_f32_u16(vzip1q_u16(vdupq_n_u16(0), x));
+}
+#endif
+#if defined(SGEMM_FORK_BFDOT)
+template <> inline bfloat16x8_t load(const ggml_bf16_t *p) {
+    return vld1q_bf16((const bfloat16_t *)p);
+}
+#endif
 #endif // __ARM_NEON
 
 #if defined(__VXE__) || defined(__VXE2__)
@@ -4452,9 +4477,9 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
 
     // only enable sgemm for prompt processing
 #if defined(SGEMM_FORK_AARCH64)
-    // fork: F16 weights take the kernel at one column too, so that a column has the same bits at every number of
-    // columns (tinyBLAS::column)
-    if (n < 2 && Atype != GGML_TYPE_F16)
+    // fork: F16 and BF16 weights take the kernel at one column too, so that a column has the same bits at every
+    // number of columns (tinyBLAS::column)
+    if (n < 2 && Atype != GGML_TYPE_F16 && Atype != GGML_TYPE_BF16)
         return false;
 #elif !defined(__MMA__)
     if (n < 2)
@@ -4597,6 +4622,26 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
                     (float *)C, ldc};
             #endif
                 return tb.matmul(m, n);
+        }
+#elif defined(SGEMM_FORK_AARCH64)
+        // fork: NEON kernels (upstream has none on Arm). Every sum is F32. With the BF16 dot instruction a sum
+        // takes two products a step, each exact, their sum rounded once; without it a weight and an activation
+        // are widened in the register and multiplied and added in one fused step.
+        if (Btype == GGML_TYPE_BF16) {
+#if defined(SGEMM_FORK_BFDOT)
+            if (k % 8 == 0) {
+                tinyBLAS<8, float32x4_t, bfloat16x8_t, ggml_bf16_t, ggml_bf16_t, float> tb{ params, k,
+                    (const ggml_bf16_t *)A, lda,
+                    (const ggml_bf16_t *)B, ldb,
+                    (float *)C, ldc};
+                return tb.matmul(m, n);
+            }
+#endif
+            tinyBLAS<4, float32x4_t, float32x4_t, ggml_bf16_t, ggml_bf16_t, float> tb{ params, k,
+                (const ggml_bf16_t *)A, lda,
+                (const ggml_bf16_t *)B, ldb,
+                (float *)C, ldc};
+            return tb.matmul(m, n);
         }
 #endif
         return false;
