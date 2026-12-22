@@ -4477,9 +4477,9 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
 
     // only enable sgemm for prompt processing
 #if defined(SGEMM_FORK_AARCH64)
-    // fork: F16 and BF16 weights take the kernel at one column too, so that a column has the same bits at every
-    // number of columns (tinyBLAS::column)
-    if (n < 2 && Atype != GGML_TYPE_F16 && Atype != GGML_TYPE_BF16)
+    // fork: F32, F16 and BF16 weights take the kernel at one column too, so that a column has the same bits at
+    // every number of columns (tinyBLAS::column)
+    if (n < 2 && Atype != GGML_TYPE_F32 && Atype != GGML_TYPE_F16 && Atype != GGML_TYPE_BF16)
         return false;
 #elif !defined(__MMA__)
     if (n < 2)
@@ -4507,8 +4507,11 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
             (float *)C, ldc};
         return tb.matmul(m, n);
 #elif defined(__ARM_NEON)
+        // fork: at every number of columns on aarch64
+#if !defined(SGEMM_FORK_AARCH64)
         if (n < 4)
             return false;
+#endif
         tinyBLAS<4, float32x4_t, float32x4_t, float, float, float> tb{ params,
             k, (const float *)A, lda,
             (const float *)B, ldb,
