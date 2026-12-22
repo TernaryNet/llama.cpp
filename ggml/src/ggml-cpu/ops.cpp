@@ -323,6 +323,8 @@ static void ggml_compute_forward_dup_to_q(
     }
 }
 
+static void ggml_concat_copy_rows(char * y, size_t nby, const ggml_tensor * src, const char * x, size_t nbx, int64_t n, int64_t n_rows);
+
 // A simplified version of ggml_compute_forward_dup that doesn't do float upcasting, and just plain old memcpy.
 static void ggml_compute_forward_dup_bytes(
         const ggml_compute_params * params,
@@ -389,20 +391,14 @@ static void ggml_compute_forward_dup_bytes(
                 }
             }
         } else {
-            //printf("%s: this is not optimal - fix me\n", __func__);
-
+            // fork: tiles of neighboring rows, a strided source is read along them
+            static constexpr int64_t TILE = 32;
             for (int64_t i03 = 0; i03 < ne03; i03++) {
                 for (int64_t i02 = 0; i02 < ne02; i02++) {
-                    id += rs * ir0;
-                    for (int64_t i01 = ir0; i01 < ir1; i01++) {
-                        for (int64_t i00 = 0; i00 < ne00; i00++) {
-                            const char * src0_ptr = (char *) src0->data + i00*nb00 + i01*nb01 + i02*nb02 + i03*nb03;
-                            memcpy(dst_ptr + id, src0_ptr, type_size);
-
-                            id += type_size;
-                        }
+                    for (int64_t i01 = ir0; i01 < ir1; i01 += TILE) {
+                        const char * src0_ptr = (const char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03;
+                        ggml_concat_copy_rows(dst_ptr + ((i03*ne02 + i02)*ne01 + i01)*rs, rs, src0, src0_ptr, nb01, ne00, MIN(TILE, ir1 - i01));
                     }
-                    id += rs * (ne01 - ir1);
                 }
             }
         }
@@ -1967,11 +1963,72 @@ void ggml_compute_forward_repeat_back(
 // rows of dst copied together, so that a strided source is read along neighboring rows
 static constexpr int64_t GGML_CONCAT_TILE = 32;
 
-// copy n_rows rows of n elements of es bytes from a source with element stride nb0, element by element
+// fork: rows of a transposed source are neighbors in memory (nbx == es): N x N values of 4 bytes at a time,
+// y[r*nby + i*4] = x[r*4 + i*nb0]
+#if defined(__AVX__)
+#define GGML_TRANSPOSE_32_N 8
+
+static inline void ggml_transpose_32(char * y, size_t nby, const char * x, size_t nb0) {
+#define LOAD2(i, k) _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps((const float *) (x + (i)*nb0) + (k))), _mm_loadu_ps((const float *) (x + ((i) + 4)*nb0) + (k)), 1)
+    for (int k = 0; k < 8; k += 4) {
+        const __m256 x0 = LOAD2(0, k);
+        const __m256 x1 = LOAD2(1, k);
+        const __m256 x2 = LOAD2(2, k);
+        const __m256 x3 = LOAD2(3, k);
+        const __m256 a0 = _mm256_unpacklo_ps(x0, x1);
+        const __m256 a1 = _mm256_unpackhi_ps(x0, x1);
+        const __m256 a2 = _mm256_unpacklo_ps(x2, x3);
+        const __m256 a3 = _mm256_unpackhi_ps(x2, x3);
+        _mm256_storeu_ps((float *) (y + (k + 0)*nby), _mm256_shuffle_ps(a0, a2, 0x44));
+        _mm256_storeu_ps((float *) (y + (k + 1)*nby), _mm256_shuffle_ps(a0, a2, 0xee));
+        _mm256_storeu_ps((float *) (y + (k + 2)*nby), _mm256_shuffle_ps(a1, a3, 0x44));
+        _mm256_storeu_ps((float *) (y + (k + 3)*nby), _mm256_shuffle_ps(a1, a3, 0xee));
+    }
+#undef LOAD2
+}
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#define GGML_TRANSPOSE_32_N 4
+
+static inline void ggml_transpose_32(char * y, size_t nby, const char * x, size_t nb0) {
+    const uint32x4_t x0 = vld1q_u32((const uint32_t *) (x + 0*nb0));
+    const uint32x4_t x1 = vld1q_u32((const uint32_t *) (x + 1*nb0));
+    const uint32x4_t x2 = vld1q_u32((const uint32_t *) (x + 2*nb0));
+    const uint32x4_t x3 = vld1q_u32((const uint32_t *) (x + 3*nb0));
+    const uint32x4_t a0 = vzip1q_u32(x0, x2);
+    const uint32x4_t a1 = vzip2q_u32(x0, x2);
+    const uint32x4_t a2 = vzip1q_u32(x1, x3);
+    const uint32x4_t a3 = vzip2q_u32(x1, x3);
+    vst1q_u32((uint32_t *) (y + 0*nby), vzip1q_u32(a0, a2));
+    vst1q_u32((uint32_t *) (y + 1*nby), vzip2q_u32(a0, a2));
+    vst1q_u32((uint32_t *) (y + 2*nby), vzip1q_u32(a1, a3));
+    vst1q_u32((uint32_t *) (y + 3*nby), vzip2q_u32(a1, a3));
+}
+#endif
+
+// copy n_rows rows of n elements of es bytes from a source with element stride nb0
 template <size_t es>
 static void ggml_concat_copy_strided(char * y, size_t nby, const char * x, size_t nbx, size_t nb0, int64_t n, int64_t n_rows) {
+    int64_t r0 = 0;
+#if defined(GGML_TRANSPOSE_32_N)
+    if (es == 4 && nbx == es) {
+        static constexpr int64_t N = GGML_TRANSPOSE_32_N;
+        const int64_t n0 = n - n%N;
+        r0 = n_rows - n_rows%N;
+        for (int64_t i0 = 0; i0 < n0; i0 += N) {
+            for (int64_t r = 0; r < r0; r += N) {
+                ggml_transpose_32(y + r*nby + i0*es, nby, x + r*es + i0*nb0, nb0);
+            }
+        }
+        for (int64_t i0 = n0; i0 < n; i0++) {
+            for (int64_t r = 0; r < r0; r++) {
+                memcpy(y + r*nby + i0*es, x + r*es + i0*nb0, es);
+            }
+        }
+    }
+#endif
+    // element by element
     for (int64_t i0 = 0; i0 < n; i0++) {
-        for (int64_t r = 0; r < n_rows; r++) {
+        for (int64_t r = r0; r < n_rows; r++) {
             memcpy(y + r*nby + i0*es, x + r*nbx + i0*nb0, es);
         }
     }
@@ -6975,6 +7032,101 @@ void ggml_compute_forward_conv_transpose_1d(
     }
 }
 
+// ggml_compute_forward_mul_mat_few
+
+#if !defined(__riscv_v)
+
+template <int K>
+static void ggml_mul_mat_few_rows(const ggml_bf16_t * w, const float * x, float * y, const int64_t n) {
+    float wf[K];
+    for (int k = 0; k < K; ++k) {
+        wf[k] = GGML_BF16_TO_FP32(w[k]);
+    }
+    for (int64_t j = 0; j < n; ++j) {
+        ggml_float sum = 0.0;
+        for (int k = 0; k < K; ++k) {
+            sum += (ggml_float) (wf[k]*x[j*K + k]);
+        }
+        y[j] = (float) sum;
+    }
+}
+
+#endif
+
+// fork: MUL_MAT of one BF16 row of a few elements a matrix by many F32 rows: a depthwise convolution, after IM2COL. The rows are
+// too short for the vectors of ggml_vec_dot_bf16, so its rule holds: src1 rounded to BF16, the products added up in order in double
+// precision. Returns false if it does not apply.
+bool ggml_compute_forward_mul_mat_few(const ggml_compute_params * params, ggml_tensor * dst) {
+#if !defined(__riscv_v)
+    static constexpr int64_t K_MAX = 7;
+    static constexpr int64_t N_MAX = 256;
+
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    if (src0->type != GGML_TYPE_BF16 || src1->type != GGML_TYPE_F32 || src0->ne[0] > K_MAX || src0->ne[1] != 1 || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const int64_t nr = ne11*ne12*ne13;
+    const int64_t r1 = nr*(params->ith + 1)/params->nth;
+
+    for (int64_t r = nr*params->ith/params->nth; r < r1; r += N_MAX) {
+        const int64_t n = MIN(N_MAX, r1 - r);
+
+        ggml_bf16_t xb[N_MAX*K_MAX];
+        float       x [N_MAX*K_MAX];
+        ggml_cpu_fp32_to_bf16((const float *) src1->data + r*ne00, xb, n*ne00);
+        ggml_cpu_bf16_to_fp32(xb, x, n*ne00);
+
+        // the rows of one matrix at a time
+        for (int64_t j = 0, m = 0; j < n; j += m) {
+            m = MIN(ne11 - (r + j)%ne11, n - j);
+
+            const int64_t i2 = (r + j)/ne11%ne12;
+            const int64_t i3 = (r + j)/ne11/ne12;
+
+            const ggml_bf16_t * w = (const ggml_bf16_t *) ((const char *) src0->data + i2/(ne12/ne02)*nb02 + i3/(ne13/ne03)*nb03);
+            float             * y = (float *) dst->data + r + j;
+            switch (ne00) {
+                case 1: ggml_mul_mat_few_rows<1>(w, x + j*ne00, y, m); break;
+                case 2: ggml_mul_mat_few_rows<2>(w, x + j*ne00, y, m); break;
+                case 3: ggml_mul_mat_few_rows<3>(w, x + j*ne00, y, m); break;
+                case 4: ggml_mul_mat_few_rows<4>(w, x + j*ne00, y, m); break;
+                case 5: ggml_mul_mat_few_rows<5>(w, x + j*ne00, y, m); break;
+                case 6: ggml_mul_mat_few_rows<6>(w, x + j*ne00, y, m); break;
+                case 7: ggml_mul_mat_few_rows<7>(w, x + j*ne00, y, m); break;
+                default: GGML_ABORT("fatal error");
+            }
+        }
+    }
+    return true;
+#else
+    GGML_UNUSED(params);
+    GGML_UNUSED(dst);
+    return false;
+#endif
+}
+
+// y[i][k] = x[i*s0 + k*d0] for n places and KW elements of the kernel
+static void ggml_im2col_places_f32(const int64_t n, float * GGML_RESTRICT y, const float * GGML_RESTRICT x, const int64_t KW, const int64_t s0, const int64_t d0) {
+    if (KW == 4 && s0 == 1) {
+        for (int64_t i = 0; i < n; ++i) {
+            for (int64_t k = 0; k < 4; ++k) {
+                y[i*4 + k] = x[i + k*d0];
+            }
+        }
+        return;
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        for (int64_t k = 0; k < KW; ++k) {
+            y[i*KW + k] = x[i*s0 + k*d0];
+        }
+    }
+}
+
 // ggml_compute_forward_im2col_f32
 // src0: kernel [OC, IC, KH, KW]
 // src1: image [N, IC, IH, IW]
@@ -7022,10 +7174,31 @@ static void ggml_compute_forward_im2col_f32(
     {
         float * const wdata = (float *) dst->data;
 
+        // fork: the threads share the longer of the two: the channels or the places of the kernel (a depthwise convolution has
+        // one channel)
+        const int64_t n_place  = N*OH*OW;
+        const bool    by_place = n_place > IC;
+        const int64_t place0   = by_place ? n_place*ith/nth       : 0;
+        const int64_t place1   = by_place ? n_place*(ith + 1)/nth : n_place;
+        const int64_t iic0     = by_place ? 0 : ith;
+        const int64_t diic     = by_place ? 1 : nth;
+
         for (int64_t in = 0; in < N; in++) {
             for (int64_t ioh = 0; ioh < OH; ioh++) { // 1
-                for (int64_t iow = 0; iow < OW; iow++) {
-                    for (int64_t iic = ith; iic < IC; iic += nth) {
+                const int64_t row = (in*OH + ioh)*OW;
+                for (int64_t iow = MAX(0, place0 - row); iow < MIN(OW, place1 - row); iow++) {
+                    // fork: a kernel of one row over one channel: the places at which all of it lies inside the image, side by side
+                    const int64_t ix   = iow*s0 - p0;
+                    const int64_t rest = IW - 1 - (ix + (KW - 1)*d0);
+                    if (IC*KH == 1 && ix >= 0 && rest >= 0 && ioh*s1 >= p1 && ioh*s1 - p1 < IH) {
+                        const int64_t n = MIN(MIN(OW, place1 - row) - iow, rest/s0 + 1);
+                        const float * x = (const float *) ((const char *) src1->data + in*ofs0) + (ioh*s1 - p1)*IW + ix;
+                        ggml_im2col_places_f32(n, wdata + (row + iow)*KW, x, KW, s0, d0);
+                        iow += n - 1;
+                        continue;
+                    }
+
+                    for (int64_t iic = iic0; iic < IC; iic += diic) {
 
                         // micro kernel
                         float * dst_data = wdata + (in*OH*OW + ioh*OW + iow)*(IC*KH*KW); // [IC, KH, KW]
@@ -7098,10 +7271,20 @@ static void ggml_compute_forward_im2col_f16(
     {
         ggml_fp16_t * const wdata = (ggml_fp16_t *) dst->data;
 
+        // fork: the threads share the longer of the two: the channels or the places of the kernel (a depthwise convolution has
+        // one channel)
+        const int64_t n_place  = N*OH*OW;
+        const bool    by_place = n_place > IC;
+        const int64_t place0   = by_place ? n_place*ith/nth       : 0;
+        const int64_t place1   = by_place ? n_place*(ith + 1)/nth : n_place;
+        const int64_t iic0     = by_place ? 0 : ith;
+        const int64_t diic     = by_place ? 1 : nth;
+
         for (int64_t in = 0; in < N; in++) {
             for (int64_t ioh = 0; ioh < OH; ioh++) { // 1
-                for (int64_t iow = 0; iow < OW; iow++) {
-                    for (int64_t iic = ith; iic < IC; iic += nth) {
+                const int64_t row = (in*OH + ioh)*OW;
+                for (int64_t iow = MAX(0, place0 - row); iow < MIN(OW, place1 - row); iow++) {
+                    for (int64_t iic = iic0; iic < IC; iic += diic) {
 
                         // micro kernel
                         ggml_fp16_t * dst_data = wdata + (in*OH*OW + ioh*OW + iow)*(IC*KH*KW); // [IC, KH, KW]

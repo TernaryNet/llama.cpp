@@ -1423,6 +1423,12 @@ void ggml_compute_forward_mul_mat(
         return;
     }
 
+    // fork: rows of a few elements (a depthwise convolution)
+    if (!params->use_ref && ggml_compute_forward_mul_mat_few(params, dst)) {
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
+
     // If tiled is supported, it will execute the full op here and we return
     if (ggml_compute_forward_mul_mat_tiled(params, dst)) {
         ggml_compute_forward_mul_mat_scale(params, dst);
