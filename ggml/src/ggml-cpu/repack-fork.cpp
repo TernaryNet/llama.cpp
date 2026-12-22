@@ -1,4 +1,4 @@
-// fork: CPU_REPACK for the base-3 types T3_2, T3_3 and U27_1 and the five-level P5_2.
+// fork: CPU_REPACK for the base-3 types T3_2, T3_3 and U27_1, the five-level P5_2, and P5_4 / T3_7 in their layouts.
 //
 // Layout. Rows are taken 16 at a time. A 16-row group holds, for each 128-weight sub-block of its rows in order, the
 // 16 rows' scales (T3_2: the grid codes k, 16 bytes; U27_1: the fp16 d, 32 bytes; T3_3: the fp16 d[0] of the 16 rows,
@@ -259,6 +259,80 @@ static void repack_p5_row(uint8_t * pd, int r, const uint8_t * qs) {
     }
 }
 
+// P5_4 / T3_7 (640-weight blocks) are repacked as P5_2 / T3_3: sub-block s of a row (chunks 4j..4j+3 of block s / 5,
+// j = s % 5, scales d[2j], d[2j+1]) is first written out as a block of those types with the same codes and scales. The
+// repacked row is then a little longer than the source row (T3_3's 30 bytes a 128 weights against T3_7's 29.6, P5_2's
+// 42 against P5_4's 41.6): ggml_repack_fork_alloc_size gives such a tensor the room
+static bool fork_640_type(ggml_type type) {
+    return type == GGML_TYPE_T3_7 || type == GGML_TYPE_P5_4;
+}
+
+static void t3_7_sub(const uint8_t * row, int64_t s, block_t3_3 & o) {
+    const block_t3_7 * b = (const block_t3_7 *) (row + (s/5)*sizeof(block_t3_7));
+    const int j = (int) (s % 5);
+    o.d[0] = b->d[2*j];
+    o.d[1] = b->d[2*j + 1];
+    memcpy(o.qs,      b->qq + 16*j, 16);
+    memcpy(o.qs + 16, b->qp + 8*j,  8);
+    // weights 30, 31 of chunk c (trits m = 2 (4j + c) and m + 1 of qx, 5 a byte) to T3_3's qh: digits 2 (c % 2) and
+    // 2 (c % 2) + 1 of qh[c / 2]
+    for (int k = 0; k < 2; k++) {
+        int t[4];
+        for (int l = 0; l < 4; l++) {
+            const int m = 2*(4*j + 2*k + l/2) + (l & 1);
+            t[l] = trit_digit(b->qx[m/5], m % 5);
+        }
+        o.qh[k] = trit_enc4(t);
+    }
+}
+
+static void p5_4_sub(const uint8_t * row, int64_t s, block_p5_2 & o) {
+    const block_p5_4 * b = (const block_p5_4 *) (row + (s/5)*sizeof(block_p5_4));
+    const int j = (int) (s % 5);
+    o.d[0] = b->d[2*j];
+    o.d[1] = b->d[2*j + 1];
+    uint64_t h = 0;
+    for (int c = 0; c < 4; c++) {
+        const int cc = 4*j + c;
+        const uint8_t * w = b->qs + 8*cc;
+        // X: bit 0 of the chunk's 8 code bytes, then its 11 bits of qx; S's six digits are weights 24..29, P's two 30, 31
+        uint32_t xb = 0;
+        for (int k = 0; k < 8; k++) {
+            xb |= (uint32_t) (w[k] & 1) << k;
+        }
+        const int bit = 11*cc;
+        uint32_t hx = (uint32_t) b->qx[bit >> 3] | ((uint32_t) b->qx[(bit >> 3) + 1] << 8);
+        if ((bit & 7) > 5) {
+            hx |= (uint32_t) b->qx[(bit >> 3) + 2] << 16;
+        }
+        xb |= ((hx >> (bit & 7)) & 0x7FFu) << 8;
+        int u[8];
+        uint32_t f = xb & 0x3FFFu;
+        for (int n = 0; n < 6; n++) {
+            const uint32_t t = 5*f;
+            u[n] = (int) (t >> 14);
+            f = t & 0x3FFFu;
+        }
+        f = (xb >> 14) << 3;
+        for (int n = 0; n < 2; n++) {
+            const uint32_t t = 5*f;
+            u[6 + n] = (int) (t >> 8);
+            f = t & 0xFFu;
+        }
+        // P5_1's pairs: pair k holds weights 24 + k and 28 + k as P = ceil(32 p / 25), p = 5 u_a + u_b; its bits 0, 1
+        // are bit 0 of A's and B's byte k, bits 2..4 those of the 48-bit field at 12c + 3k
+        for (int k = 0; k < 4; k++) {
+            const int P = (32*(5*u[k] + u[4 + k]) + 24)/25;
+            o.qs[8*c + k]     = (uint8_t) ((w[k]     & 0xFE) | (P & 1));
+            o.qs[8*c + 4 + k] = (uint8_t) ((w[4 + k] & 0xFE) | ((P >> 1) & 1));
+            h |= (uint64_t) (P >> 2) << (12*c + 3*k);
+        }
+    }
+    for (int k = 0; k < 6; k++) {
+        o.qs[32 + k] = (uint8_t) (h >> (8*k));
+    }
+}
+
 static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * data, size_t data_size) {
     GGML_ASSERT(data_size == ggml_nbytes(t));
     const int64_t K     = t->ne[0];
@@ -267,27 +341,46 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
     const size_t  rsz   = ggml_row_size(t->type, K);
     const size_t  sc_bytes = scale_bytes(td.scale);
     const size_t  sb_bytes = sc_bytes + part_bytes(td.nparts);
+    // the repacked row: the source row, or a little more for P5_4 / T3_7 (see fork_640_type)
+    const size_t  rsz_dst  = (size_t) nsub*sb_bytes/ROWS;
     GGML_ASSERT(K % SUB == 0 && nrows % ROWS == 0);
-    GGML_ASSERT((size_t) nsub*sb_bytes == ROWS*rsz);
+    GGML_ASSERT((size_t) nsub*sb_bytes == ROWS*rsz_dst && rsz_dst >= rsz && (rsz_dst == rsz || fork_640_type(t->type)));
+    // the room the buffer gave the tensor (ggml_repack_fork_alloc_size) holds the repacked rows
+    GGML_ASSERT(t->buffer == nullptr || ggml_backend_buffer_get_alloc_size(t->buffer, t) >= (size_t) nrows*rsz_dst);
 
     const uint16_t * lut = qh_lut();
     const uint8_t * src = (const uint8_t *) data;
     uint8_t * dst = (uint8_t *) t->data;
     const int64_t ngroup = nrows/ROWS;
+    // in place and longer, a group's destination runs into the next group's source: one thread, the last group first (the
+    // loader never passes the tensor's own bytes; this keeps a repack from data == t->data, as the tests do, correct)
+    const bool backward = rsz_dst != rsz && src == dst;
     // groups are independent: split them over threads (an expert tensor is ~1 GB; one thread does ~1.5 GB/s)
-    const int64_t nth = std::max<int64_t>(1, std::min<int64_t>({ (int64_t) std::thread::hardware_concurrency()/2,
-                                                                  (int64_t) 16, ngroup/64 }));
+    const int64_t nth = backward ? 1 : std::max<int64_t>(1, std::min<int64_t>({ (int64_t) std::thread::hardware_concurrency()/2,
+                                                                                 (int64_t) 16, ngroup/64 }));
     auto work = [&](int64_t g0, int64_t g1) {
         std::vector<uint8_t> tmp(ROWS*rsz);
-        for (int64_t g = g0; g < g1; g++) {
+        for (int64_t i = g0; i < g1; i++) {
+            const int64_t g = backward ? g1 - 1 - (i - g0) : i;
             // the group's rows may alias its destination (data == t->data is allowed): work from a copy
             memcpy(tmp.data(), src + g*ROWS*rsz, ROWS*rsz);
-            uint8_t * gd = dst + g*ROWS*rsz;
+            uint8_t * gd = dst + g*ROWS*rsz_dst;
             for (int64_t s = 0; s < nsub; s++) {
                 uint8_t * sb = gd + s*sb_bytes;
                 for (int r = 0; r < ROWS; r++) {
                     sub_src ss;
-                    get_sub(t->type, tmp.data() + r*rsz, s, ss);
+                    // P5_4 / T3_7: the sub-block as a P5_2 / T3_3 block first (alive through this row)
+                    block_t3_3 t33;
+                    block_p5_2 p52;
+                    if (t->type == GGML_TYPE_T3_7) {
+                        t3_7_sub(tmp.data() + r*rsz, s, t33);
+                        get_sub(GGML_TYPE_T3_3, (const uint8_t *) &t33, 0, ss);
+                    } else if (t->type == GGML_TYPE_P5_4) {
+                        p5_4_sub(tmp.data() + r*rsz, s, p52);
+                        get_sub(GGML_TYPE_P5_2, (const uint8_t *) &p52, 0, ss);
+                    } else {
+                        get_sub(t->type, tmp.data() + r*rsz, s, ss);
+                    }
                     switch (td.scale) {
                         case SC_GRID:
                             sb[r] = ss.scale[0];
@@ -1097,6 +1190,18 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
 
     static size_t act_row_size(int64_t K) { return (size_t) (K/QK8_0)*sizeof(act_chunk); }
 
+    // from one 16-row group of the weight to the next, and from one matrix (expert) to the next: nb[1] and nb[2], or
+    // for P5_4 / T3_7 (no views of them, see ggml_repack_fork_get_traits) the repacked rows' bytes
+    size_t group_stride(const ggml_tensor * w) const {
+        return fork_640_type(td.type) ? ROWS*repacked_row_bytes(w->ne[0]) : ROWS*w->nb[1];
+    }
+    size_t mat_stride(const ggml_tensor * w) const {
+        return fork_640_type(td.type) ? (size_t) w->ne[1]*repacked_row_bytes(w->ne[0]) : w->nb[2];
+    }
+    static size_t repacked_row_bytes(int64_t K) {
+        return (size_t) (K/SUB)*(scale_bytes(SCALE) + part_bytes(NPARTS))/ROWS;
+    }
+
     bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
         const ggml_tensor * src1 = op->src[1];
         const size_t act = act_row_size(src1->ne[0])*ggml_nrows(src1) + 64;
@@ -1169,6 +1274,8 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
 
         const int64_t nchunk = ne00/QK8_0;
         const int64_t nsub   = ne00/SUB;
+        const size_t  gstride = group_stride(src0);
+        const size_t  mstride = mat_stride(src0);
         const int64_t ngroup = ne01/ROWS;
         const int64_t r2     = ne12/ne02;
         const int64_t g0 = (params->ith*ngroup)/params->nth;
@@ -1176,13 +1283,13 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         std::vector<const act_chunk *> acols(ne11);
         std::vector<float *> outs(ne11);
         for (int64_t i12 = 0; i12 < ne12; i12++) {
-            const uint8_t * w = (const uint8_t *) src0->data + (i12/r2)*nb02;
+            const uint8_t * w = (const uint8_t *) src0->data + (i12/r2)*mstride;
             for (int64_t g = g0; g < g1; g++) {
                 for (int64_t i11 = 0; i11 < ne11; i11++) {
                     acols[i11] = act + (i11 + i12*ne11)*nchunk;
                     outs[i11]  = (float *) ((char *) dst->data + i11*nb1 + i12*nb2) + g*ROWS;
                 }
-                group_dot_n<NPARTS, SCALE>((int) ne11, w + g*ROWS*nb01, nsub, acols.data(), outs.data());
+                group_dot_n<NPARTS, SCALE>((int) ne11, w + g*gstride, nsub, acols.data(), outs.data());
             }
         }
     }
@@ -1202,6 +1309,8 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         const int64_t n_as   = ne02;
         const int64_t nchunk = ne00/QK8_0;
         const int64_t nsub   = ne00/SUB;
+        const size_t  gstride = group_stride(src0);
+        const size_t  mstride = mat_stride(src0);
         const int64_t ngroup = ne01/ROWS;
 
         act_chunk * act = convert_src1(params, src1);
@@ -1240,7 +1349,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
             }
             acols.resize(cnt);
             outs.resize(cnt);
-            const uint8_t * w = (const uint8_t *) src0->data + e*nb02;
+            const uint8_t * w = (const uint8_t *) src0->data + e*mstride;
             for (int64_t g = g0; g < g1; g++) {
                 for (int64_t k = 0; k < cnt; k++) {
                     const int32_t * sl = slots + 2*(e*cap + k);
@@ -1248,7 +1357,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                     acols[k] = act + ((id % ne11) + t*ne11)*nchunk;
                     outs[k]  = (float *) ((char *) dst->data + id*nb1 + t*nb2) + g*ROWS;
                 }
-                group_dot_n<NPARTS, SCALE>((int) cnt, w + g*ROWS*nb01, nsub, acols.data(), outs.data());
+                group_dot_n<NPARTS, SCALE>((int) cnt, w + g*gstride, nsub, acols.data(), outs.data());
             }
         }
     }
@@ -1256,13 +1365,30 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
 
 }  // namespace ggml::cpu::repack_fork
 
+size_t ggml_repack_fork_alloc_size(const struct ggml_tensor * t) {
+    using namespace ggml::cpu::repack_fork;
+    // P5_4 / T3_7: the repacked rows of P5_2 / T3_3 (42 / 30 bytes a 128 weights)
+    if (t->view_src == nullptr && fork_640_type(t->type) && t->ne[0] % 640 == 0 && t->ne[1] % ROWS == 0) {
+        const size_t per128 = t->type == GGML_TYPE_P5_4 ? sizeof(block_p5_2) : sizeof(block_t3_3);
+        return (size_t) ggml_nrows(t)*(size_t) (t->ne[0]/SUB)*per128;
+    }
+    return ggml_nbytes(t);
+}
+
 const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_tensor * cur) {
     using namespace ggml::cpu::repack_fork;
     static const tensor_traits<1, SC_GRID>  t3_2(GGML_TYPE_T3_2);
     static const tensor_traits<1, SC_F16X2> t3_3(GGML_TYPE_T3_3);
     static const tensor_traits<3, SC_F16>   u27_1(GGML_TYPE_U27_1);
     static const tensor_traits<P5, SC_F16X2> p5_2(GGML_TYPE_P5_2);
+    // P5_4 / T3_7 in P5_2's / T3_3's repacked layout (see fork_640_type)
+    static const tensor_traits<P5, SC_F16X2> p5_4(GGML_TYPE_P5_4);
+    static const tensor_traits<1, SC_F16X2> t3_7(GGML_TYPE_T3_7);
     if (cur->ne[0] % SUB != 0 || cur->ne[1] % ROWS != 0) {
+        return nullptr;
+    }
+    // a repacked P5_4 / T3_7 row is longer than its source row: no view of one (its rows are not nb[1] apart)
+    if (fork_640_type(cur->type) && cur->view_src != nullptr) {
         return nullptr;
     }
     switch (cur->type) {
@@ -1270,11 +1396,17 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
         case GGML_TYPE_T3_3:  return &t3_3;
         case GGML_TYPE_U27_1: return &u27_1;
         case GGML_TYPE_P5_2:  return &p5_2;
+        case GGML_TYPE_P5_4:  return &p5_4;
+        case GGML_TYPE_T3_7:  return &t3_7;
         default:              return nullptr;
     }
 }
 
 #else
+
+size_t ggml_repack_fork_alloc_size(const struct ggml_tensor * t) {
+    return ggml_nbytes(t);
+}
 
 const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_tensor * cur) {
     GGML_UNUSED(cur);
