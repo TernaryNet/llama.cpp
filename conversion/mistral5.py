@@ -56,8 +56,16 @@ class MistralLarge5Model(MistralModel):
     them are quantised to e4m3 with that UE8M0 block scale, as the lab's engine does when it loads them
     (`quantize_weight_to_mxfp8`), and the exact product is written in the output type (BF16 holds it). The
     routed experts are 4-bit codes with E8M0 scales per 32, repacked into GGML_TYPE_MXFP4 bit for bit. Left
-    out by name: the vision encoder and adapter, and the draft layers (`mtp_*`).
+    out by name: the vision encoder and adapter.
+
+    The draft layer (`mtp_*`, params.json's `mtp` block) is written as the block after the trunk's, with
+    `nextn_predict_layers` 1 and `nextn_predict_depth` the block's `depth`, as the lab's engine builds it
+    (`get_mistral_large_5_mtp_config`, `MistralLarge5MTP`): `mtp_linear` -> nextn.eh_proj, `mtp_norm_e` / `mtp_norm_h`
+    -> nextn.enorm / nextn.hnorm (norm_strategy megatron), `mtp_norm` -> nextn.shared_head_norm, and the one layer's
+    sparse attention with its own indexer and its latent MoE under the text path's names, with no wide residual. The
+    embedding and the head are the target's. --no-mtp leaves the draft layer out.
     """
+    supports_mtp_export = True
     model_arch = gguf.MODEL_ARCH.MISTRAL_LARGE5
     model_name = "Mistral Large 5"
 
@@ -98,7 +106,6 @@ class MistralLarge5Model(MistralModel):
         "shared_experts.w2.weight": gguf.MODEL_TENSOR.FFN_DOWN_SHEXP,
     }
     LEFT_OUT = (
-        ("mtp_", "the draft layers: serving with them is a later step"),
         ("vision_encoder.", "the vision encoder: the text path only"),
         ("vision_language_adapter.", "the vision adapter: the text path only"),
         ("patch_merger.", "the vision patch merger: the text path only"),
@@ -160,11 +167,58 @@ class MistralLarge5Model(MistralModel):
         if any(s == "*" and not sp for s, sp in zip(self.block_mixer, self.block_sparse)):
             raise ValueError("a dense attention block (dsa.sharing 'off' on a '*' symbol) is not supported yet")
 
-        self.block_count = self.n_block
-        self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.n_block)
+        self.mtp = self._draft_config(hp, dsa)
+        self.n_draft = int(self.mtp["n_layers"]) if self.mtp is not None else 0
+
+        self.block_count = self.n_block + self.n_draft
+        self.tensor_map = gguf.get_tensor_name_map(self.model_arch, self.block_count)
         self.left_out: dict[str, str] = {}
         self.n_mxfp8 = 0
         self.n_mxfp8_changed = 0
+
+    # the keys of params.json's `mtp` block this converter reads, and the values it takes (get_mistral_large_5_mtp_config)
+    DRAFT_KEYS = ("n_layers", "depth", "ragged_attention", "target_activation_layers", "norm_strategy", "dspark", "is_moe",
+                  "nope", "shortcut_moe", "dsa", "index_share_for_mtp_iteration")
+    DRAFT_DSA_SAME = ("topk", "n_heads", "head_dim", "rope_head_dim", "match_nope", "ssmax_scaling", "norm_eps", "fp8_indexer")
+
+    def _draft_config(self, hp: dict, dsa: dict) -> dict | None:
+        """params.json's `mtp` block when the draft layer is written, checked against what the graph runs; None when
+        the checkpoint has none or --no-mtp leaves it out."""
+        mtp = hp.get("mtp") or None
+        if mtp is None:
+            return None
+        if self.mtp_only:
+            raise ValueError("Mistral Large 5: the draft layer is written with the text tensors, there is no draft-only "
+                             "file (--mtp); --no-mtp leaves it out")
+        if self.no_mtp:
+            return None
+        unknown = sorted(set(mtp) - set(self.DRAFT_KEYS))
+        if unknown:
+            raise ValueError(f"Mistral Large 5 draft layer: params.json's mtp block has keys this converter does not know: {unknown}")
+        mdsa = mtp.get("dsa") or {}
+        for name, value, ok in (
+            ("mtp.dspark", mtp.get("dspark"), mtp.get("dspark") is None),
+            ("mtp.n_layers", mtp.get("n_layers"), mtp.get("n_layers") == 1),
+            ("mtp.depth", mtp.get("depth"), isinstance(mtp.get("depth"), int) and mtp["depth"] >= 1),
+            ("mtp.norm_strategy", mtp.get("norm_strategy", "eagle"), mtp.get("norm_strategy", "eagle") == "megatron"),
+            ("mtp.is_moe", mtp.get("is_moe", False), mtp.get("is_moe", False) is True),
+            ("mtp.ragged_attention", mtp.get("ragged_attention"), mtp.get("ragged_attention") is None),
+            ("mtp.target_activation_layers", mtp.get("target_activation_layers"),
+             mtp.get("target_activation_layers") in (None, "-1")),
+            ("mtp.nope", mtp.get("nope", "nope"), mtp.get("nope", "nope") == "nope"),
+            ("mtp.index_share_for_mtp_iteration", mtp.get("index_share_for_mtp_iteration"),
+             not mtp.get("index_share_for_mtp_iteration", False)),
+            ("mtp.dsa.topk", mdsa.get("topk"), bool(mdsa.get("topk")) and bool(dsa.get("topk"))),
+            ("mtp.dsa.sharing", mdsa.get("sharing"), mdsa.get("sharing") is None),
+        ):
+            if not ok:
+                raise ValueError(f"Mistral Large 5 draft layer: {name}={value!r} is not supported")
+        # one indexer geometry in the GGUF: the draft layer's must be the text path's (it is in both previews)
+        for key in self.DRAFT_DSA_SAME:
+            if mdsa.get(key) != dsa.get(key):
+                raise ValueError(f"Mistral Large 5 draft layer: mtp.dsa.{key}={mdsa.get(key)!r} differs from the text "
+                                 f"path's dsa.{key}={dsa.get(key)!r}")
+        return mtp
 
     def set_vocab(self):
         self.disable_mistral_community_chat_template = True
@@ -182,12 +236,15 @@ class MistralLarge5Model(MistralModel):
         w = self.gguf_writer
         arch = w.arch
 
-        w.add_block_count(self.n_block)
+        w.add_block_count(self.block_count)
         w.add_context_length(hp.get("max_position_embeddings") or hp.get("max_seq_len"))
         w.add_embedding_length(hp["dim"])
-        w.add_feed_forward_length([hp["hidden_dim"] if f == "-" else (moe["expert_hidden_dim"] * moe.get("num_shared_experts", 1) if f == "E" else 0) for f in self.block_ffn])
+        # the draft layer is a sparse attention block with a latent MoE
+        ffn_sym = self.block_ffn + ["E"] * self.n_draft
+        mixer_sym = self.block_mixer + ["*"] * self.n_draft
+        w.add_feed_forward_length([hp["hidden_dim"] if f == "-" else (moe["expert_hidden_dim"] * moe.get("num_shared_experts", 1) if f == "E" else 0) for f in ffn_sym])
         w.add_head_count(hp["n_heads"])
-        w.add_head_count_kv([hp["n_kv_heads"] if s == "*" else 0 for s in self.block_mixer])
+        w.add_head_count_kv([hp["n_kv_heads"] if s == "*" else 0 for s in mixer_sym])
         w.add_key_length(hp["head_dim"])
         w.add_value_length(hp.get("v_head_dim") or hp["head_dim"])
         w.add_layer_norm_rms_eps(hp["norm_eps"])
@@ -215,7 +272,8 @@ class MistralLarge5Model(MistralModel):
             w.add_indexer_head_count(dsa["n_heads"])
             w.add_indexer_key_length(dsa["head_dim"])
             w.add_indexer_top_k(dsa["topk"])
-            w.add_indexer_types(self.block_indexer_full)
+            # the draft layer has an indexer of its own (index_topk_pattern ["F"])
+            w.add_indexer_types(self.block_indexer_full + [True] * self.n_draft)
             w.add_layer_norm_eps(dsa.get("norm_eps", 1e-6))
             # the lab's engine keeps K and V in an FP8 cache and runs the indexer in FP8 when these say so
             w.add_bool(gguf.Keys.ML5.FP8_KV_CACHE.format(arch=arch), bool(dsa.get("fp8_kv_cache", False)))
@@ -233,6 +291,19 @@ class MistralLarge5Model(MistralModel):
         if not moe.get("use_load_balancing_bias", True):
             raise ValueError("Mistral Large 5 conversion expects use_load_balancing_bias")
 
+        if self.mtp is not None:
+            w.add_nextn_predict_layers(self.n_draft)
+            w.add_nextn_predict_depth(int(self.mtp["depth"]))
+            w.add_bool(gguf.Keys.ML5.NEXTN_FP8_KV_CACHE.format(arch=arch), bool(self.mtp["dsa"].get("fp8_kv_cache", False)))
+            # the lab's loader refuses a shortcut tensor without mtp.shortcut_moe; the graph reads the shortcut from the
+            # tensor's presence, so the two must agree
+            for i in range(self.n_draft):
+                has = f"mtp_layers.{i}.shortcut_moe_pre_norm.weight" in self.model_tensors
+                if has != bool(self.mtp.get("shortcut_moe", False)):
+                    raise ValueError(f"Mistral Large 5 draft layer {i}: mtp.shortcut_moe is "
+                                     f"{bool(self.mtp.get('shortcut_moe', False))}, the shortcut norm is "
+                                     f"{'present' if has else 'absent'}")
+
     @classmethod
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
         # keep the checkpoint's own names: modify_tensors maps them
@@ -242,7 +313,63 @@ class MistralLarge5Model(MistralModel):
         for prefix, why in self.LEFT_OUT:
             if name.startswith(prefix):
                 return why
+        if name.startswith("mtp_") and self.mtp is None:
+            return "the draft layer: --no-mtp" if self.no_mtp else "the draft layer: params.json has no mtp block"
         return None
+
+    def _mxfp8(self, name: str, data_torch: Tensor) -> Tensor:
+        """A weight with a `qscale_weight` beside it, quantised as the lab's loader does."""
+        scale_name = name.removesuffix(".weight") + ".qscale_weight"
+        if not name.endswith(".weight") or scale_name not in self.model_tensors or os.environ.get("NEMOCHONK_NO_MXFP8", "0") == "1":
+            # NEMOCHONK_NO_MXFP8=1 keeps the weights as stored, for a comparison with the rounded ones
+            return data_torch
+        scale = LazyTorchTensor.to_eager(self.model_tensors[scale_name]())
+        weight = LazyTorchTensor.to_eager(data_torch)
+        data_torch = self.e4m3_block_round(weight, scale)
+        self.n_mxfp8 += 1
+        self.n_mxfp8_changed += int(torch.count_nonzero(data_torch != weight.float()))
+        return data_torch
+
+    # what a draft layer has not: wide residual connections, a gated DeltaProduct mixer, a dense FFN
+    DRAFT_NOT = (
+        gguf.MODEL_TENSOR.WRES_ATTN_READ, gguf.MODEL_TENSOR.WRES_ATTN_WRITE, gguf.MODEL_TENSOR.WRES_ATTN_RETAIN,
+        gguf.MODEL_TENSOR.WRES_FFN_READ, gguf.MODEL_TENSOR.WRES_FFN_WRITE, gguf.MODEL_TENSOR.WRES_FFN_RETAIN,
+        gguf.MODEL_TENSOR.WRES_SHORTCUT_READ, gguf.MODEL_TENSOR.ATTN_GATE, gguf.MODEL_TENSOR.SSM_ALPHA,
+        gguf.MODEL_TENSOR.SSM_BETA, gguf.MODEL_TENSOR.SSM_DT, gguf.MODEL_TENSOR.SSM_NORM, gguf.MODEL_TENSOR.FFN_UP,
+        gguf.MODEL_TENSOR.FFN_DOWN,
+    )
+
+    # the draft layer's own tensors outside mtp_layers
+    DRAFT_TOP = {
+        "mtp_linear.weight": gguf.MODEL_TENSOR.NEXTN_EH_PROJ,
+        "mtp_norm_e.weight": gguf.MODEL_TENSOR.NEXTN_ENORM,
+        "mtp_norm_h.weight": gguf.MODEL_TENSOR.NEXTN_HNORM,
+        "mtp_norm.weight": gguf.MODEL_TENSOR.NEXTN_SHARED_HEAD_NORM,
+    }
+
+    def _draft_tensor(self, data_torch: Tensor, name: str) -> Iterable[tuple[str, Tensor]]:
+        """`mtp_*` (map_ml5_mtp_weight_name): the draft layer N of `mtp_layers.N` is the GGUF block after the trunk."""
+        if name in self.DRAFT_TOP:
+            yield self.format_tensor_name(self.DRAFT_TOP[name], self.n_block), self._mxfp8(name, data_torch)
+            return
+        found = re.fullmatch(r"mtp_layers\.(\d+)\.(.+)", name)
+        if found is None or int(found.group(1)) >= self.n_draft:
+            raise ValueError(f"draft tensor {name!r} has no place in the GGUF")
+        blk, rest = self.n_block + int(found.group(1)), found.group(2)
+        data_torch = self._mxfp8(name, data_torch)
+        if rest in ("attention.indexer.q_input_norm.weight", "attention.indexer.q_input_norm.bias",
+                    "attention.indexer.k_norm.weight", "attention.indexer.k_norm.bias"):
+            key = gguf.MODEL_TENSOR.INDEXER_Q_NORM if ".q_input_norm." in rest else gguf.MODEL_TENSOR.INDEXER_K_NORM
+            yield self.format_tensor_name(key, blk, ".weight" if rest.endswith(".weight") else ".bias"), data_torch
+            return
+        key = self.MIXER_NAMES.get(rest) or self.FFN_NAMES.get(rest)
+        # one residual stream (MistralLarge5MTPDecoderLayer), a sparse attention mixer and a latent MoE
+        if key is None or key in self.DRAFT_NOT:
+            raise ValueError(f"draft tensor {name!r} ({rest!r}) has no place in the draft layer")
+        if key == gguf.MODEL_TENSOR.FFN_EXP_PROBS_B:
+            yield self.format_tensor_name(key, blk, ".bias"), data_torch.float()
+            return
+        yield self.format_tensor_name(key, blk), data_torch
 
     @staticmethod
     def e4m3_block_round(weight: Tensor, scale: Tensor) -> Tensor:
@@ -273,6 +400,9 @@ class MistralLarge5Model(MistralModel):
         if re.search(r"\.experts\.\d+\.w[12]\.(weight|weight_scale)$", name):
             # written whole a layer by generate_extra_tensors
             return
+        if name.startswith("mtp_"):
+            yield from self._draft_tensor(data_torch, name)
+            return
 
         if name == "tok_embeddings.weight":
             yield self.format_tensor_name(gguf.MODEL_TENSOR.TOKEN_EMBD), data_torch
@@ -300,15 +430,7 @@ class MistralLarge5Model(MistralModel):
         if not sym:
             raise ValueError(f"tensor {name!r}: block {blk} has no FFN for it")
 
-        if rest.endswith(".weight"):
-            scale_name = name.removesuffix(".weight") + ".qscale_weight"
-            if scale_name in self.model_tensors and os.environ.get("NEMOCHONK_NO_MXFP8", "0") != "1":
-                # NEMOCHONK_NO_MXFP8=1 keeps the weights as stored, for a comparison with the rounded ones
-                scale = LazyTorchTensor.to_eager(self.model_tensors[scale_name]())
-                weight = LazyTorchTensor.to_eager(data_torch)
-                data_torch = self.e4m3_block_round(weight, scale)
-                self.n_mxfp8 += 1
-                self.n_mxfp8_changed += int(torch.count_nonzero(data_torch != weight.float()))
+        data_torch = self._mxfp8(name, data_torch)
 
         if is_mixer:
             if sym != "M" and (rest.startswith("attention.decay.") or "_conv1d." in rest or rest.startswith(
@@ -357,12 +479,13 @@ class MistralLarge5Model(MistralModel):
         # NEMOCHONK_EXPERTS_F32=1 writes their decoded values as F32 instead (lab: dequantize_mxfp4_e8m0)
         n_expert = self.hparams["moe"]["num_experts"]
         experts_f32 = os.environ.get("NEMOCHONK_EXPERTS_F32", "0") == "1"
-        for blk, ffn in enumerate(self.block_ffn):
-            if ffn != "E":
-                continue
-            sub = self._block_id_holding(blk, "experts.0.w1.weight")
+        # the trunk's MoE blocks by the id that holds them, then the draft layers'
+        prefixes = [(blk, f"layers.{self._block_id_holding(blk, 'experts.0.w1.weight')}.")
+                    for blk, ffn in enumerate(self.block_ffn) if ffn == "E"]
+        prefixes += [(self.n_block + i, f"mtp_layers.{i}.") for i in range(self.n_draft)]
+        for blk, pre in prefixes:
             for proj, key in (("w1", gguf.MODEL_TENSOR.FFN_UP_EXP), ("w2", gguf.MODEL_TENSOR.FFN_DOWN_EXP)):
-                names = [f"layers.{sub}.experts.{e}.{proj}" for e in range(n_expert)]
+                names = [f"{pre}experts.{e}.{proj}" for e in range(n_expert)]
                 pairs = [(self.model_tensors[n + ".weight"], self.model_tensors[n + ".weight_scale"]) for n in names]
                 if experts_f32:
                     lut = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0])

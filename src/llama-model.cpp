@@ -1629,6 +1629,7 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     GGML_ASSERT(hparams.n_layer_all > 0 && hparams.n_layer_all <= LLAMA_MAX_LAYERS);
     ml.get_key(LLM_KV_NEXTN_PREDICT_LAYERS,    hparams.n_layer_nextn,   false);
     GGML_ASSERT(hparams.n_layer_nextn <= hparams.n_layer_all);
+    ml.get_key(LLM_KV_NEXTN_PREDICT_DEPTH,     hparams.n_nextn_depth,   false);
     ml.get_key(LLM_KV_EXPERT_COUNT,            hparams.n_expert,        false);
     std::fill(hparams.n_expert_used_arr.begin(), hparams.n_expert_used_arr.end(), 0);
     ml.get_key_or_arr(LLM_KV_EXPERT_USED_COUNT, hparams.n_expert_used_arr, hparams.n_layer_all, false);
@@ -2909,6 +2910,9 @@ void llama_model::print_info() const {
         LLAMA_LOG_INFO("%s: n_embd_out            = %u\n",     __func__, hparams.n_embd_out());
         LLAMA_LOG_INFO("%s: n_layer               = %u\n",     __func__, hparams.n_layer());
         LLAMA_LOG_INFO("%s: n_layer_all           = %u\n",     __func__, hparams.n_layer_all);
+        if (hparams.n_nextn_depth > 0) {
+            LLAMA_LOG_INFO("%s: n_nextn_depth         = %u\n",     __func__, hparams.n_nextn_depth);
+        }
         LLAMA_LOG_INFO("%s: n_head                = %s\n",     __func__, print_f([&](uint32_t il) { return hparams.n_head(il);    }, hparams.n_layer_all).c_str());
         LLAMA_LOG_INFO("%s: n_head_kv             = %s\n",     __func__, print_f([&](uint32_t il) { return hparams.n_head_kv(il); }, hparams.n_layer_all).c_str());
         LLAMA_LOG_INFO("%s: n_rot                 = %u\n",     __func__, hparams.n_rot_full);
@@ -3663,6 +3667,18 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             filter_idx = [&](uint32_t il) {
                                 return il < hparams.n_layer() && !hparams.is_recr(il) && hparams.is_indexer_full(il);
                             };
+                        }
+                        // the MTP draft context holds the draft layer alone: its K and V and its indexer keys, no
+                        // recurrent layer
+                        if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP) {
+                            if (hparams.n_layer_nextn == 0) {
+                                throw std::runtime_error("Mistral Large 5 MTP needs the draft layer, convert without --no-mtp");
+                            }
+                            filter_attn = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                            filter_recr = [&](uint32_t)    { return false; };
+                            if (filter_idx) {
+                                filter_idx = [&](uint32_t il) { return il >= hparams.n_layer(); };
+                            }
                         }
                     } else if (arch == LLM_ARCH_KIMI_K31) {
                         // DSA layers keep a K-only MLA cache plus a per-token indexer key cache,

@@ -262,6 +262,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_MOE_LATENT_SIZE,                   "%s.moe_latent_size"                   },
     { LLM_KV_POST_NORM_EPS,                     "%s.post_norm_epsilon"                 },
     { LLM_KV_NEXTN_PREDICT_LAYERS,              "%s.nextn_predict_layers"              },
+    { LLM_KV_NEXTN_PREDICT_DEPTH,               "%s.nextn_predict_depth"               },
     { LLM_KV_NUM_DEEPSTACK_LAYERS,              "%s.n_deepstack_layers"                },
     { LLM_KV_DEEPSTACK_MAPPING,                 "%s.deepstack_mapping"                 },
     { LLM_KV_HIDDEN_ACT,                        "%s.hidden_activation"                 },
@@ -441,6 +442,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_ML5_EXPERT_BIAS_LOGITS, "%s.expert_bias_on_logits"  },
     { LLM_KV_ML5_FP8_KV_CACHE,       "%s.fp8_kv_cache"           },
     { LLM_KV_ML5_FP8_INDEXER,        "%s.fp8_indexer"            },
+    { LLM_KV_ML5_NEXTN_FP8_KV_CACHE, "%s.nextn.fp8_kv_cache"     },
 
     { LLM_KV_WKV_HEAD_SIZE, "%s.wkv.head_size" },
 

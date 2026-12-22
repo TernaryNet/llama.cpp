@@ -227,6 +227,9 @@ void llama_model_saver::add_kv_from_model() {
     add_kv(LLM_KV_EXPERTS_PER_GROUP,                 hparams.n_group_experts);
     add_kv(LLM_KV_MOE_EVERY_N_LAYERS,                hparams.moe_every_n_layers);
     add_kv(LLM_KV_NEXTN_PREDICT_LAYERS,              hparams.n_layer_nextn);
+    if (hparams.n_nextn_depth > 0) {
+        add_kv(LLM_KV_NEXTN_PREDICT_DEPTH,           hparams.n_nextn_depth);
+    }
     add_kv(LLM_KV_NUM_DEEPSTACK_LAYERS,              hparams.n_deepstack_layers);
     add_kv(LLM_KV_DEEPSTACK_MAPPING,                 hparams.deepstack_mapping_arr);
     add_kv(LLM_KV_POOLING_TYPE,                      uint32_t(hparams.pooling_type));
@@ -460,6 +463,9 @@ void llama_model_saver::add_kv_from_model() {
         add_kv(LLM_KV_ML5_EXPERT_BIAS_LOGITS,        hparams.ml5_bias_on_logits);
         add_kv(LLM_KV_ML5_FP8_KV_CACHE,              hparams.ml5_fp8_kv_cache);
         add_kv(LLM_KV_ML5_FP8_INDEXER,               hparams.ml5_fp8_indexer);
+        if (hparams.n_layer_nextn > 0) {
+            add_kv(LLM_KV_ML5_NEXTN_FP8_KV_CACHE,    hparams.ml5_nextn_fp8_kv_cache);
+        }
     }
 
     add_kv(LLM_KV_WKV_HEAD_SIZE,                     hparams.wkv_head_size);

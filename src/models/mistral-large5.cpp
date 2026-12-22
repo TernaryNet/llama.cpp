@@ -14,6 +14,10 @@
 //     token) and a sparse MQA whose keys an FP8 lightning indexer picks, with an FP8 cache of K and V
 //   - after a mixer, no FFN, a dense FFN, or a latent MoE whose router and routed experts read the block's input
 //     streams; the activation is a tanh-clamped squared ReLU
+//   - the draft layer (the block after the trunk's, nextn_predict_layers 1): a sparse MQA with its own indexer and a
+//     latent MoE on one residual stream, fed by [RMSNorm(embedding) ; RMSNorm(the target's last hidden state)]
+//     (mistral_large5/nvidia/mtp.py), run by the draft-mtp speculative type with its own output as the next step's
+//     hidden state; the embedding and the head are the target's
 //
 
 void llama_model_mistral_large5::load_arch_hparams(llama_model_loader & ml) {
@@ -50,6 +54,14 @@ void llama_model_mistral_large5::load_arch_hparams(llama_model_loader & ml) {
             throw std::runtime_error(format("block %u: head_count_kv does not match the layer pattern", i));
         }
     }
+    // the draft layers after the trunk: sparse attention and a latent MoE (MistralLarge5MTPDecoderLayer, is_moe)
+    for (uint32_t i = hparams.n_layer(); i < hparams.n_layer_all; ++i) {
+        hparams.is_recr_impl[i] = 0;
+        hparams.ml5_ffn_type[i] = 2;
+        if (hparams.n_head_kv(i) == 0) {
+            throw std::runtime_error(format("draft block %u: head_count_kv is 0", i));
+        }
+    }
 
     ml.get_key(LLM_KV_ML5_WIDE_RES_COUNT,  hparams.ml5_n_wres);
     ml.get_key(LLM_KV_ML5_WIDE_RES_FORGET, hparams.ml5_wres_max_forget);
@@ -76,7 +88,7 @@ void llama_model_mistral_large5::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_INDEXER_KEY_LENGTH, hparams.indexer_head_size, false);
     ml.get_key(LLM_KV_ATTENTION_INDEXER_TOP_K,      hparams.indexer_top_k, false);
     std::fill(hparams.is_indexer_full_impl.begin(), hparams.is_indexer_full_impl.end(), 1);
-    ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.is_indexer_full_impl, hparams.n_layer(), false);
+    ml.get_key_or_arr(LLM_KV_ATTENTION_INDEXER_TYPES, hparams.is_indexer_full_impl, hparams.n_layer_all, false);
     if (hparams.indexer_top_k > 0) {
         GGML_ASSERT(hparams.indexer_n_head > 0 && hparams.indexer_head_size > 0);
         for (uint32_t i = 0; i < hparams.n_layer(); ++i) {
@@ -92,6 +104,12 @@ void llama_model_mistral_large5::load_arch_hparams(llama_model_loader & ml) {
                 }
             }
         }
+        // the draft layer picks its keys with its own indexer, from its own cache (is_indexer_full() is the trunk's)
+        for (uint32_t i = hparams.n_layer(); i < hparams.n_layer_all; ++i) {
+            if (!hparams.is_indexer_full_impl[i]) {
+                throw std::runtime_error(format("draft block %u has no indexer of its own", i));
+            }
+        }
     }
 
     // latent MoE
@@ -104,12 +122,13 @@ void llama_model_mistral_large5::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ML5_EXPERT_BIAS_LOGITS, hparams.ml5_bias_on_logits, false);
     ml.get_key(LLM_KV_ML5_FP8_KV_CACHE,       hparams.ml5_fp8_kv_cache, false);
     ml.get_key(LLM_KV_ML5_FP8_INDEXER,        hparams.ml5_fp8_indexer, false);
+    ml.get_key(LLM_KV_ML5_NEXTN_FP8_KV_CACHE, hparams.ml5_nextn_fp8_kv_cache, false);
     GGML_ASSERT(hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID);
 
     type = LLM_TYPE_UNKNOWN;
 }
 
-void llama_model_mistral_large5::load_arch_tensors(llama_model_loader &) {
+void llama_model_mistral_large5::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
 
     const int64_t n_wres    = hparams.ml5_n_wres;
@@ -201,9 +220,58 @@ void llama_model_mistral_large5::load_arch_tensors(llama_model_loader &) {
         layer.ffn_up_shexp       = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,       "weight", i), {n_embd, n_ff_shexp}, 0);
         layer.ffn_down_shexp     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,     "weight", i), {n_ff_shexp, n_embd}, 0);
     }
+
+    // the draft layer: no wide residual; the shortcut norm only where mtp.shortcut_moe (Nano), else the routed
+    // experts read the FFN's norm (Flash)
+    const int mtp_flags = nextn_flags(ml).mtp;
+    for (int i = n_layer; i < n_layer_all; ++i) {
+        auto & layer = layers[i];
+
+        const int64_t n_head_kv_i = hparams.n_head_kv(i);
+        const int64_t n_ff_exp    = hparams.n_ff_exp(i);
+        const int64_t n_ff_shexp  = n_ff_exp * std::max<int64_t>(hparams.n_expert_shared, 1);
+
+        layer.nextn.eh_proj          = create_tensor(tn(LLM_TENSOR_NEXTN_EH_PROJ,          "weight", i), {2 * n_embd, n_embd}, mtp_flags);
+        layer.nextn.enorm            = create_tensor(tn(LLM_TENSOR_NEXTN_ENORM,            "weight", i), {n_embd}, mtp_flags);
+        layer.nextn.hnorm            = create_tensor(tn(LLM_TENSOR_NEXTN_HNORM,            "weight", i), {n_embd}, mtp_flags);
+        layer.nextn.shared_head_norm = create_tensor(tn(LLM_TENSOR_NEXTN_SHARED_HEAD_NORM, "weight", i), {n_embd}, mtp_flags);
+
+        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, mtp_flags);
+        layer.wq        = create_tensor(tn(LLM_TENSOR_ATTN_Q,    "weight", i), {n_embd, n_head * n_embd_head_k}, mtp_flags);
+        layer.wk        = create_tensor(tn(LLM_TENSOR_ATTN_K,    "weight", i), {n_embd, n_head_kv_i * n_embd_head_k}, mtp_flags);
+        layer.wv        = create_tensor(tn(LLM_TENSOR_ATTN_V,    "weight", i), {n_embd, n_head_kv_i * n_embd_head_v}, mtp_flags);
+        layer.wo        = create_tensor(tn(LLM_TENSOR_ATTN_OUT,  "weight", i), {n_head * n_embd_head_v, n_embd}, mtp_flags);
+
+        if (hparams.indexer_head_size > 0) {
+            const int64_t n_idx_head = hparams.indexer_n_head;
+            const int64_t n_idx_dim  = hparams.indexer_head_size;
+            layer.indexer_q_norm   = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM,   "weight", i), {n_embd}, mtp_flags);
+            layer.indexer_q_norm_b = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM,   "bias",   i), {n_embd}, mtp_flags);
+            layer.indexer_attn_q_b = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_Q_B, "weight", i), {n_embd, n_idx_head * n_idx_dim}, mtp_flags);
+            layer.indexer_attn_k   = create_tensor(tn(LLM_TENSOR_INDEXER_ATTN_K,   "weight", i), {n_embd, n_idx_dim}, mtp_flags);
+            layer.indexer_k_norm   = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "weight", i), {n_idx_dim}, mtp_flags);
+            layer.indexer_k_norm_b = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM,   "bias",   i), {n_idx_dim}, mtp_flags);
+            layer.indexer_proj     = create_tensor(tn(LLM_TENSOR_INDEXER_PROJ,     "weight", i), {n_embd, n_idx_head}, mtp_flags);
+        }
+
+        layer.ffn_norm          = create_tensor(tn(LLM_TENSOR_FFN_NORM,          "weight", i), {n_embd}, mtp_flags);
+        layer.ffn_shortcut_norm = create_tensor(tn(LLM_TENSOR_FFN_SHORTCUT_NORM, "weight", i), {n_embd}, mtp_flags | TENSOR_NOT_REQUIRED);
+        layer.ffn_gate_inp      = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,      "weight", i), {n_embd, n_expert}, mtp_flags);
+        layer.ffn_exp_probs_b   = create_tensor(tn(LLM_TENSOR_FFN_EXP_PROBS_B,   "bias",   i), {n_expert}, mtp_flags);
+        layer.ffn_routed_down   = create_tensor(tn(LLM_TENSOR_FFN_ROUTED_DOWN,   "weight", i), {n_embd, n_latent}, mtp_flags);
+        layer.ffn_routed_up     = create_tensor(tn(LLM_TENSOR_FFN_ROUTED_UP,     "weight", i), {n_latent, n_embd}, mtp_flags);
+        layer.ffn_routed_norm   = create_tensor(tn(LLM_TENSOR_FFN_ROUTED_NORM,   "weight", i), {n_latent}, mtp_flags);
+        layer.ffn_up_exps       = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,       "weight", i), {n_latent, n_ff_exp, n_expert}, mtp_flags);
+        layer.ffn_down_exps     = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,     "weight", i), {n_ff_exp, n_latent, n_expert}, mtp_flags);
+        layer.ffn_up_shexp      = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,      "weight", i), {n_embd, n_ff_shexp}, mtp_flags);
+        layer.ffn_down_shexp    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP,    "weight", i), {n_ff_shexp, n_embd}, mtp_flags);
+    }
 }
 
 std::unique_ptr<llm_graph_context> llama_model_mistral_large5::build_arch_graph(const llm_graph_params & params) const {
+    if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
+        return std::make_unique<graph_mtp>(params);
+    }
     return std::make_unique<graph>(params);
 }
 
@@ -363,13 +431,15 @@ ggml_tensor * llama_model_mistral_large5::graph::build_sparse(ggml_tensor * x, c
     const int64_t n_embd_head_v = hparams.n_embd_head_v();
     const int64_t n_head_kv_i   = hparams.n_head_kv(il);
     const float   kq_scale      = 1.0f / sqrtf(float(n_embd_head_k));
+    // the draft layer has its own setting (mtp.dsa.fp8_kv_cache)
+    const bool    fp8_kv_cache  = il < (int) hparams.n_layer() ? hparams.ml5_fp8_kv_cache : hparams.ml5_nextn_fp8_kv_cache;
 
     ggml_tensor * q = build_lora_mm(layer.wq, x);
     ggml_tensor * k = build_lora_mm(layer.wk, x);
     ggml_tensor * v = build_lora_mm(layer.wv, x);
 
     // the FP8 cache: a power-of-two scale per 128 values of a token's K and of its V
-    if (hparams.ml5_fp8_kv_cache) {
+    if (fp8_kv_cache) {
         cb(k, "Kcur_pre_fp8", il);
         cb(v, "Vcur_pre_fp8", il);
         k = ggml_fp8_round(ctx0, k, 128, 0.0f);
@@ -385,7 +455,9 @@ ggml_tensor * llama_model_mistral_large5::graph::build_sparse(ggml_tensor * x, c
 
     ggml_tensor * sel = *sel_io;
     int64_t n_sel = 0;
-    if (hparams.indexer_top_k > 0 && hparams.is_indexer_full(il)) {
+    // a draft layer always has its own indexer
+    const bool own_indexer = il >= (int) hparams.n_layer() || hparams.is_indexer_full(il);
+    if (hparams.indexer_top_k > 0 && own_indexer) {
         GGML_ASSERT(mctx_idx != nullptr);
 
         const int64_t n_idx_head = hparams.indexer_n_head;
@@ -588,17 +660,126 @@ llama_model_mistral_large5::graph::graph(const llm_graph_params & params) :
         cb(streams, "l_out", il);
     }
 
-    if (inp_out_ids) {
+    if (crop_before_nextn(inp_out_ids)) {
         streams = ggml_reshape_2d(ctx0, streams, n_embd * n_wres, n_tokens);
         streams = ggml_get_rows(ctx0, streams, inp_out_ids);
         streams = ggml_reshape_3d(ctx0, streams, n_embd, n_wres, streams->ne[1]);
     }
 
     ggml_tensor * cur = wres_read(streams, model.output_wres_read, model.output_norm, -1);
+
+    // the draft layer reads the head's input (target_activation_layers -1, the post-norm hidden state)
+    cb(cur, "h_nextn", -1);
+    res->t_h_nextn = cur;
+
+    if (crop_after_nextn(inp_out_ids)) {
+        cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+    }
+
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
     cur = build_lora_mm(model.output, cur);
+    cb(cur, "result_output", -1);
+    res->t_logits = cur;
+}
+
+//
+// the draft layer, LLM_GRAPH_TYPE_DECODER_MTP (mtp.py, MistralLarge5MTPModel.forward with norm_strategy megatron and
+// MistralLarge5MTPDecoderLayer): x = eh_proj([RMSNorm_e(embedding) ; RMSNorm_h(h)]), the sparse MQA on RMSNorm(x) with
+// its own indexer, r = x + attention, the latent MoE with its shared experts on RMSNorm(r) and its router and routed
+// experts on RMSNorm_shortcut(x) (or on RMSNorm(r) without a shortcut norm), then the head's input
+// RMSNorm(r + MoE), which is also the hidden state of the next draft step
+//
+llama_model_mistral_large5::graph_mtp::graph_mtp(const llm_graph_params & params) :
+    graph(params, no_build{}) {
+    GGML_ASSERT(hparams.n_layer_nextn == 1 && "the Mistral Large 5 draft graph runs one draft layer");
+    ASSERT_EMBD_OR_TOKEN(ubatch);
+
+    const int il = hparams.n_layer();
+    const auto & layer = model.layers[il];
+
+    GGML_ASSERT(layer.nextn.eh_proj && layer.nextn.enorm && layer.nextn.hnorm && layer.nextn.shared_head_norm &&
+            "the draft layer is missing, load the model with MTP enabled");
+
+    auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd_out());
+
+    inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+    ggml_set_input(inp->tokens);
+
+    inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_inp(), n_tokens);
+    ggml_set_input(inp->embd);
+
+    inp->h = build_inp_embd_state(inp.get(), hparams.n_embd_out());
+
+    ggml_tensor * e = ubatch.token ? ggml_get_rows(ctx0, model.tok_embd, inp->tokens) : inp->embd;
+    cb(e, "mtp_tok_embd", il);
+
+    ggml_tensor * h = inp->h;
+    cb(h, "mtp_h", il);
+
+    res->add_input(std::move(inp));
+
+    auto * inp_hyb  = build_inp_mem_hybrid();
+    auto * inp_attn = inp_hyb->get_attn();
+
+    const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp_hyb->mctx);
+    const auto * mctx_idx = mctx_hyb->get_idx();
+    if (mctx_idx) {
+        GGML_ASSERT(mctx_idx->get_n_kv() == inp_attn->mctx->get_n_kv() &&
+                "the indexer cache must track the attention cache cell for cell");
+    }
+
+    // the draft memory has no recurrent layer, but its input still has to be allocated
+    ggml_build_forward_expand(gf, inp_hyb->get_recr()->s_copy);
+
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
+
+    ggml_tensor * e_norm = build_norm(e, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
+    cb(e_norm, "mtp_enorm", il);
+    ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+    cb(h_norm, "mtp_hnorm", il);
+
+    ggml_tensor * x = build_lora_mm(layer.nextn.eh_proj, ggml_concat(ctx0, e_norm, h_norm, 0));
+    cb(x, "mtp_eh_proj", il);
+
+    ggml_tensor * a = build_norm(x, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+    cb(a, "attn_norm", il);
+
+    ggml_tensor * sel = nullptr;
+    ggml_tensor * m = build_sparse(a, layer, inp_attn, mctx_idx, &sel, il);
+    cb(m, "mixer_out", il);
+
+    ggml_tensor * r = ggml_add(ctx0, m, x);
+    cb(r, "mtp_attn_residual", il);
+
+    ggml_tensor * y = build_norm(r, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+    cb(y, "ffn_norm", il);
+
+    // the routed experts read the layer's input (mtp.shortcut_moe) or the FFN's norm
+    ggml_tensor * shortcut = y;
+    if (layer.ffn_shortcut_norm) {
+        shortcut = build_norm(x, layer.ffn_shortcut_norm, nullptr, LLM_NORM_RMS, il);
+        cb(shortcut, "shortcut_norm", il);
+    }
+
+    ggml_tensor * u = build_moe(shortcut, y, layer, il);
+    cb(u, "ffn_out", il);
+
+    ggml_tensor * cur = ggml_add(ctx0, u, r);
+    cb(cur, "l_out", il);
+
+    cur = build_norm(cur, layer.nextn.shared_head_norm, nullptr, LLM_NORM_RMS, -1);
+
+    // the next draft step reads this as its h
+    ggml_tensor * cur_out = inp_out_ids ? ggml_get_rows(ctx0, cur, inp_out_ids) : cur;
+    res->t_h_nextn = cparams.embeddings_nextn_masked ? cur_out : cur;
+    cb(res->t_h_nextn, "h_nextn", -1);
+
+    cb(cur_out, "result_norm", -1);
+    res->t_embd = cur_out;
+
+    cur = build_lora_mm(model.output, cur_out);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }

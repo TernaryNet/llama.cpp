@@ -136,6 +136,7 @@ class Keys:
         MOE_LATENT_SIZE                   = "{arch}.moe_latent_size"
         POST_NORM_EPS                     = "{arch}.post_norm_epsilon"
         NEXTN_PREDICT_LAYERS              = "{arch}.nextn_predict_layers"
+        NEXTN_PREDICT_DEPTH               = "{arch}.nextn_predict_depth"
         NUM_DEEPSTACK_LAYERS              = "{arch}.n_deepstack_layers"
         DEEPSTACK_MAPPING                 = "{arch}.deepstack_mapping"
         POOLING_TYPE                      = "{arch}.pooling_type"
@@ -362,6 +363,7 @@ class Keys:
         EXPERT_BIAS_LOGITS = "{arch}.expert_bias_on_logits"
         FP8_KV_CACHE       = "{arch}.fp8_kv_cache"
         FP8_INDEXER        = "{arch}.fp8_indexer"
+        NEXTN_FP8_KV_CACHE = "{arch}.nextn.fp8_kv_cache"
 
     class KDA:
         HEAD_DIM         = "{arch}.kda.head_dim"
@@ -6880,6 +6882,10 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.FFN_ROUTED_UP,
         MODEL_TENSOR.FFN_ROUTED_NORM,
         MODEL_TENSOR.FFN_SHORTCUT_NORM,
+        MODEL_TENSOR.NEXTN_EH_PROJ,
+        MODEL_TENSOR.NEXTN_ENORM,
+        MODEL_TENSOR.NEXTN_HNORM,
+        MODEL_TENSOR.NEXTN_SHARED_HEAD_NORM,
     ],
     MODEL_ARCH.MIMO2: [
         MODEL_TENSOR.TOKEN_EMBD,
