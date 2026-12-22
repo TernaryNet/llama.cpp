@@ -553,6 +553,28 @@ BENCH_OP_CHAINS(fadd_chains,  float32x4_t, BENCH_DUP_F32, vreinterpretq_u8_f32, 
 BENCH_OP_CHAINS(fmul_chains,  float32x4_t, BENCH_DUP_F32, vreinterpretq_u8_f32, BENCH_OP_FMUL)
 BENCH_OP_CHAINS(scvtf_chains, int32x4_t,   vdupq_n_s32,   vreinterpretq_u8_s32, BENCH_OP_SCVTF)
 
+// Two register-to-register vector moves a round on each of C accumulators (there and back), as a compiler emits them
+// to copy a start value into several registers: a core that renames them away runs many more a cycle than it has
+// vector units.
+#define BENCH_STEP_MOV(k)                                                                                             \
+    if (C > k) {                                                                                                      \
+        uint8x16_t t;                                                                                                 \
+        __asm__ volatile("mov %0.16b, %1.16b" : "=w"(t) : "w"(acc##k));                                               \
+        __asm__ volatile("mov %0.16b, %1.16b" : "=w"(acc##k) : "w"(t));                                               \
+    }
+template <int C>
+static uint64_t vmov_chains(int64_t n) {
+    BENCH_DECLS(uint8x16_t, vdupq_n_u8)
+    for (int64_t i = 0; i < n; i++) {
+        BENCH_STEP_MOV(0) BENCH_STEP_MOV(1) BENCH_STEP_MOV(2) BENCH_STEP_MOV(3) BENCH_STEP_MOV(4) BENCH_STEP_MOV(5)
+        BENCH_STEP_MOV(6) BENCH_STEP_MOV(7) BENCH_STEP_MOV(8) BENCH_STEP_MOV(9) BENCH_STEP_MOV(10) BENCH_STEP_MOV(11)
+        BENCH_STEP_MOV(12) BENCH_STEP_MOV(13) BENCH_STEP_MOV(14) BENCH_STEP_MOV(15)
+    }
+    uint8x16_t s = vdupq_n_u8(0);
+    BENCH_FOLDS(BENCH_SAME)
+    return vgetq_lane_u64(vreinterpretq_u64_u8(s), 0);
+}
+
 static volatile uint64_t g_sink;
 
 // probe-i8mm.cpp
@@ -574,9 +596,9 @@ static bool cpu_has_i8mm() {
 
 // one line for C chains of an instruction
 template <class F>
-static void probe_op(const char * name, int chains, double ns_cycle, F && fn) {
+static void probe_op(const char * name, int chains, double ns_cycle, F && fn, int per_round = 1) {
     const int64_t n = 12000000/chains;
-    const double ns = best_ns([&] { g_sink = g_sink + fn(n); }, n*chains);
+    const double ns = best_ns([&] { g_sink = g_sink + fn(n); }, n*chains*per_round);
     printf("PROBE %s %s=%d ns=%.4f cycles=%.3f\n", g_opt.label.c_str(), name, chains, ns, ns/ns_cycle);
 }
 
@@ -625,6 +647,9 @@ static void run_probe() {
     BENCH_PROBE(scvtf_chains)
 #undef BENCH_PROBE
 #undef BENCH_PROBE_C
+#define BENCH_PROBE_MOV(C) probe_op("vmov_chains", C, ns_cycle, [](int64_t n) { return vmov_chains<C>(n); }, 2);
+    BENCH_PROBE_MOV(1) BENCH_PROBE_MOV(2) BENCH_PROBE_MOV(4) BENCH_PROBE_MOV(8) BENCH_PROBE_MOV(16)
+#undef BENCH_PROBE_MOV
     fflush(stdout);
 }
 
