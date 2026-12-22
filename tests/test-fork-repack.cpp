@@ -971,6 +971,12 @@ int main(int argc, char ** argv) {
         printf("SKIP: this build has no fork repack (%d cases)\n", skips);
         return 0;
     }
+    if (skips) {
+        // a build that repacks some of the types must repack all of them
+        printf("  %d cases of types that this build does not repack FAIL\n", skips);
+        fails += skips;
+        cases += skips;
+    }
     printf("%s: %d / %d cases pass\n", fails ? "FAIL" : "OK", cases - fails, cases);
     return fails ? 1 : 0;
 }
