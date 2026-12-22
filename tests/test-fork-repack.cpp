@@ -599,6 +599,12 @@ static result grid_codes_case(ggml_backend_t backend, ggml_backend_buffer_type_t
     ggml_context * ctx_w = ggml_init(ip);
     ggml_tensor * wt = ggml_new_tensor_2d(ctx_w, GGML_TYPE_T3_2, K, M);
     ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, repack_buft);
+    if (wt->extra == nullptr) {
+        res.skipped = true;
+        ggml_backend_buffer_free(buf_w);
+        ggml_free(ctx_w);
+        return res;
+    }
     std::vector<uint8_t> w(ggml_nbytes(wt));
     fill_weights(w, GGML_TYPE_T3_2, 0, rng);
     for (int64_t r = 0; r < M; r++) {
@@ -607,14 +613,10 @@ static result grid_codes_case(ggml_backend_t backend, ggml_backend_buffer_type_t
         }
     }
     ggml_backend_tensor_set(wt, w.data(), 0, w.size());
-    res.skipped = wt->extra == nullptr;
     res.ok = true;
     const int64_t shapes[][2] = { {1, 0}, {1, 1}, {1, 2}, {1, 3}, {4, 0} };
     for (const auto & sh : shapes) {
         const int64_t ntok = sh[0], first = sh[1];
-        if (res.skipped) {
-            break;
-        }
         ggml_context * ctx_g = ggml_init(ip);
         ggml_tensor * b  = ggml_new_tensor_2d(ctx_g, GGML_TYPE_F32, K, ntok);
         ggml_tensor * op = ggml_mul_mat(ctx_g, wt, b);

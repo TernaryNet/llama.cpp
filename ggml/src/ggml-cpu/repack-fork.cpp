@@ -140,7 +140,7 @@ static constexpr size_t scale_bytes(int sc) {
 // An integer sum that starts at the bits of the float 2^23 + 2^22 is, read as a float, that number plus the sum, exactly
 // for a sum under 2^22 in size: a subtraction converts it.
 static constexpr int32_t SUM_BIAS_BITS = 0x4B400000;
-static constexpr float   SUM_BIAS      = 12582912.0f;
+[[maybe_unused]] static constexpr float SUM_BIAS = 12582912.0f;
 
 // the offset of a weight's code inside the start of a chunk's sum: what the many-column tiles of this build subtract
 static constexpr int start_offset(int nparts) {
