@@ -1041,9 +1041,11 @@ static const uint8_t k_pq_mul[4][2][16] = {
 static inline int8x16_t s8(uint8x16_t v) { return vreinterpretq_s8_u8(v); }
 
 // One level of a telescoped sum, the 4 row quads side by side: A += x y, x *= m, B += x y, against lane LANE of y.
-// A row quad's sums are chains of dot products, each waiting for the one before it, and its x is a chain of
-// multiplies. Written a level at a time over the 4 quads, a core has 8 dot products and 4 multiplies to run at any
-// time, however far ahead it looks (written quad by quad it has one quad's chains until it reaches the next quad).
+// A row quad's sums are chains of dot products and its x is a chain of multiplies. Written a level at a time over the
+// 4 quads, a core has 8 dot products and 4 multiplies to run at any time. Against quad by quad, one column of T3_2,
+// T3_3, P5_1 and U81_1 measured 1.00 to 1.10 on Neoverse N2 (GCC 13.3 and 15.2, clang 21) and 0.96 to 1.05 on Apple
+// M1. (A dot product passes its sum on in 1 cycle on Neoverse N2 and V3, which run 2 a cycle, and in 3 on the M1,
+// which runs 4.)
 template <int LANE>
 static inline void telescope_level_neon(uint8x16_t x[4], uint8x16_t m, int8x16_t y, int32x4_t A[4], int32x4_t B[4]) {
     for (int k = 0; k < 4; k++) {
@@ -1218,8 +1220,8 @@ static void decode_sub_neon(const uint8_t * sb, uint8x16_t W[4][8][4]) {
     }
 }
 
-// one level of the digit form: code vectors q of the 4 row quads against lane q of every column's activations. The
-// 4 NT sums are separate registers, so their dot products are written (and run) side by side
+// one level of the digit form: code vectors q of the 4 row quads against lane q of every column's activations: a code
+// vector is loaded once for the tile's columns
 template <int NT, int Q>
 static inline void digit_level_neon(const uint8x16_t Wc[8][4], const int8x16_t * y, int32x4_t t[NT][4]) {
     for (int k = 0; k < 4; k++) {
@@ -1232,9 +1234,8 @@ static inline void digit_level_neon(const uint8x16_t Wc[8][4], const int8x16_t *
 
 // NT columns against a decoded sub-block s: column j's 16 sums at o + 16 j += (sum over chunks of sumi * d8) * D (D[0]
 // for chunks 0, 1 and D[1] for chunks 2, 3 when HALVES).
-// A chunk's 4 NT integer sums are 8 dot products each, every one waiting for the one before it. They are taken level
-// by level over all the sums, not sum by sum: a core then has 4 NT of them to run at any time, however far ahead it
-// looks.
+// A chunk's 4 NT integer sums are 8 dot products each. They are taken level by level over all the sums, not sum by
+// sum, and a column's activations are two plain loads (see DIGIT_TILE_NEON for the timings).
 template <int NT, bool HALVES>
 static void digit_tile_neon(const uint8x16_t W[4][8][4], int offset, const act_chunk * const * act, int64_t s,
                             const float32x4_t D[2][4], float * o) {
@@ -1426,7 +1427,8 @@ static void decode_sub_u5_neon(const uint8_t * sb, uint8x16_t W[4][8][4]) {
     }
 }
 
-// code vectors Q of the 4 row quads of a U5 chunk against lane Q of one column, side by side (see digit_level_neon)
+// code vectors Q of the 4 row quads of a U5 chunk against lane Q of one column, side by side (one column of U27_1 and
+// U27_2 against quad by quad: 1.04 to 1.10 on Neoverse N2, 1.01 to 1.03 on Apple M1)
 template <int Q>
 static inline void u5_level_neon(const uint8_t * cd, const uint8x16_t hb[4], int8x16_t y, int32x4_t t[4]) {
     for (int k = 0; k < 4; k++) {
@@ -1497,10 +1499,12 @@ static constexpr int digit_min_neon(int nparts) {
     return nparts == P5 || nparts == 1 ? 3 : 2;
 }
 // (U5 takes its unpacked codes from one column: group_dot1_u5_neon, then the digit form)
-// The columns of a tile: 4, that is 16 integer sums side by side (the last columns of a block go in tiles of 2 and 1).
-// A build can set another width to time it.
+// The columns of a tile: 2 (a last odd column goes alone). Measured against the sum-by-sum form on U27_1
+// [2048 -> 12288], 512 columns, one thread, for widths 1 / 2 / 3 / 4: Neoverse N2 with GCC 15.2 1.07 / 1.18 / 1.17 /
+// 1.15, with GCC 13.3 1.01 / 1.11 / 1.13 / 1.12, with clang 21 1.02 / 1.11 / 1.11 / 1.04; Apple M1 with Apple clang 21
+// 0.85 / 1.17 / 1.05 / 0.97. A build can set another width to time it.
 #ifndef FORK_NEON_TILE
-#define FORK_NEON_TILE 4
+#define FORK_NEON_TILE 2
 #endif
 static constexpr int DIGIT_TILE_NEON  = FORK_NEON_TILE;
 
