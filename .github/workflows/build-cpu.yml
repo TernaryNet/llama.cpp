@@ -2,19 +2,21 @@ name: bench cpu ops
 
 # Times operations of the ggml CPU backend on hosted arm64 and macOS runners, for two or more builds side by side.
 # Started by hand only. Each build is a ref of this repository (a branch, a tag or a commit) with optional CMake
-# arguments; the builds run in turn for a number of rounds and the best time of a case counts.
+# arguments; the builds run in turn for a number of rounds and the best time of a case counts. A build can take files
+# of this branch in place of the ref's own (name=ref:dir, the files under bench/try/dir), to time a source file that
+# is on no branch yet.
 #
 # The file has the name of the CPU build workflow because a workflow can be started by hand only under a file name
 # that exists on the repository's default branch. On this branch the file holds the timing workflow and nothing else,
 # and no other workflow file is here, so a push to the branch starts nothing.
 
-run-name: "bench cpu ops: ${{ inputs.variants }}"
+run-name: "bench cpu ops: ${{ inputs.title || inputs.variants }}"
 
 on:
   workflow_dispatch:
     inputs:
       variants:
-        description: "Builds, separated by ';': name=ref or name=ref,cmake arguments. The first is the reference."
+        description: "Builds, separated by ';': name=ref or name=ref,cmake arguments; ref:dir takes the files of bench/try/dir. The first is the reference."
         required: true
         default: "old=cpu-kernels-prompt-blocks;new=cpu-kernels-neon-chains"
       groups:
@@ -47,6 +49,10 @@ on:
         default: true
       code:
         description: "Save the compiled code of the object files whose name contains this text, like repack-fork. Empty: none"
+        required: false
+        default: ""
+      title:
+        description: "The run's name after 'bench cpu ops: '. Empty: the builds"
         required: false
         default: ""
 
@@ -122,10 +128,15 @@ jobs:
           for entry in "${entries[@]}"; do
             name="${entry%%=*}"
             rest="${entry#*=}"
-            ref="${rest%%,*}"
+            from="${rest%%,*}"
             args=""
-            if [ "$rest" != "$ref" ]; then
+            if [ "$rest" != "$from" ]; then
               args="${rest#*,}"
+            fi
+            ref="${from%%:*}"
+            try=""
+            if [ "$from" != "$ref" ]; then
+              try="${from#*:}"
             fi
             case "$name" in
               "" | *[!A-Za-z0-9_-]*)
@@ -137,13 +148,34 @@ jobs:
               echo "not name=ref or name=ref,cmake arguments: $entry"
               exit 1
             fi
+            case "$try" in
+              *[!A-Za-z0-9_-]*)
+                echo "not a directory name of letters, digits, '_' and '-': $try"
+                exit 1
+                ;;
+            esac
             dir="src-$(printf '%s' "$ref" | tr -c 'A-Za-z0-9._-' '_')"
             if [ ! -d "$dir" ]; then
               git init -q "$dir"
               git -C "$dir" fetch -q --depth 1 "$REPO_URL" "$ref"
               git -C "$dir" checkout -q FETCH_HEAD
             fi
-            echo "::group::build $name: $ref at $(git -C "$dir" rev-parse HEAD), cmake arguments: ${args:-none}"
+            commit="$(git -C "$dir" rev-parse HEAD)"
+            with=""
+            if [ -n "$try" ]; then
+              # a copy of the ref's tree with the files of bench/try/<dir> in place of its own
+              if [ ! -d "bench/try/$try" ]; then
+                echo "no directory bench/try/$try on this branch"
+                exit 1
+              fi
+              if [ ! -d "$dir--$try" ]; then
+                cp -R "$dir" "$dir--$try"
+                cp -R "bench/try/$try/." "$dir--$try/"
+              fi
+              dir="$dir--$try"
+              with=" with the files of bench/try/$try ($(cd "bench/try/$try" && find . -type f | sort | tr '\n' ' '))"
+            fi
+            echo "::group::build $name: $ref at $commit$with, cmake arguments: ${args:-none}"
             # shellcheck disable=SC2086
             cmake -S bench -B "build-$name" -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
               -DGGML_DIR="$PWD/$dir/ggml" $CMAKE_ARGS_ALL $args

@@ -8,11 +8,16 @@ meant to be merged.
   weights and a few graph operations at the shapes of a model graph, prints the best and the median time of each
   case and a hash of its output, and on aarch64 measures the core (clock, latency and throughput of `sdot` and
   `fmla`, and of `smmla` on a processor with the int8 matrix multiply extension: `bench/probe-i8mm.cpp`).
-- `bench/CMakeLists.txt`: builds the program against the `ggml` directory of one source tree (`-DGGML_DIR=...`).
+- `bench/CMakeLists.txt`: builds the program against the `ggml` directory of one source tree (`-DGGML_DIR=...`);
+  `-DBENCH_DEFS=A=1:B=2` adds compile definitions to the tree's libraries, and `-DBENCH_DEFS_ALL=...` is a second
+  list (for the workflow's `cmake_args`, which every build gets).
+- `bench/try/<dir>/`: source files to time before they are on a branch, at their paths in a source tree. A build
+  written `name=ref:dir` takes them in place of the ref's own files.
 - `bench/table.py`: turns the printed lines of several builds into tables: best times with their ratio to the first
   build, and whether every case has the same output in every build.
 - `.github/workflows/build-cpu.yml`: the workflow. Its `variants` input lists the builds as `name=ref` or
-  `name=ref,cmake arguments`, separated by `;`. A ref is a branch, a tag or a commit of this repository. With the
+  `name=ref,cmake arguments`, separated by `;`. A ref is a branch, a tag or a commit of this repository, and
+  `ref:dir` is that ref with the files of `bench/try/dir`. With the
   `code` input it also saves the instructions the compiler wrote for the object files of that name. The file
   has the name of the CPU build workflow because a workflow can be started by hand only under a file name that
   exists on the default branch; its runs are listed under that workflow, with this branch's name and a title that

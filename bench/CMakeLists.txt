@@ -11,6 +11,17 @@ endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# compile definitions for the tree's libraries and the program, separated by ':' (like -DBENCH_DEFS=A=1:B=2);
+# BENCH_DEFS_ALL is a second list, for the definitions that every build of a comparison gets
+set(BENCH_DEFS "" CACHE STRING "compile definitions, separated by ':'")
+set(BENCH_DEFS_ALL "" CACHE STRING "more compile definitions, separated by ':'")
+foreach (list IN ITEMS "${BENCH_DEFS}" "${BENCH_DEFS_ALL}")
+    if (list)
+        string(REPLACE ":" ";" bench_defs "${list}")
+        add_compile_definitions(${bench_defs})
+    endif()
+endforeach()
+
 # as a llama.cpp build has it: the matrix kernels of llamafile are part of the CPU backend unless turned off
 if (NOT DEFINED GGML_LLAMAFILE)
     set(GGML_LLAMAFILE_DEFAULT ON)
