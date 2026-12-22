@@ -362,6 +362,14 @@ void llama_model_inkling2::pre_alloc_tensors(llama_model_loader & ml) {
             n_rel_sink, n_norm, n_pad, attn_columns ? "enabled" : "disabled (LLAMA_STACKED_ATTN_COLUMNS_DISABLE)");
 }
 
+// the number of set bits, portable: the GCC and Clang popcount builtin is not in MSVC, and std::popcount is C++20
+static int popcount64(uint64_t x) {
+    x = x - ((x >> 1) & 0x5555555555555555ULL);
+    x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
+    x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+    return (int) ((x * 0x0101010101010101ULL) >> 56);
+}
+
 // read back every expert rotation block once and check it against the normalized Sylvester Hadamard matrix, entry
 // [i][j] = (-1)^popcount(i & j) * (1/sqrtf(n)) exactly, the matrix the backends' Walsh-Hadamard transforms apply (CUDA
 // fwht.cu, the CPU and Metal: the input times 1/sqrtf(n), then the butterflies); only then are the rotations hinted
@@ -398,7 +406,7 @@ void llama_model_inkling2::post_load_data() {
             bool ok = true;
             for (int64_t i = 0; i < n && ok; ++i) {
                 for (int64_t j = 0; j < n; ++j) {
-                    if (v[i*n + j] != ((__builtin_popcountll(i & j) & 1) ? -s : s)) {
+                    if (v[i*n + j] != ((popcount64((uint64_t) (i & j)) & 1) ? -s : s)) {
                         ok = false;
                         break;
                     }
