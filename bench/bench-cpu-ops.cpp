@@ -16,6 +16,10 @@
 // the int8 matrix multiply extension the same is measured for smmla:
 //
 //   PROBE <label> <measure> ns=<time of one instruction> cycles=<the same in cycles of the add chain>
+//
+// Two measures are of a round of instructions, and their ns and cycles are a round's: mix8add_4<start> is 8 float adds
+// with 4 register starts of one kind (does that start take a vector unit?), and pair4_4_<x>_<y> is 4 + 4 of two
+// instructions (do they share a vector unit?).
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -539,6 +543,11 @@ static float fmla_chains(int64_t n) {
 #define BENCH_OP_FADD(acc)  vaddq_f32(acc, b)
 #define BENCH_OP_FMUL(acc)  vmulq_f32(acc, b)
 #define BENCH_OP_SCVTF(acc) vreinterpretq_s32_f32(vcvtq_f32_s32(acc))
+#define BENCH_OP_MLA32(acc) vmlaq_s32(acc, a, b)
+#define BENCH_OP_MUL32(acc) vmulq_s32(acc, b)
+#define BENCH_OP_BSL(acc)   vbslq_u8(b, acc, a)
+#define BENCH_OP_TST(acc)   vtstq_u8(acc, b)
+#define BENCH_OP_SHL(acc)   vshlq_n_u8(acc, 1)
 BENCH_OP_CHAINS(iadd_chains,  int32x4_t,   vdupq_n_s32,   vreinterpretq_u8_s32, BENCH_OP_IADD)
 BENCH_OP_CHAINS(imul_chains,  uint8x16_t,  vdupq_n_u8,    BENCH_SAME,           BENCH_OP_IMUL)
 BENCH_OP_CHAINS(imla_chains,  uint8x16_t,  vdupq_n_u8,    BENCH_SAME,           BENCH_OP_IMLA)
@@ -552,6 +561,11 @@ BENCH_OP_CHAINS(tbl_chains,   uint8x16_t,  vdupq_n_u8,    BENCH_SAME,           
 BENCH_OP_CHAINS(fadd_chains,  float32x4_t, BENCH_DUP_F32, vreinterpretq_u8_f32, BENCH_OP_FADD)
 BENCH_OP_CHAINS(fmul_chains,  float32x4_t, BENCH_DUP_F32, vreinterpretq_u8_f32, BENCH_OP_FMUL)
 BENCH_OP_CHAINS(scvtf_chains, int32x4_t,   vdupq_n_s32,   vreinterpretq_u8_s32, BENCH_OP_SCVTF)
+BENCH_OP_CHAINS(mla32_chains, int32x4_t,   vdupq_n_s32,   vreinterpretq_u8_s32, BENCH_OP_MLA32)
+BENCH_OP_CHAINS(mul32_chains, int32x4_t,   vdupq_n_s32,   vreinterpretq_u8_s32, BENCH_OP_MUL32)
+BENCH_OP_CHAINS(bsl_chains,   uint8x16_t,  vdupq_n_u8,    BENCH_SAME,           BENCH_OP_BSL)
+BENCH_OP_CHAINS(tst_chains,   uint8x16_t,  vdupq_n_u8,    BENCH_SAME,           BENCH_OP_TST)
+BENCH_OP_CHAINS(shl_chains,   uint8x16_t,  vdupq_n_u8,    BENCH_SAME,           BENCH_OP_SHL)
 
 // Two register-to-register vector moves a round on each of C accumulators (there and back), as a compiler emits them
 // to copy a start value into several registers: a core that renames them away runs many more a cycle than it has
@@ -570,6 +584,82 @@ static uint64_t vmov_chains(int64_t n) {
         BENCH_STEP_MOV(6) BENCH_STEP_MOV(7) BENCH_STEP_MOV(8) BENCH_STEP_MOV(9) BENCH_STEP_MOV(10) BENCH_STEP_MOV(11)
         BENCH_STEP_MOV(12) BENCH_STEP_MOV(13) BENCH_STEP_MOV(14) BENCH_STEP_MOV(15)
     }
+    uint8x16_t s = vdupq_n_u8(0);
+    BENCH_FOLDS(BENCH_SAME)
+    return vgetq_lane_u64(vreinterpretq_u64_u8(s), 0);
+}
+
+// Does a way to start a register take a vector unit? A round is 8 float adds, one on each of 8 accumulators, and 4
+// register starts of one kind into a register nothing reads. Against the round of adds alone, a start that needs a
+// vector unit makes the round longer by its share of the units; one that does not leaves the round as it is.
+// Kinds: 0 none, 1 a copy of a register, 2 zero (movi), 3 a load, 4 a duplicate of a general register, 5 a load
+// that duplicates one element (ld1r)
+#define BENCH_MIX_START(KIND)                                                                                         \
+    {                                                                                                                 \
+        uint8x16_t t;                                                                                                 \
+        if (KIND == 1) { __asm__ volatile("mov %0.16b, %1.16b" : "=w"(t) : "w"(b)); }                                 \
+        if (KIND == 2) { __asm__ volatile("movi %0.16b, #0" : "=w"(t)); }                                             \
+        if (KIND == 3) { __asm__ volatile("ldr %q0, [%1]" : "=w"(t) : "r"(p)); }                                      \
+        if (KIND == 4) { __asm__ volatile("dup %0.4s, %w1" : "=w"(t) : "r"(g)); }                                     \
+        if (KIND == 5) { __asm__ volatile("ld1r {%0.4s}, [%1]" : "=w"(t) : "r"(p)); }                                 \
+    }
+template <int KIND>
+static uint64_t mix_round(int64_t n) {
+    constexpr int C = 8;
+    alignas(16) static const uint32_t mem[4] = { 1, 2, 3, 4 };
+    const uint32_t * p = mem;
+    uint32_t         g = 7;
+    float32x4_t      b = vdupq_n_f32(1.0f);
+    BENCH_DECLS(float32x4_t, BENCH_DUP_F32)
+    __asm__ volatile("" : "+r"(p), "+r"(g));
+    for (int64_t i = 0; i < n; i++) {
+        __asm__ volatile("" : "+w"(b));
+        BENCH_STEP_OP(0, BENCH_OP_FADD) BENCH_STEP_OP(1, BENCH_OP_FADD)
+        BENCH_MIX_START(KIND)
+        BENCH_STEP_OP(2, BENCH_OP_FADD) BENCH_STEP_OP(3, BENCH_OP_FADD)
+        BENCH_MIX_START(KIND)
+        BENCH_STEP_OP(4, BENCH_OP_FADD) BENCH_STEP_OP(5, BENCH_OP_FADD)
+        BENCH_MIX_START(KIND)
+        BENCH_STEP_OP(6, BENCH_OP_FADD) BENCH_STEP_OP(7, BENCH_OP_FADD)
+        BENCH_MIX_START(KIND)
+    }
+    uint8x16_t s = vdupq_n_u8(0);
+    BENCH_FOLDS(vreinterpretq_u8_f32)
+    return vgetq_lane_u64(vreinterpretq_u64_u8(s), 0);
+}
+
+// Do two instructions share a vector unit? A round is 4 of one and 4 of the other, each on its own accumulator. Two
+// instructions that each run one a cycle take 4 cycles a round on different units and 8 on the same one.
+// Kinds: 0 a byte multiply, 1 a right shift, 2 a left shift, 3 a byte add
+template <int KIND>
+static inline uint8x16_t pair_op(uint8x16_t acc, uint8x16_t b) {
+    if (KIND == 0) {
+        return vmulq_u8(acc, b);
+    }
+    if (KIND == 1) {
+        return vshrq_n_u8(acc, 1);
+    }
+    if (KIND == 2) {
+        return vshlq_n_u8(acc, 1);
+    }
+    return vaddq_u8(acc, b);
+}
+template <int X, int Y>
+static uint64_t pair_round(int64_t n) {
+    constexpr int C = 8;
+    uint8x16_t b = vdupq_n_u8(5);
+    BENCH_DECLS(uint8x16_t, vdupq_n_u8)
+#define BENCH_OP_PAIR_X(acc) pair_op<X>(acc, b)
+#define BENCH_OP_PAIR_Y(acc) pair_op<Y>(acc, b)
+    for (int64_t i = 0; i < n; i++) {
+        __asm__ volatile("" : "+w"(b));
+        BENCH_STEP_OP(0, BENCH_OP_PAIR_X) BENCH_STEP_OP(1, BENCH_OP_PAIR_Y)
+        BENCH_STEP_OP(2, BENCH_OP_PAIR_X) BENCH_STEP_OP(3, BENCH_OP_PAIR_Y)
+        BENCH_STEP_OP(4, BENCH_OP_PAIR_X) BENCH_STEP_OP(5, BENCH_OP_PAIR_Y)
+        BENCH_STEP_OP(6, BENCH_OP_PAIR_X) BENCH_STEP_OP(7, BENCH_OP_PAIR_Y)
+    }
+#undef BENCH_OP_PAIR_X
+#undef BENCH_OP_PAIR_Y
     uint8x16_t s = vdupq_n_u8(0);
     BENCH_FOLDS(BENCH_SAME)
     return vgetq_lane_u64(vreinterpretq_u64_u8(s), 0);
@@ -645,11 +735,27 @@ static void run_probe() {
     BENCH_PROBE(fadd_chains)
     BENCH_PROBE(fmul_chains)
     BENCH_PROBE(scvtf_chains)
+    BENCH_PROBE(mla32_chains)
+    BENCH_PROBE(mul32_chains)
+    BENCH_PROBE(bsl_chains)
+    BENCH_PROBE(tst_chains)
+    BENCH_PROBE(shl_chains)
 #undef BENCH_PROBE
 #undef BENCH_PROBE_C
 #define BENCH_PROBE_MOV(C) probe_op("vmov_chains", C, ns_cycle, [](int64_t n) { return vmov_chains<C>(n); }, 2);
     BENCH_PROBE_MOV(1) BENCH_PROBE_MOV(2) BENCH_PROBE_MOV(4) BENCH_PROBE_MOV(8) BENCH_PROBE_MOV(16)
 #undef BENCH_PROBE_MOV
+    // a round of 8 float adds with 4 register starts of each kind (ns and cycles are a round's)
+#define BENCH_PROBE_MIX(NAME, KIND) probe_op("mix8add_4" NAME, 1, ns_cycle, [](int64_t n) { return mix_round<KIND>(n); });
+    BENCH_PROBE_MIX("none", 0) BENCH_PROBE_MIX("mov", 1) BENCH_PROBE_MIX("movi", 2) BENCH_PROBE_MIX("ldr", 3)
+    BENCH_PROBE_MIX("dup", 4) BENCH_PROBE_MIX("ld1r", 5)
+#undef BENCH_PROBE_MIX
+    // a round of 4 + 4 of two instructions (ns and cycles are a round's)
+#define BENCH_PROBE_PAIR(NAME, X, Y) probe_op("pair4_4_" NAME, 1, ns_cycle, [](int64_t n) { return pair_round<X, Y>(n); });
+    BENCH_PROBE_PAIR("mul_mul", 0, 0) BENCH_PROBE_PAIR("shr_shr", 1, 1) BENCH_PROBE_PAIR("mul_shr", 0, 1)
+    BENCH_PROBE_PAIR("mul_shl", 0, 2) BENCH_PROBE_PAIR("shr_shl", 1, 2) BENCH_PROBE_PAIR("mul_add", 0, 3)
+    BENCH_PROBE_PAIR("shr_add", 1, 3) BENCH_PROBE_PAIR("add_add", 3, 3)
+#undef BENCH_PROBE_PAIR
     fflush(stdout);
 }
 
