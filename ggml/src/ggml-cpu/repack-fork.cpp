@@ -1080,6 +1080,23 @@ static inline int32x4_t zero_s32() {
     return vld1q_s32(own_load(k_zero_s32));
 }
 
+// The multipliers 3 and 5 (M = 0, 1), loaded so that the compiler does not know them: a multiply by one of them then
+// stays one multiply. Knowing the 3, the compiler writes x 3 as a shift and an add: two operations for one, in
+// kernels that the count of their vector operations bounds on Neoverse N2 and V3 (2 a cycle; a shift by a constant
+// measured one a cycle on the N2).
+alignas(16) static const uint8_t k_mul_u8[2][16] = {
+    { 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3 }, { 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5 },
+};
+alignas(16) static const int32_t k_mul_s32[2][4] = { { 3, 3, 3, 3 }, { 5, 5, 5, 5 } };
+template <int M>
+static inline uint8x16_t mul_u8() {
+    return vld1q_u8(own_load(k_mul_u8[M]));
+}
+template <int M>
+static inline int32x4_t mul_s32() {
+    return vld1q_s32(own_load(k_mul_s32[M]));
+}
+
 // The bytes of a telescoped chain and their dot product with lane LANE of y (a sum a row): unsigned as they are with
 // the int8 matrix multiply extension, biased by 128 as signed bytes without it.
 #if defined(GGML_FORK_REPACK_MMLA)
@@ -1153,8 +1170,8 @@ static void group_dot1_neon(const uint8_t * grp, int64_t nsub, const act_chunk *
     constexpr int mult[4] = { part_mult(NPARTS, 0), part_mult(NPARTS, 1), part_mult(NPARTS, 2), part_mult(NPARTS, 3) };
     // what the unsigned chains leave to take off: the codes' offset times the activations' sum
     constexpr int offset = TELE_UNSIGNED ? code_offset(NPARTS) : 0;
-    const uint8x16_t three   = vdupq_n_u8(3);
-    const int32x4_t  three32 = vdupq_n_s32(3);
+    const uint8x16_t three   = mul_u8<0>();
+    const int32x4_t  three32 = mul_s32<0>();
     float32x4_t acc[4];
     for (int k = 0; k < 4; k++) {
         acc[k] = zero_f32();
@@ -1245,7 +1262,7 @@ static inline uint8x16_t digit_neon(uint8x16_t x) {
 template <int NPARTS, int SCALE>
 static void decode_sub_neon(const uint8_t * sb, uint8x16_t W[4][8][4]) {
     constexpr size_t SCALE_BYTES = scale_bytes(SCALE);
-    const uint8x16_t three = vdupq_n_u8(3);
+    const uint8x16_t three = mul_u8<0>();
     // DP[c][h][n]: digit n of the pair bytes of chunk c, rows 8h .. 8h+7 (two bytes a row); DQ[c][h]: their qh digit
     uint8x16_t DP[4][2][5];
     uint8x16_t DQ[4][2];
@@ -1518,8 +1535,8 @@ static void group_dot1_p5_neon(const uint8_t * grp, int64_t nsub, const act_chun
     constexpr size_t SB_BYTES    = SCALE_BYTES + P5_PART_BYTES;
     constexpr int offset = TELE_UNSIGNED ? code_offset(P5) : 0;
     const uint8x16_t kfe    = vdupq_n_u8(0xFE);
-    const uint8x16_t five   = vdupq_n_u8(5);
-    const int32x4_t  five32 = vdupq_n_s32(5);
+    const uint8x16_t five   = mul_u8<1>();
+    const int32x4_t  five32 = mul_s32<1>();
     float32x4_t acc[4];
     for (int k = 0; k < 4; k++) {
         acc[k] = zero_f32();
@@ -1590,7 +1607,7 @@ static inline uint8x16_t p5_digit_neon(uint8x16_t x) {
 template <int SCALE>
 static void decode_sub_p5_neon(const uint8_t * sb, uint8x16_t W[4][8][4]) {
     const uint8x16_t kfe  = vdupq_n_u8(0xFE);
-    const uint8x16_t five = vdupq_n_u8(5);
+    const uint8x16_t five = mul_u8<1>();
     for (int c = 0; c < 4; c++) {
         const uint8_t * cd = sb + scale_bytes(SCALE) + P5_CHUNK*c;
         for (int k = 0; k < 4; k++) {
