@@ -13,10 +13,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_subdirectory("${GGML_DIR}" ggml)
 
-add_executable(bench-cpu-ops bench-cpu-ops.cpp)
+add_executable(bench-cpu-ops bench-cpu-ops.cpp probe-i8mm.cpp)
 target_link_libraries(bench-cpu-ops PRIVATE ggml ggml-cpu ggml-base)
 
-# the probe of the core uses the dot product instructions, whatever the flags of the tree's own libraries are
+# the probe of the core uses the dot product instructions, whatever the flags of the tree's own libraries are, and
+# one file of it the int8 matrix multiply (run only on a processor that has it)
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
     target_compile_options(bench-cpu-ops PRIVATE -march=armv8.2-a+dotprod)
+    set_source_files_properties(probe-i8mm.cpp PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+dotprod+i8mm")
 endif()

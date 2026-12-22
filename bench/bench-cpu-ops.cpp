@@ -12,7 +12,8 @@
 //
 // The group "probe" (aarch64 with the dot product extension) measures the core itself: its clock, from a chain of
 // adds, and the time of an integer dot product (sdot) and of a fused multiply-add (fmla) with 1, 2, 4, ... independent
-// accumulators. One accumulator gives the latency of the instruction, many give its throughput:
+// accumulators. One accumulator gives the latency of the instruction, many give its throughput. On a processor with
+// the int8 matrix multiply extension the same is measured for smmla:
 //
 //   PROBE <label> <measure> ns=<time of one instruction> cycles=<the same in cycles of the add chain>
 #include "ggml.h"
@@ -36,6 +37,11 @@
 #if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
 #include <arm_neon.h>
 #define BENCH_HAVE_PROBE 1
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <sys/auxv.h>
+#endif
 #endif
 
 struct options {
@@ -485,26 +491,51 @@ static float fmla_chains(int64_t n) {
 
 static volatile uint64_t g_sink;
 
+// probe-i8mm.cpp
+int32_t bench_smmla_chains(int chains, int64_t n);
+
+// whether the processor has the int8 matrix multiply extension
+static bool cpu_has_i8mm() {
+#if defined(__APPLE__)
+    int    value = 0;
+    size_t size  = sizeof(value);
+    return sysctlbyname("hw.optional.arm.FEAT_I8MM", &value, &size, nullptr, 0) == 0 && value != 0;
+#elif defined(__linux__)
+    // HWCAP2_I8MM
+    return (getauxval(AT_HWCAP2) & (1ul << 13)) != 0;
+#else
+    return false;
+#endif
+}
+
 template <int C>
-static void probe_chains(double ns_cycle) {
+static void probe_chains(double ns_cycle, bool i8mm) {
     const int64_t n = 12000000/C;
     const double ns_sdot = best_ns([&] { g_sink = g_sink + (uint64_t) sdot_chains<C>(n); }, n*C);
     const double ns_fmla = best_ns([&] { g_sink = g_sink + (uint64_t) fmla_chains<C>(n); }, n*C);
     printf("PROBE %s sdot_chains=%d ns=%.4f cycles=%.3f\n", g_opt.label.c_str(), C, ns_sdot, ns_sdot/ns_cycle);
     printf("PROBE %s fmla_chains=%d ns=%.4f cycles=%.3f\n", g_opt.label.c_str(), C, ns_fmla, ns_fmla/ns_cycle);
+    if (i8mm) {
+        const double ns_mmla = best_ns([&] { g_sink = g_sink + (uint64_t) bench_smmla_chains(C, n); }, n*C);
+        printf("PROBE %s smmla_chains=%d ns=%.4f cycles=%.3f\n", g_opt.label.c_str(), C, ns_mmla, ns_mmla/ns_cycle);
+    }
 }
 
 static void run_probe() {
     const int64_t n_add = 40000000;
     const double ns_cycle = best_ns([&] { g_sink = g_sink + add_chain(n_add); }, n_add);
     printf("PROBE %s add_chain ns=%.4f cycles=1.000\n", g_opt.label.c_str(), ns_cycle);
-    probe_chains<1>(ns_cycle);
-    probe_chains<2>(ns_cycle);
-    probe_chains<4>(ns_cycle);
-    probe_chains<6>(ns_cycle);
-    probe_chains<8>(ns_cycle);
-    probe_chains<12>(ns_cycle);
-    probe_chains<16>(ns_cycle);
+    const bool i8mm = cpu_has_i8mm();
+    if (!i8mm) {
+        printf("SKIP %s smmla probe: the processor has no int8 matrix multiply extension\n", g_opt.label.c_str());
+    }
+    probe_chains<1>(ns_cycle, i8mm);
+    probe_chains<2>(ns_cycle, i8mm);
+    probe_chains<4>(ns_cycle, i8mm);
+    probe_chains<6>(ns_cycle, i8mm);
+    probe_chains<8>(ns_cycle, i8mm);
+    probe_chains<12>(ns_cycle, i8mm);
+    probe_chains<16>(ns_cycle, i8mm);
     fflush(stdout);
 }
 

@@ -6,7 +6,8 @@ meant to be merged.
 
 - `bench/bench-cpu-ops.cpp`: the timing program. It runs matrix products over the repacked weight types and a few
   graph operations at the shapes of a model graph, prints the best and the median time of each case and a hash of its
-  output, and on aarch64 measures the core (clock, latency and throughput of `sdot` and `fmla`).
+  output, and on aarch64 measures the core (clock, latency and throughput of `sdot` and `fmla`, and of `smmla` on a
+  processor with the int8 matrix multiply extension: `bench/probe-i8mm.cpp`).
 - `bench/CMakeLists.txt`: builds the program against the `ggml` directory of one source tree (`-DGGML_DIR=...`).
 - `bench/table.py`: turns the printed lines of several builds into tables: best times with their ratio to the first
   build, and whether every case has the same output in every build.
