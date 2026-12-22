@@ -1162,10 +1162,10 @@ static void group_dot1_neon(const uint8_t * grp, int64_t nsub, const act_chunk *
     }
 }
 
-// acc += m * digit 0 of every byte of x: (x >= 86) + (x >= 171)
-static inline uint8x16_t add_digit_neon(uint8x16_t acc, uint8x16_t x, uint8x16_t m) {
-    acc = vaddq_u8(acc, vandq_u8(vcgeq_u8(x, vdupq_n_u8(86)), m));
-    return vaddq_u8(acc, vandq_u8(vcgeq_u8(x, vdupq_n_u8(171)), m));
+// digit 0 of every byte of x, (x >= 86) + (x >= 171), as (3 x) >> 8: x + x/2 halved (the halving add keeps the ninth
+// bit), then the top two bits. Three operations for a digit; the two compares took six with their masks and adds
+static inline uint8x16_t digit_neon(uint8x16_t x) {
+    return vshrq_n_u8(vhaddq_u8(x, vshrq_n_u8(x, 1)), 6);
 }
 
 // a sub-block decoded to codes plus the offset: W[c][q][k] = row quad k, lane = row's weights 32c + 4q .. 4q + 3
@@ -1173,33 +1173,20 @@ static inline uint8x16_t add_digit_neon(uint8x16_t acc, uint8x16_t x, uint8x16_t
 template <int NPARTS, int SCALE>
 static void decode_sub_neon(const uint8_t * sb, uint8x16_t W[4][8][4]) {
     constexpr size_t SCALE_BYTES = scale_bytes(SCALE);
-    constexpr int mult[4] = { part_mult(NPARTS, 0), part_mult(NPARTS, 1), part_mult(NPARTS, 2), part_mult(NPARTS, 3) };
     const uint8x16_t three = vdupq_n_u8(3);
     // DP[c][h][n]: digit n of the pair bytes of chunk c, rows 8h .. 8h+7 (two bytes a row); DQ[c][h]: their qh digit
     uint8x16_t DP[4][2][5];
     uint8x16_t DQ[4][2];
-    for (int c = 0; c < 4; c++) {
-        for (int q = 0; q < 5; q++) {
-            for (int k = 0; k < 4; k++) {
-                W[c][q][k] = vdupq_n_u8(0);
-            }
-        }
-        for (int h = 0; h < 2; h++) {
-            DQ[c][h] = vdupq_n_u8(0);
-            for (int n = 0; n < 5; n++) {
-                DP[c][h][n] = vdupq_n_u8(0);
-            }
-        }
-    }
+    // a code plus its offset is the parts' digits in base 3, part 0 the most significant: 3 * (the parts so far) + digit
     for (int p = 0; p < NPARTS; p++) {
-        const uint8_t *  pd = sb + SCALE_BYTES + p*PART_BYTES;
-        const uint8x16_t m  = vdupq_n_u8((uint8_t) mult[p]);
+        const uint8_t * pd = sb + SCALE_BYTES + p*PART_BYTES;
         for (int c = 0; c < 4; c++) {
             const uint8_t * quad = pd + 32 + 96*c;
             for (int k = 0; k < 4; k++) {
                 uint8x16_t x = vld1q_u8(quad + 16*k);
                 for (int n = 0; n < 5; n++) {
-                    W[c][n][k] = add_digit_neon(W[c][n][k], x, m);
+                    const uint8x16_t d = digit_neon(x);
+                    W[c][n][k] = p == 0 ? d : vmlaq_u8(d, W[c][n][k], three);
                     if (n < 4) {
                         x = vmulq_u8(x, three);
                     }
@@ -1208,7 +1195,8 @@ static void decode_sub_neon(const uint8_t * sb, uint8x16_t W[4][8][4]) {
             for (int h = 0; h < 2; h++) {
                 uint8x16_t x = vld1q_u8(quad + 64 + 16*h);
                 for (int n = 0; n < 5; n++) {
-                    DP[c][h][n] = add_digit_neon(DP[c][h][n], x, m);
+                    const uint8x16_t d = digit_neon(x);
+                    DP[c][h][n] = p == 0 ? d : vmlaq_u8(d, DP[c][h][n], three);
                     if (n < 4) {
                         x = vmulq_u8(x, three);
                     }
@@ -1217,7 +1205,8 @@ static void decode_sub_neon(const uint8_t * sb, uint8x16_t W[4][8][4]) {
                 for (int i = 0; i < c; i++) {
                     qx = vmulq_u8(qx, three);
                 }
-                DQ[c][h] = add_digit_neon(DQ[c][h], qx, m);
+                const uint8x16_t d = digit_neon(qx);
+                DQ[c][h] = p == 0 ? d : vmlaq_u8(d, DQ[c][h], three);
             }
         }
     }
@@ -1504,12 +1493,10 @@ static void group_dot1_p5_neon(const uint8_t * grp, int64_t nsub, const act_chun
     }
 }
 
-// digit 0 of every fraction byte x (0..4): (x >= 52) + (x >= 103) + (x >= 154) + (x >= 205)
+// digit 0 of every fraction byte x (0..4), (x >= 52) + (x >= 103) + (x >= 154) + (x >= 205), as (5 x) >> 8: x + x/4
+// halved, then the top three bits (three operations; the four compares took eight)
 static inline uint8x16_t p5_digit_neon(uint8x16_t x) {
-    uint8x16_t d = vsubq_u8(vdupq_n_u8(0), vcgeq_u8(x, vdupq_n_u8(52)));
-    d = vsubq_u8(d, vcgeq_u8(x, vdupq_n_u8(103)));
-    d = vsubq_u8(d, vcgeq_u8(x, vdupq_n_u8(154)));
-    return vsubq_u8(d, vcgeq_u8(x, vdupq_n_u8(205)));
+    return vshrq_n_u8(vhaddq_u8(x, vshrq_n_u8(x, 2)), 5);
 }
 
 // a P5 sub-block's digits (codes plus 2), W[c][q][k] as decode_sub_neon's, weights 4q .. 4q+3 in order
