@@ -71,8 +71,23 @@ static uint64_t fnv1a(const void * p, size_t n) {
     return h;
 }
 
+// the filter: one text a case's name must hold, or several separated by '|'
 static bool wanted(const std::string & name) {
-    return g_opt.filter.empty() || name.find(g_opt.filter) != std::string::npos;
+    if (g_opt.filter.empty()) {
+        return true;
+    }
+    size_t from = 0;
+    while (from <= g_opt.filter.size()) {
+        size_t to = g_opt.filter.find('|', from);
+        if (to == std::string::npos) {
+            to = g_opt.filter.size();
+        }
+        if (to > from && name.find(g_opt.filter.substr(from, to - from)) != std::string::npos) {
+            return true;
+        }
+        from = to + 1;
+    }
+    return false;
 }
 
 static bool has_group(const char * group) {
@@ -140,7 +155,8 @@ static void time_output(const std::string & name, ggml_context * cg, ggml_tensor
 }
 
 //
-// products: MUL_MAT and MUL_MAT_ID over weights in the CPU backend's repacked form, and MUL_MAT over F16 weights
+// products: MUL_MAT and MUL_MAT_ID over weights in the CPU backend's repacked form, and MUL_MAT over float weights
+// (F16, BF16, F32)
 //
 
 static ggml_backend_buffer_type_t repack_buffer_type() {
@@ -158,10 +174,31 @@ static ggml_backend_buffer_type_t repack_buffer_type() {
     return found;
 }
 
-// random codes, and a scale in the range of a trained tensor at every place a block holds one; F16: values of the
-// size of trained weights
+static bool is_float_type(ggml_type type) {
+    return type == GGML_TYPE_F16 || type == GGML_TYPE_BF16 || type == GGML_TYPE_F32;
+}
+
+// random codes, and a scale in the range of a trained tensor at every place a block holds one; float types: values of
+// the size of trained weights
 static void fill_weights(ggml_tensor * w, std::mt19937 & rng) {
     const ggml_type type = w->type;
+    if (type == GGML_TYPE_BF16 || type == GGML_TYPE_F32) {
+        std::vector<float> values(ggml_nelements(w));
+        std::normal_distribution<float> nd(0.0f, 0.02f);
+        for (float & v : values) {
+            v = nd(rng);
+        }
+        if (type == GGML_TYPE_F32) {
+            ggml_backend_tensor_set(w, values.data(), 0, ggml_nbytes(w));
+            return;
+        }
+        std::vector<ggml_bf16_t> half(values.size());
+        for (size_t i = 0; i < values.size(); i++) {
+            half[i] = ggml_fp32_to_bf16(values[i]);
+        }
+        ggml_backend_tensor_set(w, half.data(), 0, ggml_nbytes(w));
+        return;
+    }
     if (type == GGML_TYPE_F16) {
         std::vector<ggml_fp16_t> values(ggml_nelements(w));
         std::normal_distribution<float> nd(0.0f, 0.02f);
@@ -218,8 +255,8 @@ static void run_product(const product & p, ggml_backend_buffer_type_t repack) {
     std::mt19937 rng(1234);
     ggml_context * cw = new_context(4);
     ggml_tensor * w = p.n_expert ? ggml_new_tensor_3d(cw, p.type, p.n_in, p.n_out, p.n_expert) : ggml_new_tensor_2d(cw, p.type, p.n_in, p.n_out);
-    // F16 weights have no repacked form: they stay in a plain buffer
-    const bool plain = p.type == GGML_TYPE_F16;
+    // float weights have no repacked form: they stay in a plain buffer
+    const bool plain = is_float_type(p.type);
     ggml_backend_buffer_t bw = ggml_backend_alloc_ctx_tensors_from_buft(cw, plain ? ggml_backend_cpu_buffer_type() : repack);
     if (!plain && w->extra == nullptr) {
         printf("SKIP %s %s: this build has no repacked form for the tensor\n", g_opt.label.c_str(), product_name(p, p.tokens[0]).c_str());
@@ -294,6 +331,18 @@ static void run_products() {
         { GGML_TYPE_T3_3,  2048,   512,  64, 8, { 512, 1 } },
         // the F16 matrix that scores the experts of a token
         { GGML_TYPE_F16,   2048,   256,   0, 0, { 512, 64, 8, 1 } },
+        // BF16 and F32 matrices of the sizes of a model's projections
+        { GGML_TYPE_BF16,  5632,   128,   0, 0, { 512, 8, 1 } },
+        { GGML_TYPE_BF16,  5120,   512,   0, 0, { 512, 1 } },
+        { GGML_TYPE_F32,   2048,   256,   0, 0, { 512, 8, 1 } },
+        { GGML_TYPE_F32,    256,    64,   0, 0, { 512, 1 } },
+        // rows 7168 and 3584 wide, a head of many rows at one token, and expert blocks with 16 experts a token at
+        // 9, 4 and 1 tokens an expert
+        { GGML_TYPE_U27_1, 7168,  3584,   0, 0, { 512, 8, 1 } },
+        { GGML_TYPE_U27_1, 3584,  7168,   0, 0, { 512, 1 } },
+        { GGML_TYPE_U27_1, 7168,  8192,   0, 0, { 1 } },
+        { GGML_TYPE_T3_2,  3584,  3072,  64, 16, { 36, 16, 1 } },
+        { GGML_TYPE_T3_2,  3072,  3584,  64, 16, { 36, 16, 1 } },
     };
     for (const product & p : products) {
         run_product(p, repack);

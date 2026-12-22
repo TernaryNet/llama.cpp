@@ -24,7 +24,7 @@ on:
         required: true
         default: "probe,products"
       filter:
-        description: "Only the cases whose name contains this text"
+        description: "Only the cases whose name contains this text (several texts separated by |: any of them)"
         required: false
         default: ""
       rounds:
