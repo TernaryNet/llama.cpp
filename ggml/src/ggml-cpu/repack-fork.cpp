@@ -74,8 +74,11 @@
 #define GGML_FORK_REPACK 1
 #define GGML_FORK_REPACK_NEON 1
 #include <arm_neon.h>
-#if defined(__ARM_FEATURE_MATMUL_INT8) && !defined(FORK_NEON_NO_MMLA)
-// and the int8 matrix multiply (smmla) for the digit form: two rows by two columns an instruction
+#if defined(__ARM_FEATURE_MATMUL_INT8) && !defined(FORK_NEON_NO_MMLA) && (!defined(__APPLE__) || defined(FORK_NEON_MMLA))
+// and the int8 matrix multiply (smmla) for the digit form: two rows by two columns an instruction. A build for Apple
+// silicon (the extension is there from the M2 on) keeps the dot product forms, the ones timed on an M1: an earlier smmla
+// tile measured 15 to 30 % slower than the dot product tile on an M4, and these forms have not been timed there.
+// FORK_NEON_MMLA turns them on to time them; FORK_NEON_NO_MMLA turns them off on any processor.
 #define GGML_FORK_REPACK_MMLA 1
 #endif
 #if defined(__ARM_FEATURE_SME)
