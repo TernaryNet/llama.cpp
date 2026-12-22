@@ -26,12 +26,20 @@ struct fwht_case {
     int64_t     rows;
 };
 
+// the number of set bits, portable: the GCC and Clang popcount builtin is not in MSVC, and std::popcount is C++20
+static int popcount64(uint64_t x) {
+    x = x - ((x >> 1) & 0x5555555555555555ULL);
+    x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
+    x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+    return (int) ((x * 0x0101010101010101ULL) >> 56);
+}
+
 static std::vector<float> hadamard(int64_t n) {
     std::vector<float> h(n*n);
     const float s = 1.0f/sqrtf((float) n);
     for (int64_t i = 0; i < n; ++i) {
         for (int64_t j = 0; j < n; ++j) {
-            h[i*n + j] = (__builtin_popcountll(i & j) & 1) ? -s : s;
+            h[i*n + j] = (popcount64((uint64_t) (i & j)) & 1) ? -s : s;
         }
     }
     return h;
