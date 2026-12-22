@@ -701,6 +701,19 @@ int main(int argc, char ** argv) {
             record("MUL_MAT n=40 M=160 rerun", run_case(backend, repack_buft, tc.type, tc.K, 160, 0, 0, 0, 40, false, rng, o));
             record("MUL_MAT_ID tok=80 M=160 rerun", run_case(backend, repack_buft, tc.type, tc.K, 160, 6, 4, 4, 80, false, rng, o));
         }
+        // one thread has every group: whole blocks of the groups that take turns on a column block's activations, then
+        // a part block (10 groups), for one column block and for two (70 columns)
+        {
+            case_opts o;
+            o.exact = true;
+            ggml_backend_cpu_set_n_threads(backend, 1);
+            for (int64_t n : {9, 70}) {
+                record(("MUL_MAT n=" + std::to_string(n) + " M=160 exact 1 thread").c_str(),
+                       run_case(backend, repack_buft, tc.type, tc.K, 160, 0, 0, 0, n, false, rng, o));
+            }
+            record("MUL_MAT_ID tok=80 M=160 exact 1 thread", run_case(backend, repack_buft, tc.type, tc.K, 160, 6, 4, 4, 80, false, rng, o));
+            ggml_backend_cpu_set_n_threads(backend, 4);
+        }
         // 80 tokens: experts with 32 columns or more (the SME path on SME builds)
         for (int64_t ntok : {1, 5, 9, 33, 80}) {
             for (int64_t ne11 : {(int64_t) 1, (int64_t) 4}) {
@@ -788,6 +801,8 @@ int main(int argc, char ** argv) {
                     record(("MUL_MAT M=" + std::to_string(M) + " n=64 exact 1 thread").c_str(),
                            run_case(backend, repack_buft, tc.type, tc.K, M, 0, 0, 0, 64, false, rng, o));
                 }
+                // blocks of groups, then the padded group
+                record("MUL_MAT M=150 n=70 exact 1 thread", run_case(backend, repack_buft, tc.type, tc.K, 150, 0, 0, 0, 70, false, rng, o));
                 ggml_backend_cpu_set_n_threads(backend, 4);
                 o.exact = false;
                 o.inplace = true;

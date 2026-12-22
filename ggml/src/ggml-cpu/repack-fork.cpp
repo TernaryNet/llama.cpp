@@ -31,7 +31,8 @@
 // sub-block scale (the generic's order, as vec_dot); for T3_3 summed over chunks 0, 1 times d[0], then over chunks 2, 3
 // times d[1] (the order of the x86 vec_dot).
 // From a few columns on (DIGIT_MIN) a sub-block is instead decoded once to code bytes, 16 rows by 4 weights a vector,
-// and each column costs 8 vpdpbusd a chunk (group_dot_digits): the same integer sums and float order.
+// and each column costs 8 vpdpbusd a chunk (groups_dot_digits): the same integer sums and float order. Its loops are
+// blocked over columns and groups (COL_BLOCK, GROUP_BLOCK) so that the activations in use stay in cache.
 // AVX2 takes the digit form (group_dot_n of the AVX2 section), with vpmaddubsw (vpdpbusd with AVX-VNNI); with AVX-VNNI
 // one column (decode) takes the telescoped form instead (group_dot1_t2).
 // P5_1 is the same in base 5: d_n = (5 x_n) >> 8 with x_n = 5^n f mod 256, so 256 d_n = 5 x_n - x_{n+1}, two vpdpbusd
@@ -57,6 +58,7 @@
 #include <algorithm>
 #include <cstring>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
@@ -182,6 +184,30 @@ static void act_row(const float * x, act_chunk * a, int64_t K, bool natural) {
 
 // ----------------------------------------------------------------------------------------------------------------------
 // the source layout of a sub-block
+
+// act_chunks from one column's activations to the next: one more than its chunks. Rows of K = 2048 would be 4096 bytes
+// apart and a column block's chunks would all land in the same L1 sets (64 lines on 8 or 12 ways); an odd number of
+// lines apart, they spread over all of them.
+static constexpr int64_t act_stride(int64_t K) {
+    return K/32 + 1;
+}
+
+// The digit forms (several columns): COL_BLOCK columns share one decode of a sub-block, and GROUP_BLOCK groups take
+// turns on one sub-block of the block's activations (COL_BLOCK x 256 bytes = 16 KB), which then come from L1 or L2
+// for all but the first of them instead of every group streaming all the columns' activations again (for a 512-token
+// prompt of 2048-wide rows that is 2 MB a group). The block's sums are kept in a scratch (GROUP_BLOCK x COL_BLOCK x
+// 64 bytes) and stored once: the outputs' own columns are a multiple of 4096 bytes apart for the usual row counts and
+// would share L1 sets. A block whose activations fit in L1 whole (a few columns, short rows) keeps one group a pass:
+// nothing to gain, and the weights stay one stream.
+// Measured on a Golden Cove server core (L1 48 KB, L2 2 MB), one thread, U27_2 [2048 -> 2048], 512 tokens: 8 groups
+// 14.7 ms, 4 groups 14.9, 16 groups 15.0; blocks of 32 or 128 columns 15.2 - 15.8; one group a pass (and the columns
+// 4096 bytes apart) 18.3 - 19.0.
+static constexpr int    COL_BLOCK    = 64;
+static constexpr int    GROUP_BLOCK  = 8;
+static constexpr size_t GROUP_L1_ACT = 16*1024;
+static inline int64_t group_block(int nc_block, int64_t nsub) {
+    return (size_t) nc_block*nsub*4*64 <= GROUP_L1_ACT ? 1 : GROUP_BLOCK;
+}
 
 struct type_desc {
     ggml_type type;
@@ -679,10 +705,10 @@ static void decode_sub(const uint8_t * sb, __m512i W[4][8]) {
     }
 }
 
-// NT columns against a decoded sub-block s: out[j] += (sum over chunks of sumi * d8) * D (D[0] for chunks 0, 1 and
-// D[1] for chunks 2, 3 when HALVES)
+// NT columns against a decoded sub-block s: column j's 16 sums at o + 16 j += (sum over chunks of sumi * d8) * D (D[0]
+// for chunks 0, 1 and D[1] for chunks 2, 3 when HALVES)
 template <int NT, bool HALVES>
-static void digit_tile(const __m512i W[4][8], int offset, const act_chunk * const * act, int64_t s, const __m512 * D, float * const * out) {
+static void digit_tile(const __m512i W[4][8], int offset, const act_chunk * const * act, int64_t s, const __m512 * D, float * o) {
     __m512 fsum[NT];
     for (int j = 0; j < NT; j++) {
         fsum[j] = _mm512_setzero_ps();
@@ -704,13 +730,13 @@ static void digit_tile(const __m512i W[4][8], int offset, const act_chunk * cons
         }
         if (HALVES && c == 1) {
             for (int j = 0; j < NT; j++) {
-                _mm512_storeu_ps(out[j], _mm512_fmadd_ps(fsum[j], D[0], _mm512_loadu_ps(out[j])));
+                _mm512_store_ps(o + ROWS*j, _mm512_fmadd_ps(fsum[j], D[0], _mm512_load_ps(o + ROWS*j)));
                 fsum[j] = _mm512_setzero_ps();
             }
         }
     }
     for (int j = 0; j < NT; j++) {
-        _mm512_storeu_ps(out[j], _mm512_fmadd_ps(fsum[j], D[1], _mm512_loadu_ps(out[j])));
+        _mm512_store_ps(o + ROWS*j, _mm512_fmadd_ps(fsum[j], D[1], _mm512_load_ps(o + ROWS*j)));
     }
 }
 
@@ -841,9 +867,18 @@ static void decode_sub_p5(const uint8_t * sb, __m512i W[4][8]) {
     }
 }
 
-typedef void (*digit_tile_fn)(const __m512i W[4][8], int, const act_chunk * const *, int64_t, const __m512 *, float * const *);
+typedef void (*digit_tile_fn)(const __m512i W[4][8], int, const act_chunk * const *, int64_t, const __m512 *, float *);
 
 static constexpr int DIGIT_TILE  = 8;
+
+// fn[n - 1] = digit_tile<n>, n = 1 .. DIGIT_TILE
+template <bool HALVES>
+struct digit_tiles {
+    digit_tile_fn fn[DIGIT_TILE];
+    template <size_t... I>
+    constexpr digit_tiles(std::index_sequence<I...>) : fn{ digit_tile<(int) I + 1, HALVES>... } {}
+    constexpr digit_tiles() : digit_tiles(std::make_index_sequence<DIGIT_TILE>{}) {}
+};
 // U5: code vector q of chunk c = its nibble array's low nibbles (codes 0-31), then the high (32-63), with bit 4 from the
 // bit-4 bytes (bit q of each byte). 16-bit shifts are safe here: after the mask, bit 4 of a byte only ever comes from
 // its own byte for the shifts 4 - q (q <= 4) and q - 4 (q > 4).
@@ -864,38 +899,48 @@ static void decode_sub_u5(const uint8_t * sb, __m512i W[4][8]) {
     }
 }
 
-static constexpr int DIGIT_BLOCK = 64;  // columns sharing one decode of the group (their activations stay in L2)
-
+// ng groups (gbytes apart) against nc columns; out[j] + g*ROWS are group g's 16 rows of column j. The blocks: see
+// COL_BLOCK. Each (group, column) sum is formed in the same order whatever the block sizes.
 template <int NPARTS, int SCALE>
-static void group_dot_digits(int nc, const uint8_t * grp, int64_t nsub, const act_chunk * const * act, float * const * out) {
+static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out) {
     constexpr size_t SCALE_BYTES = scale_bytes(SCALE);
     constexpr size_t SB_BYTES    = SCALE_BYTES + part_bytes(NPARTS) + pad_bytes(NPARTS);
     constexpr int offset = code_offset(NPARTS);
-    constexpr bool H = SCALE == SC_F16X2;
-    static const digit_tile_fn fns[DIGIT_TILE] = {
-        digit_tile<1, H>, digit_tile<2, H>, digit_tile<3, H>, digit_tile<4, H>,
-        digit_tile<5, H>, digit_tile<6, H>, digit_tile<7, H>, digit_tile<8, H>,
-    };
+    static constexpr digit_tiles<SCALE == SC_F16X2> tiles;
     alignas(64) __m512i W[4][8];
-    for (int j = 0; j < nc; j++) {
-        _mm512_storeu_ps(out[j], _mm512_setzero_ps());
-    }
-    for (int jb = 0; jb < nc; jb += DIGIT_BLOCK) {
-        const int je = std::min(nc, jb + DIGIT_BLOCK);
-        for (int64_t s = 0; s < nsub; s++) {
-            const uint8_t * sb = grp + s*SB_BYTES;
-            __m512 D[2];
-            sub_scales<SCALE>(sb, D);
-            if constexpr (NPARTS == P5) {
-                decode_sub_p5<SCALE>(sb, W);
-            } else if constexpr (NPARTS == U5) {
-                decode_sub_u5<SCALE>(sb, W);
-            } else {
-                decode_sub<NPARTS, SCALE>(sb, W);
+    alignas(64) float acc[GROUP_BLOCK][COL_BLOCK][ROWS];
+    const int64_t GB = group_block(std::min(nc, COL_BLOCK), nsub);
+    for (int64_t gb = 0; gb < ng; gb += GB) {
+        const int64_t ge = std::min(ng, gb + GB);
+        for (int jb = 0; jb < nc; jb += COL_BLOCK) {
+            const int je = std::min(nc, jb + COL_BLOCK);
+            for (int64_t g = gb; g < ge; g++) {
+                for (int j = jb; j < je; j++) {
+                    _mm512_store_ps(acc[g - gb][j - jb], _mm512_setzero_ps());
+                }
             }
-            for (int j0 = jb; j0 < je; j0 += DIGIT_TILE) {
-                const int n = std::min(DIGIT_TILE, je - j0);
-                fns[n - 1](W, offset, act + j0, s, D, out + j0);
+            for (int64_t s = 0; s < nsub; s++) {
+                for (int64_t g = gb; g < ge; g++) {
+                    const uint8_t * sb = grp + g*gbytes + s*SB_BYTES;
+                    __m512 D[2];
+                    sub_scales<SCALE>(sb, D);
+                    if constexpr (NPARTS == P5) {
+                        decode_sub_p5<SCALE>(sb, W);
+                    } else if constexpr (NPARTS == U5) {
+                        decode_sub_u5<SCALE>(sb, W);
+                    } else {
+                        decode_sub<NPARTS, SCALE>(sb, W);
+                    }
+                    for (int j0 = jb; j0 < je; j0 += DIGIT_TILE) {
+                        const int n = std::min(DIGIT_TILE, je - j0);
+                        tiles.fn[n - 1](W, offset, act + j0, s, D, acc[g - gb][j0 - jb]);
+                    }
+                }
+            }
+            for (int64_t g = gb; g < ge; g++) {
+                for (int j = jb; j < je; j++) {
+                    _mm512_storeu_ps(out[j] + g*ROWS, _mm512_load_ps(acc[g - gb][j - jb]));
+                }
             }
         }
     }
@@ -917,20 +962,22 @@ static constexpr group_dot_fn group_dot_of() {
     }
 }
 
+// whether nc columns take the digit form
+template <int NPARTS>
+static constexpr bool digit_form(int nc) {
+    // U5's codes cost a few operations a vector to unpack: the digit form from one column
+    return NPARTS == U5 || nc >= (NPARTS == P5 ? DIGIT_MIN_P5 : DIGIT_MIN[NPARTS == P5 || NPARTS == U5 ? 0 : NPARTS - 1]);
+}
+
 template <int NPARTS, int SCALE>
 static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chunk * const * act, float * const * out) {
-    if constexpr (NPARTS == U5) {
-        // U5's codes cost a few operations a vector to unpack: the digit form from one column
-        group_dot_digits<NPARTS, SCALE>(nc, grp, nsub, act, out);
-    } else {
+    if (digit_form<NPARTS>(nc)) {
+        groups_dot_digits<NPARTS, SCALE>(nc, 1, grp, 0, nsub, act, out);
+    } else if constexpr (NPARTS != U5) {
         static const group_dot_fn fns[4] = {
             group_dot_of<NPARTS, SCALE, 1>(), group_dot_of<NPARTS, SCALE, 2>(),
             group_dot_of<NPARTS, SCALE, 3>(), group_dot_of<NPARTS, SCALE, 4>(),
         };
-        if (nc >= (NPARTS == P5 ? DIGIT_MIN_P5 : DIGIT_MIN[NPARTS == P5 ? 0 : NPARTS - 1])) {
-            group_dot_digits<NPARTS, SCALE>(nc, grp, nsub, act, out);
-            return;
-        }
         for (int j0 = 0; j0 < nc; j0 += 4) {
             const int n = nc - j0 < 4 ? nc - j0 : 4;
             fns[n - 1](grp, nsub, act + j0, out + j0);
@@ -1146,11 +1193,11 @@ static void decode_sub_neon(const uint8_t * sb, uint8x16_t W[4][8][4]) {
     }
 }
 
-// NT columns against a decoded sub-block s: out[j] += (sum over chunks of sumi * d8) * D (D[0] for chunks 0, 1 and
-// D[1] for chunks 2, 3 when HALVES)
+// NT columns against a decoded sub-block s: column j's 16 sums at o + 16 j += (sum over chunks of sumi * d8) * D (D[0]
+// for chunks 0, 1 and D[1] for chunks 2, 3 when HALVES)
 template <int NT, bool HALVES>
 static void digit_tile_neon(const uint8x16_t W[4][8][4], int offset, const act_chunk * const * act, int64_t s,
-                            const float32x4_t D[2][4], float * const * out) {
+                            const float32x4_t D[2][4], float * o) {
     float32x4_t fsum[NT][4];
     for (int j = 0; j < NT; j++) {
         for (int k = 0; k < 4; k++) {
@@ -1178,7 +1225,7 @@ static void digit_tile_neon(const uint8x16_t W[4][8][4], int offset, const act_c
         if (HALVES && c == 1) {
             for (int j = 0; j < NT; j++) {
                 for (int k = 0; k < 4; k++) {
-                    vst1q_f32(out[j] + 4*k, vfmaq_f32(vld1q_f32(out[j] + 4*k), fsum[j][k], D[0][k]));
+                    vst1q_f32(o + ROWS*j + 4*k, vfmaq_f32(vld1q_f32(o + ROWS*j + 4*k), fsum[j][k], D[0][k]));
                     fsum[j][k] = vdupq_n_f32(0.0f);
                 }
             }
@@ -1186,7 +1233,7 @@ static void digit_tile_neon(const uint8x16_t W[4][8][4], int offset, const act_c
     }
     for (int j = 0; j < NT; j++) {
         for (int k = 0; k < 4; k++) {
-            vst1q_f32(out[j] + 4*k, vfmaq_f32(vld1q_f32(out[j] + 4*k), fsum[j][k], D[1][k]));
+            vst1q_f32(o + ROWS*j + 4*k, vfmaq_f32(vld1q_f32(o + ROWS*j + 4*k), fsum[j][k], D[1][k]));
         }
     }
 }
@@ -1397,52 +1444,71 @@ static constexpr int digit_min_neon(int nparts) {
 }
 // (U5 takes its unpacked codes from one column: group_dot1_u5_neon, then the digit form)
 static constexpr int DIGIT_TILE_NEON  = 2;
-static constexpr int DIGIT_BLOCK_NEON = 64;
 
+// whether nc columns take the digit form
+template <int NPARTS>
+static constexpr bool digit_form(int nc) {
+    return NPARTS == U5 ? nc > 1 : nc >= digit_min_neon(NPARTS);
+}
+
+// ng groups (gbytes apart) against nc columns; out[j] + g*ROWS are group g's 16 rows of column j. The blocks: see
+// COL_BLOCK. Each (group, column) sum is formed in the same order whatever the block sizes.
 template <int NPARTS, int SCALE>
-static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chunk * const * act, float * const * out) {
+static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out) {
     constexpr size_t SCALE_BYTES = scale_bytes(SCALE);
     constexpr size_t SB_BYTES    = SCALE_BYTES + part_bytes(NPARTS) + pad_bytes(NPARTS);
     constexpr int offset = code_offset(NPARTS);
-    if constexpr (NPARTS == U5) {
-        if (nc == 1) {
-            group_dot1_u5_neon<SCALE>(grp, nsub, act[0], out[0]);
-            return;
-        }
-    } else if (nc < digit_min_neon(NPARTS)) {
-        for (int j = 0; j < nc; j++) {
-            if constexpr (NPARTS == P5) {
-                group_dot1_p5_neon<SCALE>(grp, nsub, act[j], out[j]);
-            } else {
-                group_dot1_neon<NPARTS, SCALE>(grp, nsub, act[j], out[j]);
+    uint8x16_t W[4][8][4];
+    alignas(64) float acc[GROUP_BLOCK][COL_BLOCK][ROWS];
+    const int64_t GB = group_block(std::min(nc, COL_BLOCK), nsub);
+    for (int64_t gb = 0; gb < ng; gb += GB) {
+        const int64_t ge = std::min(ng, gb + GB);
+        for (int jb = 0; jb < nc; jb += COL_BLOCK) {
+            const int je = std::min(nc, jb + COL_BLOCK);
+            memset(acc, 0, (size_t) (ge - gb)*sizeof(acc[0]));
+            for (int64_t s = 0; s < nsub; s++) {
+                for (int64_t g = gb; g < ge; g++) {
+                    const uint8_t * sb = grp + g*gbytes + s*SB_BYTES;
+                    float32x4_t D[2][4];
+                    sub_scales_neon<SCALE>(sb, D);
+                    if constexpr (NPARTS == P5) {
+                        decode_sub_p5_neon<SCALE>(sb, W);
+                    } else if constexpr (NPARTS == U5) {
+                        decode_sub_u5_neon<SCALE>(sb, W);
+                    } else {
+                        decode_sub_neon<NPARTS, SCALE>(sb, W);
+                    }
+                    int j0 = jb;
+                    for (; j0 + DIGIT_TILE_NEON <= je; j0 += DIGIT_TILE_NEON) {
+                        digit_tile_neon<DIGIT_TILE_NEON, SCALE == SC_F16X2>(W, offset, act + j0, s, D, acc[g - gb][j0 - jb]);
+                    }
+                    if (j0 < je) {
+                        digit_tile_neon<1, SCALE == SC_F16X2>(W, offset, act + j0, s, D, acc[g - gb][j0 - jb]);
+                    }
+                }
+            }
+            for (int64_t g = gb; g < ge; g++) {
+                for (int j = jb; j < je; j++) {
+                    memcpy(out[j] + g*ROWS, acc[g - gb][j - jb], ROWS*sizeof(float));
+                }
             }
         }
+    }
+}
+
+template <int NPARTS, int SCALE>
+static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chunk * const * act, float * const * out) {
+    if (digit_form<NPARTS>(nc)) {
+        groups_dot_digits<NPARTS, SCALE>(nc, 1, grp, 0, nsub, act, out);
         return;
     }
-    uint8x16_t W[4][8][4];
     for (int j = 0; j < nc; j++) {
-        memset(out[j], 0, ROWS*sizeof(float));
-    }
-    for (int jb = 0; jb < nc; jb += DIGIT_BLOCK_NEON) {
-        const int je = std::min(nc, jb + DIGIT_BLOCK_NEON);
-        for (int64_t s = 0; s < nsub; s++) {
-            const uint8_t * sb = grp + s*SB_BYTES;
-            float32x4_t D[2][4];
-            sub_scales_neon<SCALE>(sb, D);
-            if constexpr (NPARTS == P5) {
-                decode_sub_p5_neon<SCALE>(sb, W);
-            } else if constexpr (NPARTS == U5) {
-                decode_sub_u5_neon<SCALE>(sb, W);
-            } else {
-                decode_sub_neon<NPARTS, SCALE>(sb, W);
-            }
-            int j0 = jb;
-            for (; j0 + DIGIT_TILE_NEON <= je; j0 += DIGIT_TILE_NEON) {
-                digit_tile_neon<DIGIT_TILE_NEON, SCALE == SC_F16X2>(W, offset, act + j0, s, D, out + j0);
-            }
-            if (j0 < je) {
-                digit_tile_neon<1, SCALE == SC_F16X2>(W, offset, act + j0, s, D, out + j0);
-            }
+        if constexpr (NPARTS == P5) {
+            group_dot1_p5_neon<SCALE>(grp, nsub, act[j], out[j]);
+        } else if constexpr (NPARTS == U5) {
+            group_dot1_u5_neon<SCALE>(grp, nsub, act[j], out[j]);
+        } else {
+            group_dot1_neon<NPARTS, SCALE>(grp, nsub, act[j], out[j]);
         }
     }
 }
@@ -1908,10 +1974,10 @@ static inline void chunk_dot2(const __m256i Wc[8][2], const act_chunk * const * 
 #endif
 }
 
-// NT columns against a decoded sub-block s: out[j] (row halves) += (sum over chunks of sumi * d8) * D (D[0] for
-// chunks 0, 1 and D[1] for chunks 2, 3 when HALVES)
+// NT columns against a decoded sub-block s: column j's sums at o + 16 j (row halves) += (sum over chunks of sumi * d8)
+// * D (D[0] for chunks 0, 1 and D[1] for chunks 2, 3 when HALVES)
 template <int NT, int NPARTS, bool HALVES>
-static void digit_tile2(const __m256i W[4][8][2], int offset, const act_chunk * const * act, int64_t s, const __m256 D[2][2], float * const * out) {
+static void digit_tile2(const __m256i W[4][8][2], int offset, const act_chunk * const * act, int64_t s, const __m256 D[2][2], float * o) {
     __m256 fsum[NT][2];
     for (int j = 0; j < NT; j++) {
         fsum[j][0] = fsum[j][1] = _mm256_setzero_ps();
@@ -1932,7 +1998,7 @@ static void digit_tile2(const __m256i W[4][8][2], int offset, const act_chunk * 
         if (HALVES && c == 1) {
             for (int j = 0; j < NT; j++) {
                 for (int h = 0; h < 2; h++) {
-                    _mm256_storeu_ps(out[j] + 8*h, _mm256_fmadd_ps(fsum[j][h], D[0][h], _mm256_loadu_ps(out[j] + 8*h)));
+                    _mm256_store_ps(o + ROWS*j + 8*h, _mm256_fmadd_ps(fsum[j][h], D[0][h], _mm256_load_ps(o + ROWS*j + 8*h)));
                     fsum[j][h] = _mm256_setzero_ps();
                 }
             }
@@ -1940,7 +2006,7 @@ static void digit_tile2(const __m256i W[4][8][2], int offset, const act_chunk * 
     }
     for (int j = 0; j < NT; j++) {
         for (int h = 0; h < 2; h++) {
-            _mm256_storeu_ps(out[j] + 8*h, _mm256_fmadd_ps(fsum[j][h], D[1][h], _mm256_loadu_ps(out[j] + 8*h)));
+            _mm256_store_ps(o + ROWS*j + 8*h, _mm256_fmadd_ps(fsum[j][h], D[1][h], _mm256_load_ps(o + ROWS*j + 8*h)));
         }
     }
 }
@@ -2151,14 +2217,80 @@ static void group_dot1_p5_t2(const uint8_t * grp, int64_t nsub, const act_chunk 
 }
 #endif
 
-static constexpr int DIGIT_TILE2  = 2;
-static constexpr int DIGIT_BLOCK2 = 64;
+// columns a tile. Measured on a Golden Cove core, one thread, U27_2 [2048 -> 2048], 512 tokens, ms: with AVX-VNNI 2
+// columns 24.4, 3 22.8, 4 21.5, 6 22.5; without 2 columns 32.4, 3 30.4, 4 30.3 (the tile's sums stay in the 16
+// registers up to 4 columns with AVX-VNNI)
+static constexpr int DIGIT_TILE2  = 4;
 
+typedef void (*digit_tile2_fn)(const __m256i (*)[8][2], int, const act_chunk * const *, int64_t, const __m256 (*)[2], float *);
+
+// fn[n - 1] = digit_tile2<n>, n = 1 .. DIGIT_TILE2
+template <int NPARTS, bool HALVES>
+struct digit_tiles2 {
+    digit_tile2_fn fn[DIGIT_TILE2];
+    template <size_t... I>
+    constexpr digit_tiles2(std::index_sequence<I...>) : fn{ digit_tile2<(int) I + 1, NPARTS, HALVES>... } {}
+    constexpr digit_tiles2() : digit_tiles2(std::make_index_sequence<DIGIT_TILE2>{}) {}
+};
+
+// whether nc columns take the digit form
+template <int NPARTS>
+static constexpr bool digit_form(int nc) {
+    return nc > 1;
+}
+
+// ng groups (gbytes apart) against nc columns; out[j] + g*ROWS are group g's 16 rows of column j (see the AVX-512
+// groups_dot_digits for the block order)
 template <int NPARTS, int SCALE>
-static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chunk * const * act, float * const * out) {
+static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out) {
     constexpr size_t SCALE_BYTES = scale_bytes(SCALE);
     constexpr size_t SB_BYTES    = SCALE_BYTES + part_bytes(NPARTS) + pad_bytes(NPARTS);
     constexpr int offset = code_offset(NPARTS);
+    constexpr bool H = SCALE == SC_F16X2;
+    static constexpr digit_tiles2<NPARTS, H> tiles;
+    alignas(32) __m256i W[4][8][2];
+    alignas(32) float acc[GROUP_BLOCK][COL_BLOCK][ROWS];
+    const int64_t GB = group_block(std::min(nc, COL_BLOCK), nsub);
+    for (int64_t gb = 0; gb < ng; gb += GB) {
+        const int64_t ge = std::min(ng, gb + GB);
+        for (int jb = 0; jb < nc; jb += COL_BLOCK) {
+            const int je = std::min(nc, jb + COL_BLOCK);
+            for (int64_t g = gb; g < ge; g++) {
+                for (int j = jb; j < je; j++) {
+                    _mm256_store_ps(acc[g - gb][j - jb], _mm256_setzero_ps());
+                    _mm256_store_ps(acc[g - gb][j - jb] + 8, _mm256_setzero_ps());
+                }
+            }
+            for (int64_t s = 0; s < nsub; s++) {
+                for (int64_t g = gb; g < ge; g++) {
+                    const uint8_t * sb = grp + g*gbytes + s*SB_BYTES;
+                    __m256 D[2][2];
+                    sub_scales2<SCALE>(sb, D);
+                    decode_sub2<NPARTS, SCALE>(sb, W);
+                    int j0 = jb;
+                    for (; j0 + DIGIT_TILE2 <= je; j0 += DIGIT_TILE2) {
+                        digit_tile2<DIGIT_TILE2, NPARTS, H>(W, offset, act + j0, s, D, acc[g - gb][j0 - jb]);
+                    }
+                    if (j0 < je) {
+                        tiles.fn[je - j0 - 1](W, offset, act + j0, s, D, acc[g - gb][j0 - jb]);
+                    }
+                }
+            }
+            // row halves -> rows
+            for (int64_t g = gb; g < ge; g++) {
+                for (int j = jb; j < je; j++) {
+                    const __m256 h0 = _mm256_load_ps(acc[g - gb][j - jb]);
+                    const __m256 h1 = _mm256_load_ps(acc[g - gb][j - jb] + 8);
+                    _mm256_storeu_ps(out[j] + g*ROWS,     _mm256_permute2f128_ps(h0, h1, 0x20));
+                    _mm256_storeu_ps(out[j] + g*ROWS + 8, _mm256_permute2f128_ps(h0, h1, 0x31));
+                }
+            }
+        }
+    }
+}
+
+template <int NPARTS, int SCALE>
+static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chunk * const * act, float * const * out) {
     if (nc == 1) {
 #if defined(__AVXVNNI__)
         if constexpr (NPARTS == P5) {
@@ -2172,39 +2304,30 @@ static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chu
         group_dot1_2<NPARTS, SCALE>(grp, nsub, act[0], out[0]);
         return;
     }
-    alignas(32) __m256i W[4][8][2];
-    for (int j = 0; j < nc; j++) {
-        _mm256_storeu_ps(out[j], _mm256_setzero_ps());
-        _mm256_storeu_ps(out[j] + 8, _mm256_setzero_ps());
-    }
-    for (int jb = 0; jb < nc; jb += DIGIT_BLOCK2) {
-        const int je = std::min(nc, jb + DIGIT_BLOCK2);
-        for (int64_t s = 0; s < nsub; s++) {
-            const uint8_t * sb = grp + s*SB_BYTES;
-            __m256 D[2][2];
-            sub_scales2<SCALE>(sb, D);
-            decode_sub2<NPARTS, SCALE>(sb, W);
-            int j0 = jb;
-            for (; j0 + DIGIT_TILE2 <= je; j0 += DIGIT_TILE2) {
-                digit_tile2<DIGIT_TILE2, NPARTS, SCALE == SC_F16X2>(W, offset, act + j0, s, D, out + j0);
-            }
-            if (j0 < je) {
-                digit_tile2<1, NPARTS, SCALE == SC_F16X2>(W, offset, act + j0, s, D, out + j0);
-            }
-        }
-    }
-    // row halves -> rows
-    for (int j = 0; j < nc; j++) {
-        const __m256 h0 = _mm256_loadu_ps(out[j]);
-        const __m256 h1 = _mm256_loadu_ps(out[j] + 8);
-        _mm256_storeu_ps(out[j],     _mm256_permute2f128_ps(h0, h1, 0x20));
-        _mm256_storeu_ps(out[j] + 8, _mm256_permute2f128_ps(h0, h1, 0x31));
-    }
+    groups_dot_digits<NPARTS, SCALE>(nc, 1, grp, 0, nsub, act, out);
 }
 
 #endif  // GGML_FORK_REPACK_512
 
 // ----------------------------------------------------------------------------------------------------------------------
+
+// ng whole groups (gbytes apart) against nc columns: out[j] + g*ROWS are group g's 16 rows of column j
+static constexpr int FEW_COLS = 4;  // more columns than this are always in the digit form
+template <int NPARTS, int SCALE>
+static void groups_dot_n(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out) {
+    if (digit_form<NPARTS>(nc)) {
+        groups_dot_digits<NPARTS, SCALE>(nc, ng, grp, gbytes, nsub, act, out);
+        return;
+    }
+    GGML_ASSERT(nc <= FEW_COLS);
+    float * o[FEW_COLS];
+    for (int64_t g = 0; g < ng; g++) {
+        for (int j = 0; j < nc; j++) {
+            o[j] = out[j] + g*ROWS;
+        }
+        group_dot_n<NPARTS, SCALE>(nc, grp + g*gbytes, nsub, act, o);
+    }
+}
 
 template <int NPARTS, int SCALE>
 class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
@@ -2213,7 +2336,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
   public:
     explicit tensor_traits(ggml_type type) : td{type, NPARTS, SCALE} {}
 
-    static size_t act_row_size(int64_t K) { return (size_t) (K/QK8_0)*sizeof(act_chunk); }
+    static size_t act_row_size(int64_t K) { return (size_t) act_stride(K)*sizeof(act_chunk); }
 
     // a repacked row: nb[1], except for a layout that grows (a 2-D U27_1 in U27_2's groups)
     static size_t row_bytes(int64_t nsub) {
@@ -2354,7 +2477,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         const int64_t ngroup = (ne01 + ROWS - 1)/ROWS;
         const int64_t r2     = ne12/ne02;
         const size_t  ncf    = sme_cols_floats(ne11, ne00);
-        float * A = (float *) GGML_PAD((uintptr_t) (act + ggml_nrows(src1)*nchunk), 64);
+        float * A = (float *) GGML_PAD((uintptr_t) (act + ggml_nrows(src1)*act_stride(ne00)), 64);
         std::vector<const act_chunk *> acols(ne11);
         std::vector<float *> outs(ne11);
         std::vector<float> tail;
@@ -2364,7 +2487,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         for (int64_t task = params->ith; task < ne12*nq; task += params->nth) {
             const int64_t i12 = task/nq, q = task % nq;
             for (int64_t i11 = 0; i11 < ne11; i11++) {
-                acols[i11] = act + (i11 + i12*ne11)*nchunk;
+                acols[i11] = act + (i11 + i12*ne11)*act_stride(ne00);
             }
             pack_sme((int) ne11, acols.data(), nchunk, A + i12*ncf, (int) (4*q), (int) (4*q + 4));
         }
@@ -2384,7 +2507,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
             const uint8_t * w = (const uint8_t *) src0->data + (i12/r2)*nb02 + g*gbytes;
             if (i12 != last_i12) {
                 for (int64_t i11 = 0; i11 < ne11; i11++) {
-                    acols[i11] = act + (i11 + i12*ne11)*nchunk;
+                    acols[i11] = act + (i11 + i12*ne11)*act_stride(ne00);
                 }
                 last_i12 = i12;
             }
@@ -2407,6 +2530,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         const int64_t K = src1->ne[0];
         const int64_t ncols = ggml_nrows(src1);
         const int64_t nchunk = K/QK8_0;
+        const int64_t stride = act_stride(K);
         auto col_x = [&](int64_t col) {
             const int64_t i11 = col % src1->ne[1];
             const int64_t i12 = (col / src1->ne[1]) % src1->ne[2];
@@ -2415,7 +2539,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         };
         if (ncols >= params->nth) {
             for (int64_t col = params->ith; col < ncols; col += params->nth) {
-                act_row(col_x(col), act + col*nchunk, K, NPARTS == P5 || NPARTS == U5);
+                act_row(col_x(col), act + col*stride, K, NPARTS == P5 || NPARTS == U5);
             }
         } else {
             // fewer columns than threads (decode): every thread converts its slice of each column's chunks, instead of
@@ -2423,7 +2547,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
             const int64_t c0 = (params->ith*nchunk)/params->nth;
             const int64_t c1 = ((params->ith + 1)*nchunk)/params->nth;
             for (int64_t col = 0; col < ncols && c0 < c1; col++) {
-                act_row(col_x(col) + c0*QK8_0, act + col*nchunk + c0, (c1 - c0)*QK8_0, NPARTS == P5 || NPARTS == U5);
+                act_row(col_x(col) + c0*QK8_0, act + col*stride + c0, (c1 - c0)*QK8_0, NPARTS == P5 || NPARTS == U5);
             }
         }
         return act;
@@ -2448,7 +2572,6 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
 #endif
         ggml_barrier(params->threadpool);
 
-        const int64_t nchunk = ne00/QK8_0;
         const int64_t nsub   = ne00/SUB;
         const size_t  gbytes = group_bytes(src0);
         // the last group of a 2-D weight padded to 16 rows included
@@ -2456,19 +2579,25 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         const int64_t r2     = ne12/ne02;
         const int64_t g0 = (params->ith*ngroup)/params->nth;
         const int64_t g1 = ((params->ith + 1)*ngroup)/params->nth;
+        // this thread's whole groups end at gw; a weight padded to 16 rows has one more group, the last thread's
+        const int64_t gw = std::min(g1, ne01/ROWS);
         std::vector<const act_chunk *> acols(ne11);
         std::vector<float *> outs(ne11);
         std::vector<float> tail;
         for (int64_t i12 = 0; i12 < ne12; i12++) {
             const uint8_t * w = (const uint8_t *) src0->data + (i12/r2)*nb02;
             for (int64_t i11 = 0; i11 < ne11; i11++) {
-                acols[i11] = act + (i11 + i12*ne11)*nchunk;
+                acols[i11] = act + (i11 + i12*ne11)*act_stride(ne00);
+                outs[i11]  = (float *) ((char *) dst->data + i11*nb1 + i12*nb2) + g0*ROWS;
             }
-            for (int64_t g = g0; g < g1; g++) {
-                const int64_t rem = group_outs(dst, i12, g, outs, tail);
-                group_dot_n<NPARTS, SCALE>((int) ne11, w + g*gbytes, nsub, acols.data(), outs.data());
+            if (g0 < gw) {
+                groups_dot_n<NPARTS, SCALE>((int) ne11, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data());
+            }
+            if (gw < g1) {
+                const int64_t rem = group_outs(dst, i12, gw, outs, tail);
+                group_dot_n<NPARTS, SCALE>((int) ne11, w + gw*gbytes, nsub, acols.data(), outs.data());
                 if (rem) {
-                    flush_tail(dst, i12, g, rem, tail);
+                    flush_tail(dst, i12, gw, rem, tail);
                 }
             }
         }
@@ -2487,14 +2616,13 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
 
         const int64_t n_ids  = ids->ne[0];
         const int64_t n_as   = ne02;
-        const int64_t nchunk = ne00/QK8_0;
         const int64_t nsub   = ne00/SUB;
         const size_t  gbytes = group_bytes(src0);
         // the last group of a 2-D weight padded to 16 rows included (MUL_MAT_ID on it: one expert)
         const int64_t ngroup = (ne01 + ROWS - 1)/ROWS;
 
         act_chunk * act = convert_src1(params, src1);
-        int64_t * counts = (int64_t *) GGML_PAD((uintptr_t) (act + ggml_nrows(src1)*nchunk), 64);
+        int64_t * counts = (int64_t *) GGML_PAD((uintptr_t) (act + ggml_nrows(src1)*act_stride(ne00)), 64);
         int32_t * slots  = (int32_t *) (counts + n_as);  // [n_as][ne12*n_ids] of (id, token)
         const int64_t cap = ne12*n_ids;
 
@@ -2552,10 +2680,10 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                     outs.resize(cnt);
                     for (int64_t k = 0; k < cnt; k++) {
                         const int32_t * sl = slots + 2*(e*cap + k);
-                        acols[k] = act + ((sl[0] % ne11) + sl[1]*ne11)*nchunk;
+                        acols[k] = act + ((sl[0] % ne11) + sl[1]*ne11)*act_stride(ne00);
                     }
                     // the SME tasks are the first thread's before n_sme (with one thread: every big expert's)
-                    A = params->ith == 0 && cur < n_sme ? pack_thread((int) cnt, acols.data(), nchunk) : nullptr;
+                    A = params->ith == 0 && cur < n_sme ? pack_thread((int) cnt, acols.data(), ne00/QK8_0) : nullptr;
                     last_e = e;
                 }
                 for (int64_t k = 0; k < cnt; k++) {
@@ -2583,6 +2711,8 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
 
         const int64_t g0 = (params->ith*ngroup)/params->nth;
         const int64_t g1 = ((params->ith + 1)*ngroup)/params->nth;
+        // this thread's whole groups end at gw; a weight padded to 16 rows has one more group, the last thread's
+        const int64_t gw = std::min(g1, ne01/ROWS);
         std::vector<const act_chunk *> acols;
         std::vector<float *> outs, real;
         std::vector<float> tail;
@@ -2594,15 +2724,21 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
             acols.resize(cnt);
             outs.resize(cnt);
             const uint8_t * w = (const uint8_t *) src0->data + e*nb02;
-            for (int64_t g = g0; g < g1; g++) {
+            for (int64_t k = 0; k < cnt; k++) {
+                const int32_t * sl = slots + 2*(e*cap + k);
+                const int64_t id = sl[0], t = sl[1];
+                acols[k] = act + ((id % ne11) + t*ne11)*act_stride(ne00);
+                outs[k]  = (float *) ((char *) dst->data + id*nb1 + t*nb2) + g0*ROWS;
+            }
+            if (g0 < gw) {
+                groups_dot_n<NPARTS, SCALE>((int) cnt, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data());
+            }
+            if (gw < g1) {
                 for (int64_t k = 0; k < cnt; k++) {
-                    const int32_t * sl = slots + 2*(e*cap + k);
-                    const int64_t id = sl[0], t = sl[1];
-                    acols[k] = act + ((id % ne11) + t*ne11)*nchunk;
-                    outs[k]  = (float *) ((char *) dst->data + id*nb1 + t*nb2) + g*ROWS;
+                    outs[k] += (gw - g0)*ROWS;
                 }
-                const int64_t rem = slot_tail(ne01, g, outs, real, tail);
-                group_dot_n<NPARTS, SCALE>((int) cnt, w + g*gbytes, nsub, acols.data(), outs.data());
+                const int64_t rem = slot_tail(ne01, gw, outs, real, tail);
+                group_dot_n<NPARTS, SCALE>((int) cnt, w + gw*gbytes, nsub, acols.data(), outs.data());
                 if (rem) {
                     slot_tail_flush(rem, real, tail);
                 }
