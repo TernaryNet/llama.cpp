@@ -44,6 +44,14 @@ struct fuse_case {
     std::function<std::vector<double>()> ref;                // a float64 result: the gate with ref_tol, else -v only
 };
 
+// the number of set bits, portable: the GCC and Clang popcount builtin is not in MSVC, and std::popcount is C++20
+static int popcount64(uint64_t x) {
+    x = x - ((x >> 1) & 0x5555555555555555ULL);
+    x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
+    x = (x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL;
+    return (int) ((x * 0x0101010101010101ULL) >> 56);
+}
+
 static std::vector<float> to_f32(ggml_tensor * t) {
     std::vector<float> out(ggml_nelements(t));
     std::vector<uint8_t> raw(ggml_nbytes(t));
@@ -1088,7 +1096,7 @@ static void add_fwht_quant_cases(std::vector<fuse_case> & cases) {
                         std::vector<float> v(nb*nb);
                         for (int64_t i = 0; i < nb; ++i) {
                             for (int64_t j = 0; j < nb; ++j) {
-                                v[i*nb + j] = (__builtin_popcountll(i & j) & 1 ? -1.0f : 1.0f)/sqrtf((float) nb);
+                                v[i*nb + j] = (popcount64((uint64_t) (i & j)) & 1 ? -1.0f : 1.0f)/sqrtf((float) nb);
                             }
                         }
                         ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));

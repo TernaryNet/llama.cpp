@@ -143,22 +143,15 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template & 
     });
 
     if (has_response_format || use_tools) {
-        data.grammar_lazy = !has_response_format && inputs.tool_choice != COMMON_CHAT_TOOL_CHOICE_REQUIRED;
+        // not lazy, also for tool_choice "auto": what tells a tool call from a thinking or text block is the piece after
+        // the header, so a trigger could only fire on that piece and the first piece of the name would be sampled with no
+        // constraint. a name no offered tool starts with (a tool of an earlier turn) then left the grammar nothing to
+        // accept. the grammar of the whole turn constrains the piece after every header instead; the generation prompt,
+        // the first header for Inkling 1, is fed to it
+        data.grammar_lazy = false;
         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
             data.parser.build_grammar(builder, data.grammar_lazy);
         });
-
-        if (data.grammar_lazy) {
-            // a header followed by text and not by a content token is a tool call, the grammar starts at the name
-            data.grammar_triggers = {
-                { COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN, "<\\|message_model\\|>([^<])" },
-            };
-            // Inkling 1: the first header is in the generation prompt, and a lazy grammar does not get the prompt.
-            // an output that starts with no content token is a tool call. not for a continuation, it starts with text
-            if (!inputs.has_continuation()) {
-                data.grammar_triggers.push_back({ COMMON_GRAMMAR_TRIGGER_TYPE_PATTERN_FULL, "[^<]+" });
-            }
-        }
     }
 
     return data;
