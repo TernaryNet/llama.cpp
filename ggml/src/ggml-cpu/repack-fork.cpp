@@ -1514,8 +1514,8 @@ static inline void pair_store_neon(const float * a, float * o0, float * o1) {
 static inline uint8x16_t p5_pairs_neon(const uint8_t * cd, uint8x16_t a, uint8x16_t b, int k) {
     static const uint8_t k_idx[16]  = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1 };
     static const uint8_t k_bits[16] = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
-    const uint8x16_t one = vdupq_n_u8(1);
-    uint8x16_t p = vorrq_u8(vshlq_n_u8(vandq_u8(a, one), 3), vshlq_n_u8(vandq_u8(b, one), 4));
+    // bit 0 of a under b, moved up 3: bits 3 and 4. Bits 5 to 7 hold bits of b until the masks' bits replace them.
+    uint8x16_t p = vshlq_n_u8(vsliq_n_u8(a, b, 1), 3);
     for (int m = 0; m < 3; m++) {
         // the mask's bits 16k .. 16k+15 (two bytes: a wider read could pass the end of the tensor)
         uint16_t v;
@@ -1649,21 +1649,29 @@ static void decode_sub_u5_neon(const uint8_t * sb, uint8x16_t W[4][8][4]) {
     }
 }
 
-// code vectors Q of the 4 row quads of a U5 chunk against lane Q of one column, side by side (one column of U27_1 and
-// U27_2 against quad by quad: 1.04 to 1.10 on Neoverse N2, 1.01 to 1.03 on Apple M1)
+// One column takes a 5-bit field u as the signed byte u - 16: the field's nibble under a high nibble of ones when bit
+// 4 is clear. That is two operations a vector (a test of the inverted bit 4, then a bit select for the low nibbles or
+// a shift-insert for the high ones) where the code u takes three. The level u - 13 is that byte + 3, and the 3 goes
+// with the activations' sum into the start of the chunk's sum (U5_ONE_OFFSET): the same integer sum.
+static constexpr int U5_ONE_OFFSET = 16 - code_offset(U5);
+
+// vectors Q of the 4 row quads of a U5 chunk (nhb: the inverted bit-4 bytes) against lane Q of one column, side by side
+// (one column of U27_1 and U27_2 against quad by quad: 1.04 to 1.10 on Neoverse N2, 1.01 to 1.03 on Apple M1)
 template <int Q>
-static inline void u5_level_neon(const uint8_t * cd, const uint8x16_t hb[4], int8x16_t y, int32x4_t t[4]) {
+static inline void u5_level_neon(const uint8_t * cd, const uint8x16_t nhb[4], int8x16_t y, int32x4_t t[4]) {
     for (int k = 0; k < 4; k++) {
-        t[k] = vdotq_laneq_s32(t[k], s8(u5_codes_neon(cd, Q, k, hb[k])), y, Q & 3);
+        const uint8x16_t nib = vld1q_u8(cd + 32*Q + 16*(k & 1));
+        const uint8x16_t top = vtstq_u8(nhb[k], vdupq_n_u8((uint8_t) (1 << Q)));
+        const uint8x16_t w   = k < 2 ? vbslq_u8(vdupq_n_u8(0x0F), nib, top) : vsriq_n_u8(top, nib, 4);
+        t[k] = vdotq_laneq_s32(t[k], s8(w), y, Q & 3);
     }
 }
 
-// one column of a U5 group: each row quad's 8 code vectors unpacked into registers and used at once (the digit form's
+// one column of a U5 group: each row quad's 8 vectors unpacked into registers and used at once (the digit form's
 // sums and float order)
 template <int SCALE>
 static void group_dot1_u5_neon(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + U5_PART_BYTES;
-    constexpr int offset = code_offset(U5);
     float32x4_t acc[4];
     for (int k = 0; k < 4; k++) {
         acc[k] = zero_f32();
@@ -1683,11 +1691,11 @@ static void group_dot1_u5_neon(const uint8_t * grp, int64_t nsub, const act_chun
             const uint8_t * cd = sb + scale_bytes(SCALE) + U5_CHUNK*c;
             // the sums' start is stored once and loaded by each (own_load)
             alignas(16) int32_t start[4];
-            vst1q_s32(start, vdupq_n_s32(SUM_BIAS_BITS - offset*a.ysum));
+            vst1q_s32(start, vdupq_n_s32(SUM_BIAS_BITS + U5_ONE_OFFSET*a.ysum));
             uint8x16_t hb[4];
             int32x4_t  t[4];
             for (int k = 0; k < 4; k++) {
-                hb[k] = vld1q_u8(cd + 256 + 16*k);
+                hb[k] = vmvnq_u8(vld1q_u8(cd + 256 + 16*k));
                 t[k]  = vld1q_s32(own_load(start));
             }
             u5_level_neon<0>(cd, hb, y0, t);
