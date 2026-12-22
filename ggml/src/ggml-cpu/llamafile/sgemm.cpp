@@ -627,8 +627,52 @@ class tinyBLAS {
         }
     }
 
+#if defined(__aarch64__)
+    // fork: gemm_bloc<4, RN> with every sum in a variable of its own. Every sum is formed by the same operations in
+    // the same order, so the bits are those of gemm_bloc. From its arrays GCC (13 and 15) keeps 20 of the 24 sums of
+    // the 4 by 6 tile in memory on aarch64, where there is a register for each.
+    template <int RN>
+    inline void gemm_bloc4(int64_t ii, int64_t jj) {
+#define SGEMM_SUMS(j) [[maybe_unused]] D c##j##0 = {}, c##j##1 = {}, c##j##2 = {}, c##j##3 = {};
+        SGEMM_SUMS(0) SGEMM_SUMS(1) SGEMM_SUMS(2) SGEMM_SUMS(3) SGEMM_SUMS(4) SGEMM_SUMS(5)
+#undef SGEMM_SUMS
+        for (int64_t l = 0; l + KN <= k; l += KN) {
+            const V a0 = load<V>(A + lda * (ii + 0) + l);
+            const V a1 = load<V>(A + lda * (ii + 1) + l);
+            const V a2 = load<V>(A + lda * (ii + 2) + l);
+            const V a3 = load<V>(A + lda * (ii + 3) + l);
+#define SGEMM_COLUMN(j) \
+            if constexpr (RN > j) { \
+                const V b = load<V>(B + ldb * (jj + j) + l); \
+                c##j##0 = madd(a0, b, c##j##0); \
+                c##j##1 = madd(a1, b, c##j##1); \
+                c##j##2 = madd(a2, b, c##j##2); \
+                c##j##3 = madd(a3, b, c##j##3); \
+            }
+            SGEMM_COLUMN(0) SGEMM_COLUMN(1) SGEMM_COLUMN(2) SGEMM_COLUMN(3) SGEMM_COLUMN(4) SGEMM_COLUMN(5)
+#undef SGEMM_COLUMN
+        }
+#define SGEMM_STORE(j) \
+        if constexpr (RN > j) { \
+            C[ldc * (jj + j) + (ii + 0)] = hsum(c##j##0); \
+            C[ldc * (jj + j) + (ii + 1)] = hsum(c##j##1); \
+            C[ldc * (jj + j) + (ii + 2)] = hsum(c##j##2); \
+            C[ldc * (jj + j) + (ii + 3)] = hsum(c##j##3); \
+        }
+        SGEMM_STORE(0) SGEMM_STORE(1) SGEMM_STORE(2) SGEMM_STORE(3) SGEMM_STORE(4) SGEMM_STORE(5)
+#undef SGEMM_STORE
+    }
+#endif
+
     template <int RM, int RN>
     inline void gemm_bloc(int64_t ii, int64_t jj) {
+#if defined(__aarch64__)
+        // fork: see gemm_bloc4
+        if constexpr (RM == 4 && RN <= 6) {
+            gemm_bloc4<RN>(ii, jj);
+            return;
+        }
+#endif
         D Cv[RN][RM] = {};
         for (int64_t l = 0; l + KN <= k; l += KN) {
             // help compiler for op order.
