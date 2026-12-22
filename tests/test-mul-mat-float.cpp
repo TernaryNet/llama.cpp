@@ -92,7 +92,7 @@ static float rand_act(value_mode mode) {
 static bool batch_invariant(ggml_type type) {
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(_MSC_VER)
     // these weights take the matrix kernel at every number of columns, or the dot product at every one
-    return type == GGML_TYPE_F16;
+    return type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
 #else
     (void) type;
     return false;
