@@ -833,10 +833,12 @@ static inline void sub_scales(const uint8_t * sb, __m512 D[2]) {
     }
 }
 
-// groups a tile, at most, and columns a tile by its groups: 16 sums. Two multipliers of 5 cycles' latency need 10 at the
-// least. 12 sums would leave registers for all their floats, but are up to 8 % slower from 7 columns on (Golden Cove)
+// groups a tile, at most and for a number of columns, and columns a tile by its groups: up to 15 sums. Two multipliers of
+// 5 cycles' latency need 10 at the least, and 16 sums with their floats leave a compiler too few registers: GCC's code for
+// Zen 4 then loads a code vector again for every column (on Zen 5 the tiles of 16 sums take 1.2 times as long)
 static constexpr int TILE_NG = 4;
-static constexpr int tile_cols(int ng) { return 16/ng; }
+static constexpr int tile_groups(int nc) { return nc < 4 || nc == 6 ? TILE_NG : 3; }
+static constexpr int tile_cols(int ng) { return 15/ng; }
 
 // fsum[j][g] += (the sum over chunk c's 32 weights of code times activation) * d8, for NG groups' code vectors W[g][c]
 // and NT columns' activations a[j][c]. One broadcast of an activation word serves all the groups, one load of a code
@@ -969,7 +971,8 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
     alignas(64) __m512i W[TILE_NG][4][8];
     alignas(64) float acc[GROUP_BLOCK][COL_BLOCK][ROWS];
     // at least a tile's groups a pass
-    const int64_t GB = std::max<int64_t>(TILE_NG, group_block(std::min(nc, COL_BLOCK), nsub));
+    const int     ntg = tile_groups(nc);
+    const int64_t GB  = std::max<int64_t>(ntg, group_block(std::min(nc, COL_BLOCK), nsub));
     // blocks of about the same size: none of a single group or column beside full ones
     const int64_t ngb = (ng + GB - 1)/GB;
     const int     ncb = (nc + COL_BLOCK - 1)/COL_BLOCK;
@@ -984,7 +987,7 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
             }
             for (int64_t s = 0; s < nsub; s++) {
                 for (int64_t g = gb; g < ge; ) {
-                    const int n_g = tile_step((int) (ge - g), TILE_NG);
+                    const int n_g = tile_step((int) (ge - g), ntg);
                     __m512 D[2][TILE_NG];
                     for (int i = 0; i < n_g; i++) {
                         const uint8_t * sb = grp + (g + i)*gbytes + s*SB_BYTES;
