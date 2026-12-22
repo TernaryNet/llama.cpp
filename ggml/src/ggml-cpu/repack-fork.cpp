@@ -1040,6 +1040,18 @@ static const uint8_t k_pq_mul[4][2][16] = {
 
 static inline int8x16_t s8(uint8x16_t v) { return vreinterpretq_s8_u8(v); }
 
+// A chunk's integer sum t as a float without a conversion. The sum starts at the bits of the float 2^23 + 2^22; with
+// |t| < 2^22 its bits are then the float 2^23 + 2^22 + t, and taking the bias off is exact: the value a conversion
+// gives, and so the same bits in every result. A conversion of 4 floats (scvtf) is two operations of the one unit that
+// converts on Neoverse N2 and V3 (measured: one every two cycles); a subtract is one operation of either unit.
+static constexpr int32_t SUM_BIAS_BITS = 0x4B400000;
+static constexpr float   SUM_BIAS      = 12582912.0f;
+// the largest sum: 32 weights, codes to 40, activations to 127 (128 would fit too)
+static_assert(32*40*128 < (1 << 22), "a chunk's sum fits under the bias");
+static inline float32x4_t sum_f32(int32x4_t t) {
+    return vsubq_f32(vreinterpretq_f32_s32(t), vdupq_n_f32(SUM_BIAS));
+}
+
 // One level of a telescoped sum, the 4 row quads side by side: A += x y, x *= m, B += x y, against lane LANE of y.
 // A row quad's sums are chains of dot products and its x is a chain of multiplies. Written a level at a time over the
 // 4 quads, a core has 8 dot products and 4 multiplies to run at any time. Against quad by quad, one column of T3_2,
@@ -1096,7 +1108,7 @@ static void group_dot1_neon(const uint8_t * grp, int64_t nsub, const act_chunk *
             act_vecs(a, y0, y1);
             int32x4_t tot[4];
             for (int k = 0; k < 4; k++) {
-                tot[k] = vdupq_n_s32(0);
+                tot[k] = vdupq_n_s32(SUM_BIAS_BITS);
             }
             for (int p = 0; p < NPARTS; p++) {
                 const uint8_t * pd   = sb + SCALE_BYTES + p*PART_BYTES;
@@ -1128,7 +1140,7 @@ static void group_dot1_neon(const uint8_t * grp, int64_t nsub, const act_chunk *
                 }
             }
             for (int k = 0; k < 4; k++) {
-                fsum[k] = vfmaq_n_f32(fsum[k], vcvtq_f32_s32(tot[k]), a.d);
+                fsum[k] = vfmaq_n_f32(fsum[k], sum_f32(tot[k]), a.d);
             }
             if (SCALE == SC_F16X2 && c == 1) {
                 for (int k = 0; k < 4; k++) {
@@ -1252,7 +1264,7 @@ static void digit_tile_neon(const uint8x16_t W[4][8][4], int offset, const act_c
             const act_chunk & a = act[j][4*s + c];
             act_vecs(a, y0[j], y1[j]);
             for (int k = 0; k < 4; k++) {
-                t[j][k] = vdupq_n_s32(-offset*a.ysum);
+                t[j][k] = vdupq_n_s32(SUM_BIAS_BITS - offset*a.ysum);
             }
         }
         digit_level_neon<NT, 0>(W[c], y0, t);
@@ -1266,7 +1278,7 @@ static void digit_tile_neon(const uint8x16_t W[4][8][4], int offset, const act_c
         for (int j = 0; j < NT; j++) {
             const float d = act[j][4*s + c].d;
             for (int k = 0; k < 4; k++) {
-                fsum[j][k] = vfmaq_n_f32(fsum[j][k], vcvtq_f32_s32(t[j][k]), d);
+                fsum[j][k] = vfmaq_n_f32(fsum[j][k], sum_f32(t[j][k]), d);
             }
         }
         if (HALVES && c == 1) {
@@ -1463,7 +1475,7 @@ static void group_dot1_u5_neon(const uint8_t * grp, int64_t nsub, const act_chun
             int32x4_t  t[4];
             for (int k = 0; k < 4; k++) {
                 hb[k] = vld1q_u8(cd + 256 + 16*k);
-                t[k]  = vdupq_n_s32(-offset*a.ysum);
+                t[k]  = vdupq_n_s32(SUM_BIAS_BITS - offset*a.ysum);
             }
             u5_level_neon<0>(cd, hb, y0, t);
             u5_level_neon<1>(cd, hb, y0, t);
@@ -1474,7 +1486,7 @@ static void group_dot1_u5_neon(const uint8_t * grp, int64_t nsub, const act_chun
             u5_level_neon<6>(cd, hb, y1, t);
             u5_level_neon<7>(cd, hb, y1, t);
             for (int k = 0; k < 4; k++) {
-                fsum[k] = vfmaq_n_f32(fsum[k], vcvtq_f32_s32(t[k]), a.d);
+                fsum[k] = vfmaq_n_f32(fsum[k], sum_f32(t[k]), a.d);
             }
             if (SCALE == SC_F16X2 && c == 1) {
                 for (int k = 0; k < 4; k++) {
