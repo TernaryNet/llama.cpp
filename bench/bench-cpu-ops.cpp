@@ -414,7 +414,7 @@ static void run_ops() {
 }
 
 //
-// probe: the core's clock, and the latency and throughput of sdot and fmla
+// probe: the core's clock, and the latency and throughput of sdot, fmla and the other instructions of the kernels
 //
 
 #if defined(BENCH_HAVE_PROBE)
@@ -489,6 +489,70 @@ static float fmla_chains(int64_t n) {
     return vgetq_lane_f32(s, 0);
 }
 
+// Other instructions of the kernels, one a round on each of C accumulators: with one accumulator a round takes the
+// instruction's latency, with 16 the core runs as many a cycle as it has units for the instruction.
+#define BENCH_SAME(v) (v)
+#define BENCH_DUP_F32(x) vdupq_n_f32(1.0f)
+#define BENCH_DECLS(TYPE, DUP)                                                                                        \
+    TYPE acc0 = DUP(1), acc1 = DUP(2), acc2 = DUP(3), acc3 = DUP(4), acc4 = DUP(5), acc5 = DUP(6), acc6 = DUP(7),    \
+         acc7 = DUP(8), acc8 = DUP(9), acc9 = DUP(10), acc10 = DUP(11), acc11 = DUP(12), acc12 = DUP(13),            \
+         acc13 = DUP(14), acc14 = DUP(15), acc15 = DUP(16);
+// the empty asm statement after a step keeps the compiler from merging the steps of two rounds
+#define BENCH_STEP_OP(k, OP) if (C > k) { acc##k = OP(acc##k); __asm__ volatile("" : "+w"(acc##k)); }
+#define BENCH_STEPS(OP)                                                                                               \
+    BENCH_STEP_OP(0, OP) BENCH_STEP_OP(1, OP) BENCH_STEP_OP(2, OP) BENCH_STEP_OP(3, OP) BENCH_STEP_OP(4, OP)         \
+    BENCH_STEP_OP(5, OP) BENCH_STEP_OP(6, OP) BENCH_STEP_OP(7, OP) BENCH_STEP_OP(8, OP) BENCH_STEP_OP(9, OP)         \
+    BENCH_STEP_OP(10, OP) BENCH_STEP_OP(11, OP) BENCH_STEP_OP(12, OP) BENCH_STEP_OP(13, OP) BENCH_STEP_OP(14, OP)    \
+    BENCH_STEP_OP(15, OP)
+#define BENCH_FOLD_OP(k, REINT) if (C > k) { s = veorq_u8(s, REINT(acc##k)); }
+#define BENCH_FOLDS(REINT)                                                                                            \
+    BENCH_FOLD_OP(0, REINT) BENCH_FOLD_OP(1, REINT) BENCH_FOLD_OP(2, REINT) BENCH_FOLD_OP(3, REINT)                  \
+    BENCH_FOLD_OP(4, REINT) BENCH_FOLD_OP(5, REINT) BENCH_FOLD_OP(6, REINT) BENCH_FOLD_OP(7, REINT)                  \
+    BENCH_FOLD_OP(8, REINT) BENCH_FOLD_OP(9, REINT) BENCH_FOLD_OP(10, REINT) BENCH_FOLD_OP(11, REINT)                \
+    BENCH_FOLD_OP(12, REINT) BENCH_FOLD_OP(13, REINT) BENCH_FOLD_OP(14, REINT) BENCH_FOLD_OP(15, REINT)
+#define BENCH_OP_CHAINS(NAME, TYPE, DUP, REINT, OP)                                                                   \
+    template <int C>                                                                                                  \
+    static uint64_t NAME(int64_t n) {                                                                                 \
+        TYPE a = DUP(3);                                                                                              \
+        TYPE b = DUP(5);                                                                                              \
+        BENCH_DECLS(TYPE, DUP)                                                                                        \
+        __asm__ volatile("" : "+w"(a));                                                                               \
+        for (int64_t i = 0; i < n; i++) {                                                                             \
+            __asm__ volatile("" : "+w"(b));                                                                           \
+            BENCH_STEPS(OP)                                                                                           \
+        }                                                                                                             \
+        uint8x16_t s = vdupq_n_u8(0);                                                                                 \
+        BENCH_FOLDS(REINT)                                                                                            \
+        return vgetq_lane_u64(vreinterpretq_u64_u8(s), 0) + vgetq_lane_u64(vreinterpretq_u64_u8(REINT(a)), 0);        \
+    }
+
+#define BENCH_OP_IADD(acc)  vaddq_s32(acc, b)
+#define BENCH_OP_IMUL(acc)  vmulq_u8(acc, b)
+#define BENCH_OP_IMLA(acc)  vmlaq_u8(acc, a, b)
+#define BENCH_OP_SHR(acc)   vshrq_n_u8(acc, 1)
+#define BENCH_OP_CMGE(acc)  vcgeq_u8(acc, b)
+#define BENCH_OP_HADD(acc)  vhaddq_u8(acc, b)
+#define BENCH_OP_AND(acc)   vandq_u8(acc, b)
+#define BENCH_OP_ZIP(acc)   vzip1q_u8(acc, b)
+#define BENCH_OP_UZP(acc)   vuzp1q_u8(acc, b)
+#define BENCH_OP_TBL(acc)   vqtbl1q_u8(acc, b)
+#define BENCH_OP_FADD(acc)  vaddq_f32(acc, b)
+#define BENCH_OP_FMUL(acc)  vmulq_f32(acc, b)
+#define BENCH_OP_SCVTF(acc) vreinterpretq_s32_f32(vcvtq_f32_s32(acc))
+BENCH_OP_CHAINS(iadd_chains,  int32x4_t,   vdupq_n_s32,   vreinterpretq_u8_s32, BENCH_OP_IADD)
+BENCH_OP_CHAINS(imul_chains,  uint8x16_t,  vdupq_n_u8,    BENCH_SAME,           BENCH_OP_IMUL)
+BENCH_OP_CHAINS(imla_chains,  uint8x16_t,  vdupq_n_u8,    BENCH_SAME,           BENCH_OP_IMLA)
+BENCH_OP_CHAINS(shr_chains,   uint8x16_t,  vdupq_n_u8,    BENCH_SAME,           BENCH_OP_SHR)
+BENCH_OP_CHAINS(cmge_chains,  uint8x16_t,  vdupq_n_u8,    BENCH_SAME,           BENCH_OP_CMGE)
+BENCH_OP_CHAINS(hadd_chains,  uint8x16_t,  vdupq_n_u8,    BENCH_SAME,           BENCH_OP_HADD)
+BENCH_OP_CHAINS(and_chains,   uint8x16_t,  vdupq_n_u8,    BENCH_SAME,           BENCH_OP_AND)
+BENCH_OP_CHAINS(zip_chains,   uint8x16_t,  vdupq_n_u8,    BENCH_SAME,           BENCH_OP_ZIP)
+BENCH_OP_CHAINS(uzp_chains,   uint8x16_t,  vdupq_n_u8,    BENCH_SAME,           BENCH_OP_UZP)
+BENCH_OP_CHAINS(tbl_chains,   uint8x16_t,  vdupq_n_u8,    BENCH_SAME,           BENCH_OP_TBL)
+BENCH_OP_CHAINS(fadd_chains,  float32x4_t, BENCH_DUP_F32, vreinterpretq_u8_f32, BENCH_OP_FADD)
+BENCH_OP_CHAINS(fmul_chains,  float32x4_t, BENCH_DUP_F32, vreinterpretq_u8_f32, BENCH_OP_FMUL)
+BENCH_OP_CHAINS(scvtf_chains, int32x4_t,   vdupq_n_s32,   vreinterpretq_u8_s32, BENCH_OP_SCVTF)
+
 static volatile uint64_t g_sink;
 
 // probe-i8mm.cpp
@@ -506,6 +570,14 @@ static bool cpu_has_i8mm() {
 #else
     return false;
 #endif
+}
+
+// one line for C chains of an instruction
+template <class F>
+static void probe_op(const char * name, int chains, double ns_cycle, F && fn) {
+    const int64_t n = 12000000/chains;
+    const double ns = best_ns([&] { g_sink = g_sink + fn(n); }, n*chains);
+    printf("PROBE %s %s=%d ns=%.4f cycles=%.3f\n", g_opt.label.c_str(), name, chains, ns, ns/ns_cycle);
 }
 
 template <int C>
@@ -536,6 +608,23 @@ static void run_probe() {
     probe_chains<8>(ns_cycle, i8mm);
     probe_chains<12>(ns_cycle, i8mm);
     probe_chains<16>(ns_cycle, i8mm);
+#define BENCH_PROBE_C(NAME, C) probe_op(#NAME, C, ns_cycle, [](int64_t n) { return NAME<C>(n); });
+#define BENCH_PROBE(NAME) BENCH_PROBE_C(NAME, 1) BENCH_PROBE_C(NAME, 2) BENCH_PROBE_C(NAME, 4) BENCH_PROBE_C(NAME, 8) BENCH_PROBE_C(NAME, 16)
+    BENCH_PROBE(iadd_chains)
+    BENCH_PROBE(imul_chains)
+    BENCH_PROBE(imla_chains)
+    BENCH_PROBE(shr_chains)
+    BENCH_PROBE(cmge_chains)
+    BENCH_PROBE(hadd_chains)
+    BENCH_PROBE(and_chains)
+    BENCH_PROBE(zip_chains)
+    BENCH_PROBE(uzp_chains)
+    BENCH_PROBE(tbl_chains)
+    BENCH_PROBE(fadd_chains)
+    BENCH_PROBE(fmul_chains)
+    BENCH_PROBE(scvtf_chains)
+#undef BENCH_PROBE
+#undef BENCH_PROBE_C
     fflush(stdout);
 }
 
