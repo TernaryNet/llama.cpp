@@ -90,8 +90,13 @@ static float rand_act(value_mode mode) {
 
 // Whether this build promises that a column's result does not depend on the number of columns computed with it.
 static bool batch_invariant(ggml_type type) {
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(_MSC_VER)
+    // these weights take the matrix kernel at every number of columns, or the dot product at every one
+    return type == GGML_TYPE_F16;
+#else
     (void) type;
     return false;
+#endif
 }
 
 static void set_weight(ggml_tensor * w, int64_t i, float v) {
