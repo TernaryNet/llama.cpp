@@ -88,6 +88,10 @@ static void apply_binary_op(const ggml_compute_params * params, ggml_tensor * ds
             vDSP_op = vDSP_vdiv;
         }
     }
+    // fork: vDSP's quotient is not always the rounded one, and stays what DIV gives
+    const bool src1_is_scalar = ne10 == 1 && (op != op_div || vDSP_op == nullptr);
+#else
+    const bool src1_is_scalar = ne10 == 1;
 #endif
 
     for (int64_t ir = ir0; ir < ir1; ++ir) {
@@ -103,7 +107,7 @@ static void apply_binary_op(const ggml_compute_params * params, ggml_tensor * ds
         const src0_t * src0_ptr = (const src0_t *) ((const char *) src0->data + i03*nb03 + i02*nb02 + i01*nb01);
         const src1_t * src1_ptr = (const src1_t *) ((const char *) src1->data + i13*nb13 + i12*nb12 + i11*nb11);
 
-        if (ne10 == 1) {
+        if (src1_is_scalar) {
             // fork: the loop below would call its inner loop (or vDSP) once an element
             vec_binary_op_scalar<op>(ne00, dst_ptr, src0_ptr, *src1_ptr);
         } else if (is_src1_contiguous_rows) {
