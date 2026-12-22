@@ -11932,6 +11932,190 @@ void ggml_compute_forward_concat_gather0(
 
 // ggml_compute_forward_dsv4_hc_pre
 
+// The sums of the hyper-connection ops (DSV4_HC_PRE, DSV4_HC_POST) are taken in stream order, one multiply-add a
+// stream:
+//     sum = a*b + sum
+// A multiply-add is one fused operation (a single rounding) where the build has an instruction for it, and a product
+// rounded to float followed by an add where it has none:
+//   - vector code takes it from GGML_F32_VEC_FMA: fused with AVX-512, with AVX or SSE3 when the build has FMA, with
+//     NEON and the other extensions that have the instruction; a multiply and an add with AVX or SSE3 without FMA
+//     and with WASM SIMD;
+//   - where the loops here are scalar it is fmaf on the targets that have it as an instruction (SVE and RVV builds;
+//     of the builds with no vector extension those for Arm with FMA, RISC-V with F, PowerPC, s390x and LoongArch),
+//     and a rounded product on the others (x86 with no vector extension, ...), where fmaf is a library call.
+// Left to the compiler, the same scalar loop is fused by some compilers, versions and tunings and not by others;
+// written out, the outputs do not depend on the compiler, on the position of an element in its row or on the split
+// over the threads.
+// (DSV4_HC_POST without comb adds the residual to the rounded product x*post on every build.)
+
+#if defined(_MSC_VER)
+#define GGML_MADD_NOINLINE __declspec(noinline)
+#else
+#define GGML_MADD_NOINLINE __attribute__((noinline))
+#endif
+
+// GGML_MADD_VEC:  the multiply-add goes through the GGML_F32_VEC macros, a whole vector at a time
+// GGML_MADD_FMAF: it is fmaf (scalar loops on a target with the instruction; the scalable vector extensions are
+//                 among them, their loops here are scalar)
+// neither:        a rounded product and an add
+#if defined(__ARM_FEATURE_SVE) || defined(__riscv_v)
+#define GGML_MADD_FMAF
+#elif defined(GGML_SIMD)
+#define GGML_MADD_VEC
+#elif defined(__ARM_FEATURE_FMA) || defined(__riscv_flen) || defined(__powerpc64__) || defined(__s390x__) || \
+      (defined(__loongarch_frlen) && __loongarch_frlen >= 32)
+#define GGML_MADD_FMAF
+#endif
+
+// elements of a row that are worked on at a time: their sums and products stay in L1
+#define GGML_DSV4_HC_PIECE 256
+
+// y[i] = x[i]*v, each product rounded to float. A function of its own: a compiler that saw these products next to
+// the adds that follow them could make fused multiply-adds of the two.
+static GGML_MADD_NOINLINE void ggml_dsv4_hc_mul(const int64_t n, float * GGML_RESTRICT y, const float * GGML_RESTRICT x, const float v) {
+    for (int64_t i = 0; i < n; ++i) {
+        y[i] = x[i]*v;
+    }
+}
+
+#if !defined(GGML_MADD_VEC) && !defined(GGML_MADD_FMAF)
+// y[i] = x[i]*w[i], each product rounded to float, in a function of its own as above
+static GGML_MADD_NOINLINE void ggml_dsv4_hc_mul_vec(const int64_t n, float * GGML_RESTRICT y, const float * GGML_RESTRICT x, const float * GGML_RESTRICT w) {
+    for (int64_t i = 0; i < n; ++i) {
+        y[i] = x[i]*w[i];
+    }
+}
+#endif
+
+// n elements at a stride of nb bytes: in place when they are contiguous, else a copy in buf
+static inline const float * ggml_dsv4_hc_row(const void * data, const size_t nb, const int64_t n, float * buf) {
+    if (nb == sizeof(float)) {
+        return (const float *) data;
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        buf[i] = *(const float *) ((const char *) data + i*nb);
+    }
+    return buf;
+}
+
+// sum[i] = x[i]*w[i] + sum[i] for n elements (at most GGML_DSV4_HC_PIECE); with w == NULL, sum[i] = x[i]*v + sum[i].
+// One multiply-add an element, by the rule above.
+static inline void ggml_dsv4_hc_madd(const int64_t n, float * sum, const float * x, const float * w, const float v) {
+#if defined(GGML_MADD_VEC)
+    const GGML_F32_VEC vv = GGML_F32_VEC_SET1(v);
+
+    int64_t i = 0;
+    for (; i + GGML_F32_EPR <= n; i += GGML_F32_EPR) {
+        const GGML_F32_VEC vs = GGML_F32_VEC_LOAD(sum + i);
+        const GGML_F32_VEC vx = GGML_F32_VEC_LOAD(x + i);
+        const GGML_F32_VEC vw = w ? GGML_F32_VEC_LOAD(w + i) : vv;
+        GGML_F32_VEC_STORE(sum + i, GGML_F32_VEC_FMA(vs, vx, vw));
+    }
+    // the last elements go through padded copies: every element sees the same vector operation
+    if (i < n) {
+        float ts[GGML_F32_EPR] = { 0.0f };
+        float tx[GGML_F32_EPR] = { 0.0f };
+        float tw[GGML_F32_EPR] = { 0.0f };
+        for (int64_t l = 0; i + l < n; ++l) {
+            ts[l] = sum[i + l];
+            tx[l] = x[i + l];
+            tw[l] = w ? w[i + l] : v;
+        }
+        GGML_F32_VEC_STORE(ts, GGML_F32_VEC_FMA(GGML_F32_VEC_LOAD(ts), GGML_F32_VEC_LOAD(tx), GGML_F32_VEC_LOAD(tw)));
+        for (int64_t l = 0; i + l < n; ++l) {
+            sum[i + l] = ts[l];
+        }
+    }
+#elif defined(GGML_MADD_FMAF)
+    if (w) {
+        for (int64_t i = 0; i < n; ++i) {
+            sum[i] = fmaf(x[i], w[i], sum[i]);
+        }
+    } else {
+        for (int64_t i = 0; i < n; ++i) {
+            sum[i] = fmaf(x[i], v, sum[i]);
+        }
+    }
+#else
+    float prod[GGML_DSV4_HC_PIECE];
+    if (w) {
+        ggml_dsv4_hc_mul_vec(n, prod, x, w);
+    } else {
+        ggml_dsv4_hc_mul(n, prod, x, v);
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        sum[i] += prod[i];
+    }
+#endif
+}
+
+// The gate of the gated form, w[i] = 1 / (1 + exp(-g[i])) for n elements.
+// A build with a vector exp (ggml_v_expf: SVE, NEON on aarch64, AVX-512, AVX2 with FMA, SSE2) uses it, which is
+// several times faster than a call of expf an element and differs from it in the last bits; the others call expf.
+// A whole vector at a time, the last elements through a padded copy: an element's gate does not depend on where
+// it is in its row.
+#if defined(__ARM_FEATURE_SVE) && defined(__aarch64__)
+// predicated loads and stores: no padding is needed
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+#define GGML_DSV4_HC_EXP_EPR 4
+static inline void ggml_dsv4_hc_sigmoid_vec(float * w, const float * g) {
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const float32x4_t e   = ggml_v_expf(vsubq_f32(vdupq_n_f32(0.0f), vld1q_f32(g)));
+    vst1q_f32(w, vdivq_f32(one, vaddq_f32(one, e)));
+}
+#elif defined(__AVX512F__) && defined(__AVX512DQ__)
+#define GGML_DSV4_HC_EXP_EPR 16
+static inline void ggml_dsv4_hc_sigmoid_vec(float * w, const float * g) {
+    const __m512 one = _mm512_set1_ps(1.0f);
+    const __m512 e   = ggml_v_expf(_mm512_sub_ps(_mm512_setzero_ps(), _mm512_loadu_ps(g)));
+    _mm512_storeu_ps(w, _mm512_div_ps(one, _mm512_add_ps(one, e)));
+}
+#elif defined(__AVX2__) && defined(__FMA__)
+#define GGML_DSV4_HC_EXP_EPR 8
+static inline void ggml_dsv4_hc_sigmoid_vec(float * w, const float * g) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 e   = ggml_v_expf(_mm256_sub_ps(_mm256_setzero_ps(), _mm256_loadu_ps(g)));
+    _mm256_storeu_ps(w, _mm256_div_ps(one, _mm256_add_ps(one, e)));
+}
+#elif defined(__SSE2__)
+#define GGML_DSV4_HC_EXP_EPR 4
+static inline void ggml_dsv4_hc_sigmoid_vec(float * w, const float * g) {
+    const __m128 one = _mm_set1_ps(1.0f);
+    const __m128 e   = ggml_v_expf(_mm_sub_ps(_mm_setzero_ps(), _mm_loadu_ps(g)));
+    _mm_storeu_ps(w, _mm_div_ps(one, _mm_add_ps(one, e)));
+}
+#endif
+
+static inline void ggml_dsv4_hc_sigmoid(const int64_t n, float * w, const float * g) {
+#if defined(__ARM_FEATURE_SVE) && defined(__aarch64__)
+    for (int64_t i = 0; i < n; i += (int64_t) svcntw()) {
+        const svbool_t    pg = svwhilelt_b32_s64(i, n);
+        const svfloat32_t e  = ggml_v_expf(pg, svsubr_n_f32_x(pg, svld1_f32(pg, g + i), 0.0f));
+        svst1_f32(pg, w + i, svdivr_n_f32_x(pg, svadd_n_f32_x(pg, e, 1.0f), 1.0f));
+    }
+#elif defined(GGML_DSV4_HC_EXP_EPR)
+    int64_t i = 0;
+    for (; i + GGML_DSV4_HC_EXP_EPR <= n; i += GGML_DSV4_HC_EXP_EPR) {
+        ggml_dsv4_hc_sigmoid_vec(w + i, g + i);
+    }
+    if (i < n) {
+        float tg[GGML_DSV4_HC_EXP_EPR] = { 0.0f };
+        float tw[GGML_DSV4_HC_EXP_EPR];
+        for (int64_t l = 0; i + l < n; ++l) {
+            tg[l] = g[i + l];
+        }
+        ggml_dsv4_hc_sigmoid_vec(tw, tg);
+        for (int64_t l = 0; i + l < n; ++l) {
+            w[i + l] = tw[l];
+        }
+    }
+#else
+    for (int64_t i = 0; i < n; ++i) {
+        w[i] = 1.0f / (1.0f + expf(-g[i]));
+    }
+#endif
+}
+
 static void ggml_compute_forward_dsv4_hc_pre_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -11967,29 +12151,47 @@ static void ggml_compute_forward_dsv4_hc_pre_f32(
     const int ith = params->ith;
     const int nth = params->nth;
 
+    GGML_ASSERT(nbd0 == sizeof(float));
+
     const int64_t nr  = n_embd * n_tokens;
     const int64_t dr  = (nr + nth - 1) / nth;
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
-    for (int64_t ir = ir0; ir < ir1; ++ir) {
-        const int64_t i0 = ir % n_embd;
-        const int64_t it = ir / n_embd;
+    float sum [GGML_DSV4_HC_PIECE];
+    float wbuf[GGML_DSV4_HC_PIECE];
+    float xbuf[GGML_DSV4_HC_PIECE];
+    float gbuf[GGML_DSV4_HC_PIECE];
 
-        float sum = 0.0f;
+    // The elements of this thread, in pieces of one token's row. An element is
+    //     sum = 0; for every stream in order: sum = x*w + sum; dst = scale*sum
+    // with w the stream's weight, or in the gated form the gate of the element.
+    for (int64_t ir = ir0; ir < ir1; ) {
+        const int64_t it = ir / n_embd;
+        const int64_t i0 = ir - it*n_embd;
+        const int64_t n  = MIN(MIN(n_embd - i0, ir1 - ir), (int64_t) GGML_DSV4_HC_PIECE);
+
+        for (int64_t i = 0; i < n; ++i) {
+            sum[i] = 0.0f;
+        }
         for (int64_t ih = 0; ih < hc; ++ih) {
-            const float xv = *(const float *) ((const char *) x->data + i0*nbx0 + ih*nbx1 + it*nbx2);
-            float wv;
+            const float * xr = ggml_dsv4_hc_row((const char *) x->data + i0*nbx0 + ih*nbx1 + it*nbx2, nbx0, n, xbuf);
             if (gated) {
-                const float gv = *(const float *) ((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2);
-                wv = 1.0f / (1.0f + expf(-gv));
+                const float * gr = ggml_dsv4_hc_row((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2, nbw0, n, gbuf);
+                ggml_dsv4_hc_sigmoid(n, wbuf, gr);
+                ggml_dsv4_hc_madd(n, sum, xr, wbuf, 0.0f);
             } else {
-                wv = *(const float *) ((const char *) weights->data + ih*nbw0 + it*nbw1);
+                const float wv = *(const float *) ((const char *) weights->data + ih*nbw0 + it*nbw1);
+                ggml_dsv4_hc_madd(n, sum, xr, NULL, wv);
             }
-            sum += xv * wv;
         }
 
-        *(float *) ((char *) dst->data + i0*nbd0 + it*nbd1) = scale * sum;
+        float * d = (float *) ((char *) dst->data + i0*nbd0 + it*nbd1);
+        for (int64_t i = 0; i < n; ++i) {
+            d[i] = scale * sum[i];
+        }
+
+        ir += n;
     }
 }
 
@@ -12011,34 +12213,6 @@ void ggml_compute_forward_dsv4_hc_pre(
 }
 
 // ggml_compute_forward_dsv4_hc_post
-
-#if defined(_MSC_VER)
-#define GGML_DSV4_HC_NOINLINE __declspec(noinline)
-#else
-#define GGML_DSV4_HC_NOINLINE __attribute__((noinline))
-#endif
-
-// elements of a row that are worked on at a time: their products stay in L1
-#define GGML_DSV4_HC_PIECE 256
-
-// y[i] = x[i]*v, each product rounded to float. A function of its own: a compiler that saw these products next to
-// the adds that follow them could make fused multiply-adds of the two.
-static GGML_DSV4_HC_NOINLINE void ggml_dsv4_hc_mul(const int64_t n, float * GGML_RESTRICT y, const float * GGML_RESTRICT x, const float v) {
-    for (int64_t i = 0; i < n; ++i) {
-        y[i] = x[i]*v;
-    }
-}
-
-// n elements at a stride of nb bytes: in place when they are contiguous, else a copy in buf
-static inline const float * ggml_dsv4_hc_row(const void * data, const size_t nb, const int64_t n, float * buf) {
-    if (nb == sizeof(float)) {
-        return (const float *) data;
-    }
-    for (int64_t i = 0; i < n; ++i) {
-        buf[i] = *(const float *) ((const char *) data + i*nb);
-    }
-    return buf;
-}
 
 static void ggml_compute_forward_dsv4_hc_post_f32(
         const ggml_compute_params * params,
@@ -12092,61 +12266,46 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
-    // Identity mixing: dst = x*post + residual, in pieces of one (stream, token) row. The products of a piece are
-    // made in one loop and the residual is added to them in another, instead of an element at a time with three
-    // divisions for its indices.
-    // The product is rounded to float before the residual is added. That is what the element loop below gives for
-    // this case with every compiler it was checked with (GCC 8.3, 9.3, 11.4 and 13.3 and clang 16 for x86-64, with
-    // and without FMA, and GCC 13.3 for aarch64), so this path has the bits of that loop. Here the products come
-    // from a function of their own, which makes the rounding the same with any compiler.
-    if (comb == NULL && nbd0 == sizeof(float)) {
-        float prod[GGML_DSV4_HC_PIECE];
-        float xbuf[GGML_DSV4_HC_PIECE];
-        float rbuf[GGML_DSV4_HC_PIECE];
+    GGML_ASSERT(nbd0 == sizeof(float));
 
-        for (int64_t ir = ir0; ir < ir1; ) {
-            const int64_t irow = ir / n_embd;
-            const int64_t i0   = ir - irow*n_embd;
-            const int64_t n    = MIN(MIN(n_embd - i0, ir1 - ir), (int64_t) GGML_DSV4_HC_PIECE);
-            const int64_t idst = irow % hc;
-            const int64_t it   = irow / hc;
+    float prod[GGML_DSV4_HC_PIECE];
+    float xbuf[GGML_DSV4_HC_PIECE];
+    float rbuf[GGML_DSV4_HC_PIECE];
 
-            const float * xr = ggml_dsv4_hc_row((const char *) x->data        + i0*nbx0 + it*nbx1,               nbx0, n, xbuf);
+    // The elements of this thread, in pieces of one (stream, token) row. An element of stream d is
+    //     sum = x*post[d]; for every source stream s in order: sum = residual[s]*comb[d][s] + sum
+    // The first product is rounded to float, the others are multiply-adds by the rule of these ops.
+    // Identity mixing (no comb) is dst = x*post[d] + residual[d], the product rounded before the add on every
+    // build: the element loop this replaces gave that with every compiler it was checked with (GCC 8.3, 9.3, 11.4
+    // and 13.3 and clang 16 for x86-64, with and without FMA, and GCC 13.3 for aarch64).
+    for (int64_t ir = ir0; ir < ir1; ) {
+        const int64_t irow = ir / n_embd;
+        const int64_t i0   = ir - irow*n_embd;
+        const int64_t n    = MIN(MIN(n_embd - i0, ir1 - ir), (int64_t) GGML_DSV4_HC_PIECE);
+        const int64_t idst = irow % hc;
+        const int64_t it   = irow / hc;
+
+        const float * xr = ggml_dsv4_hc_row((const char *) x->data + i0*nbx0 + it*nbx1, nbx0, n, xbuf);
+        const float   pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
+        float       * d  = (float *) ((char *) dst->data + i0*nbd0 + idst*nbd1 + it*nbd2);
+
+        if (comb) {
+            // the sums are formed in the output (which is never a source: the op is not run in place)
+            ggml_dsv4_hc_mul(n, d, xr, pv);
+            for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                const float * rr = ggml_dsv4_hc_row((const char *) residual->data + i0*nbr0 + isrc*nbr1 + it*nbr2, nbr0, n, rbuf);
+                const float   cv = *(const float *) ((const char *) comb->data + idst*nbc0 + isrc*nbc1 + it*nbc2);
+                ggml_dsv4_hc_madd(n, d, rr, NULL, cv);
+            }
+        } else {
             const float * rr = ggml_dsv4_hc_row((const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2, nbr0, n, rbuf);
-            const float   pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
-            float       * d  = (float *) ((char *) dst->data + i0*nbd0 + idst*nbd1 + it*nbd2);
-
             ggml_dsv4_hc_mul(n, prod, xr, pv);
             for (int64_t i = 0; i < n; ++i) {
                 d[i] = prod[i] + rr[i];
             }
-
-            ir += n;
         }
 
-        return;
-    }
-
-    for (int64_t ir = ir0; ir < ir1; ++ir) {
-        const int64_t i0     = ir % n_embd;
-        const int64_t idst   = (ir / n_embd) % hc;
-        const int64_t it     = ir / (n_embd * hc);
-
-        const float xv = *(const float *) ((const char *) x->data    + i0*nbx0 + it*nbx1);
-        const float pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
-
-        float sum = xv * pv;
-        if (comb) {
-            for (int64_t isrc = 0; isrc < hc; ++isrc) {
-                const float rv = *(const float *) ((const char *) residual->data + i0*nbr0 + isrc*nbr1 + it*nbr2);
-                const float cv = *(const float *) ((const char *) comb->data     + idst*nbc0 + isrc*nbc1 + it*nbc2);
-                sum += rv * cv;
-            }
-        } else {
-            sum += *(const float *) ((const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2);
-        }
-
-        *(float *) ((char *) dst->data + i0*nbd0 + idst*nbd1 + it*nbd2) = sum;
+        ir += n;
     }
 }
 

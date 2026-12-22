@@ -1,12 +1,23 @@
-// CPU paths of DSV4_HC_POST, RMS_NORM and GATED_DELTA_NET against references that write out the order of their float
-// operations, bit for bit (memcmp), at thread counts from 1 to 16.
+// CPU paths of DSV4_HC_PRE, DSV4_HC_POST, RMS_NORM and GATED_DELTA_NET against references that write out the order
+// of their float operations, bit for bit (memcmp), at thread counts from 1 to 16.
 //
-// DSV4_HC_POST without `comb` rounds the product x*post before it adds the residual (no fused multiply-add): the
-// reference does the same with a volatile product, so the outputs must be equal on every compiler and vector width.
-// With `comb` the op is a scalar loop over the source streams, and whether a term of its sum is a fused multiply-add
-// is the compiler's choice: every output element must be the sum in stream order with each product either rounded
-// or fused. Shapes: rows that are not a multiple of any vector width or of the op's piece of 256 elements, 1 to 4
-// streams, 1 to 5 tokens, contiguous and strided (permuted) inputs; thread splits fall inside rows.
+// The hyper-connection ops take their sums in stream order, one multiply-add a stream (sum = a*b + sum). A build
+// that has an instruction for a fused multiply-add (AVX-512, AVX or SSE3 with FMA, Arm with FMA, ...) fuses every
+// one of them (one rounding); a build that has none rounds the product and then adds. Which of the two the library
+// does is read from one element at the start (and compared with what the library says about its build); from then
+// on every output must have exactly the bits of that rule:
+//   DSV4_HC_PRE              sum = 0; sum = x*w + sum for every stream; scale*sum
+//   DSV4_HC_POST with comb   sum = x*post, rounded; sum = residual*comb + sum for every source stream
+//   DSV4_HC_POST without     x*post, rounded, plus the residual (no fused multiply-add on any build)
+// Shapes: rows that are not a multiple of any vector width or of the ops' piece of 256 elements, 1 to 4 streams,
+// 1 to 5 tokens, contiguous and strided (permuted) inputs; thread splits fall inside rows.
+//
+// The gated form of DSV4_HC_PRE weights a stream by 1/(1 + exp(-g)) with the build's exp (a vector exp where there
+// is one), so the last bits of its gates are the build's. The gates are read out of the library (a stream of ones)
+// and must be within a few ulp of the exact ones; gates of 0 and of large size must be exact (0.5, 0 and 1). With
+// the library's gates the outputs must then have exactly the bits of the rule above, whatever the thread count,
+// the layout of the inputs or the place of an element in its row (the same streams shifted by a few elements, in
+// rows of other lengths).
 //
 // RMS_NORM sums the squares of a row in element order in double precision: the reference is that loop. Shapes with
 // few rows in dimension 1 and many in the others (the split is over all rows), in place, and followed by a MUL
@@ -25,7 +36,8 @@
 // has to give the same bits.
 //
 // Two builds of the CPU backend can be compared with `--hashes` (a line per case with a hash of all its outputs:
-// the cases whose lines differ are the ones that changed) or `--dump <file>` (every output of every case).
+// the cases whose lines differ are the ones that changed; between a build with and one without a fused
+// multiply-add, or with another exp, those of the hyper-connection sums differ by the rule above) or `--dump <file>` (every output of every case).
 // `--all` prints every failed check, not the first 40.
 
 #include "ggml.h"
@@ -107,6 +119,16 @@ static float mul_rounded(float a, float b) {
     volatile float p = a*b;
     return p;
 }
+
+// the multiply-add of the hyper-connection sums in this build of the library: fused, or the product rounded first
+static bool madd_fused = false;
+
+static float madd(float a, float b, float sum) {
+    return madd_fused ? fmaf(a, b, sum) : sum + mul_rounded(a, b);
+}
+
+// the largest distance of a gate of the gated DSV4_HC_PRE from 1/(1 + exp(-g)), in ulp
+static double hc_gate_ulps = 0.0;
 
 struct graph {
     ggml_context * ctx;
@@ -206,29 +228,19 @@ static void test_hc_post(int64_t n_embd, int64_t hc, int64_t T, bool with_comb, 
         x[i] = (i % 2) ? 0.0f : -0.0f;
     }
 
-    // the values an output element may have: one without comb; with comb the sum over the source streams with each
-    // product either rounded before it is added or fused with the add
-    const int64_t n_cand = with_comb ? (int64_t) 1 << hc : 1;
-    std::vector<float> ref(n_embd*hc*T*n_cand);
+    std::vector<float> ref(n_embd*hc*T);
     for (int64_t t = 0; t < T; t++) {
         for (int64_t d = 0; d < hc; d++) {
             for (int64_t i = 0; i < n_embd; i++) {
-                float * c = ref.data() + n_cand*(i + n_embd*(d + hc*t));
-                c[0] = mul_rounded(x[i + n_embd*t], post[d + hc*t]);
+                float sum = mul_rounded(x[i + n_embd*t], post[d + hc*t]);
                 if (with_comb) {
-                    int64_t n = 1;
                     for (int64_t s = 0; s < hc; s++) {
-                        const float rv = res[i + n_embd*(s + hc*t)];
-                        const float cv = comb[d + hc*(s + hc*t)];
-                        for (int64_t e = 0; e < n; e++) {
-                            c[n + e] = fmaf(rv, cv, c[e]);
-                            c[e]     = c[e] + mul_rounded(rv, cv);
-                        }
-                        n *= 2;
+                        sum = madd(res[i + n_embd*(s + hc*t)], comb[d + hc*(s + hc*t)], sum);
                     }
                 } else {
-                    c[0] = c[0] + res[i + n_embd*(d + hc*t)];
+                    sum = sum + res[i + n_embd*(d + hc*t)];
                 }
+                ref[i + n_embd*(d + hc*t)] = sum;
             }
         }
     }
@@ -250,16 +262,202 @@ static void test_hc_post(int64_t n_embd, int64_t hc, int64_t T, bool with_comb, 
         ggml_tensor * out = ggml_dsv4_hc_post(g.ctx, xt, hc_stream_tensor(g, res, n_embd, hc, T, strided),
                 ggml_reshape_2d(g.ctx, g.tensor(post, hc, T), hc, T),
                 with_comb ? ggml_reshape_3d(g.ctx, g.tensor(comb, hc, hc, T), hc, hc, T) : nullptr);
-        const std::vector<float> got = g.run(out, nth);
-        bool ok = (int64_t) got.size() == n_embd*hc*T;
-        for (size_t e = 0; ok && e < got.size(); e++) {
-            bool hit = false;
-            for (int64_t k = 0; k < n_cand; k++) {
-                hit = hit || memcmp(&got[e], &ref[e*n_cand + k], sizeof(float)) == 0;
+        check(same_bits(g.run(out, nth), ref), name + format(" threads=%d", nth));
+    }
+}
+
+// Which multiply-add the library has, from one element of DSV4_HC_POST with comb: x*post = -1, then
+// residual*comb = (1 + 2^-12)^2 = 1 + 2^-11 + 2^-24 is added. Fused, the sum is 2^-11 + 2^-24; with the product
+// rounded first (to 1 + 2^-11) it is 2^-11.
+static void probe_madd() {
+    case_begin("hc_post multiply-add probe");
+    graph g(1024);
+    const float r = 1.0f + 0x1p-12f;
+    ggml_tensor * out = ggml_dsv4_hc_post(g.ctx,
+            ggml_reshape_2d(g.ctx, g.tensor({ -1.0f }, 1, 1), 1, 1),
+            ggml_reshape_3d(g.ctx, g.tensor({ r }, 1, 1, 1), 1, 1, 1),
+            ggml_reshape_2d(g.ctx, g.tensor({ 1.0f }, 1, 1), 1, 1),
+            ggml_reshape_3d(g.ctx, g.tensor({ r }, 1, 1, 1), 1, 1, 1));
+    const float got = g.run(out, 1)[0];
+    const bool  fused   = got == 0x1p-11f + 0x1p-24f;
+    const bool  rounded = got == 0x1p-11f;
+    check(fused || rounded, format("hc_post multiply-add probe: %a is neither the fused nor the rounded sum", (double) got));
+    madd_fused = fused;
+
+    // what the library says about its build, where that settles it
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    const bool expect_fused = ggml_cpu_has_fma() || ggml_cpu_has_avx512();
+    check(fused == expect_fused, format("hc_post multiply-add probe: fused=%d, but the library has fma=%d avx512=%d",
+                                        fused, ggml_cpu_has_fma(), ggml_cpu_has_avx512()));
+#elif defined(__aarch64__) || defined(_M_ARM64) || defined(__arm__) || defined(_M_ARM)
+    const bool expect_fused = ggml_cpu_has_arm_fma();
+    check(fused == expect_fused, format("hc_post multiply-add probe: fused=%d, but the library has arm_fma=%d",
+                                        fused, ggml_cpu_has_arm_fma()));
+#endif
+    if (!print_hashes) {
+        printf("multiply-add of the sums: %s\n", fused ? "fused" : "product rounded, then added");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// DSV4_HC_PRE
+
+// the plain form: sum = 0; sum = x[h]*w[h] + sum for every stream; scale*sum (scale is 1 in the plain form)
+static void test_hc_pre(int64_t n_embd, int64_t hc, int64_t T, bool strided) {
+    const std::string name = format("hc_pre n_embd=%lld hc=%lld T=%lld strided=%d",
+                                    (long long) n_embd, (long long) hc, (long long) T, strided);
+    case_begin(name);
+
+    std::vector<float> x = randn(n_embd*hc*T);
+    std::vector<float> w = randn(hc*T, 0.25f, 0.5f);
+    // products that are exactly zero, of either sign
+    for (size_t i = 0; i < x.size(); i += 7) {
+        x[i] = (i % 2) ? 0.0f : -0.0f;
+    }
+
+    std::vector<float> ref(n_embd*T);
+    for (int64_t t = 0; t < T; t++) {
+        for (int64_t i = 0; i < n_embd; i++) {
+            float sum = 0.0f;
+            for (int64_t h = 0; h < hc; h++) {
+                sum = madd(x[i + n_embd*(h + hc*t)], w[h + hc*t], sum);
             }
-            ok = hit;
+            ref[i + n_embd*t] = sum;
         }
-        check(ok, name + format(" threads=%d", nth));
+    }
+
+    for (int nth : THREADS) {
+        graph g(8*(x.size() + w.size()));
+        ggml_tensor * out = ggml_dsv4_hc_pre(g.ctx, hc_stream_tensor(g, x, n_embd, hc, T, strided),
+                                             ggml_reshape_2d(g.ctx, g.tensor(w, hc, T), hc, T));
+        check(same_bits(g.run(out, nth), ref), name + format(" threads=%d", nth));
+    }
+}
+
+static std::vector<float> run_hc_pre_gated(const std::vector<float> & x, const std::vector<float> & gate,
+                                           int64_t n_embd, int64_t hc, int64_t T, float scale, bool strided, int nth) {
+    graph g(8*(x.size() + gate.size()));
+    ggml_tensor * out = ggml_dsv4_hc_pre_gated(g.ctx, hc_stream_tensor(g, x, n_embd, hc, T, strided),
+                                               hc_stream_tensor(g, gate, n_embd, hc, T, strided), scale);
+    return g.run(out, nth);
+}
+
+// The gated form with random gates. The gates the library computes are read out of it a stream at a time (x = 1 in
+// that stream and 0 in the others, scale 1: the output is the stream's gate, exactly, on either rule). Every gate
+// must be within GATE_ULPS ulp of 1/(1 + exp(-g)); with these gates every output must have exactly the bits of
+//     sum = 0; sum = x*gate + sum for every stream; scale*sum
+// at every thread count, for contiguous and strided inputs, and with the same streams shifted to other places of
+// longer rows (a gate must not depend on where it is in its vector, its piece or its thread's range).
+static const double GATE_ULPS = 8.0;
+
+static void test_hc_pre_gated(int64_t n_embd, int64_t hc, int64_t T) {
+    const std::string name = format("hc_pre gated n_embd=%lld hc=%lld T=%lld", (long long) n_embd, (long long) hc, (long long) T);
+    case_begin(name);
+
+    // 1, 1/3 and 1/4: with three streams the scale is not a power of two
+    const float scale = 1.0f/(float) hc;
+
+    std::vector<float> x    = randn(n_embd*hc*T);
+    std::vector<float> gate = randn(n_embd*hc*T, 0.0f, 3.0f);
+    for (size_t i = 0; i < x.size(); i += 7) {
+        x[i] = (i % 2) ? 0.0f : -0.0f;
+    }
+
+    // the library's gates
+    std::vector<float> w(n_embd*hc*T, -1.0f);
+    for (int64_t h = 0; h < hc; h++) {
+        std::vector<float> one(n_embd*hc*T, 0.0f);
+        for (int64_t t = 0; t < T; t++) {
+            std::fill_n(one.begin() + n_embd*(h + hc*t), n_embd, 1.0f);
+        }
+        const std::vector<float> wh = run_hc_pre_gated(one, gate, n_embd, hc, T, 1.0f, false, 1);
+        for (int64_t t = 0; t < T && (int64_t) wh.size() == n_embd*T; t++) {
+            std::copy_n(wh.begin() + n_embd*t, n_embd, w.begin() + n_embd*(h + hc*t));
+        }
+    }
+    double max_ulps = 0.0;
+    for (size_t e = 0; e < w.size(); e++) {
+        const double want = 1.0/(1.0 + exp(-(double) gate[e]));
+        const double ulp  = ldexp(1.0, ilogb(std::max(want, (double) std::numeric_limits<float>::min())) - 23);
+        max_ulps = std::max(max_ulps, fabs((double) w[e] - want)/ulp);
+    }
+    check(max_ulps <= GATE_ULPS, name + format(": a gate is %.2f ulp from 1/(1 + exp(-g)) (the bound is %.0f)", max_ulps, GATE_ULPS));
+    hc_gate_ulps = std::max(hc_gate_ulps, max_ulps);
+
+    // the rule, with the library's gates
+    std::vector<float> ref(n_embd*T);
+    for (int64_t t = 0; t < T; t++) {
+        for (int64_t i = 0; i < n_embd; i++) {
+            float sum = 0.0f;
+            for (int64_t h = 0; h < hc; h++) {
+                sum = madd(x[i + n_embd*(h + hc*t)], w[i + n_embd*(h + hc*t)], sum);
+            }
+            ref[i + n_embd*t] = mul_rounded(scale, sum);
+        }
+    }
+
+    for (int nth : THREADS) {
+        for (bool strided : { false, true }) {
+            check(same_bits(run_hc_pre_gated(x, gate, n_embd, hc, T, scale, strided, nth), ref),
+                  name + format(" strided=%d threads=%d", strided, nth));
+        }
+    }
+
+    // the same streams shifted by `shift` elements in rows that are `shift + extra` longer: every element sits in
+    // another place of its vector, of its piece and of the thread's range
+    for (int64_t shift : { 1, 3, 8 }) {
+        const int64_t extra = shift == 3 ? 0 : 5;
+        const int64_t n2    = n_embd + shift + extra;
+        std::vector<float> x2    = randn(n2*hc*T);
+        std::vector<float> gate2 = randn(n2*hc*T, 0.0f, 3.0f);
+        for (int64_t r = 0; r < hc*T; r++) {
+            memcpy(x2.data()    + r*n2 + shift, x.data()    + r*n_embd, n_embd*sizeof(float));
+            memcpy(gate2.data() + r*n2 + shift, gate.data() + r*n_embd, n_embd*sizeof(float));
+        }
+        for (int nth : { 1, 3 }) {
+            const std::vector<float> got = run_hc_pre_gated(x2, gate2, n2, hc, T, scale, false, nth);
+            bool same = (int64_t) got.size() == n2*T;
+            for (int64_t t = 0; same && t < T; t++) {
+                same = memcmp(got.data() + t*n2 + shift, ref.data() + t*n_embd, n_embd*sizeof(float)) == 0;
+            }
+            check(same, name + format(" shifted by %lld in rows of %lld, threads=%d: the bits of the unshifted run",
+                                      (long long) shift, (long long) n2, nth));
+        }
+    }
+}
+
+// the gated form with gates whose value is exact on every build: g = 0 gives 0.5, a large g gives 1, a large -g
+// gives 0. The products are then exact (x is a small integer), and so is the sum on either rule.
+static void test_hc_pre_gates_exact(int64_t n_embd, int64_t hc, int64_t T) {
+    const std::string name = format("hc_pre exact gates n_embd=%lld hc=%lld T=%lld", (long long) n_embd, (long long) hc, (long long) T);
+    case_begin(name);
+
+    const float inf   = std::numeric_limits<float>::infinity();
+    const float gv[]  = { 0.0f, -0.0f, 200.0f, -200.0f, inf, -inf, 1000.0f, -1000.0f };
+    const float wv[]  = { 0.5f,  0.5f,   1.0f,    0.0f, 1.0f, 0.0f,   1.0f,     0.0f };
+    const float scale = 0.25f;
+
+    std::vector<float> x(n_embd*hc*T), gate(n_embd*hc*T), ref(n_embd*T, 0.0f);
+    for (int64_t t = 0; t < T; t++) {
+        for (int64_t h = 0; h < hc; h++) {
+            for (int64_t i = 0; i < n_embd; i++) {
+                const int64_t e = i + n_embd*(h + hc*t);
+                const int     k = (int) (rng() % 8);
+                x[e]    = (float) ((int) (rng() % 2001) - 1000);
+                gate[e] = gv[k];
+                ref[i + n_embd*t] += x[e]*wv[k];
+            }
+        }
+    }
+    for (auto & v : ref) {
+        v = scale*v;
+    }
+
+    for (int nth : { 1, 2, 5 }) {
+        for (bool strided : { false, true }) {
+            check(same_bits(run_hc_pre_gated(x, gate, n_embd, hc, T, scale, strided, nth), ref),
+                  name + format(" strided=%d threads=%d", strided, nth));
+        }
     }
 }
 
@@ -752,13 +950,18 @@ int main(int argc, char ** argv) {
         }
     }
 
+    probe_madd();
+
     for (int64_t n_embd : { 1, 7, 255, 256, 257, 700, 2048 }) {
         for (int64_t hc : { 1, 3, 4 }) {
             for (int64_t T : { 1, 2, 5 }) {
                 for (bool strided : { false, true }) {
                     test_hc_post(n_embd, hc, T, false, strided);
                     test_hc_post(n_embd, hc, T, true,  strided);
+                    test_hc_pre(n_embd, hc, T, strided);
                 }
+                test_hc_pre_gated(n_embd, hc, T);
+                test_hc_pre_gates_exact(n_embd, hc, T);
             }
         }
     }
@@ -808,6 +1011,10 @@ int main(int argc, char ** argv) {
 
     if (dump_file) {
         fclose(dump_file);
+    }
+
+    if (!print_hashes) {
+        printf("gates of the gated DSV4_HC_PRE: at most %.2f ulp from 1/(1 + exp(-g))\n", hc_gate_ulps);
     }
 
     if (n_fail == 0) {
