@@ -561,6 +561,12 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
 #define FORK_UNROLL
 #endif
 
+#if defined(_MSC_VER)
+#define FORK_INLINE __forceinline
+#else
+#define FORK_INLINE inline __attribute__((always_inline))
+#endif
+
 // the compiler must have v in a register here: it neither loads it again at each use nor reorders a chain of additions
 // that passes through it
 #if defined(__GNUC__)
@@ -573,6 +579,60 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
 // 9 columns are 3 + 3 + 3, not 4 + 4 + 1: a tile of one group or column has too few sums to keep the multipliers busy).
 static inline int tile_step(int left, int most) {
     return left >= 3*most ? most : left > 2*most ? (left + 2)/3 : left > most ? (left + 1)/2 : left;
+}
+
+// The weights of a product with few columns come from memory, and the kernels know what they read next: they ask for it
+// AHEAD_L1 bytes before they read it and, where they take weights faster than that alone brings them (AVX-512; with 256-bit
+// vectors the dense 27-level types), then for what they read AHEAD_L2 bytes later, into L2. Measured on a Golden Cove server
+// core, one to eight threads, 0.5 GB of weights: 2 to 8 KB are equally good for AHEAD_L1, and with the two requests in the
+// other order the pair is slower than the near one alone.
+static constexpr int64_t AHEAD_L1 = 2048;
+static constexpr int64_t AHEAD_L2 = 8192;
+
+// How a thread reads its weights: ng groups of nsub sub-blocks, nb groups at a time, a sub-block of each in turn; then the
+// groups at then (null: not known).
+struct read_order {
+    // from a sub-block of the i-th of the nb groups to the one that is read n sub-blocks later
+    struct lead {
+        int64_t bytes[GROUP_BLOCK];
+        int64_t subs [GROUP_BLOCK];  // how much further that one is in its own group
+        lead(int64_t n, int64_t gbytes, int64_t nb, int64_t sbytes) {
+            for (int64_t i = 0; i < nb; i++) {
+                subs [i] = (i + n)/nb;
+                bytes[i] = ((i + n) % nb - i)*gbytes + subs[i]*sbytes;
+            }
+        }
+    };
+    lead            l1, l2;
+    int64_t         nsub;
+    int64_t         skip;  // from the end of a group to the start of the one nb further
+    const uint8_t * end;
+    const uint8_t * then;
+
+    read_order(const uint8_t * grp, int64_t gbytes, int64_t ng, int64_t nb, int64_t nsub, int64_t sbytes, const uint8_t * then) :
+        l1((AHEAD_L1 + sbytes - 1)/sbytes, gbytes, nb, sbytes), l2((AHEAD_L2 + sbytes - 1)/sbytes, gbytes, nb, sbytes),
+        nsub(nsub), skip(nb*gbytes - nsub*sbytes), end(grp + ng*gbytes), then(then) {}
+
+    // sb: sub-block s of the i-th of the nb groups; null: not known
+    FORK_INLINE const uint8_t * after(const lead & l, const uint8_t * sb, int64_t i, int64_t s) const {
+        const uint8_t * p = sb + l.bytes[i] + (s + l.subs[i] < nsub ? 0 : skip);
+        return p < end ? p : then != nullptr ? then + (p - end) : nullptr;
+    }
+};
+
+// called when sub-block s of the i-th of the nb groups, sb, is read
+template <size_t SB_BYTES, bool L2>
+static FORK_INLINE void fetch_ahead(const read_order & o, const uint8_t * sb, int64_t i, int64_t s) {
+    if (const uint8_t * p = o.after(o.l1, sb, i, s)) {
+        for (size_t n = 0; n < SB_BYTES; n += 64) {
+            _mm_prefetch((const char *) p + n, _MM_HINT_T0);
+        }
+    }
+    if (const uint8_t * p = L2 ? o.after(o.l2, sb, i, s) : nullptr) {
+        for (size_t n = 0; n < SB_BYTES; n += 64) {
+            _mm_prefetch((const char *) p + n, _MM_HINT_T1);
+        }
+    }
 }
 
 #endif
@@ -914,11 +974,12 @@ static void digit_tile(const __m512i (*W)[4][8], const act_chunk * const * act, 
 
 // one group against one column (decode): a chunk pair's code vectors are used once, straight from the registers
 template <int NPARTS, int SCALE>
-static void group_dot1(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out) {
+static void group_dot1(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out, const read_order & order) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     __m512 acc = _mm512_setzero_ps();
     for (int64_t s = 0; s < nsub; s++) {
         const uint8_t * sb = grp + s*SB_BYTES;
+        fetch_ahead<SB_BYTES, true>(order, sb, 0, s);
         __m512 D[2];
         sub_scales<SCALE>(sb, D);
         __m512 fsum[1][1] = { { _mm512_setzero_ps() } };
@@ -958,13 +1019,15 @@ struct digit_tiles {
 static constexpr digit_tiles k_tiles;
 
 // ng groups (gbytes apart) against nc columns; out[j] + g*ROWS are group g's 16 rows of column j. The blocks: see
-// COL_BLOCK. Each (group, column) sum is formed in the same order whatever the block and tile sizes.
+// COL_BLOCK. Each (group, column) sum is formed in the same order whatever the block and tile sizes. then: see read_order.
 template <int NPARTS, int SCALE>
-static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out) {
+static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out,
+                              const uint8_t * then = nullptr) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     if (nc == 1) {
+        const read_order order(grp, gbytes, ng, 1, nsub, SB_BYTES, then);
         for (int64_t g = 0; g < ng; g++) {
-            group_dot1<NPARTS, SCALE>(grp + g*gbytes, nsub, act[0], out[0] + g*ROWS);
+            group_dot1<NPARTS, SCALE>(grp + g*gbytes, nsub, act[0], out[0] + g*ROWS, order);
         }
         return;
     }
@@ -978,6 +1041,7 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
     const int     ncb = (nc + COL_BLOCK - 1)/COL_BLOCK;
     for (int64_t ib = 0; ib < ngb; ib++) {
         const int64_t gb = ng*ib/ngb, ge = ng*(ib + 1)/ngb;
+        const read_order order(grp, gbytes, ng, ge - gb, nsub, SB_BYTES, then);
         for (int kb = 0; kb < ncb; kb++) {
             const int jb = (int) ((int64_t) nc*kb/ncb), je = (int) ((int64_t) nc*(kb + 1)/ncb);
             for (int64_t g = gb; g < ge; g++) {
@@ -991,6 +1055,9 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                     __m512 D[2][TILE_NG];
                     for (int i = 0; i < n_g; i++) {
                         const uint8_t * sb = grp + (g + i)*gbytes + s*SB_BYTES;
+                        if (kb == 0) {
+                            fetch_ahead<SB_BYTES, true>(order, sb, g + i - gb, s);
+                        }
                         __m512 d[2];
                         sub_scales<SCALE>(sb, d);
                         D[0][i] = d[0];
@@ -1502,7 +1569,8 @@ static constexpr bool digit_form(int nc) {
 // ng groups (gbytes apart) against nc columns; out[j] + g*ROWS are group g's 16 rows of column j. The blocks: see
 // COL_BLOCK. Each (group, column) sum is formed in the same order whatever the block sizes.
 template <int NPARTS, int SCALE>
-static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out) {
+static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out,
+                              const uint8_t * /* then */ = nullptr) {
     constexpr size_t SCALE_BYTES = scale_bytes(SCALE);
     constexpr size_t SB_BYTES    = SCALE_BYTES + part_bytes(NPARTS) + pad_bytes(NPARTS);
     constexpr int offset = code_offset(NPARTS);
@@ -2086,11 +2154,12 @@ static inline void store_rows2(float * out, __m256 h0, __m256 h1) {
 
 // one group against one column (decode): each chunk's code vectors are used once, straight from the registers
 template <int NPARTS, int SCALE>
-static void group_dot1_2(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out) {
+static void group_dot1_2(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out, const read_order & order) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     __m256 acc[2] = { _mm256_setzero_ps(), _mm256_setzero_ps() };
     for (int64_t s = 0; s < nsub; s++) {
         const act_chunk * a = act + 4*s;
+        fetch_ahead<SB_BYTES, NPARTS == U5>(order, grp + s*SB_BYTES, 0, s);
         __m256 D[2][2];
         sub_scales2<SCALE>(grp + s*SB_BYTES, D);
         __m256 fsum[1][2] = { { _mm256_setzero_ps(), _mm256_setzero_ps() } };
@@ -2138,14 +2207,16 @@ static constexpr bool digit_form(int /* nc */) {
 // ng groups (gbytes apart) against nc columns; out[j] + g*ROWS are group g's 16 rows of column j (see the AVX-512
 // groups_dot_digits for the block order)
 template <int NPARTS, int SCALE>
-static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out) {
+static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out,
+                              const uint8_t * then = nullptr) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
 #if !defined(__AVXVNNI__)
     static_assert(depth16(NPARTS)*2*128*max_digits(NPARTS) < 32768, "a 16-bit sum of products fits");
 #endif
     if (nc == 1) {
+        const read_order order(grp, gbytes, ng, 1, nsub, SB_BYTES, then);
         for (int64_t g = 0; g < ng; g++) {
-            group_dot1_2<NPARTS, SCALE>(grp + g*gbytes, nsub, act[0], out[0] + g*ROWS);
+            group_dot1_2<NPARTS, SCALE>(grp + g*gbytes, nsub, act[0], out[0] + g*ROWS, order);
         }
         return;
     }
@@ -2157,6 +2228,7 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
     const int     ncb = (nc + COL_BLOCK - 1)/COL_BLOCK;
     for (int64_t ib = 0; ib < ngb; ib++) {
         const int64_t gb = ng*ib/ngb, ge = ng*(ib + 1)/ngb;
+        const read_order order(grp, gbytes, ng, ge - gb, nsub, SB_BYTES, then);
         for (int kb = 0; kb < ncb; kb++) {
             const int jb = (int) ((int64_t) nc*kb/ncb), je = (int) ((int64_t) nc*(kb + 1)/ncb);
             for (int64_t g = gb; g < ge; g++) {
@@ -2168,6 +2240,9 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
             for (int64_t s = 0; s < nsub; s++) {
                 for (int64_t g = gb; g < ge; g++) {
                     const uint8_t * sb = grp + g*gbytes + s*SB_BYTES;
+                    if (kb == 0) {
+                        fetch_ahead<SB_BYTES, NPARTS == U5>(order, sb, g - gb, s);
+                    }
                     __m256 D[2][2];
                     sub_scales2<SCALE>(sb, D);
                     for (int c = 0; c < 4; c++) {
@@ -2204,12 +2279,14 @@ static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chu
 
 // ----------------------------------------------------------------------------------------------------------------------
 
-// ng whole groups (gbytes apart) against nc columns: out[j] + g*ROWS are group g's 16 rows of column j
+// ng whole groups (gbytes apart) against nc columns: out[j] + g*ROWS are group g's 16 rows of column j. The thread goes on
+// with the groups at then (null: not known).
 static constexpr int FEW_COLS = 4;  // more columns than this are always in the digit form
 template <int NPARTS, int SCALE>
-static void groups_dot_n(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out) {
+static void groups_dot_n(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out,
+                         const uint8_t * then = nullptr) {
     if (digit_form<NPARTS>(nc)) {
-        groups_dot_digits<NPARTS, SCALE>(nc, ng, grp, gbytes, nsub, act, out);
+        groups_dot_digits<NPARTS, SCALE>(nc, ng, grp, gbytes, nsub, act, out, then);
         return;
     }
     GGML_ASSERT(nc <= FEW_COLS);
@@ -2623,8 +2700,13 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                 acols[k] = act + ((id % ne11) + t*ne11)*act_stride(ne00);
                 outs[k]  = (float *) ((char *) dst->data + id*nb1 + t*nb2) + g0*ROWS;
             }
+            int64_t e1 = e + 1;  // the next expert used
+            while (e1 < n_as && counts[e1] == 0) {
+                e1++;
+            }
             if (g0 < gw) {
-                groups_dot_n<NPARTS, SCALE>((int) cnt, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data());
+                groups_dot_n<NPARTS, SCALE>((int) cnt, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data(),
+                                            e1 < n_as ? (const uint8_t *) src0->data + e1*nb02 + g0*gbytes : nullptr);
             }
             if (gw < g1) {
                 for (int64_t k = 0; k < cnt; k++) {
