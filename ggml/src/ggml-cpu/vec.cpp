@@ -456,6 +456,51 @@ void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_
     *s = sumf;
 }
 
+#if defined(GGML_VEC_DOT_F16_F32_ROWS)
+// ggml_vec_dot_f16_f32 for every row and column of a block: the same chunks of 64 elements (the last one shorter),
+// each converted with the same macro and handed to the same ggml_vec_dot_f32, its results added in the same order to
+// a sum of the same type, so every dot product has the bits that function gives. The difference is the order of the
+// loops: the chunk is the outer one, so a chunk of a row is converted once and used for every column of the block.
+void ggml_vec_dot_f16_f32_rows(int n, int nr, int nc, float * const * s, const ggml_fp16_t * x, size_t bx, const float * const * y) {
+    assert(nr >= 1 && nr <= GGML_VEC_DOT_F16_F32_ROWS);
+    assert(nc >= 1 && nc <= GGML_VEC_DOT_F16_F32_ROWS);
+
+    ggml_float sumf[GGML_VEC_DOT_F16_F32_ROWS][GGML_VEC_DOT_F16_F32_ROWS];
+    float tx[GGML_VEC_DOT_F16_F32_ROWS][64];
+
+    for (int c = 0; c < nc; ++c) {
+        for (int r = 0; r < nr; ++r) {
+            sumf[c][r] = 0.0;
+        }
+    }
+
+    for (int i = 0; i < n; i += 64) {
+        const int ni = n - i < 64 ? n - i : 64;
+        for (int r = 0; r < nr; ++r) {
+            const ggml_fp16_t * GGML_RESTRICT xr = (const ggml_fp16_t *) ((const char *) x + r*bx) + i;
+            float * GGML_RESTRICT tr = tx[r];
+            for (int j = 0; j < ni; ++j) {
+                tr[j] = GGML_CPU_FP16_TO_FP32(xr[j]);
+            }
+        }
+        for (int c = 0; c < nc; ++c) {
+            const float * yc = y[c] + i;
+            for (int r = 0; r < nr; ++r) {
+                float v;
+                ggml_vec_dot_f32(ni, &v, 0, tx[r], 0, yc, 0, 1);
+                sumf[c][r] += v;
+            }
+        }
+    }
+
+    for (int c = 0; c < nc; ++c) {
+        for (int r = 0; r < nr; ++r) {
+            s[c][r] = sumf[c][r];
+        }
+    }
+}
+#endif
+
 void ggml_vec_silu_f32(const int n, float * y, const float * x) {
     int i = 0;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)

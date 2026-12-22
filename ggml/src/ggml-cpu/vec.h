@@ -72,6 +72,16 @@ void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * 
 void ggml_vec_dot_f16(int n, float * GGML_RESTRICT s, size_t bs, ggml_fp16_t * GGML_RESTRICT x, size_t bx, ggml_fp16_t * GGML_RESTRICT y, size_t by, int nrc);
 void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_fp16_t * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc);
 
+// The dot products of nr F16 rows (the row r starts r*bx bytes after x) with nc F32 columns (y[c]), all of n elements:
+// s[c][r] is what ggml_vec_dot_f16_f32 gives for the row r and the column y[c], to the bit. Declared where that function
+// converts a row in chunks of 64 elements and hands each to ggml_vec_dot_f32 (a SIMD build without AVX512 and without
+// AVX with F16C): here a chunk of a row is converted once for all the columns. The value of the macro is the most rows
+// and the most columns of a call.
+#if defined(GGML_SIMD) && !defined(__AVX512F__) && !(defined(__AVX__) && defined(__F16C__))
+#define GGML_VEC_DOT_F16_F32_ROWS 16
+void ggml_vec_dot_f16_f32_rows(int n, int nr, int nc, float * const * s, const ggml_fp16_t * x, size_t bx, const float * const * y);
+#endif
+
 void ggml_vec_silu_f32(const int n, float * y, const float * x);
 ggml_float ggml_vec_cvar_f32(const int n, float * y, const float * x, const float mean); //it will also center y ( y = y - mean )
 ggml_float ggml_vec_soft_max_f32(const int n, float * y, const float * x, float max);
