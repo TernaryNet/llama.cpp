@@ -90,6 +90,12 @@
 // their source they run through a loop of their own: rows of one element up to many vectors, in single and in half
 // precision, with the output beside the source and in its place.
 //
+// CONT and CONCAT of tensors with permuted dimensions copy the bits (random ones, of 1, 2, 4 and 8 bytes): rows and
+// columns that are and are not whole blocks of a transposition in vectors. IM2COL is compared with its definition: one and
+// two dimensions, strides, padding wider than the image, dilations, more and fewer channels than places of the kernel.
+// MUL_MAT of BF16 rows of up to 7 elements by F32 rows: src1 rounded to BF16, the products added up in order in double
+// precision.
+//
 // Two builds of the CPU backend can be compared with `--hashes` (a line per case with a hash of all its outputs:
 // the cases whose lines differ are the ones that changed; between a build with and one without a fused
 // multiply-add, or with another exp, those of the hyper-connection sums differ by the rule above) or `--dump <file>` (every output of every case).
@@ -2093,6 +2099,206 @@ static void test_plain(const plain_op & op, ggml_type type, int64_t n0) {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// CONT and CONCAT of a source that is not contiguous along its rows
+
+// any bits: NaNs and denormals have to come through a copy unchanged
+static ggml_tensor * random_bits(graph & g, ggml_type type, int64_t n0, int64_t n1, int64_t n2, int64_t n3) {
+    ggml_tensor * t = ggml_new_tensor_4d(g.ctx, type, n0, n1, n2, n3);
+    for (size_t i = 0; i < ggml_nbytes(t); i++) {
+        ((unsigned char *) t->data)[i] = (unsigned char) (rng() >> 11);
+    }
+    return t;
+}
+
+// the elements of a tensor in the order of a contiguous one
+static std::vector<char> elements(const ggml_tensor * t) {
+    const size_t es = ggml_type_size(t->type);
+    std::vector<char> v;
+    v.reserve(ggml_nelements(t)*es);
+    for (int64_t i3 = 0; i3 < t->ne[3]; i3++) {
+        for (int64_t i2 = 0; i2 < t->ne[2]; i2++) {
+            for (int64_t i1 = 0; i1 < t->ne[1]; i1++) {
+                for (int64_t i0 = 0; i0 < t->ne[0]; i0++) {
+                    const char * p = (const char *) t->data + i0*t->nb[0] + i1*t->nb[1] + i2*t->nb[2] + i3*t->nb[3];
+                    v.insert(v.end(), p, p + es);
+                }
+            }
+        }
+    }
+    return v;
+}
+
+static std::vector<float> as_floats(const std::vector<char> & v) {
+    std::vector<float> f((v.size() + sizeof(float) - 1)/sizeof(float), 0.0f);
+    memcpy(f.data(), v.data(), v.size());
+    return f;
+}
+
+// a tensor of n0 x n1 x n2 x n3 elements with its dimensions permuted: dimension 0 of the source becomes dimension a0, ...
+static void test_copy(ggml_type type, int64_t n0, int64_t n1, int64_t n2, int64_t n3, int a0, int a1, int a2, int a3) {
+    const std::string name = format("copy %s [%lld, %lld, %lld, %lld] permute=%d%d%d%d", ggml_type_name(type), (long long) n0, (long long) n1, (long long) n2, (long long) n3, a0, a1, a2, a3);
+    case_begin(name);
+
+    graph src(64*n0*n1*n2*n3);
+    ggml_tensor * t = random_bits(src, type, n0, n1, n2, n3);
+    ggml_tensor * p = ggml_permute(src.ctx, t, a0, a1, a2, a3);
+    ggml_tensor * f = random_bits(src, type, 3, p->ne[1], p->ne[2], p->ne[3]);
+
+    const std::vector<char> vp = elements(p);
+    const std::vector<char> vf = elements(f);
+    const size_t bp = ggml_type_size(type)*p->ne[0];
+    const size_t bf = ggml_type_size(type)*3;
+
+    // the rows of one, each followed by the row of the other
+    auto rows_of_both = [](const std::vector<char> & a, size_t ba, const std::vector<char> & b, size_t bb) {
+        std::vector<char> v;
+        for (size_t r = 0; r < a.size()/ba; r++) {
+            v.insert(v.end(), a.begin() + r*ba, a.begin() + (r + 1)*ba);
+            v.insert(v.end(), b.begin() + r*bb, b.begin() + (r + 1)*bb);
+        }
+        return v;
+    };
+
+    for (int nth : THREADS) {
+        graph g(64*n0*n1*n2*n3);
+        check(same_bits(g.run(ggml_cont  (g.ctx, p),       nth), as_floats(vp)),                           name + format(" cont threads=%d", nth));
+        check(same_bits(g.run(ggml_concat(g.ctx, f, p, 0), nth), as_floats(rows_of_both(vf, bf, vp, bp))), name + format(" concat behind threads=%d", nth));
+        check(same_bits(g.run(ggml_concat(g.ctx, p, f, 0), nth), as_floats(rows_of_both(vp, bp, vf, bf))), name + format(" concat in front threads=%d", nth));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// IM2COL
+
+struct im2col_case {
+    int64_t kw, kh, ic, iw, ih, n; // kernel, channels, image, images (kh = ih = 0: one dimension)
+    int s0, s1, p0, p1, d0, d1;
+    int64_t gap; // channels of the tensor that the image is a view of, not read
+};
+
+static void test_im2col(const im2col_case & c, ggml_type ts, ggml_type td) {
+    const bool    is_2D = c.kh > 0;
+    const int64_t kh = std::max<int64_t>(c.kh, 1);
+    const int64_t ih = std::max<int64_t>(c.ih, 1);
+    const std::string name = format("im2col %s -> %s kernel=[%lld, %lld] channels=%lld image=[%lld, %lld] n=%lld s=%d,%d p=%d,%d d=%d,%d gap=%lld", ggml_type_name(ts), ggml_type_name(td), (long long) c.kw,
+                                    (long long) c.kh, (long long) c.ic, (long long) c.iw, (long long) c.ih, (long long) c.n, c.s0, c.s1, c.p0, c.p1, c.d0, c.d1, (long long) c.gap);
+    case_begin(name);
+
+    // (values that half precision holds)
+    const int64_t nc = c.ic + c.gap;
+    std::vector<float> x(c.iw*ih*nc*c.n);
+    for (float & v : x) {
+        v = (float) ((int) (rng() % 4001) - 2000)/64.0f;
+    }
+
+    const int64_t ow = (c.iw + 2*c.p0 - c.d0*(c.kw - 1) - 1)/c.s0 + 1;
+    const int64_t oh = is_2D ? (ih + 2*c.p1 - c.d1*(kh - 1) - 1)/c.s1 + 1 : 1;
+
+    std::vector<float> ref;
+    for (int64_t in = 0; in < c.n; in++) {
+        for (int64_t y = 0; y < oh; y++) {
+            for (int64_t z = 0; z < ow; z++) {
+                for (int64_t ic = 0; ic < c.ic; ic++) {
+                    for (int64_t k1 = 0; k1 < kh; k1++) {
+                        for (int64_t k0 = 0; k0 < c.kw; k0++) {
+                            const int64_t i0 = z*c.s0 + k0*c.d0 - c.p0;
+                            const int64_t i1 = is_2D ? y*c.s1 + k1*c.d1 - c.p1 : 0;
+                            ref.push_back(i0 < 0 || i0 >= c.iw || i1 < 0 || i1 >= ih ? 0.0f : x[i0 + c.iw*(i1 + ih*(ic + nc*in))]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (int nth : THREADS) {
+        graph g(16*(x.size() + ref.size()));
+        ggml_tensor * k  = is_2D ? ggml_new_tensor_3d(g.ctx, td, c.kw, kh, c.ic) : ggml_new_tensor_2d(g.ctx, td, c.kw, c.ic);
+        ggml_tensor * im = is_2D ? ggml_new_tensor_4d(g.ctx, ts, c.iw, ih, nc, c.n) : ggml_new_tensor_3d(g.ctx, ts, c.iw, nc, c.n);
+        if (ts == GGML_TYPE_F16) {
+            ggml_fp32_to_fp16_row(x.data(), (ggml_fp16_t *) im->data, x.size());
+        } else {
+            memcpy(im->data, x.data(), x.size()*sizeof(float));
+        }
+        im = is_2D ? ggml_view_4d(g.ctx, im, c.iw, ih, c.ic, c.n, im->nb[1], im->nb[2], im->nb[3], 0) : ggml_view_3d(g.ctx, im, c.iw, c.ic, c.n, im->nb[1], im->nb[2], 0);
+        ggml_tensor * out = ggml_im2col(g.ctx, k, im, c.s0, c.s1, c.p0, c.p1, c.d0, c.d1, is_2D, td);
+        // the conversion of a half precision output to float is exact
+        out = td == GGML_TYPE_F32 ? out : ggml_cast(g.ctx, out, GGML_TYPE_F32);
+        check(same_bits(g.run(out, nth), ref), name + format(" threads=%d", nth));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// MUL_MAT of rows of a few elements
+
+// w [k, m, c, s0], x [k, t, c, s], gap elements between the rows of x
+static void test_mul_mat_few(ggml_type type, int64_t k, int64_t m, int64_t t, int64_t c, int64_t s, int64_t s0, int64_t gap) {
+    const std::string name = format("mul_mat_few %s [%lld, %lld, %lld, %lld] x [%lld, %lld, %lld, %lld] gap=%lld", ggml_type_name(type), (long long) k, (long long) m, (long long) c, (long long) s0,
+                                    (long long) k, (long long) t, (long long) c, (long long) s, (long long) gap);
+    case_begin(name);
+
+    std::vector<float> wf = randn(k*m*c*s0);
+    std::vector<float> x  = randn((k + gap)*t*c*s);
+    if (type == GGML_TYPE_BF16) {
+        // sums whose terms cancel: their last bits show the order and the precision
+        for (size_t i = 1; i < x.size(); i += 3) {
+            x[i] *= 1e4f;
+        }
+        for (int64_t j = 0; j < t*c*s && k > 2; j += 2) {
+            x[(k + gap)*j + k - 1] = x[(k + gap)*j + k - 2] = 0x1p+80f;
+        }
+        for (int64_t r = 0; r < m*c*s0 && k > 2; r += 3) {
+            wf[k*r + k - 2] =  1.0f;
+            wf[k*r + k - 1] = -1.0f;
+        }
+    } else {
+        // small whole numbers: any order and precision gives the same sums
+        for (float & v : wf) {
+            v = (float) ((int) (rng() % 17) - 8);
+        }
+        for (float & v : x) {
+            v = (float) ((int) (rng() % 17) - 8);
+        }
+    }
+    std::vector<ggml_bf16_t> w(wf.size());
+    ggml_fp32_to_bf16_row(wf.data(), w.data(), w.size());
+
+    // src1 rounded to BF16, the products added up in order in double precision
+    std::vector<ggml_bf16_t> xb(x.size());
+    std::vector<float>       xr(x.size());
+    std::vector<float>       wr(w.size());
+    ggml_fp32_to_bf16_row(x.data(), xb.data(), x.size());
+    ggml_bf16_to_fp32_row(xb.data(), xr.data(), x.size());
+    ggml_bf16_to_fp32_row(w.data(), wr.data(), w.size());
+
+    std::vector<float> ref(m*t*c*s);
+    for (int64_t j = 0; j < t*c*s; j++) {
+        for (int64_t r = 0; r < m; r++) {
+            double sum = 0.0;
+            for (int64_t i = 0; i < k; i++) {
+                sum += (double) mul_rounded(wr[i + k*(r + m*(j/t % (c*s0)))], xr[i + (k + gap)*j]);
+            }
+            ref[r + m*j] = (float) sum;
+        }
+    }
+
+    for (int nth : THREADS) {
+        graph g(16*(x.size() + ref.size()));
+        ggml_tensor * wt = ggml_new_tensor_4d(g.ctx, type, k, m, c, s0);
+        if (type == GGML_TYPE_BF16) {
+            memcpy(wt->data, w.data(), w.size()*sizeof(ggml_bf16_t));
+        } else if (type == GGML_TYPE_F16) {
+            ggml_fp32_to_fp16_row(wf.data(), (ggml_fp16_t *) wt->data, wf.size());
+        } else {
+            memcpy(wt->data, wf.data(), wf.size()*sizeof(float));
+        }
+        ggml_tensor * xt = g.tensor(x, k + gap, t, c, s);
+        xt = ggml_view_4d(g.ctx, xt, k, t, c, s, xt->nb[1], xt->nb[2], xt->nb[3], 0);
+        check(same_bits(g.run(ggml_mul_mat(g.ctx, wt, xt), nth), ref), name + format(" threads=%d", nth));
+    }
+}
+
 int main(int argc, char ** argv) {
     ggml_time_init();
     ggml_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
@@ -2353,6 +2559,61 @@ int main(int argc, char ** argv) {
     test_rms_norm(2048, 4, 3, 1, 4);
     test_rms_norm(17, 2, 3, 2, 4);
     test_rms_norm(300, 50, 1, 1, 4, true);
+
+    for (ggml_type type : { GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_I8, GGML_TYPE_I64 }) {
+        for (int64_t n0 : { 1, 4, 7, 8, 33, 100 }) {
+            for (int64_t n1 : { 1, 3, 8, 32, 45 }) {
+                test_copy(type, n0, n1, 1, 1, 1, 0, 2, 3);
+            }
+        }
+        test_copy(type, 1,  67, 40, 1, 2, 1, 0, 3);
+        test_copy(type, 5,  17,  9, 2, 1, 0, 2, 3);
+        test_copy(type, 11,  6, 37, 2, 1, 2, 0, 3);
+        test_copy(type, 34,  6,  5, 3, 2, 0, 1, 3);
+        test_copy(type, 9,   4,  3, 5, 3, 2, 1, 0);
+        test_copy(type, 5,  20, 19, 2, 2, 0, 1, 3);
+    }
+    for (ggml_type td : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        for (ggml_type ts : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+            if (td == GGML_TYPE_F32 && ts == GGML_TYPE_F16) {
+                continue;
+            }
+            for (int64_t kw : { 1, 2, 3, 4, 5, 7 }) {
+                test_im2col({ kw, 0,  1, 7*(kw - 1) + 90, 0, 37, 1, 0, 0, 0, 7, 0, 0 }, ts, td);
+                test_im2col({ kw, 0,  1, 40, 0, 5, 2, 0, 3, 0, 1, 0, 0 }, ts, td);
+                test_im2col({ kw, 0,  1,  3, 0, 5, 1, 0, 4, 0, 1, 0, 0 }, ts, td);
+                test_im2col({ kw, 0, 70, 20, 0, 2, 1, 0, 1, 0, 1, 0, 0 }, ts, td);
+            }
+            test_im2col({ 4, 0,  1, 10, 0, 300, 1, 0, 0, 0, 3, 0, 0 }, ts, td);
+            test_im2col({ 5, 0,  1,  3, 0,   7, 1, 0, 4, 0, 2, 0, 0 }, ts, td);
+            test_im2col({ 3, 1,  1, 20, 6,  3, 1, 1, 1, 1, 1, 1, 0 }, ts, td);
+            test_im2col({ 5, 1,  1, 30, 5,  1, 3, 2, 2, 3, 2, 1, 0 }, ts, td);
+            test_im2col({ 3, 3,  1, 17, 9,  2, 1, 1, 1, 1, 1, 1, 0 }, ts, td);
+            test_im2col({ 3, 3, 40,  8, 5,  1, 1, 1, 1, 1, 1, 1, 0 }, ts, td);
+            test_im2col({ 4, 4,  3, 32, 24, 2, 4, 4, 0, 0, 1, 1, 0 }, ts, td);
+            test_im2col({ 3, 2, 90,  5, 4,  1, 2, 1, 2, 1, 2, 2, 0 }, ts, td);
+            test_im2col({ 4, 0,  1, 25, 0,  6, 1, 0, 3, 0, 1, 0, 2 }, ts, td);
+            test_im2col({ 3, 1,  1, 12, 7,  4, 1, 1, 1, 0, 1, 1, 1 }, ts, td);
+            test_im2col({ 3, 3,  2, 12, 7,  4, 1, 1, 1, 0, 1, 1, 1 }, ts, td);
+        }
+    }
+#if !defined(__riscv_v)
+    for (int64_t k = 1; k <= 7; k++) {
+        test_mul_mat_few(GGML_TYPE_BF16, k, 1,   1,  37, 1, 1, 0);
+        test_mul_mat_few(GGML_TYPE_BF16, k, 1,   5,   9, 2, 1, 0);
+        test_mul_mat_few(GGML_TYPE_BF16, k, 1, 300,   3, 1, 1, 0);
+        test_mul_mat_few(GGML_TYPE_BF16, k, 1,  70, 100, 2, 2, 0);
+        test_mul_mat_few(GGML_TYPE_BF16, k, 1,  20,   7, 1, 1, 2);
+        test_mul_mat_few(GGML_TYPE_BF16, k, 3,  20,   7, 1, 1, 0);
+        test_mul_mat_few(GGML_TYPE_F16,  k, 1,  20,   7, 1, 1, 0);
+        test_mul_mat_few(GGML_TYPE_F32,  k, 1,  20,   7, 1, 1, 0);
+    }
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+    // (longer rows that are still summed one by one)
+    test_mul_mat_few(GGML_TYPE_BF16,  8, 1, 40, 9, 1, 1, 0);
+    test_mul_mat_few(GGML_TYPE_BF16, 31, 1, 40, 9, 1, 1, 0);
+#endif
 
     case_end();
 
