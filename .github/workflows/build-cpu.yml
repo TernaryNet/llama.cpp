@@ -3,6 +3,10 @@ name: bench cpu ops
 # Times operations of the ggml CPU backend on hosted arm64 and macOS runners, for two or more builds side by side.
 # Started by hand only. Each build is a ref of this repository (a branch, a tag or a commit) with optional CMake
 # arguments; the builds run in turn for a number of rounds and the best time of a case counts.
+#
+# The file has the name of the CPU build workflow because a workflow can be started by hand only under a file name
+# that exists on the repository's default branch. On this branch the file holds the timing workflow and nothing else,
+# and no other workflow file is here, so a push to the branch starts nothing.
 
 run-name: "bench cpu ops: ${{ inputs.variants }}"
 

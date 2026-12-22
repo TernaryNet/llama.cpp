@@ -10,8 +10,17 @@ meant to be merged.
 - `bench/CMakeLists.txt`: builds the program against the `ggml` directory of one source tree (`-DGGML_DIR=...`).
 - `bench/table.py`: turns the printed lines of several builds into tables: best times with their ratio to the first
   build, and whether every case has the same output in every build.
-- `.github/workflows/bench-cpu-ops.yml`: the workflow. Its `variants` input lists the builds as `name=ref` or
-  `name=ref,cmake arguments`, separated by `;`. A ref is a branch, a tag or a commit of this repository.
+- `.github/workflows/build-cpu.yml`: the workflow. Its `variants` input lists the builds as `name=ref` or
+  `name=ref,cmake arguments`, separated by `;`. A ref is a branch, a tag or a commit of this repository. The file
+  has the name of the CPU build workflow because a workflow can be started by hand only under a file name that
+  exists on the default branch; its runs are listed under that workflow, with this branch's name and a title that
+  starts with "bench cpu ops".
+
+To start it:
+
+```sh
+gh workflow run build-cpu.yml --ref bench-cpu-ops -f variants='old=<ref>;new=<ref>'
+```
 
 Locally:
 
