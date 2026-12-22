@@ -4281,39 +4281,80 @@ static void ggml_compute_forward_rms_norm_f32(
     memcpy(&eps, dst_rms_norm->op_params, sizeof(float));
     GGML_ASSERT(eps >= 0.0f);
 
-    // TODO: optimize
-    for (int64_t i03 = 0; i03 < ne03; i03++) {
-        for (int64_t i02 = 0; i02 < ne02; i02++) {
-            for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
-                const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+    // the rows of all the outer dimensions, split evenly over the threads (a split of dimension 1 alone leaves
+    // threads idle when it is short, as with a few streams of many tokens)
+    const int64_t nr  = ne01*ne02*ne03;
+    const int64_t dr  = (nr + nth - 1)/nth;
+    const int64_t ir0 = dr*ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    // The sum of a row is one chain of double adds in element order, as slow as the latency of an add. The chains
+    // of different rows are independent, so the sums of a few rows are taken together; each is the same chain.
+    constexpr int64_t n_jam = 4;
+
+    for (int64_t ir = ir0; ir < ir1; ir += n_jam) {
+        const int64_t nj = MIN(n_jam, ir1 - ir);
+
+        const float * xs[n_jam];
+        ggml_float    sums[n_jam];
+
+        for (int64_t l = 0; l < nj; l++) {
+            const int64_t i01 = (ir + l) % ne01;
+            const int64_t i02 = ((ir + l) / ne01) % ne02;
+            const int64_t i03 = (ir + l) / (ne01*ne02);
+
+            xs[l] = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+        }
+
+        if (nj == n_jam) {
+            for (int64_t l = 0; l < n_jam; l++) {
+                sums[l] = 0.0;
+            }
+            for (int64_t i00 = 0; i00 < ne00; i00++) {
+                for (int64_t l = 0; l < n_jam; l++) {
+                    sums[l] += (ggml_float)(xs[l][i00] * xs[l][i00]);
+                }
+            }
+        } else {
+            for (int64_t l = 0; l < nj; l++) {
+                const float * x = xs[l];
 
                 ggml_float sum = 0.0;
-                // worth switching to explicit SIMD?
                 for (int64_t i00 = 0; i00 < ne00; i00++) {
                     sum += (ggml_float)(x[i00] * x[i00]);
                 }
 
-                const float mean  = sum/ne00;
-                const float scale = 1.0f/sqrtf(mean + eps);
+                sums[l] = sum;
+            }
+        }
 
-                // if you hit this, likely you got an inf somewhere earlier
-                assert(scale > 0.0f);
+        for (int64_t l = 0; l < nj; l++) {
+            const int64_t i01 = (ir + l) % ne01;
+            const int64_t i02 = ((ir + l) / ne01) % ne02;
+            const int64_t i03 = (ir + l) / (ne01*ne02);
 
-                float * y = (float *) ((char *) dst->data + i01*nb1 + i02*nb2 + i03*nb3);
+            const float * x = xs[l];
 
-                if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL) {
-                    const int64_t i11 = i01 % ne11;
-                    const int64_t i12 = i02 % ne12;
-                    const int64_t i13 = i03 % ne13;
-                    const float * w = (float *) ((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13);
+            const float mean  = sums[l]/ne00;
+            const float scale = 1.0f/sqrtf(mean + eps);
 
-                    for (int64_t i00 = 0; i00 < ne00; i00++) {
-                        y[i00] = x[i00] * scale * w[i00];
-                    }
-                } else {
-                    memcpy(y, x, ne00 * sizeof(float));
-                    ggml_vec_scale_f32(ne00, y, scale);
+            // if you hit this, likely you got an inf somewhere earlier
+            assert(scale > 0.0f);
+
+            float * y = (float *) ((char *) dst->data + i01*nb1 + i02*nb2 + i03*nb3);
+
+            if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL) {
+                const int64_t i11 = i01 % ne11;
+                const int64_t i12 = i02 % ne12;
+                const int64_t i13 = i03 % ne13;
+                const float * w = (float *) ((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13);
+
+                for (int64_t i00 = 0; i00 < ne00; i00++) {
+                    y[i00] = x[i00] * scale * w[i00];
                 }
+            } else {
+                memcpy(y, x, ne00 * sizeof(float));
+                ggml_vec_scale_f32(ne00, y, scale);
             }
         }
     }
