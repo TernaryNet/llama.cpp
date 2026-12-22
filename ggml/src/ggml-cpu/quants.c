@@ -67,6 +67,14 @@ void quantize_row_p5_2(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
     quantize_row_p5_2_ref(x, y, k);
 }
 
+void quantize_row_p5_4(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_p5_4_ref(x, y, k);
+}
+
+void quantize_row_t3_7(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_t3_7_ref(x, y, k);
+}
+
 void quantize_row_q4_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_q4_0_ref(x, y, k);
 }
@@ -1907,6 +1915,122 @@ void ggml_vec_dot_p5_2_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
             // multiply-add and round differently from P5_0's loop where that one compiles without one)
             volatile float t = d * GGML_CPU_FP16_TO_FP32(y[4*i + c].d) * sumi;
             sumf += t;
+        }
+    }
+    *s = sumf;
+}
+
+// P5_4 / T3_7 (fork): the 32 codes (-2..2 / -1..1) of chunk c, as ggml-quants.c's reference decodes them
+static void p5_4_cpu_unpack_chunk(const block_p5_4 * GGML_RESTRICT x, int c, int8_t * GGML_RESTRICT q) {
+    const uint8_t * w = x->qs + 8*c;
+    uint32_t xb = 0;
+    for (int j = 0; j < 8; j++) {
+        xb |= (uint32_t) (w[j] & 1) << j;
+        uint32_t f = w[j] & 0xFE;
+        const int base = j < 4 ? j : 8 + j;
+        for (int l = 0; l < 3; l++) {
+            const uint32_t t = 5*f;
+            q[base + 4*l] = (int8_t) ((int) (t >> 8) - 2);
+            f = t & 0xFF;
+        }
+    }
+    const int bit = 11*c;
+    uint32_t h = (uint32_t) x->qx[bit >> 3] | ((uint32_t) x->qx[(bit >> 3) + 1] << 8);
+    if ((bit & 7) > 5) {
+        h |= (uint32_t) x->qx[(bit >> 3) + 2] << 16;
+    }
+    xb |= ((h >> (bit & 7)) & 0x7FF) << 8;
+    uint32_t f = xb & 0x3FFF;
+    for (int n = 0; n < 6; n++) {
+        const uint32_t t = 5*f;
+        q[24 + n] = (int8_t) ((int) (t >> 14) - 2);
+        f = t & 0x3FFF;
+    }
+    f = (xb >> 14) << 3;
+    for (int n = 0; n < 2; n++) {
+        const uint32_t t = 5*f;
+        q[30 + n] = (int8_t) ((int) (t >> 8) - 2);
+        f = t & 0xFF;
+    }
+}
+
+static void t3_7_cpu_unpack_chunk(const block_t3_7 * GGML_RESTRICT x, int c, int8_t * GGML_RESTRICT q) {
+    const uint8_t * w = x->qq + 4*c;
+    const int x0 = x->qp[2*c];
+    const int x1 = x->qp[2*c + 1];
+    for (int i = 0; i < 5; i++) {
+        for (int k = 0; k < 4; k++) {
+            q[4*i + k] = (int8_t) (t3_1_digit(w[k], i) - 1);
+        }
+    }
+    for (int k = 0; k < 4; k++) {
+        q[20 + k] = (int8_t) (t3_1_digit(x0, k) - 1);
+        q[24 + k] = (int8_t) (t3_1_digit(x1, k) - 1);
+    }
+    q[28] = (int8_t) (t3_1_digit(x0, 4) - 1);
+    q[29] = (int8_t) (t3_1_digit(x1, 4) - 1);
+    q[30] = (int8_t) (t3_1_digit(x->qx[(2*c) / 5], (2*c) % 5) - 1);
+    q[31] = (int8_t) (t3_1_digit(x->qx[(2*c + 1) / 5], (2*c + 1) % 5) - 1);
+}
+
+// P5_4 (fork) x Q8_0, scalar: P5_2's sums and order (the chunks in turn, chunk c taking d[c / 2], each product rounded
+// on its own before the add), so a P5_4 row gives the P5_2 row's dot product bit for bit on this path. Every
+// architecture runs it (no CPU kernel or repack reads P5_4 yet).
+void ggml_vec_dot_p5_4_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    GGML_UNUSED(nrc);
+    GGML_UNUSED(bx);
+    GGML_UNUSED(by);
+    GGML_UNUSED(bs);
+    assert(n % QK_P5_4 == 0);
+    const block_p5_4 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_P5_4;
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        for (int c = 0; c < QK_P5_4/QK8_0; c++) {
+            int8_t q[32];
+            p5_4_cpu_unpack_chunk(&x[i], c, q);
+            const float d = GGML_CPU_FP16_TO_FP32(x[i].d[c >> 1]);
+            int sumi = 0;
+            for (int j = 0; j < QK8_0; j++) {
+                sumi += q[j] * y[20*i + c].qs[j];
+            }
+            volatile float t = d * GGML_CPU_FP16_TO_FP32(y[20*i + c].d) * sumi;
+            sumf += t;
+        }
+    }
+    *s = sumf;
+}
+
+// T3_7 (fork) x Q8_0, scalar: T3_3's sums and order (each 128 weights' four chunks summed, then added), so a T3_7 row
+// gives the T3_3 row's dot product bit for bit on this path. Every architecture runs it.
+void ggml_vec_dot_t3_7_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    assert(n % QK_T3_7 == 0);
+    const block_t3_7 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_T3_7;
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; i++) {
+        for (int g = 0; g < 5; g++) {
+            float sumb = 0.0f;
+            for (int cc = 0; cc < 4; cc++) {
+                const int c = 4*g + cc;
+                int8_t q[32];
+                t3_7_cpu_unpack_chunk(&x[i], c, q);
+                const int8_t * GGML_RESTRICT qy = y[20*i + c].qs;
+                int sumi = 0;
+                for (int r = 0; r < 32; r++) {
+                    sumi += q[r] * qy[r];
+                }
+                sumb += GGML_CPU_FP16_TO_FP32(x[i].d[c >> 1]) * GGML_CPU_FP16_TO_FP32(y[20*i + c].d) * (float) sumi;
+            }
+            sumf += sumb;
         }
     }
     *s = sumf;

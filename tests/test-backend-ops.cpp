@@ -15581,6 +15581,40 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_tier_down_slots(GGML_TYPE_Q2_0, GGML_TYPE_P5_0, 512, 16, 2560, n_tok, 640));
         test_cases.emplace_back(new test_tier_down_slots(GGML_TYPE_Q2_0, GGML_TYPE_P5_2, 512, 16, 2560, n_tok, 640));
     }
+    // fork: P5_4 / T3_7 (640-weight blocks: K a multiple of 640): MUL_MAT, MUL_MAT_ID (row tails, 8 and 128 experts),
+    // GET_ROWS, and the fused tier paths with T3_7 plain beside P5_4 rich, at each token range
+    for (ggml_type type_a : {GGML_TYPE_P5_4, GGML_TYPE_T3_7}) {
+        for (int64_t m : {5, 7, 9, 1001}) {
+            for (int64_t k : {640, 1280, 2560, 3840}) {
+                for (int64_t n : {1, 8, 64}) {
+                    test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+                    for (bool b : {false, true}) {
+                        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 8, 2, b, m, n, k));
+                    }
+                }
+            }
+        }
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 640, 16, 2560));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2560, 16, 640));
+        for (int b : {1, 7}) {
+            for (bool v : {false, true}) {
+                for (bool vs0 : {false, true}) {
+                    test_cases.emplace_back(new test_get_rows(type_a, 640, 5, 4, b, 1, v, vs0));
+                }
+            }
+        }
+    }
+    for (int64_t n_tok : {1, 2, 3, 8, 9, 16, 40, 257}) {
+        test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_T3_7, GGML_TYPE_P5_4, 512, 16,  640, n_tok, 2560, true));
+        test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_T3_7, GGML_TYPE_P5_4, 512, 16, 2560, n_tok,  640, false));
+    }
+    for (int64_t n_tok : {1, 4, 16, 257}) {
+        test_cases.emplace_back(new test_tier_down_slots(GGML_TYPE_T3_7, GGML_TYPE_P5_4, 512, 16, 2560, n_tok, 640));
+    }
+    for (int64_t n_tok : {1, 4, 16}) {
+        test_cases.emplace_back(new test_tier_overlap(GGML_TYPE_T3_7, GGML_TYPE_P5_4, 512, 16,  640, n_tok, 2560, true));
+        test_cases.emplace_back(new test_tier_overlap(GGML_TYPE_T3_7, GGML_TYPE_P5_4, 512, 16, 2560, n_tok,  640, false));
+    }
     // fork: maps that give an expert a row in both stacks, at each token range: the fused tier paths decline
     for (int64_t n_tok : {1, 4, 16}) {
         test_cases.emplace_back(new test_tier_overlap(GGML_TYPE_T3_3, GGML_TYPE_P5_0, 512, 16,  640, n_tok, 2560, true));

@@ -126,6 +126,12 @@ typedef sycl::half2 ggml_half2;
 #define QI_P5_2 (QK_P5_2 / 32)
 #define QR_P5_2 1
 
+#define QI_P5_4 (QK_P5_4 / 32)
+#define QR_P5_4 1
+
+#define QI_T3_7 (QK_T3_7 / 32)
+#define QR_T3_7 1
+
 
 #define QI4_0 (QK4_0 / (4 * QR4_0))
 #define QR4_0 2
@@ -348,6 +354,35 @@ typedef struct {
     ggml_half d[2];              // scales of weights 0..63 and 64..127
 } block_p5_2;
 static_assert(sizeof(block_p5_2) == P5_1_QS_BYTES + 2*sizeof(ggml_half), "wrong p5_2 block size/padding");
+
+// P5_4 (fork, id 79): P5_2's codes and scales in 640-weight blocks, 208 bytes (2.6 bpw): 20 chunks of 32 weights,
+// every main code byte inside its chunk. d[j] scales weights 64j..64j+63. Chunk c (weights 32c..32c+31, u_i = code + 2):
+// qs[8c..8c+3] are P5_1's word A and qs[8c+4..8c+7] its word B (byte j of A holds u_j, u_{4+j}, u_{8+j}, byte j of B
+// u_{12+j}, u_{16+j}, u_{20+j}, as ceil(q*128/125) << 1 with q = 25 u_a + 5 u_b + u_c); u_24..u_29 are
+// S = ceil(v*16384/15625), v = sum_n u_{24+n} 5^(5-n), and u_30, u_31 P5_1's pair P = ceil(p*32/25), p = 5 u_30 + u_31.
+// X = S | P << 14 (19 bits): bit k (k < 8) is bit 0 of the chunk's byte qs[8c+k], bits 8..18 are bits 11c..11c+10 of the
+// little-endian field qx. Decode a fraction by t = 5*f: the bytes' digits t >> 8 (f = byte & 0xFE, or P << 3; then
+// f = t & 0xFF), S's digits t >> 14 (f = S, then f = t & 0x3FFF).
+#define QK_P5_4 640
+typedef struct {
+    ggml_half d[10];   // scales of weights 64j..64j+63
+    uint8_t   qs[160]; // per chunk: P5_1's words A and B, bit 0 of each byte one bit of X
+    uint8_t   qx[28];  // per chunk: bits 8..18 of X at bits 11c..11c+10
+} block_p5_4;
+static_assert(sizeof(block_p5_4) == 10*sizeof(ggml_half) + 188, "wrong p5_4 block size/padding");
+
+// T3_7 (fork, id 80): T3_3's codes and scales in 640-weight blocks, 148 bytes (1.85 bpw): 20 chunks of 32 weights, the
+// trit bytes as T3_1's (stored ceil(256 q / 3^n), digit n = ((b * 3^n) & 255) * 3 >> 8). d[j] scales weights 64j..64j+63.
+// Chunk c: qq[4c+i] (i < 4), digit n = weight 4n + i; qp[2c+j] (j < 2), digits 0..3 = weights 20 + 4j + n, digit 4 =
+// weight 28 + j; weight 30 + j is digit (2c + j) % 5 of qx[(2c + j) / 5].
+#define QK_T3_7 640
+typedef struct {
+    ggml_half d[10];  // scales of weights 64j..64j+63
+    uint8_t   qq[80]; // four 5-trit bytes per chunk (one aligned word)
+    uint8_t   qp[40]; // two 5-trit bytes per chunk
+    uint8_t   qx[8];  // the chunks' weights 30 and 31, 5 trits a byte
+} block_t3_7;
+static_assert(sizeof(block_t3_7) == 10*sizeof(ggml_half) + 128, "wrong t3_7 block size/padding");
 
 #define QK4_0 32
 typedef struct {

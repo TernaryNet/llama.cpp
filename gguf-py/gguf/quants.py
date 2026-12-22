@@ -1384,6 +1384,110 @@ class P5_2(__Quant, qtype=GGMLQuantizationType.P5_2):
         return np.repeat(d.view(np.float16).astype(np.float32), 64, axis=-1) * codes
 
 
+class P5_4(__Quant, qtype=GGMLQuantizationType.P5_4):
+    # fork (id 79): P5_2's codes and scales in 640-weight blocks of 208 bytes (layout in ggml-common.h). Quantized as
+    # P5_0 on each 64 weights (the codes and scales P5_2 would hold); decoded by multiply-shift, as the C reference.
+    @staticmethod
+    def _pack(u: np.ndarray, d: np.ndarray) -> np.ndarray:
+        m = u.shape[0]
+        w = u.astype(np.int64).reshape((m, 20, 32))
+        ta = ((25 * w[..., 0:4] + 5 * w[..., 4:8] + w[..., 8:12]) * 128 + 124) // 125
+        tb = ((25 * w[..., 12:16] + 5 * w[..., 16:20] + w[..., 20:24]) * 128 + 124) // 125
+        v6 = (w[..., 24:30] * np.array([3125, 625, 125, 25, 5, 1])).sum(axis=-1)
+        sx = (16384 * v6 + 15624) // 15625
+        px = (32 * (5 * w[..., 30] + w[..., 31]) + 24) // 25
+        x = sx | (px << 14)
+        spare = (x[..., None] >> np.arange(8)) & 1
+        main = (np.concatenate([ta, tb], axis=-1) << 1) | spare
+        side_bits = np.zeros((m, 224), dtype=np.uint8)
+        side_bits[:, :220] = ((x[..., None] >> (8 + np.arange(11))) & 1).reshape((m, 220))
+        side = np.packbits(side_bits, axis=1, bitorder="little")
+        return np.concatenate([d.astype(np.uint16).view(np.uint8).reshape((m, 20)),
+                               main.astype(np.uint8).reshape((m, 160)), side], axis=1)
+
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n = blocks.shape[0]
+        p0 = P5_0.quantize_blocks(blocks.reshape((10 * n, 64)))
+        d, qs = np.hsplit(p0, [2])
+        b = qs.reshape((10 * n, 2, 11, 1)).astype(np.uint16)
+        t = (((b * P5_0._PW) & 0xFF) * 5) >> 8
+        u = t.reshape((10 * n, 2, 33))[..., :32].reshape((n, 640))
+        return cls._pack(u, d.copy().view(np.uint16).reshape((n, 10)))
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        m = blocks.shape[0]
+        d = blocks[:, :20].copy().view(np.float16).astype(np.float32).reshape((m, 10))
+        main = blocks[:, 20:180].astype(np.int64).reshape((m, 20, 8))
+        sb = np.unpackbits(blocks[:, 180:208], axis=1, bitorder="little").astype(np.int64)
+        hi = (sb[:, :220].reshape((m, 20, 11)) << np.arange(11)).sum(axis=-1)
+        x = ((main & 1) << np.arange(8)).sum(axis=-1) | (hi << 8)
+        u = np.empty((m, 20, 32), dtype=np.int64)
+        for base, f in ((0, main[..., 0:4] & 0xFE), (12, main[..., 4:8] & 0xFE)):
+            for lvl in range(3):
+                t = 5 * f
+                u[..., base + 4 * lvl : base + 4 * lvl + 4] = t >> 8
+                f = t & 0xFF
+        f = x & 0x3FFF
+        for n in range(6):
+            t = 5 * f
+            u[..., 24 + n] = t >> 14
+            f = t & 0x3FFF
+        f = (x >> 14) << 3
+        for n in range(2):
+            t = 5 * f
+            u[..., 30 + n] = t >> 8
+            f = t & 0xFF
+        return np.repeat(d, 64, axis=-1) * (u.reshape((m, 640)) - 2).astype(np.float32)
+
+
+class T3_7(__Quant, qtype=GGMLQuantizationType.T3_7):
+    # fork (id 80): T3_3's codes and scales in 640-weight blocks of 148 bytes (layout in ggml-common.h); quantized as
+    # T3_3 (per 64 weights d = max |x|, code = round(x / d) clipped to -1..1)
+    _QUAD = np.array([[4 * n + i for n in range(5)] for i in range(4)])
+    _PAIR = np.array([[20 + 4 * j + n for n in range(4)] + [28 + j] for j in range(2)])
+    _P3 = np.array([81, 27, 9, 3, 1])
+    _PW3 = np.array([1, 3, 9, 27, 81], dtype=np.uint16)
+
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n = blocks.shape[0]
+        halves = blocks.reshape((n, 10, 64))
+        # as the C reference: a NaN never raises the group's scale, a value is
+        # clamped to [-1, 1] before rounding and a NaN quotient is level 0
+        a = np.abs(halves)
+        d = np.where(np.isnan(a), 0, a).max(axis=-1, keepdims=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            id = np.where(d > 0, 1 / d, 0)
+            v = (halves * id).clip(-1, 1)
+        v = np.where(np.isnan(v), 0, v)
+        t = (np_roundf(v) + 1).astype(np.int64).reshape((n, 20, 32))
+
+        def enc(q: np.ndarray) -> np.ndarray:
+            return ((q * 256 + 242) // 243).astype(np.uint8)
+
+        quad = enc((t[:, :, cls._QUAD] * cls._P3).sum(axis=-1)).reshape((n, 80))
+        pair = enc((t[:, :, cls._PAIR] * cls._P3).sum(axis=-1)).reshape((n, 40))
+        side = enc((t[:, :, 30:32].reshape((n, 8, 5)) * cls._P3).sum(axis=-1))
+        d = d.reshape((n, 10)).astype(np.float16).view(np.uint8)
+        return np.concatenate([d, quad, pair, side], axis=-1)
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        m = blocks.shape[0]
+        d = blocks[:, :20].copy().view(np.float16).astype(np.float32).reshape((m, 10))
+
+        def dig(b: np.ndarray) -> np.ndarray:
+            return (((b[..., None].astype(np.uint16) * cls._PW3) & 0xFF) * 3) >> 8
+
+        t = np.empty((m, 20, 32), dtype=np.int64)
+        t[:, :, cls._QUAD] = dig(blocks[:, 20:100].reshape((m, 20, 4)))
+        t[:, :, cls._PAIR] = dig(blocks[:, 100:140].reshape((m, 20, 2)))
+        t[:, :, 30:32] = dig(blocks[:, 140:148]).reshape((m, 20, 2))
+        return np.repeat(d, 64, axis=-1) * (t.reshape((m, 640)) - 1).astype(np.float32)
+
+
 class MXFP4(__Quant, qtype=GGMLQuantizationType.MXFP4):
     # e2m1 values (doubled)
     # ref: https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf

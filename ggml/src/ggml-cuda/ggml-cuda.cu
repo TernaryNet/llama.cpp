@@ -1325,7 +1325,13 @@ static size_t ggml_backend_cuda_buffer_type_get_alloc_size(ggml_backend_buffer_t
     if (ggml_is_quantized(tensor->type)) {
         if (ne0 % MATRIX_ROW_PADDING != 0) {
             GGML_ASSERT(tensor->nb[0] == ggml_element_size(tensor));
-            size += ggml_row_size(tensor->type, MATRIX_ROW_PADDING - ne0 % MATRIX_ROW_PADDING);
+            if (tensor->type == GGML_TYPE_P5_4 || tensor->type == GGML_TYPE_T3_7) {
+                // fork: whole 640-weight blocks (a 128-weight unit past the row reads into the next block)
+                const int64_t pad = MATRIX_ROW_PADDING - ne0 % MATRIX_ROW_PADDING;
+                size += ggml_type_size(tensor->type) * ((pad + ggml_blck_size(tensor->type) - 1) / ggml_blck_size(tensor->type));
+            } else {
+                size += ggml_row_size(tensor->type, MATRIX_ROW_PADDING - ne0 % MATRIX_ROW_PADDING);
+            }
         }
     }
 
@@ -4485,9 +4491,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_U9_1:
                     case GGML_TYPE_T3_1:
                     case GGML_TYPE_T3_3:
+                    case GGML_TYPE_T3_7:
                     case GGML_TYPE_Q2_0:
                     case GGML_TYPE_P5_0:
                     case GGML_TYPE_P5_2:
+                    case GGML_TYPE_P5_4:
                     case GGML_TYPE_P5_1:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:
@@ -4534,9 +4542,11 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_U9_1:
                     case GGML_TYPE_T3_1:
                     case GGML_TYPE_T3_3:
+                    case GGML_TYPE_T3_7:
                     case GGML_TYPE_Q2_0:
                     case GGML_TYPE_P5_0:
                     case GGML_TYPE_P5_2:
+                    case GGML_TYPE_P5_4:
                     case GGML_TYPE_P5_1:
                     case GGML_TYPE_Q4_0:
                     case GGML_TYPE_Q4_1:

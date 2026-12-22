@@ -41,6 +41,12 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
         case GGML_TYPE_P5_2:
             mul_mat_q_case<GGML_TYPE_P5_2, GGML_PREC_Q8>(ctx, args, stream);
             break;
+        case GGML_TYPE_P5_4:
+            mul_mat_q_case<GGML_TYPE_P5_4, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_T3_7:
+            mul_mat_q_case<GGML_TYPE_T3_7, GGML_PREC_Q8>(ctx, args, stream);
+            break;
         case GGML_TYPE_P5_1:
             mul_mat_q_case<GGML_TYPE_P5_1, GGML_PREC_Q8>(ctx, args, stream);
             break;
@@ -265,7 +271,9 @@ void ggml_cuda_mul_mat_q(
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
 
     // fork: MMQ addresses src0 in units of min(block, MMQ_ITER_K) weights: a 512-weight block (T3_2) is two units
-    const int64_t mmq_units_src0 = ggml_blck_size(src0->type) > MMQ_ITER_K ? ggml_blck_size(src0->type) / MMQ_ITER_K : 1;
+    // (and a 640-weight block (P5_4 / T3_7) is five 128-weight units, as P5_2's / T3_3's blocks)
+    const int64_t mmq_units_src0 = ggml_cuda_src0_units(src0->type) > 1 ? ggml_cuda_src0_units(src0->type) :
+        (ggml_blck_size(src0->type) > MMQ_ITER_K ? ggml_blck_size(src0->type) / MMQ_ITER_K : 1);
     const int64_t s01 = src0->nb[1] * mmq_units_src0 / ts_src0;
     const int64_t s1  =  dst->nb[1] / ts_dst;
     const int64_t s02 = src0->nb[2] * mmq_units_src0 / ts_src0;
@@ -449,6 +457,8 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_P5_0:
         case GGML_TYPE_P5_2:
+        case GGML_TYPE_P5_4:
+        case GGML_TYPE_T3_7:
         case GGML_TYPE_P5_1:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
@@ -860,8 +870,9 @@ bool ggml_cuda_mul_mat_q_tier_supported(const ggml_tensor * mm_lo, const ggml_te
     }
     const ggml_tensor * w_lo = mm_lo->src[0];
     const ggml_tensor * w_hi = mm_hi->src[0];
-    // MMQ: T3_3 plain stacks (the instances compiled)
-    if (w_lo->type != GGML_TYPE_T3_3 || (w_hi->type != GGML_TYPE_P5_0 && w_hi->type != GGML_TYPE_P5_2)) {
+    // MMQ: T3_3 plain stacks beside P5_0 / P5_2, or T3_7 beside P5_4 (the instances compiled)
+    if (!((w_lo->type == GGML_TYPE_T3_3 && (w_hi->type == GGML_TYPE_P5_0 || w_hi->type == GGML_TYPE_P5_2)) ||
+          (w_lo->type == GGML_TYPE_T3_7 && w_hi->type == GGML_TYPE_P5_4))) {
         return false;
     }
     const int    device = ggml_cuda_get_device();
@@ -890,16 +901,17 @@ bool ggml_cuda_mul_mat_q_tier_supported(const ggml_tensor * mm_lo, const ggml_te
     if (J == 0 || !mmq_tier_J_instanced(J)) {
         return false;
     }
-    const ggml_cuda_mmq_config c_lo = ggml_cuda_mmq_get_config(GGML_TYPE_T3_3, J, false, cc, GGML_PREC_Q8);
+    const ggml_cuda_mmq_config c_lo = ggml_cuda_mmq_get_config(w_lo->type, J, false, cc, GGML_PREC_Q8);
     const ggml_cuda_mmq_config c_hi = ggml_cuda_mmq_get_config(w_hi->type, J, false, cc, GGML_PREC_Q8);
     if (c_lo.type == GGML_TYPE_COUNT || c_hi.type == GGML_TYPE_COUNT || c_lo.nthreads != c_hi.nthreads ||
             c_lo.occupancy != c_hi.occupancy || c_lo.I != c_hi.I || c_lo.J != c_hi.J || c_lo.sram_layout != c_hi.sram_layout ||
-            c_lo.K_vram != c_hi.K_vram || mmq_get_q8_1_ds_layout(GGML_TYPE_T3_3) != mmq_get_q8_1_ds_layout(w_hi->type) ||
+            c_lo.K_vram != c_hi.K_vram || mmq_get_q8_1_ds_layout(w_lo->type) != mmq_get_q8_1_ds_layout(w_hi->type) ||
             mmq_get_nbytes_shared(c_hi, cc) > smpbo) {
         return false;
     }
     if ((dst->ne[0] + c_hi.I - 1) / c_hi.I > 65535 || (n_slots + J - 1) / J + n_exp > INT_MAX ||
-            ggml_nbytes(w_lo) / ggml_type_size(w_lo->type) > INT_MAX || ggml_nbytes(w_hi) / ggml_type_size(w_hi->type) > INT_MAX) {
+            ggml_nbytes(w_lo) / ggml_type_size(w_lo->type) * ggml_cuda_src0_units(w_lo->type) > INT_MAX ||
+            ggml_nbytes(w_hi) / ggml_type_size(w_hi->type) * ggml_cuda_src0_units(w_hi->type) > INT_MAX) {
         return false;
     }
     return true;
@@ -996,9 +1008,11 @@ void ggml_cuda_mul_mat_q_tier(ggml_backend_cuda_context & ctx, const ggml_tensor
     // MMQ addresses src0 in blocks (these blocks are not longer than MMQ_ITER_K)
     const size_t ts_lo = ggml_type_size(w_lo->type);
     const size_t ts_hi = ggml_type_size(w_hi->type);
-    const int    qk_lo = std::min<int>(ggml_blck_size(w_lo->type), MMQ_ITER_K);
-    const int    qk_hi = std::min<int>(ggml_blck_size(w_hi->type), MMQ_ITER_K);
-    GGML_ASSERT(ggml_blck_size(w_lo->type) <= MMQ_ITER_K && ggml_blck_size(w_hi->type) <= MMQ_ITER_K);
+    const int    qk_lo = std::min<int>(ggml_cuda_unit_qk(w_lo->type), MMQ_ITER_K);
+    const int    qk_hi = std::min<int>(ggml_cuda_unit_qk(w_hi->type), MMQ_ITER_K);
+    GGML_ASSERT(ggml_cuda_unit_qk(w_lo->type) <= MMQ_ITER_K && ggml_cuda_unit_qk(w_hi->type) <= MMQ_ITER_K);
+    const int64_t u_lo = ggml_cuda_src0_units(w_lo->type);
+    const int64_t u_hi = ggml_cuda_src0_units(w_hi->type);
 
     mmq_tier_args a;
     a.x_lo               = (const char *) w_lo->data;
@@ -1011,14 +1025,16 @@ void ggml_cuda_mul_mat_q_tier(ggml_backend_cuda_context & ctx, const ggml_tensor
     a.nrows_x            = dst->ne[0];
     a.ncols_y            = n_slots;
     a.stride_col_dst     = dst->nb[1] / sizeof(float);
-    a.stride_row_lo      = w_lo->nb[1] / ts_lo;
-    a.stride_channel_lo  = w_lo->nb[2] / ts_lo;
+    a.stride_row_lo      = w_lo->nb[1] * u_lo / ts_lo;
+    a.stride_channel_lo  = w_lo->nb[2] * u_lo / ts_lo;
     a.blocks_per_ne00_lo = ne10 / qk_lo;
-    a.stride_row_hi      = w_hi->nb[1] / ts_hi;
-    a.stride_channel_hi  = w_hi->nb[2] / ts_hi;
+    a.stride_row_hi      = w_hi->nb[1] * u_hi / ts_hi;
+    a.stride_channel_hi  = w_hi->nb[2] * u_hi / ts_hi;
     a.blocks_per_ne00_hi = ne10 / qk_hi;
     a.ntj                = ntj;
-    if (w_hi->type == GGML_TYPE_P5_2) {
+    if (w_hi->type == GGML_TYPE_P5_4) {
+        mul_mat_q_tier_switch_J<GGML_TYPE_T3_7, GGML_TYPE_P5_4>(J, a, cc, stream);
+    } else if (w_hi->type == GGML_TYPE_P5_2) {
         mul_mat_q_tier_switch_J<GGML_TYPE_T3_3, GGML_TYPE_P5_2>(J, a, cc, stream);
     } else {
         mul_mat_q_tier_switch_J<GGML_TYPE_T3_3, GGML_TYPE_P5_0>(J, a, cc, stream);

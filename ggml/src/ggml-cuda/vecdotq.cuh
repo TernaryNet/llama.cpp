@@ -136,6 +136,10 @@ static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
 
 #define VDR_P5_2_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time, as P5_0
 #define VDR_P5_2_Q8_1_MMQ  2  // fork: P5_0's (the dp4a MMQ path's float partial sums as P5_0's)
+#define VDR_P5_4_Q8_1_MMVQ VDR_P5_2_Q8_1_MMVQ  // fork: P5_2's
+#define VDR_P5_4_Q8_1_MMQ  VDR_P5_2_Q8_1_MMQ
+#define VDR_T3_7_Q8_1_MMVQ VDR_T3_3_Q8_1_MMVQ  // fork: T3_3's
+#define VDR_T3_7_Q8_1_MMQ  VDR_T3_3_Q8_1_MMQ
 
 #define VDR_Q4_0_Q8_1_MMVQ 2
 #define VDR_Q4_0_Q8_1_MMQ  4
@@ -896,6 +900,26 @@ static __device__ __forceinline__ float vec_dot_t3_3_q8_1(
     return d * __low2float(by->ds) * sumi;
 }
 
+static __device__ __forceinline__ float vec_dot_t3_7_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    // T3_7 (fork): T3_3's dot product (kbx a 128-weight unit, iqs its chunk 0..3) on the 640-weight layout
+    const uint8_t * b = (const uint8_t *) vbq + (size_t) (kbx / 5) * sizeof(block_t3_7);
+    const int c = 4*(kbx % 5) + iqs;
+    const block_q8_1 * by = bq8_1 + iqs;
+
+    int v[8];
+    t3_7_decode_chunk<true>(b, c, v);
+
+    int sumi = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        sumi = ggml_cuda_dp4a(v[i], get_int_b4(by->qs, i), sumi);
+    }
+    const float d = ((const half *) b)[c >> 1];
+    return d * __low2float(by->ds) * sumi;
+}
+
 // U9_1 (fork): the P words of chunk c of one part (as the id-63 type decodes it), from W = qs[4c..4c+3], V = qs[16+2c] | qs[17+2c] << 8 and
 // s = qh[c >> 1]: P[0..4] (ints 0..4: P_i = floor(b 3^(i+1) / 256) per byte lane), P[5], P[6] (ints 5, 6: [P0..P3] of
 // one byte), P[7], P[8] (int 7: Pcur, Pprev). The part's digit word is P - 3 P' (ints 0..4, 7) or Pw * (1 - 3*256)
@@ -1284,6 +1308,29 @@ static __device__ __forceinline__ float vec_dot_p5_2_q8_1(
         suma = ggml_cuda_dp4a(0x01010101, u, suma);
     }
     const float d = bp->d[iqs >> 1];
+    return d * __low2float(bq8_1_chunk->ds) * (sumi - 2*suma);
+}
+
+static __device__ __forceinline__ float vec_dot_p5_4_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    // P5_4 (fork): P5_2's dot product (kbx a 128-weight unit, iqs its chunk 0..3) on the 640-weight layout
+    const uint8_t * b = p5_4_block(vbq, kbx);
+    const int c = 4*(kbx % 5) + iqs;
+    const block_q8_1 * bq8_1_chunk = bq8_1 + iqs;
+
+    int v[8];
+    p5_4_unpack_chunk(b, c, v);
+
+    int sumi = 0;
+    int suma = 0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int u = get_int_b4(bq8_1_chunk->qs, k);
+        sumi = ggml_cuda_dp4a(v[k], u, sumi);
+        suma = ggml_cuda_dp4a(0x01010101, u, suma);
+    }
+    const float d = ((const half *) b)[c >> 1];
     return d * __low2float(bq8_1_chunk->ds) * (sumi - 2*suma);
 }
 

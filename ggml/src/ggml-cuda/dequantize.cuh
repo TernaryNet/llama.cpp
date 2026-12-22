@@ -215,6 +215,29 @@ static __device__ __forceinline__ void dequantize_p5_2(const void * vx, const in
     v.y = p5_1_code((const block_p5_1 *) x, iqs + 1) * d;
 }
 
+// P5_4 / T3_7 (fork): ib a 128-weight unit of a row-contiguous tensor (5 to a block), iqs an even weight of the unit
+static __device__ __forceinline__ void dequantize_p5_4(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const uint8_t * b = p5_4_block(vx, ib);
+    const int w = 128*(int) (ib % 5) + iqs;
+    int q[8];
+    p5_4_unpack_chunk(b, w >> 5, q);
+    const int r = w & 31;
+    const float d = ((const half *) b)[w >> 6];
+    v.x = (((q[r >> 2] >> (8*(r & 3))) & 0xFF) - 2) * d;
+    v.y = (((q[(r + 1) >> 2] >> (8*((r + 1) & 3))) & 0xFF) - 2) * d;
+}
+
+static __device__ __forceinline__ void dequantize_t3_7(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const uint8_t * b = (const uint8_t *) vx + (size_t) (ib / 5) * sizeof(block_t3_7);
+    const int w = 128*(int) (ib % 5) + iqs;
+    int q[8];
+    t3_7_decode_chunk<false>(b, w >> 5, q);
+    const int r = w & 31;
+    const float d = ((const half *) b)[w >> 6];
+    v.x = (float) (((q[r >> 2] >> (8*(r & 3))) & 0xFF) - 1) * d;
+    v.y = (float) (((q[(r + 1) >> 2] >> (8*((r + 1) & 3))) & 0xFF) - 1) * d;
+}
+
 static __device__ __forceinline__ void dequantize_p5_1(const void * vx, const int64_t ib, const int iqs, float2 & v){
     const block_p5_1 * x = (const block_p5_1 *) vx + ib;
     const float d = x->d;
