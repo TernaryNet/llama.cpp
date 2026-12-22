@@ -12012,6 +12012,34 @@ void ggml_compute_forward_dsv4_hc_pre(
 
 // ggml_compute_forward_dsv4_hc_post
 
+#if defined(_MSC_VER)
+#define GGML_DSV4_HC_NOINLINE __declspec(noinline)
+#else
+#define GGML_DSV4_HC_NOINLINE __attribute__((noinline))
+#endif
+
+// elements of a row that are worked on at a time: their products stay in L1
+#define GGML_DSV4_HC_PIECE 256
+
+// y[i] = x[i]*v, each product rounded to float. A function of its own: a compiler that saw these products next to
+// the adds that follow them could make fused multiply-adds of the two.
+static GGML_DSV4_HC_NOINLINE void ggml_dsv4_hc_mul(const int64_t n, float * GGML_RESTRICT y, const float * GGML_RESTRICT x, const float v) {
+    for (int64_t i = 0; i < n; ++i) {
+        y[i] = x[i]*v;
+    }
+}
+
+// n elements at a stride of nb bytes: in place when they are contiguous, else a copy in buf
+static inline const float * ggml_dsv4_hc_row(const void * data, const size_t nb, const int64_t n, float * buf) {
+    if (nb == sizeof(float)) {
+        return (const float *) data;
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        buf[i] = *(const float *) ((const char *) data + i*nb);
+    }
+    return buf;
+}
+
 static void ggml_compute_forward_dsv4_hc_post_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -12063,6 +12091,41 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
     const int64_t dr  = (nr + nth - 1) / nth;
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    // Identity mixing: dst = x*post + residual, in pieces of one (stream, token) row. The products of a piece are
+    // made in one loop and the residual is added to them in another, instead of an element at a time with three
+    // divisions for its indices.
+    // The product is rounded to float before the residual is added. That is what the element loop below gives for
+    // this case with every compiler it was checked with (GCC 8.3, 9.3, 11.4 and 13.3 and clang 16 for x86-64, with
+    // and without FMA, and GCC 13.3 for aarch64), so this path has the bits of that loop. Here the products come
+    // from a function of their own, which makes the rounding the same with any compiler.
+    if (comb == NULL && nbd0 == sizeof(float)) {
+        float prod[GGML_DSV4_HC_PIECE];
+        float xbuf[GGML_DSV4_HC_PIECE];
+        float rbuf[GGML_DSV4_HC_PIECE];
+
+        for (int64_t ir = ir0; ir < ir1; ) {
+            const int64_t irow = ir / n_embd;
+            const int64_t i0   = ir - irow*n_embd;
+            const int64_t n    = MIN(MIN(n_embd - i0, ir1 - ir), (int64_t) GGML_DSV4_HC_PIECE);
+            const int64_t idst = irow % hc;
+            const int64_t it   = irow / hc;
+
+            const float * xr = ggml_dsv4_hc_row((const char *) x->data        + i0*nbx0 + it*nbx1,               nbx0, n, xbuf);
+            const float * rr = ggml_dsv4_hc_row((const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2, nbr0, n, rbuf);
+            const float   pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
+            float       * d  = (float *) ((char *) dst->data + i0*nbd0 + idst*nbd1 + it*nbd2);
+
+            ggml_dsv4_hc_mul(n, prod, xr, pv);
+            for (int64_t i = 0; i < n; ++i) {
+                d[i] = prod[i] + rr[i];
+            }
+
+            ir += n;
+        }
+
+        return;
+    }
 
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t i0     = ir % n_embd;
