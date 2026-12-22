@@ -1056,6 +1056,23 @@ static inline float32x4_t sum_f32(int32x4_t t) {
     return vsubq_f32(vreinterpretq_f32_s32(t), vdupq_n_f32(SUM_BIAS));
 }
 
+// The address p, hidden from the compiler, so that a load from it is a load of its own. For registers that start at
+// the same value: left to itself the compiler loads (or makes) the value once and copies the register, and on Neoverse
+// N2 a copy of a vector register is an operation of a vector unit like any other (measured: 2 a cycle, 2 cycles; the
+// compiled pair tile had 9 to 10 of them a pair of chunks, a sixth of its operations). A load takes no vector unit.
+template <typename T>
+static inline const T * own_load(const T * p) {
+#if defined(__GNUC__)
+    __asm__ volatile("" : "+r"(p));
+#endif
+    return p;
+}
+alignas(16) static const float k_zero_f32[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+// a float register that starts at zero
+static inline float32x4_t zero_f32() {
+    return vld1q_f32(own_load(k_zero_f32));
+}
+
 // One level of a telescoped sum, the 4 row quads side by side: A += x y, x *= m, B += x y, against lane LANE of y.
 // A row quad's sums are chains of dot products and its x is a chain of multiplies. Written a level at a time over the
 // 4 quads, a core has 8 dot products and 4 multiplies to run at any time. Against quad by quad, one column of T3_2,
@@ -1247,17 +1264,20 @@ static void digit_tile_neon(const uint8x16_t W[4][8][4], int offset, const act_c
     float32x4_t fsum[NT][4];
     for (int j = 0; j < NT; j++) {
         for (int k = 0; k < 4; k++) {
-            fsum[j][k] = vdupq_n_f32(0.0f);
+            fsum[j][k] = zero_f32();
         }
     }
     for (int c = 0; c < 4; c++) {
         int8x16_t y0[NT], y1[NT];
         int32x4_t t[NT][4];
+        // a column's start value is stored once and loaded into its 4 sums (own_load)
+        alignas(16) int32_t start[NT][4];
         for (int j = 0; j < NT; j++) {
             const act_chunk & a = act[j][4*s + c];
             act_vecs(a, y0[j], y1[j]);
+            vst1q_s32(start[j], vdupq_n_s32(SUM_BIAS_BITS - offset*a.ysum));
             for (int k = 0; k < 4; k++) {
-                t[j][k] = vdupq_n_s32(SUM_BIAS_BITS - offset*a.ysum);
+                t[j][k] = vld1q_s32(own_load(start[j]));
             }
         }
         digit_level_neon<NT, 0>(W[c], y0, t);
@@ -1278,7 +1298,7 @@ static void digit_tile_neon(const uint8x16_t W[4][8][4], int offset, const act_c
             for (int j = 0; j < NT; j++) {
                 for (int k = 0; k < 4; k++) {
                     vst1q_f32(o + ROWS*j + 4*k, vfmaq_f32(vld1q_f32(o + ROWS*j + 4*k), fsum[j][k], D[0][k]));
-                    fsum[j][k] = vdupq_n_f32(0.0f);
+                    fsum[j][k] = zero_f32();
                 }
             }
         }
@@ -1306,6 +1326,13 @@ struct act_pair {
 };
 // the pairs of chunks a block holds: COL_BLOCK columns of one sub-block, or every sub-block of a block that fits in L1
 static constexpr int PAIR_CHUNKS = (COL_BLOCK/2)*4;
+// The pairs of a block of n columns: none under MMLA_MIN columns, which go in the dot product tiles. A decoded
+// sub-block's octets are 128 zips, about what one pair saves: with 2 or 3 columns a decode (an expert of a 64-token
+// batch) the pair tile measured 0.97 to 0.99 of the dot product tile on Neoverse N2.
+static constexpr int MMLA_MIN = 4;
+static constexpr int mmla_pairs(int n) {
+    return n >= MMLA_MIN ? n/2 : 0;
+}
 static_assert(GROUP_L1_ACT/(4*64)/2*4 <= (size_t) PAIR_CHUNKS, "the pairs of a block that fits in L1");
 
 // sub-block s of np column pairs: o[4p + c] = chunk c of columns 2p and 2p+1
@@ -1362,14 +1389,14 @@ template <bool HALVES>
 static void mmla_tile_neon(const uint8x16_t Wo[4][4][8], const act_pair * ap, const float32x4_t Dp[2][8], float * o) {
     float32x4_t fsum[8];
     for (int i = 0; i < 8; i++) {
-        fsum[i] = vdupq_n_f32(0.0f);
+        fsum[i] = zero_f32();
     }
     for (int c = 0; c < 4; c++) {
         const act_pair & a = ap[c];
-        const int32x4_t t0 = vld1q_s32(a.t0);
+        // each sum loads its start (own_load)
         int32x4_t t[8];
         for (int i = 0; i < 8; i++) {
-            t[i] = t0;
+            t[i] = vld1q_s32(own_load(a.t0));
         }
         for (int e = 0; e < 4; e++) {
             const int8x16_t y = vld1q_s8(a.y[e]);
@@ -1384,7 +1411,7 @@ static void mmla_tile_neon(const uint8x16_t Wo[4][4][8], const act_pair * ap, co
         if (HALVES && c == 1) {
             for (int i = 0; i < 8; i++) {
                 vst1q_f32(o + 4*i, vfmaq_f32(vld1q_f32(o + 4*i), fsum[i], Dp[0][i]));
-                fsum[i] = vdupq_n_f32(0.0f);
+                fsum[i] = zero_f32();
             }
         }
     }
@@ -1643,15 +1670,16 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
     alignas(64) float acc[GROUP_BLOCK][COL_BLOCK][ROWS];
     const int64_t GB = group_block(std::min(nc, COL_BLOCK), nsub);
 #if defined(GGML_FORK_REPACK_MMLA)
-    // The columns go in pairs (a last odd column alone, with sdot); a pair's sums are kept by row pair in the scratch
-    // and sorted into the two columns when the block is stored. A block's pairs are made once for its groups: for the
-    // sub-block at hand, or (a block that fits in L1, one group a pass) for every sub-block before the first group.
+    // The columns of a block go in pairs (mmla_pairs; a last odd column alone, with sdot); a pair's sums are kept by
+    // row pair in the scratch and sorted into the two columns when the block is stored. A block's pairs are made once
+    // for its groups: for the sub-block at hand, or (a block that fits in L1, one group a pass) for every sub-block
+    // before the first group.
     uint8x16_t Wo[4][4][8];
     alignas(64) act_pair pairs[PAIR_CHUNKS];
     const bool whole = GB == 1 && nc <= COL_BLOCK;
     if (whole) {
         for (int64_t s = 0; s < nsub; s++) {
-            act_pairs_neon(act, nc/2, s, offset, pairs + s*(nc/2)*4);
+            act_pairs_neon(act, mmla_pairs(nc), s, offset, pairs + s*mmla_pairs(nc)*4);
         }
     }
 #endif
@@ -1660,9 +1688,11 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
         for (int jb = 0; jb < nc; jb += COL_BLOCK) {
             const int je = std::min(nc, jb + COL_BLOCK);
             memset(acc, 0, (size_t) (ge - gb)*sizeof(acc[0]));
+#if defined(GGML_FORK_REPACK_MMLA)
+            const int np = mmla_pairs(je - jb);
+#endif
             for (int64_t s = 0; s < nsub; s++) {
 #if defined(GGML_FORK_REPACK_MMLA)
-                const int np = (je - jb)/2;
                 const act_pair * ap = pairs;
                 if (whole) {
                     ap = pairs + s*np*4;
@@ -1683,14 +1713,16 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                     }
                     int j0 = jb;
 #if defined(GGML_FORK_REPACK_MMLA)
-                    float32x4_t Dp[2][8];
-                    octets_neon(W, Wo);
-                    pair_scales_neon(D, Dp);
-                    for (int p = 0; p < np; p++) {
-                        mmla_tile_neon<SCALE == SC_F16X2>(Wo, ap + 4*p, Dp, acc[g - gb][2*p]);
+                    if (np > 0) {
+                        float32x4_t Dp[2][8];
+                        octets_neon(W, Wo);
+                        pair_scales_neon(D, Dp);
+                        for (int p = 0; p < np; p++) {
+                            mmla_tile_neon<SCALE == SC_F16X2>(Wo, ap + 4*p, Dp, acc[g - gb][2*p]);
+                        }
+                        j0 += 2*np;
                     }
-                    j0 += 2*np;
-#else
+#endif
                     for (; j0 + DIGIT_TILE_NEON <= je; j0 += DIGIT_TILE_NEON) {
                         digit_tile_neon<DIGIT_TILE_NEON, SCALE == SC_F16X2>(W, offset, act + j0, s, D, acc[g - gb][j0 - jb]);
                     }
@@ -1699,7 +1731,6 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                             digit_tile_neon<2, SCALE == SC_F16X2>(W, offset, act + j0, s, D, acc[g - gb][j0 - jb]);
                         }
                     }
-#endif
                     if (j0 < je) {
                         digit_tile_neon<1, SCALE == SC_F16X2>(W, offset, act + j0, s, D, acc[g - gb][j0 - jb]);
                     }
@@ -1708,7 +1739,7 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
             for (int64_t g = gb; g < ge; g++) {
                 int j = jb;
 #if defined(GGML_FORK_REPACK_MMLA)
-                for (; j + 2 <= je; j += 2) {
+                for (; j < jb + 2*np; j += 2) {
                     pair_store_neon(acc[g - gb][j - jb], out[j] + g*ROWS, out[j + 1] + g*ROWS);
                 }
 #endif
