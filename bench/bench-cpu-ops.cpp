@@ -462,14 +462,15 @@ static ggml_tensor * build_attention(op_inputs & in, ggml_context * cg, int64_t 
     return ggml_flash_attn_ext(cg, q, k, v, mask, 1.0f/sqrtf((float) d_head), 0.0f, 0.0f);
 }
 
-// the gated delta net over n_tok tokens: n_head_v value heads of size d_head, half as many key heads
-static ggml_tensor * build_delta_net(op_inputs & in, ggml_context * cg, int64_t d_head, int64_t n_head_v, int64_t n_tok) {
-    const int64_t n_head_k = n_head_v/2;
+// the gated delta net over n_tok tokens: n_head_v value heads of size d_head and n_head_k key heads; a gate a head
+// and token, or (gate_channel) a gate for every channel of a head
+static ggml_tensor * build_delta_net(op_inputs & in, ggml_context * cg, int64_t d_head, int64_t n_head_k, int64_t n_head_v, int64_t n_tok,
+                                     bool gate_channel) {
     const float   sk       = 1.0f/sqrtf((float) d_head);
     ggml_tensor * q     = in.add(GGML_TYPE_F32, 0.0f, sk, d_head, n_head_k, n_tok, 1);
     ggml_tensor * k     = in.add(GGML_TYPE_F32, 0.0f, sk, d_head, n_head_k, n_tok, 1);
     ggml_tensor * v     = in.add(GGML_TYPE_F32, 0.0f, 1.0f, d_head, n_head_v, n_tok, 1);
-    ggml_tensor * g     = in.add(GGML_TYPE_F32, -0.05f, 0.01f, 1, n_head_v, n_tok, 1);
+    ggml_tensor * g     = in.add(GGML_TYPE_F32, -0.05f, 0.01f, gate_channel ? d_head : 1, n_head_v, n_tok, 1);
     ggml_tensor * beta  = in.add(GGML_TYPE_F32, 0.5f, 0.1f, 1, n_head_v, n_tok, 1);
     ggml_tensor * state = in.add(GGML_TYPE_F32, 0.0f, 0.1f, d_head, d_head, n_head_v, 1);
     return ggml_gated_delta_net_ext(cg, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
@@ -489,6 +490,8 @@ static void run_ops() {
         { "flash_attn_ext d=256 heads=16/2 q=1 kv=2048",  0,   1, 2048 },
         { "gated_delta_net d=128 heads=32 tok=512",       1, 512,    0 },
         { "gated_delta_net d=128 heads=32 tok=1",         1,   1,    0 },
+        { "gated_delta_net d=128 heads=96 gates=channel tok=512", 6, 512, 0 },
+        { "gated_delta_net d=128 heads=96 gates=channel tok=1",   6,   1, 0 },
         { "dsv4_hc_post 2048x4 tok=512",                  2, 512,    0 },
         { "dsv4_hc_pre 2048x4 tok=512",                   3, 512,    0 },
         { "mul_mat f16 2048x256 tok=512",                 4, 512,    0 },
@@ -508,7 +511,10 @@ static void run_ops() {
                 out = build_attention(in, cg, 256, 16, 2, c.a, c.b);
             } break;
             case 1: {
-                out = build_delta_net(in, cg, 128, 32, n_tok);
+                out = build_delta_net(in, cg, 128, 16, 32, n_tok, false);
+            } break;
+            case 6: {
+                out = build_delta_net(in, cg, 128, 96, 96, n_tok, true);
             } break;
             case 2: {
                 ggml_tensor * x   = in.add(GGML_TYPE_F32, 0.0f, 1.0f, n_embd, n_tok);
