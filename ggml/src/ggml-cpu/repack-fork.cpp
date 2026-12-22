@@ -553,10 +553,10 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
 #define FORK_IN_REG(v) (void) 0
 #endif
 
-// The next tile's size out of left groups or columns: the most a tile takes, and the last two even (5 groups are 3 + 2,
-// not 4 + 1: a tile of one group or column has too few sums to keep the multipliers busy).
+// The next tile's size out of left groups or columns: the most a tile takes, and the last three tiles even (at 4 a tile,
+// 9 columns are 3 + 3 + 3, not 4 + 4 + 1: a tile of one group or column has too few sums to keep the multipliers busy).
 static inline int tile_step(int left, int most) {
-    return left >= 2*most ? most : left > most ? (left + 1)/2 : left;
+    return left >= 3*most ? most : left > 2*most ? (left + 2)/3 : left > most ? (left + 1)/2 : left;
 }
 
 #endif
@@ -817,10 +817,10 @@ static inline void sub_scales(const uint8_t * sb, __m512 D[2]) {
     }
 }
 
-// groups a tile, at most, and columns a tile by its groups: 12 sums, enough for two multipliers of 5 cycles' latency, and
-// they, their floats and the code vectors fit the 32 registers
+// groups a tile, at most, and columns a tile by its groups: 16 sums. Two multipliers of 5 cycles' latency need 10 at the
+// least. 12 sums would leave registers for all their floats, but are up to 8 % slower from 7 columns on (Golden Cove)
 static constexpr int TILE_NG = 4;
-static constexpr int tile_cols(int ng) { return 12/ng; }
+static constexpr int tile_cols(int ng) { return 16/ng; }
 
 // fsum[j][g] += (the sum over chunk c's 32 weights of code times activation) * d8, for NG groups' code vectors W[g][c]
 // and NT columns' activations a[j][c]. One broadcast of an activation word serves all the groups, one load of a code

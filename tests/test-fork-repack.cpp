@@ -658,7 +658,7 @@ static result grid_codes_case(ggml_backend_t backend, ggml_backend_buffer_type_t
 }
 
 // every tile of the digit forms, on one thread with exact outputs: 1 .. 4 groups of 16 rows (then 19, in blocks that take
-// turns on the activations) against 1 .. 13 columns, and 65 and 130 (two and three blocks of columns)
+// turns on the activations) against 1 .. 17 columns, and 65 and 130 (two and three blocks of columns)
 static result tiles_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K, std::mt19937 & rng) {
     result res;
     res.ok = true;
@@ -666,7 +666,7 @@ static result tiles_case(ggml_backend_t backend, ggml_backend_buffer_type_t repa
     o.exact = true;
     ggml_backend_cpu_set_n_threads(backend, 1);
     for (int64_t groups : {1, 2, 3, 4, 19}) {
-        for (int64_t n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 65, 130}) {
+        for (int64_t n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 65, 130}) {
             const result r = run_case(backend, repack_buft, type, K, 16*groups, 0, 0, 0, n, false, rng, o);
             res.skipped = res.skipped || r.skipped;
             res.nmse    = std::max(res.nmse, r.nmse);
