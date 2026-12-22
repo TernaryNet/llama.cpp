@@ -1,0 +1,569 @@
+// Times operations of the ggml CPU backend at the shapes of a model graph and prints a hash of each output.
+//
+//   bench-cpu-ops [--label name] [--groups probe,products,ops] [--threads 1,4] [--budget-ms 400] [--filter text]
+//
+// A case runs twice to warm up and then until the budget is spent (five runs at least). One line for a case and a
+// thread count:
+//
+//   RESULT <label> thr=<n> min_us=<t> med_us=<t> runs=<n> hash=<16 hex digits> <case>
+//
+// The hash is of the output's bytes, so two builds can be compared for equal output: the inputs of a case are the
+// same in every run and in every build.
+//
+// The group "probe" (aarch64 with the dot product extension) measures the core itself: its clock, from a chain of
+// adds, and the time of an integer dot product (sdot) and of a fused multiply-add (fmla) with 1, 2, 4, ... independent
+// accumulators. One accumulator gives the latency of the instruction, many give its throughput:
+//
+//   PROBE <label> <measure> ns=<time of one instruction> cycles=<the same in cycles of the add chain>
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdarg>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+#include <arm_neon.h>
+#define BENCH_HAVE_PROBE 1
+#endif
+
+struct options {
+    std::string      label  = "build";
+    std::string      groups = "probe,products,ops";
+    std::string      filter;
+    std::vector<int> threads;
+    double           budget_ms = 400.0;
+};
+
+static options g_opt;
+
+static double seconds_now() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+static uint64_t fnv1a(const void * p, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) {
+        h ^= ((const uint8_t *) p)[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static bool wanted(const std::string & name) {
+    return g_opt.filter.empty() || name.find(g_opt.filter) != std::string::npos;
+}
+
+static bool has_group(const char * group) {
+    const std::string all = "," + g_opt.groups + ",";
+    return all.find("," + std::string(group) + ",") != std::string::npos;
+}
+
+static std::string fmt(const char * f, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, f);
+    vsnprintf(buf, sizeof(buf), f, ap);
+    va_end(ap);
+    return buf;
+}
+
+// times the graph at every thread count and prints a line for each
+static void time_graph(const std::string & name, ggml_cgraph * gf, ggml_tensor * out) {
+    for (int threads : g_opt.threads) {
+        ggml_backend_t backend = ggml_backend_cpu_init();
+        ggml_backend_cpu_set_n_threads(backend, threads);
+        // a thread pool that lives as long as the measurement, with workers that keep polling between the runs (as in
+        // a process that is busy with a model); without one every run starts and joins its threads
+        ggml_threadpool_params tpp = ggml_threadpool_params_default(threads);
+        tpp.poll = 100;
+        ggml_threadpool * pool = ggml_threadpool_new(&tpp);
+        ggml_backend_cpu_set_threadpool(backend, pool);
+
+        for (int i = 0; i < 2; i++) {
+            ggml_backend_graph_compute(backend, gf);
+        }
+        std::vector<double> us;
+        const double t_end = seconds_now() + g_opt.budget_ms/1000.0;
+        while ((us.size() < 5 || seconds_now() < t_end) && us.size() < 5000) {
+            const double t0 = seconds_now();
+            ggml_backend_graph_compute(backend, gf);
+            us.push_back((seconds_now() - t0)*1e6);
+        }
+        std::sort(us.begin(), us.end());
+
+        std::vector<uint8_t> bytes(ggml_nbytes(out));
+        ggml_backend_tensor_get(out, bytes.data(), 0, bytes.size());
+        printf("RESULT %s thr=%d min_us=%.1f med_us=%.1f runs=%zu hash=%016llx %s\n", g_opt.label.c_str(), threads, us[0],
+               us[us.size()/2], us.size(), (unsigned long long) fnv1a(bytes.data(), bytes.size()), name.c_str());
+        fflush(stdout);
+
+        ggml_backend_free(backend);
+        ggml_threadpool_free(pool);
+    }
+}
+
+static ggml_context * new_context(size_t n_tensors) {
+    ggml_init_params ip = { n_tensors*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    return ggml_init(ip);
+}
+
+// builds the graph of one output over allocated inputs, times it and frees the graph
+static void time_output(const std::string & name, ggml_context * cg, ggml_tensor * out) {
+    ggml_cgraph * gf = ggml_new_graph(cg);
+    ggml_build_forward_expand(gf, out);
+    ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
+    ggml_gallocr_alloc_graph(ga, gf);
+    time_graph(name, gf, out);
+    ggml_gallocr_free(ga);
+}
+
+//
+// products: MUL_MAT and MUL_MAT_ID over weights in the CPU backend's repacked form
+//
+
+static ggml_backend_buffer_type_t repack_buffer_type() {
+    ggml_backend_t     backend = ggml_backend_cpu_init();
+    ggml_backend_dev_t dev     = ggml_backend_get_device(backend);
+    auto get = (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev),
+                                                                                       "ggml_backend_dev_get_extra_bufts");
+    ggml_backend_buffer_type_t found = nullptr;
+    for (ggml_backend_buffer_type_t * b = get ? get(dev) : nullptr; b && *b; ++b) {
+        if (strcmp(ggml_backend_buft_name(*b), "CPU_REPACK") == 0) {
+            found = *b;
+        }
+    }
+    ggml_backend_free(backend);
+    return found;
+}
+
+// random codes, and a scale in the range of a trained tensor at every place a block holds one
+static void fill_weights(ggml_tensor * w, std::mt19937 & rng) {
+    const ggml_type type = w->type;
+    std::vector<uint8_t> data(ggml_nbytes(w));
+    for (uint8_t & b : data) {
+        b = (uint8_t) rng();
+    }
+    std::vector<size_t> scale_at;
+    if (type == GGML_TYPE_U27_1 || type == GGML_TYPE_U81_1) { scale_at = {0}; }
+    if (type == GGML_TYPE_T3_3)                             { scale_at = {0, 2}; }
+    if (type == GGML_TYPE_P5_1)                             { scale_at = {38}; }
+    if (type == GGML_TYPE_U27_2)                            { scale_at = {80}; }
+    std::uniform_real_distribution<float> scale(0.002f, 0.03f);
+    for (size_t off = 0; off < data.size(); off += ggml_type_size(type)) {
+        for (size_t at : scale_at) {
+            const ggml_fp16_t d = ggml_fp32_to_fp16(scale(rng));
+            memcpy(&data[off + at], &d, sizeof(d));
+        }
+    }
+    ggml_backend_tensor_set(w, data.data(), 0, data.size());
+}
+
+struct product {
+    ggml_type            type;
+    int64_t              n_in;      // K, the length of a row
+    int64_t              n_out;     // M, the rows
+    int64_t              n_expert;  // 0: one matrix (MUL_MAT); else a matrix an expert (MUL_MAT_ID)
+    int64_t              n_used;    // experts a token
+    std::vector<int64_t> tokens;
+};
+
+static std::string product_name(const product & p, int64_t n_tok) {
+    if (p.n_expert == 0) {
+        return fmt("mul_mat %s %lldx%lld tok=%lld", ggml_type_name(p.type), (long long) p.n_in, (long long) p.n_out, (long long) n_tok);
+    }
+    return fmt("mul_mat_id %s %lldx%lld experts=%lld used=%lld tok=%lld", ggml_type_name(p.type), (long long) p.n_in,
+               (long long) p.n_out, (long long) p.n_expert, (long long) p.n_used, (long long) n_tok);
+}
+
+static void run_product(const product & p, ggml_backend_buffer_type_t repack) {
+    bool any = false;
+    for (int64_t n_tok : p.tokens) {
+        any |= wanted(product_name(p, n_tok));
+    }
+    if (!any) {
+        return;
+    }
+    std::mt19937 rng(1234);
+    ggml_context * cw = new_context(4);
+    ggml_tensor * w = p.n_expert ? ggml_new_tensor_3d(cw, p.type, p.n_in, p.n_out, p.n_expert) : ggml_new_tensor_2d(cw, p.type, p.n_in, p.n_out);
+    ggml_backend_buffer_t bw = ggml_backend_alloc_ctx_tensors_from_buft(cw, repack);
+    if (w->extra == nullptr) {
+        printf("SKIP %s %s: this build has no repacked form for the tensor\n", g_opt.label.c_str(), product_name(p, p.tokens[0]).c_str());
+    } else {
+        fill_weights(w, rng);
+        for (int64_t n_tok : p.tokens) {
+            const std::string name = product_name(p, n_tok);
+            if (!wanted(name)) {
+                continue;
+            }
+            std::mt19937 rng_in(99 + (uint32_t) n_tok);
+            ggml_context * ci = new_context(8);
+            ggml_context * cg = new_context(16);
+            ggml_tensor * x   = p.n_expert ? ggml_new_tensor_3d(ci, GGML_TYPE_F32, p.n_in, 1, n_tok) : ggml_new_tensor_2d(ci, GGML_TYPE_F32, p.n_in, n_tok);
+            ggml_tensor * ids = p.n_expert ? ggml_new_tensor_2d(ci, GGML_TYPE_I32, p.n_used, n_tok) : nullptr;
+            ggml_backend_buffer_t bi = ggml_backend_alloc_ctx_tensors_from_buft(ci, ggml_backend_cpu_buffer_type());
+
+            std::vector<float> xv(ggml_nelements(x));
+            std::normal_distribution<float> nd(0.0f, 1.0f);
+            for (float & v : xv) {
+                v = nd(rng_in);
+            }
+            ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
+            if (ids) {
+                // every token takes n_used different experts
+                std::vector<int32_t> iv(p.n_used*n_tok);
+                for (int64_t t = 0; t < n_tok; t++) {
+                    for (int64_t u = 0; u < p.n_used; u++) {
+                        int32_t e;
+                        bool    taken;
+                        do {
+                            e     = (int32_t) (rng_in() % p.n_expert);
+                            taken = false;
+                            for (int64_t v = 0; v < u; v++) {
+                                taken |= iv[t*p.n_used + v] == e;
+                            }
+                        } while (taken);
+                        iv[t*p.n_used + u] = e;
+                    }
+                }
+                ggml_backend_tensor_set(ids, iv.data(), 0, ggml_nbytes(ids));
+            }
+            time_output(name, cg, ids ? ggml_mul_mat_id(cg, w, x, ids) : ggml_mul_mat(cg, w, x));
+            ggml_backend_buffer_free(bi);
+            ggml_free(cg);
+            ggml_free(ci);
+        }
+    }
+    ggml_backend_buffer_free(bw);
+    ggml_free(cw);
+}
+
+static void run_products() {
+    ggml_backend_buffer_type_t repack = repack_buffer_type();
+    if (repack == nullptr) {
+        printf("SKIP %s products: the CPU backend of this build has no repack buffer type\n", g_opt.label.c_str());
+        return;
+    }
+    // the matrices of a 2048-wide model with expert blocks, and two more types at a square size
+    const std::vector<product> products = {
+        { GGML_TYPE_U27_1, 2048, 12288,   0, 0, { 512, 64, 8, 1 } },
+        { GGML_TYPE_U27_1, 4096,  2048,   0, 0, { 512, 1 } },
+        { GGML_TYPE_U27_1, 8192,   260,   0, 0, { 512, 1 } },
+        { GGML_TYPE_U27_1,  256,  8192,   0, 0, { 512, 1 } },
+        { GGML_TYPE_U81_1, 2048, 40960,   0, 0, { 1 } },
+        { GGML_TYPE_U81_1, 2048,  4096,   0, 0, { 512 } },
+        { GGML_TYPE_U27_2, 2048,  2048,   0, 0, { 512, 1 } },
+        { GGML_TYPE_T3_2,  2048,   512, 224, 8, { 512, 64, 8, 1 } },
+        { GGML_TYPE_T3_2,   512,  2048, 166, 8, { 512, 1 } },
+        { GGML_TYPE_P5_1,   512,  2048,  90, 8, { 512, 1 } },
+        { GGML_TYPE_P5_1,  2048,   512,  32, 8, { 512, 1 } },
+        { GGML_TYPE_T3_3,  2048,   512,  64, 8, { 512, 1 } },
+    };
+    for (const product & p : products) {
+        run_product(p, repack);
+    }
+}
+
+//
+// ops: one graph operation over float inputs
+//
+
+struct op_inputs {
+    ggml_context *                  ci;
+    std::vector<ggml_tensor *>      tensors;
+    std::vector<std::vector<float>> values;
+    std::mt19937                    rng{42};
+
+    ggml_tensor * add(ggml_type type, float mean, float sd, int64_t n0, int64_t n1 = 1, int64_t n2 = 1, int64_t n3 = 1) {
+        ggml_tensor * t = ggml_new_tensor_4d(ci, type, n0, n1, n2, n3);
+        std::vector<float> v(n0*n1*n2*n3);
+        std::normal_distribution<float> nd(mean, sd);
+        for (float & x : v) {
+            x = nd(rng);
+        }
+        tensors.push_back(t);
+        values.push_back(std::move(v));
+        return t;
+    }
+
+    // allocates the tensors and writes their values (rounded to half precision for an F16 tensor)
+    ggml_backend_buffer_t commit() {
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ci, ggml_backend_cpu_buffer_type());
+        for (size_t i = 0; i < tensors.size(); i++) {
+            if (tensors[i]->type == GGML_TYPE_F16) {
+                std::vector<ggml_fp16_t> h(values[i].size());
+                ggml_fp32_to_fp16_row(values[i].data(), h.data(), (int64_t) h.size());
+                ggml_backend_tensor_set(tensors[i], h.data(), 0, ggml_nbytes(tensors[i]));
+            } else {
+                ggml_backend_tensor_set(tensors[i], values[i].data(), 0, ggml_nbytes(tensors[i]));
+            }
+        }
+        return buf;
+    }
+};
+
+// attention of n_q queries (the last of the n_kv positions) over keys and values in half precision, causal
+static ggml_tensor * build_attention(op_inputs & in, ggml_context * cg, int64_t d_head, int64_t n_head, int64_t n_head_kv, int64_t n_q, int64_t n_kv) {
+    ggml_tensor * q = in.add(GGML_TYPE_F32, 0.0f, 1.0f, d_head, n_q, n_head);
+    ggml_tensor * k = in.add(GGML_TYPE_F16, 0.0f, 1.0f, d_head, n_kv, n_head_kv);
+    ggml_tensor * v = in.add(GGML_TYPE_F16, 0.0f, 1.0f, d_head, n_kv, n_head_kv);
+    ggml_tensor * mask = in.add(GGML_TYPE_F16, 0.0f, 0.0f, n_kv, n_q);
+    std::vector<float> & m = in.values.back();
+    for (int64_t iq = 0; iq < n_q; iq++) {
+        for (int64_t ik = 0; ik < n_kv; ik++) {
+            m[ik + n_kv*iq] = ik > n_kv - n_q + iq ? -INFINITY : 0.0f;
+        }
+    }
+    return ggml_flash_attn_ext(cg, q, k, v, mask, 1.0f/sqrtf((float) d_head), 0.0f, 0.0f);
+}
+
+// the gated delta net over n_tok tokens: n_head_v value heads of size d_head, half as many key heads
+static ggml_tensor * build_delta_net(op_inputs & in, ggml_context * cg, int64_t d_head, int64_t n_head_v, int64_t n_tok) {
+    const int64_t n_head_k = n_head_v/2;
+    const float   sk       = 1.0f/sqrtf((float) d_head);
+    ggml_tensor * q     = in.add(GGML_TYPE_F32, 0.0f, sk, d_head, n_head_k, n_tok, 1);
+    ggml_tensor * k     = in.add(GGML_TYPE_F32, 0.0f, sk, d_head, n_head_k, n_tok, 1);
+    ggml_tensor * v     = in.add(GGML_TYPE_F32, 0.0f, 1.0f, d_head, n_head_v, n_tok, 1);
+    ggml_tensor * g     = in.add(GGML_TYPE_F32, -0.05f, 0.01f, 1, n_head_v, n_tok, 1);
+    ggml_tensor * beta  = in.add(GGML_TYPE_F32, 0.5f, 0.1f, 1, n_head_v, n_tok, 1);
+    ggml_tensor * state = in.add(GGML_TYPE_F32, 0.0f, 0.1f, d_head, d_head, n_head_v, 1);
+    return ggml_gated_delta_net_ext(cg, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+}
+
+static void run_ops() {
+    struct op_case {
+        std::string name;
+        int         kind;
+        int64_t     a, b;
+    };
+    const int64_t n_embd = 2048;
+    const int64_t n_hc   = 4;
+    const std::vector<op_case> cases = {
+        { "flash_attn_ext d=256 heads=16/2 q=512 kv=512", 0, 512,  512 },
+        { "flash_attn_ext d=256 heads=16/2 q=64 kv=512",  0,  64,  512 },
+        { "flash_attn_ext d=256 heads=16/2 q=1 kv=2048",  0,   1, 2048 },
+        { "gated_delta_net d=128 heads=32 tok=512",       1, 512,    0 },
+        { "gated_delta_net d=128 heads=32 tok=1",         1,   1,    0 },
+        { "dsv4_hc_post 2048x4 tok=512",                  2, 512,    0 },
+        { "dsv4_hc_pre 2048x4 tok=512",                   3, 512,    0 },
+        { "mul_mat f16 2048x256 tok=512",                 4, 512,    0 },
+        { "rms_norm 2048 tok=512",                        5, 512,    0 },
+    };
+    for (const op_case & c : cases) {
+        if (!wanted(c.name)) {
+            continue;
+        }
+        op_inputs in;
+        in.ci = new_context(16);
+        ggml_context * cg = new_context(32);
+        ggml_tensor * out = nullptr;
+        const int64_t n_tok = c.a;
+        switch (c.kind) {
+            case 0: {
+                out = build_attention(in, cg, 256, 16, 2, c.a, c.b);
+            } break;
+            case 1: {
+                out = build_delta_net(in, cg, 128, 32, n_tok);
+            } break;
+            case 2: {
+                ggml_tensor * x   = in.add(GGML_TYPE_F32, 0.0f, 1.0f, n_embd, n_tok);
+                ggml_tensor * res = in.add(GGML_TYPE_F32, 0.0f, 1.0f, n_embd, n_hc, n_tok);
+                ggml_tensor * pw  = in.add(GGML_TYPE_F32, 1.0f, 0.3f, n_hc, n_tok);
+                out = ggml_dsv4_hc_post(cg, ggml_reshape_2d(cg, x, n_embd, n_tok), ggml_reshape_3d(cg, res, n_embd, n_hc, n_tok),
+                                        ggml_reshape_2d(cg, pw, n_hc, n_tok), nullptr);
+            } break;
+            case 3: {
+                ggml_tensor * x  = in.add(GGML_TYPE_F32, 0.0f, 1.0f, n_embd, n_hc, n_tok);
+                ggml_tensor * pw = in.add(GGML_TYPE_F32, 0.25f, 0.1f, n_hc, n_tok);
+                out = ggml_dsv4_hc_pre(cg, ggml_reshape_3d(cg, x, n_embd, n_hc, n_tok), ggml_reshape_2d(cg, pw, n_hc, n_tok));
+            } break;
+            case 4: {
+                ggml_tensor * w = in.add(GGML_TYPE_F16, 0.0f, 0.02f, n_embd, 256);
+                ggml_tensor * x = in.add(GGML_TYPE_F32, 0.0f, 1.0f, n_embd, n_tok);
+                out = ggml_mul_mat(cg, ggml_reshape_2d(cg, w, n_embd, 256), ggml_reshape_2d(cg, x, n_embd, n_tok));
+            } break;
+            default: {
+                ggml_tensor * x = in.add(GGML_TYPE_F32, 0.0f, 1.0f, n_embd, n_tok);
+                out = ggml_rms_norm(cg, ggml_reshape_2d(cg, x, n_embd, n_tok), 1e-6f);
+            } break;
+        }
+        ggml_backend_buffer_t buf = in.commit();
+        time_output(c.name, cg, out);
+        ggml_backend_buffer_free(buf);
+        ggml_free(cg);
+        ggml_free(in.ci);
+    }
+}
+
+//
+// probe: the core's clock, and the latency and throughput of sdot and fmla
+//
+
+#if defined(BENCH_HAVE_PROBE)
+
+// the best time of several runs, in nanoseconds a step
+template <class F>
+static double best_ns(F && run, int64_t steps) {
+    double best = 1e30;
+    for (int rep = 0; rep < 9; rep++) {
+        const double t0 = seconds_now();
+        run();
+        best = std::min(best, (seconds_now() - t0)*1e9/(double) steps);
+    }
+    return best;
+}
+
+// n adds, each waiting for the one before it. The empty asm statements keep the compiler from folding the chain.
+static uint64_t add_chain(int64_t n) {
+    uint64_t x = 1;
+    uint64_t y = 3;
+    __asm__ volatile("" : "+r"(y));
+    for (int64_t i = 0; i < n; i++) {
+        x += y;
+        __asm__ volatile("" : "+r"(x));
+    }
+    return x;
+}
+
+// The accumulators are separate locals, so that the compiler keeps each in a register; C of the 16 are used.
+#define BENCH_ACCS(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13) X(14) X(15)
+
+// n rounds of one sdot on each of C accumulators
+template <int C>
+static int32_t sdot_chains(int64_t n) {
+    int8x16_t a = vdupq_n_s8(3);
+    int8x16_t b = vdupq_n_s8(-5);
+#define BENCH_DECL(k) int32x4_t acc##k = vdupq_n_s32(k);
+    BENCH_ACCS(BENCH_DECL)
+#undef BENCH_DECL
+    for (int64_t i = 0; i < n; i++) {
+        // the operand is unknown to the compiler in every round
+        __asm__ volatile("" : "+w"(b));
+#define BENCH_STEP(k) if (C > k) { acc##k = vdotq_s32(acc##k, a, b); }
+        BENCH_ACCS(BENCH_STEP)
+#undef BENCH_STEP
+    }
+    int32x4_t s = vdupq_n_s32(0);
+#define BENCH_SUM(k) if (C > k) { s = vaddq_s32(s, acc##k); }
+    BENCH_ACCS(BENCH_SUM)
+#undef BENCH_SUM
+    return vgetq_lane_s32(s, 0);
+}
+
+// the same with a fused multiply-add
+template <int C>
+static float fmla_chains(int64_t n) {
+    float32x4_t a = vdupq_n_f32(1.0f);
+    float32x4_t b = vdupq_n_f32(1e-9f);
+#define BENCH_DECL(k) float32x4_t acc##k = vdupq_n_f32((float) k);
+    BENCH_ACCS(BENCH_DECL)
+#undef BENCH_DECL
+    for (int64_t i = 0; i < n; i++) {
+        __asm__ volatile("" : "+w"(b));
+#define BENCH_STEP(k) if (C > k) { acc##k = vfmaq_f32(acc##k, a, b); }
+        BENCH_ACCS(BENCH_STEP)
+#undef BENCH_STEP
+    }
+    float32x4_t s = vdupq_n_f32(0.0f);
+#define BENCH_SUM(k) if (C > k) { s = vaddq_f32(s, acc##k); }
+    BENCH_ACCS(BENCH_SUM)
+#undef BENCH_SUM
+    return vgetq_lane_f32(s, 0);
+}
+
+static volatile uint64_t g_sink;
+
+template <int C>
+static void probe_chains(double ns_cycle) {
+    const int64_t n = 12000000/C;
+    const double ns_sdot = best_ns([&] { g_sink = g_sink + (uint64_t) sdot_chains<C>(n); }, n*C);
+    const double ns_fmla = best_ns([&] { g_sink = g_sink + (uint64_t) fmla_chains<C>(n); }, n*C);
+    printf("PROBE %s sdot_chains=%d ns=%.4f cycles=%.3f\n", g_opt.label.c_str(), C, ns_sdot, ns_sdot/ns_cycle);
+    printf("PROBE %s fmla_chains=%d ns=%.4f cycles=%.3f\n", g_opt.label.c_str(), C, ns_fmla, ns_fmla/ns_cycle);
+}
+
+static void run_probe() {
+    const int64_t n_add = 40000000;
+    const double ns_cycle = best_ns([&] { g_sink = g_sink + add_chain(n_add); }, n_add);
+    printf("PROBE %s add_chain ns=%.4f cycles=1.000\n", g_opt.label.c_str(), ns_cycle);
+    probe_chains<1>(ns_cycle);
+    probe_chains<2>(ns_cycle);
+    probe_chains<4>(ns_cycle);
+    probe_chains<6>(ns_cycle);
+    probe_chains<8>(ns_cycle);
+    probe_chains<12>(ns_cycle);
+    probe_chains<16>(ns_cycle);
+    fflush(stdout);
+}
+
+#else
+
+static void run_probe() {
+    printf("SKIP %s probe: not an aarch64 build with the dot product extension\n", g_opt.label.c_str());
+}
+
+#endif
+
+int main(int argc, char ** argv) {
+    for (int i = 1; i < argc; i++) {
+        const std::string arg = argv[i];
+        if (i + 1 >= argc) {
+            fprintf(stderr, "%s needs a value\n", arg.c_str());
+            return 2;
+        }
+        const std::string val = argv[++i];
+        if (arg == "--label") {
+            g_opt.label = val;
+        } else if (arg == "--groups") {
+            g_opt.groups = val;
+        } else if (arg == "--filter") {
+            g_opt.filter = val;
+        } else if (arg == "--budget-ms") {
+            g_opt.budget_ms = atof(val.c_str());
+        } else if (arg == "--threads") {
+            size_t at = 0;
+            while (at < val.size()) {
+                const size_t comma = val.find(',', at);
+                const int    n     = atoi(val.substr(at, comma - at).c_str());
+                if (n > 0) {
+                    g_opt.threads.push_back(n);
+                }
+                at = comma == std::string::npos ? val.size() : comma + 1;
+            }
+        } else {
+            fprintf(stderr, "unknown option %s\n", arg.c_str());
+            return 2;
+        }
+    }
+    if (g_opt.threads.empty()) {
+        const int all = (int) std::thread::hardware_concurrency();
+        g_opt.threads = { 1 };
+        if (all > 1) {
+            g_opt.threads.push_back(all);
+        }
+    }
+    ggml_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
+
+    if (has_group("probe")) {
+        run_probe();
+    }
+    if (has_group("products")) {
+        run_products();
+    }
+    if (has_group("ops")) {
+        run_ops();
+    }
+    return 0;
+}

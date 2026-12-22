@@ -1,0 +1,200 @@
+name: bench cpu ops
+
+# Times operations of the ggml CPU backend on hosted arm64 and macOS runners, for two or more builds side by side.
+# Started by hand only. Each build is a ref of this repository (a branch, a tag or a commit) with optional CMake
+# arguments; the builds run in turn for a number of rounds and the best time of a case counts.
+
+run-name: "bench cpu ops: ${{ inputs.variants }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      variants:
+        description: "Builds, separated by ';': name=ref or name=ref,cmake arguments. The first is the reference."
+        required: true
+        default: "old=cpu-kernels-prompt-blocks;new=cpu-kernels-neon-chains"
+      groups:
+        description: "Case groups: probe, products, ops"
+        required: true
+        default: "probe,products"
+      filter:
+        description: "Only the cases whose name contains this text"
+        required: false
+        default: ""
+      rounds:
+        description: "Rounds over all the builds"
+        required: true
+        default: "3"
+      budget_ms:
+        description: "Time of a case in a round, in milliseconds"
+        required: true
+        default: "300"
+      threads:
+        description: "Thread counts, separated by ','. Empty: one thread and all the processors."
+        required: false
+        default: ""
+      cmake_args:
+        description: "CMake arguments for every build"
+        required: false
+        default: ""
+      require_same:
+        description: "Fail when the output of a case differs between the builds"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    name: ${{ matrix.os }} ${{ matrix.cc }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-26.04-arm, cc: gcc, cxx: g++ }
+          - { os: ubuntu-26.04-arm, cc: clang, cxx: clang++ }
+          - { os: ubuntu-24.04-arm, cc: gcc, cxx: g++ }
+          - { os: macos-latest, cc: clang, cxx: clang++ }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      VARIANTS: ${{ inputs.variants }}
+      CASE_GROUPS: ${{ inputs.groups }}
+      CASE_FILTER: ${{ inputs.filter }}
+      ROUNDS: ${{ inputs.rounds }}
+      BUDGET_MS: ${{ inputs.budget_ms }}
+      THREAD_COUNTS: ${{ inputs.threads }}
+      CMAKE_ARGS_ALL: ${{ inputs.cmake_args }}
+      REQUIRE_SAME: ${{ inputs.require_same }}
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+      REPO_URL: https://github.com/${{ github.repository }}.git
+
+    steps:
+      - name: Clone the timing program
+        uses: actions/checkout@v6
+
+      - name: Machine and tools
+        run: |
+          if [ "$(uname -s)" = Darwin ]; then
+            sysctl -n machdep.cpu.brand_string
+            sysctl hw.ncpu hw.memsize hw.perflevel0.physicalcpu || true
+          else
+            lscpu
+            if ! command -v "$CC" > /dev/null; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends "$CC"
+            fi
+          fi
+          "$CC" --version
+          cmake --version
+          python3 --version
+          echo "what the compiler defines for this processor:"
+          echo | "$CC" -mcpu=native -dM -E - | grep -E "__ARM_FEATURE_(SVE|SVE2|SVE_BITS|DOTPROD|MATMUL_INT8|BF16_VECTOR_ARITHMETIC|FP16_VECTOR_ARITHMETIC)|__ARM_NEON |__ARM_ARCH " | sort || true
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          # the inputs end up in command lines: letters, digits and a few signs only
+          check() {
+            case "$1" in
+              *[!-A-Za-z0-9_=+.,:\;/\ ]*)
+                echo "unexpected character in: $1"
+                exit 1
+                ;;
+            esac
+          }
+          check "$VARIANTS"
+          check "$CMAKE_ARGS_ALL"
+          : > names.txt
+          IFS=';' read -r -a entries <<< "$VARIANTS"
+          for entry in "${entries[@]}"; do
+            name="${entry%%=*}"
+            rest="${entry#*=}"
+            ref="${rest%%,*}"
+            args=""
+            if [ "$rest" != "$ref" ]; then
+              args="${rest#*,}"
+            fi
+            case "$name" in
+              "" | *[!A-Za-z0-9_-]*)
+                echo "not a name of letters, digits, '_' and '-': $name"
+                exit 1
+                ;;
+            esac
+            if [ -z "$ref" ] || [ "$entry" = "$name" ]; then
+              echo "not name=ref or name=ref,cmake arguments: $entry"
+              exit 1
+            fi
+            dir="src-$(printf '%s' "$ref" | tr -c 'A-Za-z0-9._-' '_')"
+            if [ ! -d "$dir" ]; then
+              git init -q "$dir"
+              git -C "$dir" fetch -q --depth 1 "$REPO_URL" "$ref"
+              git -C "$dir" checkout -q FETCH_HEAD
+            fi
+            echo "::group::build $name: $ref at $(git -C "$dir" rev-parse HEAD), cmake arguments: ${args:-none}"
+            # shellcheck disable=SC2086
+            cmake -S bench -B "build-$name" -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+              -DGGML_DIR="$PWD/$dir/ggml" $CMAKE_ARGS_ALL $args
+            cmake --build "build-$name" -j "$(getconf _NPROCESSORS_ONLN)" --target bench-cpu-ops
+            echo "the compile command of the CPU backend's ops.cpp:"
+            grep -m1 -E '"command": .*ggml-cpu/ops\.cpp' "build-$name/compile_commands.json" | cut -c1-1500 || true
+            echo "::endgroup::"
+            echo "$name" >> names.txt
+          done
+
+      - name: Run
+        run: |
+          set -euo pipefail
+          check() {
+            case "$1" in
+              *[!-A-Za-z0-9_=+.,:\;/\ ]*)
+                echo "unexpected character in: $1"
+                exit 1
+                ;;
+            esac
+          }
+          check "$CASE_GROUPS"
+          check "$CASE_FILTER"
+          check "$ROUNDS"
+          check "$BUDGET_MS"
+          check "$THREAD_COUNTS"
+          extra=()
+          if [ -n "$CASE_FILTER" ]; then
+            extra+=(--filter "$CASE_FILTER")
+          fi
+          if [ -n "$THREAD_COUNTS" ]; then
+            extra+=(--threads "$THREAD_COUNTS")
+          fi
+          : > results.txt
+          for round in $(seq "$ROUNDS"); do
+            while read -r name; do
+              echo "round $round: $name"
+              "./build-$name/bench-cpu-ops" --label "$name" --groups "$CASE_GROUPS" --budget-ms "$BUDGET_MS" \
+                ${extra[@]+"${extra[@]}"} < /dev/null | tee -a results.txt
+            done < names.txt
+          done
+
+      - name: Table
+        run: |
+          flag=""
+          if [ "$REQUIRE_SAME" = "true" ]; then
+            flag="--require-same"
+          fi
+          status=0
+          # shellcheck disable=SC2046
+          python3 bench/table.py $flag results.txt $(tr '\n' ' ' < names.txt) > table.md || status=$?
+          cat table.md
+          cat table.md >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Upload the results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench-${{ matrix.os }}-${{ matrix.cc }}
+          path: |
+            results.txt
+            table.md
+          if-no-files-found: ignore
