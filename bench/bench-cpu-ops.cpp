@@ -140,7 +140,7 @@ static void time_output(const std::string & name, ggml_context * cg, ggml_tensor
 }
 
 //
-// products: MUL_MAT and MUL_MAT_ID over weights in the CPU backend's repacked form
+// products: MUL_MAT and MUL_MAT_ID over weights in the CPU backend's repacked form, and MUL_MAT over F16 weights
 //
 
 static ggml_backend_buffer_type_t repack_buffer_type() {
@@ -158,9 +158,19 @@ static ggml_backend_buffer_type_t repack_buffer_type() {
     return found;
 }
 
-// random codes, and a scale in the range of a trained tensor at every place a block holds one
+// random codes, and a scale in the range of a trained tensor at every place a block holds one; F16: values of the
+// size of trained weights
 static void fill_weights(ggml_tensor * w, std::mt19937 & rng) {
     const ggml_type type = w->type;
+    if (type == GGML_TYPE_F16) {
+        std::vector<ggml_fp16_t> values(ggml_nelements(w));
+        std::normal_distribution<float> nd(0.0f, 0.02f);
+        for (ggml_fp16_t & v : values) {
+            v = ggml_fp32_to_fp16(nd(rng));
+        }
+        ggml_backend_tensor_set(w, values.data(), 0, ggml_nbytes(w));
+        return;
+    }
     std::vector<uint8_t> data(ggml_nbytes(w));
     for (uint8_t & b : data) {
         b = (uint8_t) rng();
@@ -208,8 +218,10 @@ static void run_product(const product & p, ggml_backend_buffer_type_t repack) {
     std::mt19937 rng(1234);
     ggml_context * cw = new_context(4);
     ggml_tensor * w = p.n_expert ? ggml_new_tensor_3d(cw, p.type, p.n_in, p.n_out, p.n_expert) : ggml_new_tensor_2d(cw, p.type, p.n_in, p.n_out);
-    ggml_backend_buffer_t bw = ggml_backend_alloc_ctx_tensors_from_buft(cw, repack);
-    if (w->extra == nullptr) {
+    // F16 weights have no repacked form: they stay in a plain buffer
+    const bool plain = p.type == GGML_TYPE_F16;
+    ggml_backend_buffer_t bw = ggml_backend_alloc_ctx_tensors_from_buft(cw, plain ? ggml_backend_cpu_buffer_type() : repack);
+    if (!plain && w->extra == nullptr) {
         printf("SKIP %s %s: this build has no repacked form for the tensor\n", g_opt.label.c_str(), product_name(p, p.tokens[0]).c_str());
     } else {
         fill_weights(w, rng);
@@ -280,6 +292,8 @@ static void run_products() {
         { GGML_TYPE_P5_1,   512,  2048,  90, 8, { 512, 1 } },
         { GGML_TYPE_P5_1,  2048,   512,  32, 8, { 512, 1 } },
         { GGML_TYPE_T3_3,  2048,   512,  64, 8, { 512, 1 } },
+        // the F16 matrix that scores the experts of a token
+        { GGML_TYPE_F16,   2048,   256,   0, 0, { 512, 64, 8, 1 } },
     };
     for (const product & p : products) {
         run_product(p, repack);

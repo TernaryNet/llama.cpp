@@ -45,6 +45,10 @@ on:
         description: "Fail when the output of a case differs between the builds"
         type: boolean
         default: true
+      code:
+        description: "Save the compiled code of the object files whose name contains this text, like repack-fork. Empty: none"
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -71,6 +75,7 @@ jobs:
       THREAD_COUNTS: ${{ inputs.threads }}
       CMAKE_ARGS_ALL: ${{ inputs.cmake_args }}
       REQUIRE_SAME: ${{ inputs.require_same }}
+      CODE_OBJECT: ${{ inputs.code }}
       CC: ${{ matrix.cc }}
       CXX: ${{ matrix.cxx }}
       REPO_URL: https://github.com/${{ github.repository }}.git
@@ -111,6 +116,7 @@ jobs:
           }
           check "$VARIANTS"
           check "$CMAKE_ARGS_ALL"
+          check "$CODE_OBJECT"
           : > names.txt
           IFS=';' read -r -a entries <<< "$VARIANTS"
           for entry in "${entries[@]}"; do
@@ -144,6 +150,14 @@ jobs:
             cmake --build "build-$name" -j "$(getconf _NPROCESSORS_ONLN)" --target bench-cpu-ops
             echo "the compile command of the CPU backend's ops.cpp:"
             grep -m1 -E '"command": .*ggml-cpu/ops\.cpp' "build-$name/compile_commands.json" | cut -c1-1500 || true
+            if [ -n "$CODE_OBJECT" ]; then
+              # the instructions the compiler wrote for the object files asked for, one listing a build
+              find "build-$name" -name "*${CODE_OBJECT}*.o" | sort | while read -r obj; do
+                echo "== $obj"
+                objdump -d --no-show-raw-insn "$obj" || true
+              done > "code-$name.txt"
+              echo "code-$name.txt: $(wc -l < "code-$name.txt") lines"
+            fi
             echo "::endgroup::"
             echo "$name" >> names.txt
           done
@@ -201,4 +215,5 @@ jobs:
           path: |
             results.txt
             table.md
+            code-*.txt
           if-no-files-found: ignore

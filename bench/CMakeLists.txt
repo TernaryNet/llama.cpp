@@ -11,6 +11,11 @@ endif()
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# as a llama.cpp build has it: the matrix kernels of llamafile are part of the CPU backend unless turned off
+if (NOT DEFINED GGML_LLAMAFILE)
+    set(GGML_LLAMAFILE_DEFAULT ON)
+endif()
+
 add_subdirectory("${GGML_DIR}" ggml)
 
 add_executable(bench-cpu-ops bench-cpu-ops.cpp probe-i8mm.cpp)
