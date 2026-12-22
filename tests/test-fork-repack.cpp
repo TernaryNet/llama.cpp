@@ -23,6 +23,8 @@
 // Exact cases: power-of-two weight scales and Q8_0 chunk scales (activations y 2^-e with a |y| = 127 in each chunk)
 // make every float operation exact, so the outputs must equal the reference bit for bit; they also run at 3 and 7
 // threads, where the slices of a column's chunks (decode) are uneven.
+// Every tile of the digit forms (groups of 16 rows by columns) runs once in an exact case, and every scale code of T3_2
+// in an output of its own.
 // Builds without the fork repack (neither AVX-512 VNNI, AVX2 + FMA + F16C nor aarch64 with dotprod) report SKIP.
 
 #include "ggml.h"
@@ -586,6 +588,96 @@ static result view3d_case(ggml_backend_buffer_type_t repack_buft, ggml_type type
     return res;
 }
 
+// T3_2's scale codes one at a time: each of the 256 grid codes at each of the four places of a block. Column t's
+// activations are zero outside sub-block t + first, and row r's sub-block s has the code r + 64 s (mod 256), so an output
+// is the exact sum of one sub-block times one grid value: rounded once, as the reference is here. The nmse of the other
+// cases weighs a small scale's outputs by their size and would not see a wrong one. One column, then four.
+static result grid_codes_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, std::mt19937 & rng) {
+    result res;
+    const int64_t K = 4*SUB_K, M = 256;
+    ggml_init_params ip = { 8*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx_w = ggml_init(ip);
+    ggml_tensor * wt = ggml_new_tensor_2d(ctx_w, GGML_TYPE_T3_2, K, M);
+    ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, repack_buft);
+    std::vector<uint8_t> w(ggml_nbytes(wt));
+    fill_weights(w, GGML_TYPE_T3_2, 0, rng);
+    for (int64_t r = 0; r < M; r++) {
+        for (int s = 0; s < 4; s++) {
+            w[r*ggml_row_size(GGML_TYPE_T3_2, K) + s] = (uint8_t) (r + 64*s);
+        }
+    }
+    ggml_backend_tensor_set(wt, w.data(), 0, w.size());
+    res.skipped = wt->extra == nullptr;
+    res.ok = true;
+    const int64_t shapes[][2] = { {1, 0}, {1, 1}, {1, 2}, {1, 3}, {4, 0} };
+    for (const auto & sh : shapes) {
+        const int64_t ntok = sh[0], first = sh[1];
+        if (res.skipped) {
+            break;
+        }
+        ggml_context * ctx_g = ggml_init(ip);
+        ggml_tensor * b  = ggml_new_tensor_2d(ctx_g, GGML_TYPE_F32, K, ntok);
+        ggml_tensor * op = ggml_mul_mat(ctx_g, wt, b);
+        ggml_cgraph * gf = ggml_new_graph(ctx_g);
+        ggml_build_forward_expand(gf, op);
+        ggml_backend_buffer_t buf_g = ggml_backend_alloc_ctx_tensors_from_buft(ctx_g, ggml_backend_cpu_buffer_type());
+        // y / 128, y in -127 .. 127 with one |y| = 127 a chunk: every q is y
+        std::vector<float> bv(ggml_nelements(b), 0.0f);
+        for (int64_t t = 0; t < ntok; t++) {
+            float * y = bv.data() + t*K + (t + first)*SUB_K;
+            for (int64_t i = 0; i < SUB_K; i++) {
+                y[i] = (float) ((int) (rng() % 255) - 127)/128.0f;
+            }
+            for (int64_t i = 0; i < SUB_K; i += 32) {
+                y[i + rng() % 32] = 127.0f/128.0f;
+            }
+        }
+        ggml_backend_tensor_set(b, bv.data(), 0, ggml_nbytes(b));
+        ggml_backend_graph_compute(backend, gf);
+        std::vector<float> v(ggml_nelements(op));
+        ggml_backend_tensor_get(op, v.data(), 0, ggml_nbytes(op));
+        std::vector<double> mag;
+        const std::vector<double> ref = reference(GGML_TYPE_T3_2, w, K, M, 0, bv, 1, ntok, 0, {}, {}, mag);
+        for (size_t i = 0; i < v.size(); i++) {
+            if (v[i] != (float) ref[i]) {
+                const int64_t t = (int64_t) i/M, r = (int64_t) i % M;
+                printf("  code %d, place %d, %d columns: %.9g, exact %.9g\n", (int) ((r + 64*(t + first)) % 256), (int) (t + first),
+                       (int) ntok, v[i], (float) ref[i]);
+                res.ok = false;
+                res.nmse = INFINITY;
+            }
+        }
+        ggml_backend_buffer_free(buf_g);
+        ggml_free(ctx_g);
+    }
+    ggml_backend_buffer_free(buf_w);
+    ggml_free(ctx_w);
+    return res;
+}
+
+// every tile of the digit forms, on one thread with exact outputs: 1 .. 4 groups of 16 rows (then 19, in blocks that take
+// turns on the activations) against 1 .. 13 columns, and 65 and 130 (two and three blocks of columns)
+static result tiles_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K, std::mt19937 & rng) {
+    result res;
+    res.ok = true;
+    case_opts o;
+    o.exact = true;
+    ggml_backend_cpu_set_n_threads(backend, 1);
+    for (int64_t groups : {1, 2, 3, 4, 19}) {
+        for (int64_t n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 65, 130}) {
+            const result r = run_case(backend, repack_buft, type, K, 16*groups, 0, 0, 0, n, false, rng, o);
+            res.skipped = res.skipped || r.skipped;
+            res.nmse    = std::max(res.nmse, r.nmse);
+            if (!r.skipped && !r.ok) {
+                printf("  %d groups, %d columns\n", (int) groups, (int) n);
+                res.ok = false;
+            }
+        }
+    }
+    ggml_backend_cpu_set_n_threads(backend, 4);
+    return res;
+}
+
 // --refused-view-child: the product on a view the repack refuses (from row 8), computed on the CPU backend directly
 // (as a CPU-only scheduler would place it): must abort; returns 1 if it does not
 static int compute_refused_view(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft) {
@@ -859,6 +951,12 @@ int main(int argc, char ** argv) {
                     record("MUL_MAT view rows 16 .. 47, column prefix", view_result_case(backend, repack_buft, tc.type, tc.K, 16, 32, half, rng));
                 }
             }
+        }
+        if (tc.K <= 1024) {
+            record("tiles, exact", tiles_case(backend, repack_buft, tc.type, tc.K, rng));
+        }
+        if (tc.type == GGML_TYPE_T3_2) {
+            record("grid codes", grid_codes_case(backend, repack_buft, rng));
         }
         if (tn) {
             printf("%-6s K=%-5lld: %d / %d cases pass, worst nmse %.3g\n", ggml_type_name(tc.type), (long long) tc.K, tn - tf, tn, worst);
