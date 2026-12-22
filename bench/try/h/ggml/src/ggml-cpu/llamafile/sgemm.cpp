@@ -61,6 +61,10 @@
 #ifndef FORK_TRY_ONECOL
 #define FORK_TRY_ONECOL 0
 #endif
+#ifndef FORK_TRY_ONECOL_F32
+// trial: F32 weights take the kernel below 4 columns too (with FORK_TRY_ONECOL)
+#define FORK_TRY_ONECOL_F32 0
+#endif
 #ifndef FORK_TRY_ONECOL8
 #define FORK_TRY_ONECOL8 0
 #endif
@@ -4485,8 +4489,8 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
     // only enable sgemm for prompt processing
 #if !defined(__MMA__)
 #if defined(__ARM_NEON) && !defined(_MSC_VER) && FORK_TRY_ONECOL
-    // trial: F16 and BF16 weights take the kernel at one column too
-    if (n < 2 && Atype != GGML_TYPE_F16 && Atype != GGML_TYPE_BF16)
+    // trial: F16 and BF16 weights take the kernel at one column too (F32 ones with FORK_TRY_ONECOL_F32)
+    if (n < 2 && Atype != GGML_TYPE_F16 && Atype != GGML_TYPE_BF16 && !(FORK_TRY_ONECOL_F32 && Atype == GGML_TYPE_F32))
         return false;
 #else
     if (n < 2)
@@ -4515,8 +4519,10 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
             (float *)C, ldc};
         return tb.matmul(m, n);
 #elif defined(__ARM_NEON)
+#if !(defined(__aarch64__) && FORK_TRY_ONECOL && FORK_TRY_ONECOL_F32)
         if (n < 4)
             return false;
+#endif
         tinyBLAS<4, float32x4_t, float32x4_t, float, float, float> tb{ params,
             k, (const float *)A, lda,
             (const float *)B, ldb,

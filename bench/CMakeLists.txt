@@ -32,6 +32,17 @@ add_subdirectory("${GGML_DIR}" ggml)
 add_executable(bench-cpu-ops bench-cpu-ops.cpp probe-i8mm.cpp)
 target_link_libraries(bench-cpu-ops PRIVATE ggml ggml-cpu ggml-base)
 
+# the weight types differ from tree to tree: the tree's header says which of these it has
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_INCLUDES "${GGML_DIR}/include")
+foreach (type IN ITEMS U27_2 T3_4 U9_2)
+    check_cxx_source_compiles("#include \"ggml.h\"\nint main() { return (int) GGML_TYPE_${type}; }" BENCH_HAS_${type})
+    if (BENCH_HAS_${type})
+        target_compile_definitions(bench-cpu-ops PRIVATE BENCH_HAS_${type}=1)
+    endif()
+endforeach()
+unset(CMAKE_REQUIRED_INCLUDES)
+
 # the probe of the core uses the dot product instructions, whatever the flags of the tree's own libraries are, and
 # one file of it the int8 matrix multiply (run only on a processor that has it)
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")

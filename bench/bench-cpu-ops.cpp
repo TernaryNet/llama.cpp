@@ -36,6 +36,7 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
@@ -71,23 +72,36 @@ static uint64_t fnv1a(const void * p, size_t n) {
     return h;
 }
 
-// the filter: one text a case's name must hold, or several separated by '|'
-static bool wanted(const std::string & name) {
-    if (g_opt.filter.empty()) {
-        return true;
-    }
+// the texts of the filter, and how many case names held each
+static std::vector<std::pair<std::string, int>> g_filter_texts;
+
+static void split_filter() {
     size_t from = 0;
     while (from <= g_opt.filter.size()) {
         size_t to = g_opt.filter.find('|', from);
         if (to == std::string::npos) {
             to = g_opt.filter.size();
         }
-        if (to > from && name.find(g_opt.filter.substr(from, to - from)) != std::string::npos) {
-            return true;
+        if (to > from) {
+            g_filter_texts.push_back({ g_opt.filter.substr(from, to - from), 0 });
         }
         from = to + 1;
     }
-    return false;
+}
+
+// the filter: one text a case's name must hold, or several separated by '|'
+static bool wanted(const std::string & name) {
+    if (g_filter_texts.empty()) {
+        return true;
+    }
+    bool any = false;
+    for (auto & text : g_filter_texts) {
+        if (name.find(text.first) != std::string::npos) {
+            text.second++;
+            any = true;
+        }
+    }
+    return any;
 }
 
 static bool has_group(const char * group) {
@@ -216,7 +230,10 @@ static void fill_weights(ggml_tensor * w, std::mt19937 & rng) {
     if (type == GGML_TYPE_U27_1 || type == GGML_TYPE_U81_1) { scale_at = {0}; }
     if (type == GGML_TYPE_T3_3)                             { scale_at = {0, 2}; }
     if (type == GGML_TYPE_P5_1)                             { scale_at = {38}; }
+    if (type == GGML_TYPE_Q6_K)                             { scale_at = {208}; }
+#if defined(BENCH_HAS_U27_2)
     if (type == GGML_TYPE_U27_2)                            { scale_at = {80}; }
+#endif
     std::uniform_real_distribution<float> scale(0.002f, 0.03f);
     for (size_t off = 0; off < data.size(); off += ggml_type_size(type)) {
         for (size_t at : scale_at) {
@@ -259,8 +276,16 @@ static void run_product(const product & p, ggml_backend_buffer_type_t repack) {
     const bool plain = is_float_type(p.type);
     ggml_backend_buffer_t bw = ggml_backend_alloc_ctx_tensors_from_buft(cw, plain ? ggml_backend_cpu_buffer_type() : repack);
     if (!plain && w->extra == nullptr) {
-        printf("SKIP %s %s: this build has no repacked form for the tensor\n", g_opt.label.c_str(), product_name(p, p.tokens[0]).c_str());
-    } else {
+        // The weights then stay as they are, in a plain buffer (the repack buffer takes only tensors it has a form
+        // for), and the product takes the type's dot product a row and a column at a time.
+        printf("NOTE %s %s: this build has no repacked form for the tensor\n", g_opt.label.c_str(), product_name(p, p.tokens[0]).c_str());
+        ggml_backend_buffer_free(bw);
+        ggml_free(cw);
+        cw = new_context(4);
+        w  = p.n_expert ? ggml_new_tensor_3d(cw, p.type, p.n_in, p.n_out, p.n_expert) : ggml_new_tensor_2d(cw, p.type, p.n_in, p.n_out);
+        bw = ggml_backend_alloc_ctx_tensors_from_buft(cw, ggml_backend_cpu_buffer_type());
+    }
+    {
         fill_weights(w, rng);
         for (int64_t n_tok : p.tokens) {
             const std::string name = product_name(p, n_tok);
@@ -323,7 +348,9 @@ static void run_products() {
         { GGML_TYPE_U27_1,  256,  8192,   0, 0, { 512, 1 } },
         { GGML_TYPE_U81_1, 2048, 40960,   0, 0, { 1 } },
         { GGML_TYPE_U81_1, 2048,  4096,   0, 0, { 512 } },
+#if defined(BENCH_HAS_U27_2)
         { GGML_TYPE_U27_2, 2048,  2048,   0, 0, { 512, 1 } },
+#endif
         { GGML_TYPE_T3_2,  2048,   512, 224, 8, { 512, 64, 8, 1 } },
         { GGML_TYPE_T3_2,   512,  2048, 166, 8, { 512, 1 } },
         { GGML_TYPE_P5_1,   512,  2048,  90, 8, { 512, 1 } },
@@ -334,7 +361,7 @@ static void run_products() {
         // BF16 and F32 matrices of the sizes of a model's projections
         { GGML_TYPE_BF16,  5632,   128,   0, 0, { 512, 8, 1 } },
         { GGML_TYPE_BF16,  5120,   512,   0, 0, { 512, 1 } },
-        { GGML_TYPE_F32,   2048,   256,   0, 0, { 512, 8, 1 } },
+        { GGML_TYPE_F32,   2048,   256,   0, 0, { 512, 8, 3, 2, 1 } },
         { GGML_TYPE_F32,    256,    64,   0, 0, { 512, 1 } },
         // rows 7168 and 3584 wide, a head of many rows at one token, and expert blocks with 16 experts a token at
         // 9, 4 and 1 tokens an expert
@@ -343,6 +370,39 @@ static void run_products() {
         { GGML_TYPE_U27_1, 7168,  8192,   0, 0, { 1 } },
         { GGML_TYPE_T3_2,  3584,  3072,  64, 16, { 36, 16, 1 } },
         { GGML_TYPE_T3_2,  3072,  3584,  64, 16, { 36, 16, 1 } },
+        // rows 5120 and 2304 wide: expert blocks with 8 experts a token at about 11, 1 and 1 tokens an expert, in
+        // the types a tree has for them, and the matrices around them
+        { GGML_TYPE_T3_2,  5120,  2304,  64, 8, { 86, 8, 1 } },
+#if defined(BENCH_HAS_T3_4)
+        { GGML_TYPE_T3_4,  2304,  5120,  64, 8, { 86, 8, 1 } },
+#endif
+#if defined(BENCH_HAS_U9_2)
+        { GGML_TYPE_U9_2,  5120,  2304,  32, 8, { 43, 4, 1 } },
+        { GGML_TYPE_U9_2,  2304,  5120,  32, 8, { 43, 4, 1 } },
+#endif
+        { GGML_TYPE_U27_1, 5120,  2304,   0, 0, { 512, 1 } },
+        { GGML_TYPE_U27_1, 2304,  5120,   0, 0, { 512, 1 } },
+        { GGML_TYPE_U27_1, 1280, 32768,   0, 0, { 512, 1 } },
+        { GGML_TYPE_U27_1, 8192,  5120,   0, 0, { 512, 1 } },
+        // rows 5632, 1536 and 7168 wide
+        { GGML_TYPE_T3_2,  1536,  7168,  64, 8, { 64, 8, 1 } },
+        { GGML_TYPE_T3_2,  7168,  1536,  64, 8, { 64, 8, 1 } },
+#if defined(BENCH_HAS_U9_2)
+        { GGML_TYPE_U9_2,  1536,  7168,  32, 8, { 32, 4, 1 } },
+        { GGML_TYPE_U9_2,  7168,  1536,  32, 8, { 32, 4, 1 } },
+#endif
+        { GGML_TYPE_U27_1, 5632, 15360,   0, 0, { 512, 1 } },
+        { GGML_TYPE_U27_1, 5632,  1536,   0, 0, { 512, 1 } },
+        { GGML_TYPE_U27_1, 22528, 5632,   0, 0, { 512, 1 } },
+        { GGML_TYPE_BF16,  5632,   120,   0, 0, { 512, 1 } },
+        { GGML_TYPE_F32,   5120,   384,   0, 0, { 512, 1 } },
+        { GGML_TYPE_F32,  20480,    24,   0, 0, { 512, 1 } },
+        // a head of many rows at one token
+        { GGML_TYPE_Q6_K,  5120, 16384,   0, 0, { 1 } },
+        { GGML_TYPE_BF16,  7168, 16384,   0, 0, { 1 } },
+        // rows 128 and 7168 wide
+        { GGML_TYPE_BF16,   128, 12288,   0, 0, { 512, 1 } },
+        { GGML_TYPE_F32,   7168,   896,   0, 0, { 512, 1 } },
     };
     for (const product & p : products) {
         run_product(p, repack);
@@ -869,6 +929,7 @@ int main(int argc, char ** argv) {
         }
     }
     ggml_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
+    split_filter();
 
     if (has_group("probe")) {
         run_probe();
@@ -878,6 +939,12 @@ int main(int argc, char ** argv) {
     }
     if (has_group("ops")) {
         run_ops();
+    }
+    // a text of the filter that no case of this build held (a type the tree does not have, or a misspelling)
+    for (const auto & text : g_filter_texts) {
+        if (text.second == 0) {
+            printf("SKIP %s filter: no case of this build holds \"%s\"\n", g_opt.label.c_str(), text.first.c_str());
+        }
     }
     return 0;
 }
