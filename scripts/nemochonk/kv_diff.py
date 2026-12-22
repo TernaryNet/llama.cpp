@@ -2,9 +2,10 @@
 """Every metadata key of a converted Mistral Large 5 GGUF against what the checkpoint's params.json says, as a gate:
 each key the converter writes from params.json is recomputed here from params.json by its own rule and compared,
 and a key of the GGUF that this table does not know is reported too. Ends with 0 only when every key matches and
-none is unknown.
+none is unknown. A params.json with an `mtp` block expects the draft layer as the block after the trunk's (the
+converter's default); --no-mtp expects the file the converter writes with --no-mtp.
 
-    kv_diff.py PARAMS_JSON GGUF
+    kv_diff.py PARAMS_JSON GGUF [--no-mtp]
 """
 
 import json
@@ -30,10 +31,14 @@ def blocks(pattern: str):
     return mixer, ffn
 
 
-def expected(p: dict) -> dict:
+def expected(p: dict, draft: bool = True) -> dict:
     """The value of each key, from params.json alone, with the field it comes from."""
     pattern = p["hybrid_layer_pattern"]
     mixer, ffn = blocks(pattern)
+    mtp = p.get("mtp") if draft else None
+    # the draft layers after the trunk: a sparse attention with its own indexer and a latent MoE each
+    n_draft = int(mtp["n_layers"]) if mtp else 0
+    mixer_all, ffn_all = mixer + ["*"] * n_draft, ffn + ["E"] * n_draft
     moe, gdp, dsa = p["moe"], p["gdp"], p.get("dsa") or {}
     wres = p["residual"]["wide_residual"]
     sharing = (dsa.get("sharing") or "full").split(",")
@@ -41,13 +46,13 @@ def expected(p: dict) -> dict:
     lower = (gdp.get("decay") or {}).get("lower_bound")
     e = {
         "general.architecture": ("-", A),
-        f"{A}.block_count": ("hybrid_layer_pattern (mixers)", len(mixer)),
+        f"{A}.block_count": ("hybrid_layer_pattern (mixers) + mtp.n_layers", len(mixer) + n_draft),
         f"{A}.context_length": ("max_position_embeddings", p.get("max_position_embeddings") or p.get("max_seq_len")),
         f"{A}.embedding_length": ("dim", p["dim"]),
         f"{A}.feed_forward_length": ("hidden_dim / moe.expert_hidden_dim x num_shared_experts, per block",
-                                     [p["hidden_dim"] if f == "-" else (moe["expert_hidden_dim"] * moe.get("num_shared_experts", 1) if f == "E" else 0) for f in ffn]),
+                                     [p["hidden_dim"] if f == "-" else (moe["expert_hidden_dim"] * moe.get("num_shared_experts", 1) if f == "E" else 0) for f in ffn_all]),
         f"{A}.attention.head_count": ("n_heads", p["n_heads"]),
-        f"{A}.attention.head_count_kv": ("n_kv_heads on * blocks, 0 on M", [p["n_kv_heads"] if s == "*" else 0 for s in mixer]),
+        f"{A}.attention.head_count_kv": ("n_kv_heads on * blocks and draft layers, 0 on M", [p["n_kv_heads"] if s == "*" else 0 for s in mixer_all]),
         f"{A}.attention.key_length": ("head_dim", p["head_dim"]),
         f"{A}.attention.value_length": ("v_head_dim or head_dim", p.get("v_head_dim") or p["head_dim"]),
         f"{A}.attention.layer_norm_rms_epsilon": ("norm_eps", p["norm_eps"]),
@@ -79,10 +84,17 @@ def expected(p: dict) -> dict:
             f"{A}.attention.indexer.head_count": ("dsa.n_heads", dsa["n_heads"]),
             f"{A}.attention.indexer.key_length": ("dsa.head_dim", dsa["head_dim"]),
             f"{A}.attention.indexer.top_k": ("dsa.topk", dsa["topk"]),
-            f"{A}.attention.indexer.types": ("dsa.sharing on the mixers (full)", [s == "*" and m == "full" for s, m in zip(mixer, mode)]),
+            f"{A}.attention.indexer.types": ("dsa.sharing on the mixers (full), a draft layer's own",
+                                             [s == "*" and m == "full" for s, m in zip(mixer, mode)] + [True] * n_draft),
             f"{A}.attention.layer_norm_epsilon": ("dsa.norm_eps", dsa.get("norm_eps", 1e-6)),
             f"{A}.fp8_kv_cache": ("dsa.fp8_kv_cache", bool(dsa.get("fp8_kv_cache", False))),
             f"{A}.fp8_indexer": ("dsa.fp8_indexer", bool(dsa.get("fp8_indexer", True))),
+        })
+    if mtp:
+        e.update({
+            f"{A}.nextn_predict_layers": ("mtp.n_layers", n_draft),
+            f"{A}.nextn_predict_depth": ("mtp.depth", mtp["depth"]),
+            f"{A}.nextn.fp8_kv_cache": ("mtp.dsa.fp8_kv_cache", bool((mtp.get("dsa") or {}).get("fp8_kv_cache", False))),
         })
     return e
 
@@ -102,10 +114,11 @@ def same(a, b) -> bool:
 
 
 def main() -> int:
-    p = json.loads(pathlib.Path(sys.argv[1]).read_text())
-    r = gguf.GGUFReader(sys.argv[2])
+    args = [a for a in sys.argv[1:] if a != "--no-mtp"]
+    p = json.loads(pathlib.Path(args[0]).read_text())
+    r = gguf.GGUFReader(args[1])
     got = {k: f.contents() for k, f in r.fields.items()}
-    want = expected(p)
+    want = expected(p, draft="--no-mtp" not in sys.argv[1:])
     bad = 0
     rows = []
     for k, (src, v) in want.items():

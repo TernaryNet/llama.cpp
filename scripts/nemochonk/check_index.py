@@ -97,6 +97,29 @@ def expected(p: dict) -> dict:
                       b + "ffn_routed_norm.weight": (lat,), b + "ffn_up_exps.weight": (ne, nf, lat),
                       b + "ffn_down_exps.weight": (ne, lat, nf), b + "ffn_up_shexp.weight": (nsh, d),
                       b + "ffn_down_shexp.weight": (d, nsh)})
+    # the draft layers after the trunk (params.json's mtp block): a sparse attention with its own indexer and a latent
+    # MoE, one residual stream, the shortcut norm where mtp.shortcut_moe
+    mtp = p.get("mtp") or {}
+    for j in range(int(mtp.get("n_layers", 0))):
+        b = f"blk.{len(mixer) + j}."
+        mdsa = mtp["dsa"]
+        ih, idim = mdsa["n_heads"], mdsa["head_dim"]
+        nsh = nf * moe.get("num_shared_experts", 1)
+        e.update({b + "nextn.eh_proj.weight": (d, 2 * d), b + "nextn.enorm.weight": (d,), b + "nextn.hnorm.weight": (d,),
+                  b + "nextn.shared_head_norm.weight": (d,), b + "attn_norm.weight": (d,),
+                  b + "attn_q.weight": (nh * hd, d), b + "attn_k.weight": (nkv * hd, d),
+                  b + "attn_v.weight": (nkv * hd, d), b + "attn_output.weight": (d, nh * hd),
+                  b + "indexer.q_norm.weight": (d,), b + "indexer.q_norm.bias": (d,),
+                  b + "indexer.attn_q_b.weight": (ih * idim, d), b + "indexer.attn_k.weight": (idim, d),
+                  b + "indexer.k_norm.weight": (idim,), b + "indexer.k_norm.bias": (idim,),
+                  b + "indexer.proj.weight": (ih, d), b + "ffn_norm.weight": (d,),
+                  b + "ffn_gate_inp.weight": (ne, d), b + "exp_probs_b.bias": (ne,),
+                  b + "ffn_routed_down.weight": (lat, d), b + "ffn_routed_up.weight": (d, lat),
+                  b + "ffn_routed_norm.weight": (lat,), b + "ffn_up_exps.weight": (ne, nf, lat),
+                  b + "ffn_down_exps.weight": (ne, lat, nf), b + "ffn_up_shexp.weight": (nsh, d),
+                  b + "ffn_down_shexp.weight": (d, nsh)})
+        if mtp.get("shortcut_moe", False):
+            e[b + "ffn_shortcut_norm.weight"] = (d,)
     return e
 
 
@@ -145,8 +168,11 @@ def main() -> int:
             conv.block_ffn[-1] = sym
         conv.sub_block.append(len(conv.block_mixer) - 1)
     conv.n_block = len(conv.block_mixer)
-    conv.block_count = conv.n_block
-    conv.tensor_map = gguf.get_tensor_name_map(conv.model_arch, conv.n_block)
+    conv.no_mtp = conv.mtp_only = False
+    conv.mtp = conv._draft_config(p, p.get("dsa") or {})
+    conv.n_draft = int(conv.mtp["n_layers"]) if conv.mtp is not None else 0
+    conv.block_count = conv.n_block + conv.n_draft
+    conv.tensor_map = gguf.get_tensor_name_map(conv.model_arch, conv.block_count)
 
     made = conv.gguf_writer.made
     errors = []
