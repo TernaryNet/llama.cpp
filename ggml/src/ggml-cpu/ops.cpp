@@ -11531,14 +11531,14 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
 
 // ggml_compute_forward_gated_delta_net
 
-// One token's update of the state of a head, and the token's output when q_d is given.
+// One token's update of the state of a head, and the token's output when q_d is given, with the vector functions:
+// for head sizes that are no whole number of vector steps and for builds without the vector macros (the others go
+// through ggml_gated_delta_net_tokens below).
 // The state before the token is read at s_in and the state after it is written at s: the same place, or for the
-// first token of a node the op's input state (which saves a copy of the state).
+// first token of a node the op's input state.
 //
 // The state is stored transposed (s[j*S_v + i] = S[i][j]), so the decay, the delta, the update and the output are
-// all operations on row j alone. The rows are done one at a time, each while it is in L1, instead of in four passes
-// over the state; every element sees the same operations in the same order as in the four passes, so the result
-// has the same bits.
+// all operations on row j alone, and a row is done while it is in L1.
 static inline void ggml_gated_delta_net_token(
         const int64_t S_v,
         const float * s_in,
@@ -11561,67 +11561,6 @@ static inline void ggml_gated_delta_net_token(
     } else {
         g0 = expf(g_d[0]);
     }
-
-#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v)
-    // Rows of whole vector steps: two passes over a row, with the vector operations of ggml_vec_scale_f32 (or
-    // ggml_vec_mul_f32), ggml_vec_dot_f32, ggml_vec_mad_f32 and ggml_vec_dot_f32, in their order.
-    // (A row with leftover elements takes the calls below: their scalar code is the compiler's to round.)
-    if (S_v % GGML_F32_STEP == 0) {
-        const GGML_F32_VEC vg = GGML_F32_VEC_SET1(g0);
-
-        for (int64_t j = 0; j < S_v; ++j) {
-            const float * src = s_in + j * S_v;
-            float       * row = s    + j * S_v;
-
-            GGML_F32_VEC ar[GGML_F32_ARR];
-
-            // decay, and delta[j] = (v[j] - sum_i S[i][j] * k[i]) * beta
-            GGML_F32_VEC sum[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
-            for (int64_t i = 0; i < S_v; i += GGML_F32_STEP) {
-                for (int l = 0; l < GGML_F32_ARR; l++) {
-                    ar[l] = GGML_F32_VEC_LOAD(src + i + l*GGML_F32_EPR);
-                    ar[l] = GGML_F32_VEC_MUL(ar[l], kda ? GGML_F32_VEC_LOAD(gate + i + l*GGML_F32_EPR) : vg);
-                    GGML_F32_VEC_STORE(row + i + l*GGML_F32_EPR, ar[l]);
-
-                    sum[l] = GGML_F32_VEC_FMA(sum[l], ar[l], GGML_F32_VEC_LOAD(k_d + i + l*GGML_F32_EPR));
-                }
-            }
-            float sumf = 0.0f;
-            GGML_F32_VEC_REDUCE(sumf, sum);
-
-            const float delta = (v_d[j] - sumf) * beta_val;
-
-            // outer product S[i][j] += k[i] * delta[j], and attn_out[j] = sum_i S[i][j] * q[i]
-            const GGML_F32_VEC vd = GGML_F32_VEC_SET1(delta);
-            if (q_d) {
-                GGML_F32_VEC out[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
-                for (int64_t i = 0; i < S_v; i += GGML_F32_STEP) {
-                    for (int l = 0; l < GGML_F32_ARR; l++) {
-                        ar[l] = GGML_F32_VEC_LOAD(row + i + l*GGML_F32_EPR);
-                        ar[l] = GGML_F32_VEC_FMA(ar[l], GGML_F32_VEC_LOAD(k_d + i + l*GGML_F32_EPR), vd);
-                        GGML_F32_VEC_STORE(row + i + l*GGML_F32_EPR, ar[l]);
-
-                        out[l] = GGML_F32_VEC_FMA(out[l], ar[l], GGML_F32_VEC_LOAD(q_d + i + l*GGML_F32_EPR));
-                    }
-                }
-                float outf = 0.0f;
-                GGML_F32_VEC_REDUCE(outf, out);
-
-                attn[j] = outf * scale;
-            } else {
-                for (int64_t i = 0; i < S_v; i += GGML_F32_STEP) {
-                    for (int l = 0; l < GGML_F32_ARR; l++) {
-                        ar[l] = GGML_F32_VEC_LOAD(row + i + l*GGML_F32_EPR);
-                        ar[l] = GGML_F32_VEC_FMA(ar[l], GGML_F32_VEC_LOAD(k_d + i + l*GGML_F32_EPR), vd);
-                        GGML_F32_VEC_STORE(row + i + l*GGML_F32_EPR, ar[l]);
-                    }
-                }
-            }
-        }
-
-        return;
-    }
-#endif
 
     if (s_in != s) {
         memcpy(s, s_in, S_v * S_v * sizeof(float));
@@ -11655,6 +11594,306 @@ static inline void ggml_gated_delta_net_token(
             ggml_vec_dot_f32(S_v, &out, 0, row, 0, q_d, 0, 1);
             attn[j] = out * scale;
         }
+    }
+}
+
+#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v)
+#define GGML_GATED_DELTA_NET_BLOCKS
+
+// A block of tokens of one head: the inputs of its tokens one token after the other, and their outputs.
+struct ggml_gated_delta_net_block {
+    int64_t       n;    // tokens
+    const float * k;    // [n][S_v]
+    const float * q;    // [n][S_v]; nullptr: no outputs
+    const float * gate; // [n][S_v]: exp(g), with a gate per channel
+    const float * g0;   // [n]:      exp(g), with a gate per head
+    const float * v;    // [n][S_v]
+    const float * beta; // [n]
+    float       * attn; // [n][S_v], with q
+};
+
+// The decay of a row (read at src, written at row) and its delta for the token: (v - sum_i row[i]*k[i]) * beta.
+// The vector operations of ggml_vec_scale_f32 (or ggml_vec_mul_f32) and ggml_vec_dot_f32, in their order.
+template <bool KDA>
+static inline float ggml_gated_delta_net_row_decay(
+        const int64_t S_v,
+        const float * src,
+        float       * row,
+        const float * gate,
+        const float   g0,
+        const float * k,
+        const float   v,
+        const float   beta) {
+    const GGML_F32_VEC vg = GGML_F32_VEC_SET1(g0);
+
+    GGML_F32_VEC ar[GGML_F32_ARR];
+    GGML_F32_VEC sum[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
+    for (int64_t i = 0; i < S_v; i += GGML_F32_STEP) {
+        for (int l = 0; l < GGML_F32_ARR; l++) {
+            ar[l] = GGML_F32_VEC_LOAD(src + i + l*GGML_F32_EPR);
+            if (KDA) {
+                ar[l] = GGML_F32_VEC_MUL(ar[l], GGML_F32_VEC_LOAD(gate + i + l*GGML_F32_EPR));
+            } else {
+                ar[l] = GGML_F32_VEC_MUL(ar[l], vg);
+            }
+            GGML_F32_VEC_STORE(row + i + l*GGML_F32_EPR, ar[l]);
+
+            sum[l] = GGML_F32_VEC_FMA(sum[l], ar[l], GGML_F32_VEC_LOAD(k + i + l*GGML_F32_EPR));
+        }
+    }
+    float sumf = 0.0f;
+    GGML_F32_VEC_REDUCE(sumf, sum);
+
+    return (v - sumf) * beta;
+}
+
+// The update of a row by a token (read at src, row[i] = src[i] + k[i]*delta) and, with OUT, the token's output:
+// sum_i row[i]*q[i] * scale. The vector operations of ggml_vec_mad_f32 and ggml_vec_dot_f32, in their order.
+template <bool OUT>
+static inline void ggml_gated_delta_net_row_update(
+        const int64_t S_v,
+        const float * src,
+        float       * row,
+        const float * k,
+        const float   delta,
+        const float * q,
+        const float   scale,
+        float       * attn) {
+    const GGML_F32_VEC vd = GGML_F32_VEC_SET1(delta);
+
+    GGML_F32_VEC ar[GGML_F32_ARR];
+    GGML_F32_VEC out[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
+    for (int64_t i = 0; i < S_v; i += GGML_F32_STEP) {
+        for (int l = 0; l < GGML_F32_ARR; l++) {
+            ar[l] = GGML_F32_VEC_LOAD(src + i + l*GGML_F32_EPR);
+            ar[l] = GGML_F32_VEC_FMA(ar[l], GGML_F32_VEC_LOAD(k + i + l*GGML_F32_EPR), vd);
+            GGML_F32_VEC_STORE(row + i + l*GGML_F32_EPR, ar[l]);
+
+            if (OUT) {
+                out[l] = GGML_F32_VEC_FMA(out[l], ar[l], GGML_F32_VEC_LOAD(q + i + l*GGML_F32_EPR));
+            }
+        }
+    }
+    if (OUT) {
+        float outf = 0.0f;
+        GGML_F32_VEC_REDUCE(outf, out);
+
+        *attn = outf * scale;
+    }
+}
+
+// The update of a row by a token (and the token's output), then the decay of the row and its delta for the next
+// token, in one pass over the row: an element is loaded and stored once for the two. The value that the two passes
+// above would store after the update and load again for the decay stays in a register.
+template <bool KDA, bool OUT>
+static inline float ggml_gated_delta_net_row_step(
+        const int64_t S_v,
+        float       * row,
+        const float * k0,
+        const float   delta0,
+        const float * q0,
+        const float   scale,
+        float       * attn0,
+        const float * gate1,
+        const float   g1,
+        const float * k1,
+        const float   v1,
+        const float   beta1) {
+    const GGML_F32_VEC vd = GGML_F32_VEC_SET1(delta0);
+    const GGML_F32_VEC vg = GGML_F32_VEC_SET1(g1);
+
+    GGML_F32_VEC ar[GGML_F32_ARR];
+    GGML_F32_VEC out[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
+    GGML_F32_VEC sum[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
+    for (int64_t i = 0; i < S_v; i += GGML_F32_STEP) {
+        for (int l = 0; l < GGML_F32_ARR; l++) {
+            ar[l] = GGML_F32_VEC_LOAD(row + i + l*GGML_F32_EPR);
+            ar[l] = GGML_F32_VEC_FMA(ar[l], GGML_F32_VEC_LOAD(k0 + i + l*GGML_F32_EPR), vd);
+
+            if (OUT) {
+                out[l] = GGML_F32_VEC_FMA(out[l], ar[l], GGML_F32_VEC_LOAD(q0 + i + l*GGML_F32_EPR));
+            }
+
+            if (KDA) {
+                ar[l] = GGML_F32_VEC_MUL(ar[l], GGML_F32_VEC_LOAD(gate1 + i + l*GGML_F32_EPR));
+            } else {
+                ar[l] = GGML_F32_VEC_MUL(ar[l], vg);
+            }
+            GGML_F32_VEC_STORE(row + i + l*GGML_F32_EPR, ar[l]);
+
+            sum[l] = GGML_F32_VEC_FMA(sum[l], ar[l], GGML_F32_VEC_LOAD(k1 + i + l*GGML_F32_EPR));
+        }
+    }
+    if (OUT) {
+        float outf = 0.0f;
+        GGML_F32_VEC_REDUCE(outf, out);
+
+        *attn0 = outf * scale;
+    }
+    float sumf = 0.0f;
+    GGML_F32_VEC_REDUCE(sumf, sum);
+
+    return (v1 - sumf) * beta1;
+}
+
+// A block of tokens through the state of a head, S_v a whole number of vector steps. The state before the block is
+// read at s_in and the state after it is written at s (the same place, or the op's input state for the first block
+// of a node). rows holds GGML_GATED_DELTA_NET_ROWS * S_v floats on a cache line.
+//
+// The state is stored transposed (s[j*S_v + i] = S[i][j]): row j after a token is a function of row j before the
+// token and of the token, and of no other row. A token at a time through the whole state would bring S_v*S_v floats
+// (more than L1 holds) through the cache for every token. Here a few rows at a time go through all the tokens of
+// the block: they are read from the state once, worked on in `rows` (in L1, and on a cache line wherever the state
+// tensors are, so that no vector straddles two lines) and written back once. Between two tokens the update by the
+// first and the decay by the second are one pass over a row. The rows of a group go side by side, a token at a
+// time, so that the delta of a row for its next token (the end of a chain of vector operations and a reduction) is
+// not waited for.
+// Every element sees the operations of the vector functions (see ggml_gated_delta_net_token) in their order: the
+// results have the same bits whatever the split of the tokens into blocks.
+template <bool KDA, bool OUT>
+static void ggml_gated_delta_net_tokens(
+        const int64_t S_v,
+        const float * s_in,
+        float       * s,
+        const ggml_gated_delta_net_block & b,
+        const float   scale,
+        float       * rows) {
+    const int64_t n = b.n;
+
+    if (n == 1) {
+        // A single token (a generated token, or the last token of a prompt): there is no next token to keep its rows
+        // in L1 for. A row is decayed from s_in into the state and updated there, without the copy through `rows`.
+        for (int64_t j = 0; j < S_v; ++j) {
+            const float delta = ggml_gated_delta_net_row_decay<KDA>(S_v, s_in + j*S_v, s + j*S_v,
+                    b.gate, KDA ? 0.0f : b.g0[0], b.k, b.v[j], b.beta[0]);
+            ggml_gated_delta_net_row_update<OUT>(S_v, s + j*S_v, s + j*S_v,
+                    b.k, delta, OUT ? b.q : nullptr, scale, OUT ? b.attn + j : nullptr);
+        }
+        return;
+    }
+
+    for (int64_t j0 = 0; j0 < S_v; j0 += GGML_GATED_DELTA_NET_ROWS) {
+        const int64_t nr = MIN((int64_t) GGML_GATED_DELTA_NET_ROWS, S_v - j0);
+
+        float delta[GGML_GATED_DELTA_NET_ROWS];
+
+        for (int64_t r = 0; r < nr; ++r) {
+            const int64_t j = j0 + r;
+            delta[r] = ggml_gated_delta_net_row_decay<KDA>(S_v, s_in + j*S_v, rows + r*S_v,
+                    b.gate, KDA ? 0.0f : b.g0[0], b.k, b.v[j], b.beta[0]);
+        }
+        for (int64_t t = 1; t < n; ++t) {
+            for (int64_t r = 0; r < nr; ++r) {
+                const int64_t j = j0 + r;
+                delta[r] = ggml_gated_delta_net_row_step<KDA, OUT>(S_v, rows + r*S_v,
+                        b.k + (t - 1)*S_v, delta[r], OUT ? b.q + (t - 1)*S_v : nullptr, scale, OUT ? b.attn + (t - 1)*S_v + j : nullptr,
+                        b.gate + t*S_v, KDA ? 0.0f : b.g0[t], b.k + t*S_v, b.v[t*S_v + j], b.beta[t]);
+            }
+        }
+        for (int64_t r = 0; r < nr; ++r) {
+            const int64_t j = j0 + r;
+            ggml_gated_delta_net_row_update<OUT>(S_v, rows + r*S_v, s + j*S_v,
+                    b.k + (n - 1)*S_v, delta[r], OUT ? b.q + (n - 1)*S_v : nullptr, scale, OUT ? b.attn + (n - 1)*S_v + j : nullptr);
+        }
+    }
+}
+#endif // GGML_GATED_DELTA_NET_BLOCKS
+
+// Where the tokens of a head are: token t at the pointer plus t times the stride.
+struct ggml_gated_delta_net_src {
+    const char * k;    size_t nbk;
+    const char * q;    size_t nbq;  // nullptr: no outputs (a replay)
+    const char * v;    size_t nbv;
+    const char * g;    size_t nbg;
+    const char * beta; size_t nbb;
+    float      * attn; int64_t na;  // the outputs of token t at attn + t*na, with q
+};
+
+// Tokens [t0, t0 + n) of a head, n <= GGML_GATED_DELTA_NET_TOKENS: from the state at s_in to the state at s.
+// gate holds S_v floats and work GGML_GATED_DELTA_NET_WORK(S_v).
+static void ggml_gated_delta_net_run(
+        const int64_t S_v,
+        const ggml_gated_delta_net_src & src,
+        const int64_t t0,
+        const int64_t n,
+        const float * s_in,
+        float       * s,
+        const bool    kda,
+        const float   scale,
+        float       * gate,
+        float       * work) {
+#if defined(GGML_GATED_DELTA_NET_BLOCKS)
+    if (S_v % GGML_F32_STEP == 0) {
+        // The inputs of the block side by side, on a cache line. In the tensors the tokens of a head are a multiple
+        // of a page apart (the same cache sets for every token, where they would not stay in L1 together) and may be
+        // half a cache line off.
+        const int64_t nb = GGML_GATED_DELTA_NET_TOKENS * S_v;
+        float * bk   = (float *) (((uintptr_t) work + 63) & ~(uintptr_t) 63);
+        float * bq   = bk + nb;
+        float * bg   = bq + nb;
+        float * bv   = bg + nb;
+        float * ba   = bv + nb;
+        float * rows = ba + nb;
+        float   g0[GGML_GATED_DELTA_NET_TOKENS];
+        float   beta[GGML_GATED_DELTA_NET_TOKENS];
+
+        for (int64_t t = 0; t < n; ++t) {
+            memcpy(bk + t*S_v, src.k + (t0 + t)*src.nbk, S_v*sizeof(float));
+            if (src.q) {
+                memcpy(bq + t*S_v, src.q + (t0 + t)*src.nbq, S_v*sizeof(float));
+            }
+            if (n > 1) {
+                memcpy(bv + t*S_v, src.v + (t0 + t)*src.nbv, S_v*sizeof(float));
+            }
+
+            const float * g_d = (const float *) (src.g + (t0 + t)*src.nbg);
+            if (kda) {
+                for (int64_t i = 0; i < S_v; ++i) {
+                    bg[t*S_v + i] = expf(g_d[i]);
+                }
+            } else {
+                g0[t] = expf(g_d[0]);
+            }
+            beta[t] = *(const float *) (src.beta + (t0 + t)*src.nbb);
+        }
+
+        // the values and the outputs of a token are single floats to the rows: a single token's stay where they are
+        const float * v    = n > 1 ? bv : (const float *) (src.v + t0*src.nbv);
+        float       * attn = n > 1 || !src.q ? ba : src.attn + t0*src.na;
+
+        const ggml_gated_delta_net_block b = { n, bk, src.q ? bq : nullptr, bg, g0, v, beta, attn };
+        if (src.q) {
+            if (kda) {
+                ggml_gated_delta_net_tokens<true,  true>(S_v, s_in, s, b, scale, rows);
+            } else {
+                ggml_gated_delta_net_tokens<false, true>(S_v, s_in, s, b, scale, rows);
+            }
+            for (int64_t t = 0; n > 1 && t < n; ++t) {
+                memcpy(src.attn + (t0 + t)*src.na, ba + t*S_v, S_v*sizeof(float));
+            }
+        } else {
+            if (kda) {
+                ggml_gated_delta_net_tokens<true,  false>(S_v, s_in, s, b, scale, rows);
+            } else {
+                ggml_gated_delta_net_tokens<false, false>(S_v, s_in, s, b, scale, rows);
+            }
+        }
+        return;
+    }
+#else
+    GGML_UNUSED(work);
+#endif
+
+    // a token at a time
+    for (int64_t t = t0; t < t0 + n; ++t) {
+        const float * k_d    = (const float *) (src.k + t*src.nbk);
+        const float * v_d    = (const float *) (src.v + t*src.nbv);
+        const float * g_d    = (const float *) (src.g + t*src.nbg);
+        const float beta_val = *(const float *) (src.beta + t*src.nbb);
+
+        ggml_gated_delta_net_token(S_v, s_in, s, gate, kda, g_d, k_d, v_d, beta_val,
+                src.q ? (const float *) (src.q + t*src.nbq) : nullptr, scale, src.q ? src.attn + t*src.na : nullptr);
+        s_in = s;
     }
 }
 
@@ -11712,11 +11951,14 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     const int64_t n_pend = src_pk ? ggml_get_op_params_i32(dst, 1) : 0;
     const bool    keep   = src_pk && ggml_get_op_params_i32(dst, 2) != 0;
 
-    const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0);
+    // per thread: the gate of a token, the working copy of a state (when one is needed), a block of tokens
+    const int64_t n_state_work = K > 1 || keep ? S_v * S_v : 0;
+    const int64_t per_thread   = S_v + n_state_work + GGML_GATED_DELTA_NET_WORK(S_v);
     const int ith = params->ith;
 
     float * delta       = (float *)params->wdata + ith * per_thread + CACHE_LINE_SIZE_F32;
     float * state_work  = K > 1 || keep ? (delta + S_v) : nullptr;
+    float * block_work  = delta + S_v + n_state_work;
 
     // output layout: [attn_scores | new_states]
     // attn_scores: S_v * H * n_tokens * n_seqs    floats
@@ -11768,14 +12010,22 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             const char * pv  = (const char *) src_pv->data  + iv3*src_pv->nb[3]  + iv1*src_pv->nb[1];
             const char * pgb = (const char *) src_pgb->data + iv3*src_pgb->nb[3] + iv1*src_pgb->nb[1];
 
-            for (int64_t t = 0; t < n_r; t++) {
-                const float * k_d    = (const float *) (pk  + t*src_pk->nb[2]);
-                const float * v_d    = (const float *) (pv  + t*src_pv->nb[2]);
-                const float * g_d    = (const float *) (pgb + t*src_pgb->nb[2]);
-                const float beta_val = *(const float *) (pgb + (n_pend + t)*src_pgb->nb[2]);
+            // the gates of the pending tokens, then their betas
+            const ggml_gated_delta_net_src pending = {
+                pk,  src_pk->nb[2],
+                nullptr, 0,
+                pv,  src_pv->nb[2],
+                pgb, src_pgb->nb[2],
+                pgb + n_pend*src_pgb->nb[2], src_pgb->nb[2],
+                nullptr, 0,
+            };
 
-                ggml_gated_delta_net_token(S_v, s_cur, s_out, delta, kda, g_d, k_d, v_d, beta_val, nullptr, scale, nullptr);
+            for (int64_t t = 0; t < n_r; ) {
+                const int64_t n = MIN((int64_t) GGML_GATED_DELTA_NET_TOKENS, n_r - t);
+
+                ggml_gated_delta_net_run(S_v, pending, t, n, s_cur, s_out, kda, scale, delta, block_work);
                 s_cur = s_out;
+                t += n;
             }
 
             // the committed state, the new tokens go on in the scratch
@@ -11784,26 +12034,31 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             }
         }
 
-        // attn output pointer for first token of this (head, seq)
-        float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
+        // the tokens of this (head, seq); their outputs are S_v * H floats apart
+        // state is stored transposed: s_out[j*S_v + i] = S[i][j]
+        // so row j of s_out = column j of S (contiguous access)
+        const ggml_gated_delta_net_src tokens = {
+            (const char *)src_k->data    + ik3 * nbk3 + ik1 * nbk1, nbk2,
+            (const char *)src_q->data    + iq3 * nbq3 + iq1 * nbq1, nbq2,
+            (const char *)src_v->data    + iv3 * nbv3 + iv1 * nbv1, nbv2,
+            (const char *)src_g->data    + iv3 * nbg3 + iv1 * nbg1, nbg2,
+            (const char *)src_beta->data + iv3 * nbb3 + iv1 * nbb1, nbb2,
+            attn_out_base + (iv3 * n_tokens * H + iv1) * S_v, S_v * H,
+        };
 
-        for (int64_t t = 0; t < n_tokens; t++) {
-            const float * q_d = (const float *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
-            const float * k_d = (const float *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
-            const float * v_d = (const float *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
+        // the first token after which a snapshot of the state is taken (slot n_tokens - 1 - t is below K)
+        const int64_t t_snap = K > 1 ? MAX(n_tokens - K, (int64_t) 0) : n_tokens;
 
-            const float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
-            const float * g_d    =  (const float *)((const char *)src_g->data    + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
+        for (int64_t t = 0; t < n_tokens; ) {
+            // a block of tokens; it ends with a token after which a snapshot is taken
+            const int64_t n = MIN(MIN((int64_t) GGML_GATED_DELTA_NET_TOKENS, n_tokens - t), MAX(t_snap, t) + 1 - t);
 
-            // state is stored transposed: s_out[j*S_v + i] = S[i][j]
-            // so row j of s_out = column j of S (contiguous access)
-            ggml_gated_delta_net_token(S_v, s_cur, s_out, delta, kda, g_d, k_d, v_d, beta_val, q_d, scale, attn_data);
+            ggml_gated_delta_net_run(S_v, tokens, t, n, s_cur, s_out, kda, scale, delta, block_work);
             s_cur = s_out;
-
-            attn_data += S_v * H; // advance to next token
+            t += n;
 
             if (K > 1) {
-                const int64_t target_slot = n_tokens - 1 - t;
+                const int64_t target_slot = n_tokens - t;
                 if (target_slot >= 0 && target_slot < K) {
                     float * curr_state_o = state_out_base + target_slot * state_size_per_snap +
                                      (iv3 * H + iv1) * S_v * S_v;
