@@ -10180,7 +10180,111 @@ void ggml_compute_forward_flash_attn_back(
     }
 }
 
+// Sums of products whose rounding is written out: SSM_CONV and, further down, the hyper-connection ops
+// (DSV4_HC_PRE, DSV4_HC_POST). They are taken in a fixed order, one multiply-add a term:
+//     sum = a*b + sum
+// A multiply-add is one fused operation (a single rounding) where the build has an instruction for it, and a product
+// rounded to float followed by an add where it has none:
+//   - vector code takes it from GGML_F32_VEC_FMA: fused with AVX-512, with AVX or SSE3 when the build has FMA, with
+//     NEON and the other extensions that have the instruction; a multiply and an add with AVX or SSE3 without FMA
+//     and with WASM SIMD;
+//   - where the loops here are scalar it is fmaf on the targets that have it as an instruction (SVE and RVV builds;
+//     of the builds with no vector extension those for Arm with FMA, RISC-V with F, PowerPC, s390x and LoongArch),
+//     and a rounded product on the others (x86 with no vector extension, ...), where fmaf is a library call.
+// Left to the compiler, the same scalar loop is fused by some compilers, versions and tunings and not by others;
+// written out, the outputs do not depend on the compiler, on the position of an element in its row or on the split
+// over the threads.
+
+#if defined(_MSC_VER)
+#define GGML_MADD_NOINLINE __declspec(noinline)
+#else
+#define GGML_MADD_NOINLINE __attribute__((noinline))
+#endif
+
+// GGML_MADD_VEC:  the multiply-add goes through the GGML_F32_VEC macros, a whole vector at a time
+// GGML_MADD_FMAF: it is fmaf (scalar loops on a target with the instruction; the scalable vector extensions are
+//                 among them, their loops here are scalar)
+// neither:        a rounded product and an add
+#if defined(__ARM_FEATURE_SVE) || defined(__riscv_v)
+#define GGML_MADD_FMAF
+#elif defined(GGML_SIMD)
+#define GGML_MADD_VEC
+#elif defined(__ARM_FEATURE_FMA) || defined(__riscv_flen) || defined(__powerpc64__) || defined(__s390x__) || \
+      (defined(__loongarch_frlen) && __loongarch_frlen >= 32)
+#define GGML_MADD_FMAF
+#endif
+
+#if !defined(GGML_MADD_VEC) && !defined(GGML_MADD_FMAF)
+// a product rounded to float. A function of its own: a compiler that saw the product next to the add that follows
+// it could make a fused multiply-add of the two.
+static GGML_MADD_NOINLINE float ggml_mul_rounded_f32(const float a, const float b) {
+    return a*b;
+}
+#endif
+
 // ggml_compute_forward_ssm_conv
+
+// tokens from which the rows are worked on in blocks, and the rows and tokens of a block
+#define GGML_SSM_CONV_BLOCK_MIN 16
+#define GGML_SSM_CONV_ROWS      16
+#define GGML_SSM_CONV_TOKENS    256
+
+// one output: sum = 0; sum = x[k]*c[k] + sum for every tap in order
+static inline float ggml_ssm_conv_one(const int nc, const float * x, const float * c) {
+#if defined(GGML_MADD_VEC) && defined(__FMA__)
+    // x86 with FMA: the scalar form of the instruction of the whole-vector loop of a row
+    __m128 acc = _mm_setzero_ps();
+    for (int k = 0; k < nc; ++k) {
+        acc = _mm_fmadd_ss(_mm_load_ss(x + k), _mm_load_ss(c + k), acc);
+    }
+    return _mm_cvtss_f32(acc);
+#elif defined(GGML_MADD_VEC) && !defined(__AVX512F__) && (defined(__AVX__) || defined(__SSE3__))
+    // x86 without FMA: the scalar forms of the multiply and the add of the whole-vector loop of a row
+    __m128 acc = _mm_setzero_ps();
+    for (int k = 0; k < nc; ++k) {
+        acc = _mm_add_ss(_mm_mul_ss(_mm_load_ss(x + k), _mm_load_ss(c + k)), acc);
+    }
+    return _mm_cvtss_f32(acc);
+#elif defined(GGML_MADD_VEC)
+    // the vector multiply-add with the element in every lane: the bits of the whole-vector loop of a row
+    GGML_F32_VEC acc = GGML_F32_VEC_ZERO;
+    for (int k = 0; k < nc; ++k) {
+        acc = GGML_F32_VEC_FMA(acc, GGML_F32_VEC_SET1(x[k]), GGML_F32_VEC_SET1(c[k]));
+    }
+    float lanes[GGML_F32_EPR];
+    GGML_F32_VEC_STORE(lanes, acc);
+    return lanes[0];
+#elif defined(GGML_MADD_FMAF)
+    float sum = 0.0f;
+    for (int k = 0; k < nc; ++k) {
+        sum = fmaf(x[k], c[k], sum);
+    }
+    return sum;
+#else
+    float sum = 0.0f;
+    for (int k = 0; k < nc; ++k) {
+        sum += ggml_mul_rounded_f32(x[k], c[k]);
+    }
+    return sum;
+#endif
+}
+
+// n_t outputs of one row: sum[t] = the taps' multiply-adds over x[t], x[t + 1], ... (x holds n_t + nc - 1 elements)
+static void ggml_ssm_conv_row(const int nc, const int n_t, const float * x, const float * c, float * sum) {
+    int t = 0;
+#if defined(GGML_MADD_VEC)
+    for (; t + GGML_F32_EPR <= n_t; t += GGML_F32_EPR) {
+        GGML_F32_VEC acc = GGML_F32_VEC_ZERO;
+        for (int k = 0; k < nc; ++k) {
+            acc = GGML_F32_VEC_FMA(acc, GGML_F32_VEC_LOAD(x + t + k), GGML_F32_VEC_SET1(c[k]));
+        }
+        GGML_F32_VEC_STORE(sum + t, acc);
+    }
+#endif
+    for (; t < n_t; ++t) {
+        sum[t] = ggml_ssm_conv_one(nc, x + t, c);
+    }
+}
 
 static void ggml_compute_forward_ssm_conv_f32(
         const ggml_compute_params * params,
@@ -10192,15 +10296,16 @@ static void ggml_compute_forward_ssm_conv_f32(
     const int nth = params->nth;
 
     const int nc  = src1->ne[0]; // d_conv
-    const int ncs = src0->ne[0]; // d_conv - 1 + n_t
     const int nr  = src0->ne[1]; // d_inner
     const int n_t =  dst->ne[1]; // tokens per sequence
     const int n_s =  dst->ne[2]; // number of sequences in the batch
 
     GGML_ASSERT( dst->ne[0] == nr);
+    GGML_ASSERT(src0->ne[0] == nc - 1 + n_t);
     GGML_ASSERT(src0->nb[0] == sizeof(float));
     GGML_ASSERT(src1->nb[0] == sizeof(float));
     GGML_ASSERT(src0->nb[1] == src0->ne[0]*sizeof(float));
+    GGML_ASSERT( dst->nb[0] == sizeof(float));
 
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
@@ -10208,28 +10313,58 @@ static void ggml_compute_forward_ssm_conv_f32(
     // row range for this thread
     const int ir0 = dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
-    const int ir  = ir1 - ir0;
+
+    // a row (channel) of the input holds the d_conv - 1 + n_t elements of its sliding windows, {d_conv - 1 + n_t,
+    // d_inner, n_s}; the output is {d_inner, n_t, n_s}. An output is the sum over the taps, in tap order, of
+    //     sum = x[t + k]*c[k] + sum
+    // (not ggml_vec_dot_f32: its sum is in double precision)
+
+    if (n_t < GGML_SSM_CONV_BLOCK_MIN) {
+        // few tokens (a generated token): a token at a time, its outputs side by side
+        const size_t nbs = src0->nb[1];
+        const size_t nbc = src1->nb[1];
+        for (int i3 = 0; i3 < n_s; ++i3) {
+            for (int i2 = 0; i2 < n_t; ++i2) {
+                const char * s = (const char *) src0->data + i2*(src0->nb[0]) + ir0*nbs + i3*(src0->nb[2]);
+                const char * c = (const char *) src1->data + ir0*nbc;
+                float * x = (float *) ((char *) dst->data + ir0*(dst->nb[0]) + i2*(dst->nb[1]) + i3*(dst->nb[2]));
+                if (nc == 4) {
+                    // the usual kernel: its four taps without a loop
+                    for (int i1 = 0; i1 < ir1 - ir0; ++i1) {
+                        x[i1] = ggml_ssm_conv_one(4, (const float *) (s + i1*nbs), (const float *) (c + i1*nbc));
+                    }
+                } else {
+                    for (int i1 = 0; i1 < ir1 - ir0; ++i1) {
+                        x[i1] = ggml_ssm_conv_one(nc, (const float *) (s + i1*nbs), (const float *) (c + i1*nbc));
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // A prompt: blocks of GGML_SSM_CONV_ROWS rows by GGML_SSM_CONV_TOKENS tokens. The sums of a row are taken along
+    // the row, where its inputs are contiguous, into a scratch; the block is then stored a token at a time, its rows
+    // side by side. A token at a time (the loop above) would visit every row again for each token, d_conv - 1 + n_t
+    // floats apart, and could not use a whole vector for a row's sums.
+    float sums[GGML_SSM_CONV_ROWS*GGML_SSM_CONV_TOKENS];
 
     for (int i3 = 0; i3 < n_s; ++i3) {
-        for (int i2 = 0; i2 < n_t; ++i2) {
-            // {d_conv - 1 + n_t, d_inner, n_seqs}
-            // sliding window
-            const float * s = (const float *) ((const char *) src0->data + ir0*(src0->nb[1]) + i2*(src0->nb[0]) + i3*(src0->nb[2])); // {d_conv, d_inner, n_s}
-            const float * c = (const float *) ((const char *) src1->data + ir0*(src1->nb[1])); // {d_conv, d_inner}
-            float * x = (float *) ((char *) dst->data + ir0*(dst->nb[0]) + i2*(dst->nb[1]) + i3*(dst->nb[2])); // {d_inner, n_t, n_s}
-
-            // TODO: transpose the output for smaller strides for big batches?
-            // d_inner
-            for (int i1 = 0; i1 < ir; ++i1) {
-                // rowwise dot product
-                // NOTE: not using ggml_vec_dot_f32, because its sum is in double precision
-                float sumf = 0.0f;
-
-                // d_conv
-                for (int i0 = 0; i0 < nc; ++i0) {
-                    sumf += s[i0 + i1*ncs] * c[i0 + i1*nc];
+        for (int ib = ir0; ib < ir1; ib += GGML_SSM_CONV_ROWS) {
+            const int nb = MIN(GGML_SSM_CONV_ROWS, ir1 - ib);
+            for (int t0 = 0; t0 < n_t; t0 += GGML_SSM_CONV_TOKENS) {
+                const int nt = MIN(GGML_SSM_CONV_TOKENS, n_t - t0);
+                for (int r = 0; r < nb; ++r) {
+                    const float * s = (const float *) ((const char *) src0->data + t0*(src0->nb[0]) + (ib + r)*(src0->nb[1]) + i3*(src0->nb[2]));
+                    const float * c = (const float *) ((const char *) src1->data + (ib + r)*(src1->nb[1]));
+                    ggml_ssm_conv_row(nc, nt, s, c, sums + r*GGML_SSM_CONV_TOKENS);
                 }
-                x[i1] = sumf;
+                for (int t = 0; t < nt; ++t) {
+                    float * x = (float *) ((char *) dst->data + ib*(dst->nb[0]) + (t0 + t)*(dst->nb[1]) + i3*(dst->nb[2]));
+                    for (int r = 0; r < nb; ++r) {
+                        x[r] = sums[r*GGML_SSM_CONV_TOKENS + t];
+                    }
+                }
             }
         }
     }
@@ -11932,40 +12067,10 @@ void ggml_compute_forward_concat_gather0(
 
 // ggml_compute_forward_dsv4_hc_pre
 
-// The sums of the hyper-connection ops (DSV4_HC_PRE, DSV4_HC_POST) are taken in stream order, one multiply-add a
-// stream:
-//     sum = a*b + sum
-// A multiply-add is one fused operation (a single rounding) where the build has an instruction for it, and a product
-// rounded to float followed by an add where it has none:
-//   - vector code takes it from GGML_F32_VEC_FMA: fused with AVX-512, with AVX or SSE3 when the build has FMA, with
-//     NEON and the other extensions that have the instruction; a multiply and an add with AVX or SSE3 without FMA
-//     and with WASM SIMD;
-//   - where the loops here are scalar it is fmaf on the targets that have it as an instruction (SVE and RVV builds;
-//     of the builds with no vector extension those for Arm with FMA, RISC-V with F, PowerPC, s390x and LoongArch),
-//     and a rounded product on the others (x86 with no vector extension, ...), where fmaf is a library call.
-// Left to the compiler, the same scalar loop is fused by some compilers, versions and tunings and not by others;
-// written out, the outputs do not depend on the compiler, on the position of an element in its row or on the split
-// over the threads.
+// The sums of the hyper-connection ops are taken in stream order, one multiply-add a stream (sum = a*b + sum), by
+// the rule stated in front of SSM_CONV: fused where the build has an instruction for it, the product rounded first
+// where it has none.
 // (DSV4_HC_POST without comb adds the residual to the rounded product x*post on every build.)
-
-#if defined(_MSC_VER)
-#define GGML_MADD_NOINLINE __declspec(noinline)
-#else
-#define GGML_MADD_NOINLINE __attribute__((noinline))
-#endif
-
-// GGML_MADD_VEC:  the multiply-add goes through the GGML_F32_VEC macros, a whole vector at a time
-// GGML_MADD_FMAF: it is fmaf (scalar loops on a target with the instruction; the scalable vector extensions are
-//                 among them, their loops here are scalar)
-// neither:        a rounded product and an add
-#if defined(__ARM_FEATURE_SVE) || defined(__riscv_v)
-#define GGML_MADD_FMAF
-#elif defined(GGML_SIMD)
-#define GGML_MADD_VEC
-#elif defined(__ARM_FEATURE_FMA) || defined(__riscv_flen) || defined(__powerpc64__) || defined(__s390x__) || \
-      (defined(__loongarch_frlen) && __loongarch_frlen >= 32)
-#define GGML_MADD_FMAF
-#endif
 
 // elements of a row that are worked on at a time: their sums and products stay in L1
 #define GGML_DSV4_HC_PIECE 256

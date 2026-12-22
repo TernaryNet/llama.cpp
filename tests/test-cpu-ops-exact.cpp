@@ -1,5 +1,5 @@
-// CPU paths of DSV4_HC_PRE, DSV4_HC_POST, RMS_NORM and GATED_DELTA_NET against references that write out the order
-// of their float operations, bit for bit (memcmp), at thread counts from 1 to 16.
+// CPU paths of DSV4_HC_PRE, DSV4_HC_POST, SSM_CONV, RMS_NORM and GATED_DELTA_NET against references that write out
+// the order of their float operations, bit for bit (memcmp), at thread counts from 1 to 16.
 //
 // The hyper-connection ops take their sums in stream order, one multiply-add a stream (sum = a*b + sum). A build
 // that has an instruction for a fused multiply-add (AVX-512, AVX or SSE3 with FMA, Arm with FMA, ...) fuses every
@@ -18,6 +18,11 @@
 // the library's gates the outputs must then have exactly the bits of the rule above, whatever the thread count,
 // the layout of the inputs or the place of an element in its row (the same streams shifted by a few elements, in
 // rows of other lengths).
+//
+// SSM_CONV takes each output as the sum over the taps, in tap order, of the same multiply-add (sum = x[t + k]*c[k] +
+// sum, starting from 0). A generated token and a prompt run through different loops of the op (a token at a time, or
+// rows in blocks along their tokens): token counts on both sides of the switch and of the block and vector sizes,
+// 1 to 8 taps, row counts that leave threads without rows or split blocks, several sequences.
 //
 // RMS_NORM sums the squares of a row in element order in double precision: the reference is that loop. Shapes with
 // few rows in dimension 1 and many in the others (the split is over all rows), in place, and followed by a MUL
@@ -458,6 +463,43 @@ static void test_hc_pre_gates_exact(int64_t n_embd, int64_t hc, int64_t T) {
             check(same_bits(run_hc_pre_gated(x, gate, n_embd, hc, T, scale, strided, nth), ref),
                   name + format(" strided=%d threads=%d", strided, nth));
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// SSM_CONV
+
+// sx [d_conv - 1 + n_t, d_inner, n_s], c [d_conv, d_inner] -> [d_inner, n_t, n_s]
+static void test_ssm_conv(int64_t d_conv, int64_t d_inner, int64_t n_t, int64_t n_s) {
+    const std::string name = format("ssm_conv d_conv=%lld d_inner=%lld n_t=%lld n_s=%lld",
+                                    (long long) d_conv, (long long) d_inner, (long long) n_t, (long long) n_s);
+    case_begin(name);
+
+    const int64_t ncs = d_conv - 1 + n_t;
+    std::vector<float> sx = randn(ncs*d_inner*n_s);
+    std::vector<float> c  = randn(d_conv*d_inner, 0.0f, 0.5f);
+    // products that are exactly zero, of either sign
+    for (size_t i = 0; i < sx.size(); i += 7) {
+        sx[i] = (i % 2) ? 0.0f : -0.0f;
+    }
+
+    std::vector<float> ref(d_inner*n_t*n_s);
+    for (int64_t q = 0; q < n_s; q++) {
+        for (int64_t t = 0; t < n_t; t++) {
+            for (int64_t r = 0; r < d_inner; r++) {
+                float sum = 0.0f;
+                for (int64_t k = 0; k < d_conv; k++) {
+                    sum = madd(sx[t + k + ncs*(r + d_inner*q)], c[k + d_conv*r], sum);
+                }
+                ref[r + d_inner*(t + n_t*q)] = sum;
+            }
+        }
+    }
+
+    for (int nth : THREADS) {
+        graph g(8*(sx.size() + c.size() + ref.size()));
+        ggml_tensor * out = ggml_ssm_conv(g.ctx, g.tensor(sx, ncs, d_inner, n_s), g.tensor(c, d_conv, d_inner));
+        check(same_bits(g.run(out, nth), ref), name + format(" threads=%d", nth));
     }
 }
 
@@ -963,6 +1005,18 @@ int main(int argc, char ** argv) {
                 test_hc_pre_gated(n_embd, hc, T);
                 test_hc_pre_gates_exact(n_embd, hc, T);
             }
+        }
+    }
+
+    for (int64_t n_t : { 1, 2, 15, 16, 17, 31, 255, 256, 257, 300 }) {
+        for (int64_t d_inner : { 1, 17, 100 }) {
+            test_ssm_conv(4, d_inner, n_t, 1);
+        }
+        test_ssm_conv(4, 33, n_t, 3);
+    }
+    for (int64_t d_conv : { 1, 2, 3, 5, 8 }) {
+        for (int64_t n_t : { 1, 17, 260 }) {
+            test_ssm_conv(d_conv, 19, n_t, 2);
         }
     }
 
