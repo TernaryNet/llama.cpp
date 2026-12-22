@@ -31,7 +31,8 @@
 // ADD, SUB, MUL and DIV give each element the operation on the two values converted to float, rounded once, and once
 // more where the output is in half precision. src1 with one element a row (an expert's output times its weight) has a loop
 // of its own: rows of one element up to several vectors, src1 broadcast over rows and higher dimensions, a strided src1,
-// in place. A few cases with a whole row or with two elements that repeat along it.
+// in place. A few cases with a whole row or with two elements that repeat along it. On Apple the quotients of
+// single-precision tensors may be vDSP's, which are not always the rounded ones: they get a few ulp.
 //
 // GATED_DELTA_NET's dot products are vector code whose order of additions depends on the vector width, so its exact
 // cases use values that make every operation exact (small integers, one-hot keys, power-of-two betas, gates of 0
@@ -573,6 +574,12 @@ static void test_rms_norm(int64_t n0, int64_t n1, int64_t n2, int64_t n3, int mo
 // ---------------------------------------------------------------------------------------------------------------------
 // ADD, SUB, MUL, DIV
 
+#if defined(__APPLE__)
+// the largest distance of vDSP's quotients from the rounded ones, in ulp, and its bound
+static double       div_ulps = 0.0;
+static const double DIV_ULPS = 2.0;
+#endif
+
 // x [n0, n1, n2] of type tx, y [m0, m1, m2] of type ty, the output of type tx.
 // stride: y is a view of a tensor with rows of stride*m0 elements
 static void test_binary(ggml_op op, ggml_type tx, ggml_type ty, int64_t n0, int64_t n1, int64_t n2, int64_t m0, int64_t m1, int64_t m2, int64_t stride, bool inplace) {
@@ -635,7 +642,23 @@ static void test_binary(ggml_op op, ggml_type tx, ggml_type ty, int64_t n0, int6
         }
         // the conversion of a half precision output to float is exact
         out = tx == GGML_TYPE_F32 ? out : ggml_cast(g.ctx, out, GGML_TYPE_F32);
-        check(same_bits(g.run(out, nth), ref), name + format(" threads=%d", nth));
+        const std::vector<float> got = g.run(out, nth);
+#if defined(__APPLE__)
+        if (op == GGML_OP_DIV && tx == GGML_TYPE_F32 && ty == GGML_TYPE_F32) {
+            bool   ok   = got.size() == ref.size();
+            double ulps = 0.0;
+            for (size_t i = 0; i < std::min(got.size(), ref.size()); i++) {
+                const double d = fabs((double) got[i] - (double) ref[i])/ldexp(1.0, ilogb(ref[i]) - 23);
+                ulps = std::max(ulps, d);
+                // (false for a NaN)
+                ok = ok && d <= DIV_ULPS;
+            }
+            div_ulps = std::max(div_ulps, ulps);
+            check(ok, name + format(" threads=%d: %.2f ulp from the rounded quotient", nth, ulps));
+            continue;
+        }
+#endif
+        check(same_bits(got, ref), name + format(" threads=%d", nth));
     }
 }
 
@@ -1403,6 +1426,9 @@ int main(int argc, char ** argv) {
 
     if (!print_hashes) {
         printf("gates of the gated DSV4_HC_PRE: at most %.2f ulp from 1/(1 + exp(-g))\n", hc_gate_ulps);
+#if defined(__APPLE__)
+        printf("DIV: at most %.2f ulp from the rounded quotient\n", div_ulps);
+#endif
     }
 
     if (n_fail == 0) {
