@@ -58,6 +58,12 @@
 // than query heads, several sequences, a logit soft cap, and head sizes that are and are not a whole number of
 // vectors of each width (an aarch64 build takes the tiles for the sizes that are).
 //
+// TANH and SIGMOID of single-precision rows take a vector form where the build has one, so their last bits are the
+// build's. They must be within a few ulp of the exact functions (compared with double precision over the range where a
+// float can tell the result from its limit), have the exact value at zeros and infinities, keep a NaN, and give an
+// element the same bits wherever it is: rows of 1 to 70 elements, with and without elements between the rows, in
+// place, at every thread count.
+//
 // Two builds of the CPU backend can be compared with `--hashes` (a line per case with a hash of all its outputs:
 // the cases whose lines differ are the ones that changed; between a build with and one without a fused
 // multiply-add, or with another exp, those of the hyper-connection sums differ by the rule above) or `--dump <file>` (every output of every case).
@@ -152,6 +158,9 @@ static float madd(float a, float b, float sum) {
 
 // the largest distance of a gate of the gated DSV4_HC_PRE from 1/(1 + exp(-g)), in ulp
 static double hc_gate_ulps = 0.0;
+
+// the largest distance of TANH and of SIGMOID from the exact value, in ulp
+static double unary_ulps[2] = { 0.0, 0.0 };
 
 struct graph {
     ggml_context * ctx;
@@ -1289,6 +1298,103 @@ static void test_flash_attn(int64_t D, int64_t H, int64_t Hkv, int64_t N, int64_
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// TANH, SIGMOID
+
+// rows of n0 elements of the values v, `gap` other elements between two rows
+static std::vector<float> run_unary(ggml_unary_op op, const std::vector<float> & v, int64_t n0, int64_t gap, bool inplace, int nth) {
+    const int64_t n1 = (int64_t) v.size()/n0;
+    std::vector<float> x((n0 + gap)*n1, 0.5f);
+    for (int64_t i1 = 0; i1 < n1; i1++) {
+        std::copy_n(v.begin() + i1*n0, n0, x.begin() + i1*(n0 + gap));
+    }
+    graph g(8*x.size());
+    ggml_tensor * xt = g.tensor(x, n0 + gap, n1);
+    if (gap > 0) {
+        xt = ggml_view_2d(g.ctx, xt, n0, n1, xt->nb[1], 0);
+    }
+    return g.run(inplace ? ggml_unary_inplace(g.ctx, xt, op) : ggml_unary(g.ctx, xt, op), nth);
+}
+
+// tanhf and expf of the C libraries are within this too
+static const double UNARY_ULPS = 5.0;
+
+static void test_unary(ggml_unary_op op) {
+    const bool        is_tanh = op == GGML_UNARY_OP_TANH;
+    const std::string name    = ggml_unary_op_name(op);
+    case_begin(name);
+
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float tiny = std::numeric_limits<float>::denorm_min();
+
+    // values whose result is exact
+    const std::vector<float> xs = { 0.0f, -0.0f, inf, -inf, 200.0f, -200.0f, 1e38f, -1e38f, tiny, -tiny, 1e-39f, -1e-39f };
+    const std::vector<float> ys = is_tanh ? std::vector<float>{ 0.0f, -0.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, tiny, -tiny, 1e-39f, -1e-39f }
+                                          : std::vector<float>{ 0.5f,  0.5f, 1.0f,  0.0f, 1.0f,  0.0f, 1.0f,  0.0f, 0.5f,  0.5f,  0.5f,   0.5f   };
+    for (int64_t n0 : { 1, 2, 4, 12 }) {
+        check(same_bits(run_unary(op, xs, n0, 0, false, 1), ys), name + format(" exact values in rows of %lld", (long long) n0));
+    }
+
+    // every 1009th float of 2^-20 <= |x| < 128
+    std::vector<float> x;
+    for (uint32_t u = 0x35800000; u < 0x43000000; u += 1009) {
+        float a;
+        memcpy(&a, &u, sizeof(a));
+        x.push_back(a);
+        x.push_back(-a);
+    }
+    const std::vector<float> y = run_unary(op, x, (int64_t) x.size(), 0, false, 1);
+    double max_ulps = 0.0;
+    bool   ok       = y.size() == x.size();
+    for (size_t i = 0; i < y.size(); i++) {
+        if (!is_tanh && x[i] < -87.0f) {
+            // the exact value is below the normal floats, exp(-x) may overflow
+            ok = ok && y[i] >= 0.0f && y[i] < ldexpf(1.0f, -125);
+            continue;
+        }
+        const double want = is_tanh ? tanh((double) x[i]) : 1.0/(1.0 + exp(-(double) x[i]));
+        const double ulps = fabs((double) y[i] - want)/ldexp(1.0, ilogb(want) - 23);
+        max_ulps = std::max(max_ulps, ulps);
+        // (false for a NaN, which the maximum does not take)
+        ok = ok && ulps <= UNARY_ULPS;
+    }
+    check(ok, name + format(" is %.2f ulp from the exact value (the bound is %.0f)", max_ulps, UNARY_ULPS));
+    unary_ulps[is_tanh ? 0 : 1] = max_ulps;
+
+    // An element's bits do not depend on where it is: the reference are rows of one element.
+    // (values of a generator of its own: the cases after this one keep their inputs)
+    std::mt19937 r(op);
+    std::vector<float> v(1000);
+    for (auto & a : v) {
+        a = ldexpf((float) (int32_t) r(), -31 + (int) (r() % 8));
+    }
+    const std::vector<float> ref = run_unary(op, v, 1, 0, false, 1);
+    for (int64_t n0 = 1; n0 <= 70; n0++) {
+        const std::vector<float> want(ref.begin(), ref.begin() + n0*(1000/n0));
+        for (int nth : { 1, 2, 5 }) {
+            const int64_t gap = n0 % 3;
+            check(same_bits(run_unary(op, v, n0, 0, false, nth), want), name + format(" rows of %lld, threads=%d", (long long) n0, nth));
+            check(same_bits(run_unary(op, v, n0, gap, false, nth), want), name + format(" rows of %lld, %lld between, threads=%d", (long long) n0, (long long) gap, nth));
+            check(same_bits(run_unary(op, v, n0, 0, true, nth), want), name + format(" rows of %lld in place, threads=%d", (long long) n0, nth));
+        }
+    }
+
+    // a NaN stays one and its neighbours keep their bits
+    for (int64_t n0 : { 1, 3, 20, 40 }) {
+        for (int64_t at = 0; at < n0; at += 7) {
+            std::vector<float> w(v.begin(), v.begin() + n0);
+            w[at] = nan;
+            std::vector<float> got = run_unary(op, w, n0, 0, false, 1);
+            const bool is_nan = (int64_t) got.size() == n0 && std::isnan(got[at]);
+            if (is_nan) {
+                got[at] = ref[at];
+            }
+            check(is_nan && same_bits(got, std::vector<float>(ref.begin(), ref.begin() + n0)), name + format(" NaN at %lld of %lld", (long long) at, (long long) n0));
+        }
+    }
+}
+
 int main(int argc, char ** argv) {
     ggml_time_init();
     ggml_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
@@ -1337,6 +1443,9 @@ int main(int argc, char ** argv) {
             test_ssm_conv(d_conv, 19, n_t, 2);
         }
     }
+
+    test_unary(GGML_UNARY_OP_TANH);
+    test_unary(GGML_UNARY_OP_SIGMOID);
 
     for (int mode = 0; mode < 4; mode++) {
         test_rms_norm(5, 1, 1, 1, mode);
@@ -1441,6 +1550,7 @@ int main(int argc, char ** argv) {
 #if defined(__APPLE__)
         printf("DIV: at most %.2f ulp from the rounded quotient\n", div_ulps);
 #endif
+        printf("TANH: at most %.2f ulp from the exact value, SIGMOID: %.2f\n", unary_ulps[0], unary_ulps[1]);
     }
 
     if (n_fail == 0) {
