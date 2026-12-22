@@ -3252,7 +3252,10 @@ struct ggml_cplan ggml_graph_plan(
                         size_t n_chunks = n_tasks;
                         size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
 
-                        cur += MAX(prefill, decode);
+                        // fork: the query rows of a K/V head side by side
+                        size_t grouped  = ggml_compute_forward_flash_attn_ext_grouped_work_size(node, n_tasks);
+
+                        cur += MAX(MAX(prefill, decode), grouped);
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
                     {
