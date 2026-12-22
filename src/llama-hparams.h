@@ -72,6 +72,7 @@ struct llama_hparams {
     uint32_t n_embd;
     uint32_t n_layer_all;
     uint32_t n_layer_nextn = 0;
+    uint32_t n_nextn_depth = 0; // the draft steps the NextN layers were trained for, 0 when the GGUF does not say
     uint32_t n_layer_decision = 0; // trailing blocks that form the decision head
 
     // granite-switch: index of the single-head "router" KV layer that encodes
@@ -243,6 +244,7 @@ struct llama_hparams {
     bool     ml5_bias_on_logits    = false;     // the router bias is added to the logits (else to the sigmoid scores)
     bool     ml5_fp8_kv_cache      = false;     // K and V rounded as an e4m3 cache with power-of-two scales keeps them
     bool     ml5_fp8_indexer       = false;     // the indexer's q and k rounded the same way
+    bool     ml5_nextn_fp8_kv_cache = false;    // ml5_fp8_kv_cache of the draft layer (its own mtp.dsa)
     std::array<uint32_t, LLAMA_MAX_LAYERS> ml5_ffn_type; // 0 none, 1 dense, 2 latent MoE
     float    situ_beta            = 1.0f;
     float    situ_linear_beta     = 0.0f;   // 0 = no linear-beta transform on the up branch

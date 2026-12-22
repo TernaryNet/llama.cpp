@@ -3395,6 +3395,11 @@ struct llama_model_mistral_large5 : public llama_model_base {
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
 
+        // the helpers alone, graph_mtp builds its own body
+        struct no_build {};
+        graph(const llm_graph_params & params, no_build) :
+            llm_build_delta_net_base(params) {}
+
         ggml_tensor * wres_read(ggml_tensor * streams, ggml_tensor * read_logit, ggml_tensor * norm, int il);
         ggml_tensor * wres_write(ggml_tensor * streams, ggml_tensor * update, ggml_tensor * write_logit,
                                  ggml_tensor * retain_logit);
@@ -3403,6 +3408,11 @@ struct llama_model_mistral_large5 : public llama_model_base {
         ggml_tensor * build_sparse(ggml_tensor * x, const llama_layer & layer, llm_graph_input_attn_kv * inp_attn,
                                    const llama_kv_cache_context * mctx_idx, ggml_tensor ** sel, int il);
         ggml_tensor * build_moe(ggml_tensor * shortcut, ggml_tensor * y, const llama_layer & layer, int il);
+    };
+
+    // the draft layer, for the draft-mtp speculative type
+    struct graph_mtp : public graph {
+        graph_mtp(const llm_graph_params & params);
     };
 
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;

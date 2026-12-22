@@ -15,6 +15,13 @@
 //   llama-readback -m MODEL --answer PROMPTS.json -o OUT.json [-n 128] [common options]
 //       each prompt's ids as --tokenize makes them, then up to -n tokens written greedily after them; OUT is
 //       {"prompts": [{"id", "ids", "answer_ids", "answer"}]}.
+//   --mtp N (with --readback, a model with a draft layer): after each prompt's reading, the draft context reads every
+//       position as draft-mtp's catch-up does (ids[i+1] with the target's hidden state of position i), then N draft
+//       steps from the end of the prompt, each with the hidden state of the step before (the first with the target's
+//       last), of the prompt's "chain" ids (N of them; the drafted tokens, given so that both engines draft the same).
+//       Each prompt's entry in OUT gets "draft_top": for the catch-up's positions then the steps, the likeliest
+//       token of the draft and its log-probability. With --dump, the draft context's tensors go to
+//       DIR/<prompt>.prefill and DIR/<prompt>.step<k>.
 
 #include "arg.h"
 #include "chat.h"
@@ -153,6 +160,7 @@ int main(int argc, char ** argv) {
     std::string in_answer;
     std::string out_path;
     int top = 20;
+    int n_mtp = 0;
     dump_state dump;
 
     // the tool's own arguments, taken out before the common parser sees the rest
@@ -169,6 +177,8 @@ int main(int argc, char ** argv) {
             out_path = argv[++i];
         } else if (a == "--top" && i + 1 < argc) {
             top = std::stoi(argv[++i]);
+        } else if (a == "--mtp" && i + 1 < argc) {
+            n_mtp = std::stoi(argv[++i]);
         } else if (a == "--dump" && i + 1 < argc) {
             dump.dir = argv[++i];
         } else if (a == "--dump-names" && i + 1 < argc) {
@@ -243,6 +253,13 @@ int main(int argc, char ** argv) {
         params.cb_eval_user_data = &dump;
         params.warmup            = false;
     }
+    if (n_mtp > 0) {
+        if (in_readback.empty()) {
+            LOG_ERR("%s: --mtp goes with --readback\n", __func__);
+            return 2;
+        }
+        params.load_mtp = true;
+    }
 
     common_init_result_ptr init = common_init_from_params(params);
     llama_model   * model = init->model();
@@ -305,6 +322,36 @@ int main(int argc, char ** argv) {
     double sum_own = 0.0;
     size_t n_own = 0;
 
+    // the draft context on the same weights, as draft-mtp makes it
+    llama_context_ptr ctx_mtp;
+    const int n_embd = llama_model_n_embd_out(model);
+    if (n_mtp > 0) {
+        if (llama_model_n_layer_nextn(model) == 0) {
+            LOG_ERR("%s: --mtp: the model has no draft layer\n", __func__);
+            return 1;
+        }
+        llama_context_params cparams = common_context_params_to_llama(params);
+        cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        cparams.n_rs_seq = 0;
+        ctx_mtp.reset(llama_init_from_model(model, cparams));
+        if (!ctx_mtp) {
+            LOG_ERR("%s: failed to create the draft context\n", __func__);
+            return 1;
+        }
+        llama_set_embeddings_nextn(ctx, true, /*masked*/ false);
+        llama_set_embeddings_nextn(ctx_mtp.get(), true, /*masked*/ true);
+    }
+
+    // the likeliest token of a row of logits and its log-probability
+    const auto best_of = [n_vocab](const float * logits) -> json {
+        const int t = (int) (std::max_element(logits, logits + n_vocab) - logits);
+        double sum = 0.0;
+        for (int v = 0; v < n_vocab; ++v) {
+            sum += std::exp((double) logits[v] - (double) logits[t]);
+        }
+        return json::array({ t, -std::log(sum) });
+    };
+
     for (const auto & p : prompts) {
         const std::string id = p.at("id").get<std::string>();
         const std::vector<llama_token> ids = p.at("ids").get<std::vector<llama_token>>();
@@ -365,7 +412,73 @@ int main(int argc, char ** argv) {
         LOG_INF("%s: %d positions, mean log-probability of the next id %.4f (ubatch %d)\n",
                 id.c_str(), n - 1, own / std::max(1, n - 1), n_ubatch);
 
-        out_prompts.push_back({ { "id", id }, { "ids", ids }, { "top", tops } });
+        json entry = { { "id", id }, { "ids", ids }, { "top", tops } };
+
+        if (n_mtp > 0) {
+            const std::vector<llama_token> chain = p.value("chain", std::vector<llama_token>());
+            if ((int) chain.size() < n_mtp) {
+                LOG_ERR("%s: --mtp %d needs %d chain ids, the prompt has %zu\n", id.c_str(), n_mtp, n_mtp, chain.size());
+                return 1;
+            }
+            // the target's hidden states, before the draft context runs
+            std::vector<float> h((size_t) n * n_embd);
+            for (int i = 0; i < n; ++i) {
+                const float * row = llama_get_embeddings_nextn_ith(ctx, i);
+                if (row == nullptr) {
+                    LOG_ERR("%s: no hidden state for the draft layer at %d\n", id.c_str(), i);
+                    return 1;
+                }
+                std::memcpy(h.data() + (size_t) i * n_embd, row, (size_t) n_embd * sizeof(float));
+            }
+
+            llama_memory_clear(llama_get_memory(ctx_mtp.get()), true);
+            json draft_top = json::array();
+
+            // the catch-up: ids[i+1] at its position with the hidden state of position i
+            if (!dump_root.empty()) {
+                dump.dir = dump_root + "/" + id + ".prefill";
+                std::filesystem::create_directories(dump.dir);
+            }
+            common_batch bm(ctx_mtp.get());
+            for (int i = 0; i + 1 < n; ++i) {
+                const int32_t idx = bm.add(ids[i + 1], i + 1, 0, true);
+                bm.set_embd_state(idx, { h.data() + (size_t) i * n_embd, 1, (size_t) n_embd });
+            }
+            if (llama_process(ctx_mtp.get(), LLAMA_PROCESS_TYPE_DECODE, bm.get()) != 0) {
+                LOG_ERR("%s: the draft context's catch-up failed\n", id.c_str());
+                return 1;
+            }
+            for (int i = 0; i + 1 < n; ++i) {
+                draft_top.push_back(best_of(llama_get_logits_ith(ctx_mtp.get(), i)));
+            }
+
+            // the draft steps: each reads the hidden state the step before wrote
+            std::vector<float> h_prev(h.end() - n_embd, h.end());
+            for (int k = 0; k < n_mtp; ++k) {
+                if (!dump_root.empty()) {
+                    dump.dir = dump_root + "/" + id + ".step" + std::to_string(k + 1);
+                    std::filesystem::create_directories(dump.dir);
+                }
+                common_batch bs(ctx_mtp.get());
+                const int32_t idx = bs.add(chain[k], n + k, 0, true);
+                bs.set_embd_state(idx, { h_prev.data(), 1, (size_t) n_embd });
+                if (llama_process(ctx_mtp.get(), LLAMA_PROCESS_TYPE_DECODE, bs.get()) != 0) {
+                    LOG_ERR("%s: draft step %d failed\n", id.c_str(), k + 1);
+                    return 1;
+                }
+                draft_top.push_back(best_of(llama_get_logits_ith(ctx_mtp.get(), 0)));
+                const float * row = llama_get_embeddings_nextn_ith(ctx_mtp.get(), 0);
+                if (row == nullptr) {
+                    LOG_ERR("%s: draft step %d wrote no hidden state\n", id.c_str(), k + 1);
+                    return 1;
+                }
+                h_prev.assign(row, row + n_embd);
+            }
+            LOG_INF("%s: draft layer, %d catch-up positions and %d steps\n", id.c_str(), n - 1, n_mtp);
+            entry["draft_top"] = draft_top;
+        }
+
+        out_prompts.push_back(entry);
     }
 
     LOG_INF("all: %zu positions, mean log-probability of the next id %.4f\n", n_own, sum_own / std::max<size_t>(1, n_own));
