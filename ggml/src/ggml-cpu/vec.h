@@ -1138,30 +1138,32 @@ https://github.com/openvinotoolkit/openvino/blob/master/src/plugins/intel_cpu/sr
 
 #if defined(__ARM_FEATURE_SVE) && defined(__aarch64__)
 
+// fork: constants are svdup_n_f32(c), here and in ggml_vec_soft_max_f32. clang makes a merging move of svdup_n_f32_x(pg, c): it
+// waits for the last value of its register, and so every turn of a loop waits for the one before it
 inline static svfloat32_t ggml_v_expf(svbool_t pg, svfloat32_t x) {
-    const svfloat32_t r = svdup_n_f32_x(pg, 0x1.8p23f);
+    const svfloat32_t r = svdup_n_f32(0x1.8p23f);
     const svfloat32_t z = svmla_n_f32_x(pg, r, x, 0x1.715476p+0f);
     const svfloat32_t n = svsub_f32_x(pg, z, r);
     const svfloat32_t b = svmls_n_f32_x(pg, svmls_n_f32_x(pg, x, n, 0x1.62e4p-1f), n, 0x1.7f7d1cp-20f);
     const svuint32_t e = svlsl_n_u32_x(pg, svreinterpret_u32_f32(z), 23);
-    const svfloat32_t k = svreinterpret_f32_u32(svadd_u32_x(pg, e, svreinterpret_u32_f32(svdup_n_f32_x(pg, 1))));
+    const svfloat32_t k = svreinterpret_f32_u32(svadd_u32_x(pg, e, svreinterpret_u32_f32(svdup_n_f32(1))));
     const svbool_t c = svacgt_n_f32(pg, n, 126);
     const svfloat32_t u = svmul_f32_x(pg, b, b);
     const svfloat32_t j = svmla_f32_x(pg,
         svmul_n_f32_x(pg, b, 0x1.ffffecp-1f),
-        svmla_f32_x(pg, svmla_f32_x(pg, svdup_n_f32_x(pg, 0x1.fffdb6p-2f), svdup_n_f32_x(pg, 0x1.555e66p-3f), b),
-                        svmla_f32_x(pg, svdup_n_f32_x(pg, 0x1.573e2ep-5f), svdup_n_f32_x(pg, 0x1.0e4020p-7f), b), u), u);
+        svmla_f32_x(pg, svmla_f32_x(pg, svdup_n_f32(0x1.fffdb6p-2f), svdup_n_f32(0x1.555e66p-3f), b),
+                        svmla_f32_x(pg, svdup_n_f32(0x1.573e2ep-5f), svdup_n_f32(0x1.0e4020p-7f), b), u), u);
     const svuint32_t d = svdup_n_u32_z(svcmple_n_f32(pg, n, 0.0), 0x82000000);
     const svfloat32_t s1 = svreinterpret_f32_u32(svadd_n_u32_x(pg, d, 0x7f000000));
     const svfloat32_t s2 = svreinterpret_f32_u32(svsub_u32_x(pg, e, d));
-    return svsel_f32(svacgt_f32(pg, n, svdup_n_f32_x(pg, 192)), svmul_f32_x(pg, s1, s1),
+    return svsel_f32(svacgt_f32(pg, n, svdup_n_f32(192)), svmul_f32_x(pg, s1, s1),
                      svsel_f32(c, svmul_f32_x(pg, svmla_f32_x(pg, s2, s2, j), s1), svmla_f32_x(pg, k, k, j)));
 }
 
 // computes silu x/(1+exp(-x)) in single precision vector
 inline static svfloat32_t ggml_v_silu(svbool_t pg, svfloat32_t x) {
-    const svfloat32_t one = svdup_n_f32_x(pg, 1.0f);
-    const svfloat32_t zero = svdup_n_f32_x(pg, 0.0f);
+    const svfloat32_t one = svdup_n_f32(1.0f);
+    const svfloat32_t zero = svdup_n_f32(0.0f);
     const svfloat32_t neg_x = svsub_f32_x(pg, zero, x);
     const svfloat32_t exp_neg_x = ggml_v_expf(pg, neg_x);
     const svfloat32_t one_plus_exp_neg_x = svadd_f32_x(pg, one, exp_neg_x);
@@ -1170,7 +1172,7 @@ inline static svfloat32_t ggml_v_silu(svbool_t pg, svfloat32_t x) {
 
 // gelu_quick(x) = x / (1 + exp(-1.702 x)); x stays the numerator so it cannot overflow
 inline static svfloat32_t ggml_v_gelu_quick(svbool_t pg, svfloat32_t x) {
-    const svfloat32_t one = svdup_n_f32_x(pg, 1.0f);
+    const svfloat32_t one = svdup_n_f32(1.0f);
     const svfloat32_t exp_cx = ggml_v_expf(pg, svmul_n_f32_x(pg, x, GELU_QUICK_COEF));
     return svdiv_f32_x(pg, x, svadd_f32_x(pg, one, exp_cx));
 }
@@ -1187,13 +1189,13 @@ inline static svfloat32_t ggml_v_tanhf(svbool_t pg, svfloat32_t x) {
     // 1 from here on
     const svfloat32_t a = svmin_n_f32_x(pg, svabs_f32_x(pg, x), 9.1f);
     const svfloat32_t d = svadd_f32_x(pg, a, a);
-    const svfloat32_t r = svdup_n_f32_x(pg, 0x1.8p23f);
+    const svfloat32_t r = svdup_n_f32(0x1.8p23f);
     const svfloat32_t z = svmla_n_f32_x(pg, r, d, 0x1.715476p+0f);
     const svfloat32_t n = svsub_f32_x(pg, z, r);
     const svfloat32_t b = svmls_n_f32_x(pg, svmls_n_f32_x(pg, d, n, 0x1.62e4p-1f), n, 0x1.7f7d1cp-20f);
     const svfloat32_t k = svreinterpret_f32_u32(svadd_u32_x(pg, svlsl_n_u32_x(pg, svreinterpret_u32_f32(z), 23),
-                                                            svreinterpret_u32_f32(svdup_n_f32_x(pg, 1.0f))));
-    svfloat32_t p = svmla_n_f32_x(pg, svdup_n_f32_x(pg, 0x1.12287cp-7f), b, 0x1.6b55a2p-10f);
+                                                            svreinterpret_u32_f32(svdup_n_f32(1.0f))));
+    svfloat32_t p = svmla_n_f32_x(pg, svdup_n_f32(0x1.12287cp-7f), b, 0x1.6b55a2p-10f);
     p = svmad_n_f32_x(pg, p, b, 0x1.555736p-5f);
     p = svmad_n_f32_x(pg, p, b, 0x1.5554aep-3f);
     p = svmad_n_f32_x(pg, p, b, 0x1.fffffep-2f);
