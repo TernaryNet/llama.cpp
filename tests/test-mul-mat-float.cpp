@@ -140,6 +140,11 @@ static std::vector<float> product(ggml_tensor * w, const std::vector<float> & xv
     ggml_tensor * out = ggml_mul_mat(ctx, w, x);
     ggml_cgraph * gf  = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, out);
+    // the output starts as NaN, so that a row no thread computes shows: its memory is often that of the call before
+    // (the same product at another number of threads), with the right values still in it
+    for (int64_t i = 0; i < M*n; i++) {
+        ((float *) out->data)[i] = NAN;
+    }
 
     ggml_cplan plan = ggml_graph_plan(gf, n_threads, nullptr);
     std::vector<uint8_t> work(plan.work_size + 64);
