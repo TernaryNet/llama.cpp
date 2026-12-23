@@ -14132,6 +14132,8 @@ void ggml_compute_forward_lightning_indexer(
     GGML_ASSERT(  w->nb[0] == ggml_type_size(  w->type));
     GGML_ASSERT(  m->nb[0] == ggml_type_size(  m->type));
 
+    const int n_embd    = q->ne[0];
+    const int n_head    = q->ne[1];
     const int n_tokens  = q->ne[2];
     const int n_stream  = q->ne[3];
     const int n_kv      = k->ne[2];
@@ -14141,15 +14143,54 @@ void ggml_compute_forward_lightning_indexer(
     const int ith = params->ith;
     const int nth = params->nth;
 
-    // rows per thread
-    const int dr = (n_kv + nth - 1)/nth;
+    // One token (or a machine with NUMA nodes, as for the other ops that share out chunks): each thread takes its
+    // share of the keys.
+    if (n_tokens == 1 || ggml_is_numa()) {
+        // rows per thread
+        const int dr = (n_kv + nth - 1)/nth;
 
-    // row range for this thread
-    const int ir0 = dr*ith;
-    const int ir1 = MIN(ir0 + dr, n_kv);
+        // row range for this thread
+        const int ir0 = dr*ith;
+        const int ir1 = MIN(ir0 + dr, n_kv);
 
-    for (int s = 0; s < n_stream; ++s) {
-        ggml_compute_forward_lightning_indexer_tile(params, dst, s, 0, n_tokens, ir0, ir1);
+        for (int s = 0; s < n_stream; ++s) {
+            ggml_compute_forward_lightning_indexer_tile(params, dst, s, 0, n_tokens, ir0, ir1);
+        }
+        return;
+    }
+
+    // Several tokens: tiles of tokens and keys, and a thread takes the next tile when it has finished one. The mask
+    // of a prompt hides a different number of cells from every key (all tokens see the first keys, few see the
+    // last), so equal shares of the keys are unequal shares of the work.
+    // A tile has the tokens whose queries fill 512 KB, and a chunk of keys or fewer, in whole pairs of groups: about
+    // 16 tiles a thread.
+    const int n_tt = MAX(1, MIN(n_tokens, 131072/MAX(1, n_embd*n_head)));
+    const int n_tb = (n_tokens + n_tt - 1)/n_tt;
+    const int n_kc_want = MAX(1, (16*nth + n_tb*n_stream - 1)/MAX(1, n_tb*n_stream));
+    const int n_kt = GGML_PAD(MAX(1, MIN(GGML_LIGHTNING_INDEXER_KEYS(n_embd), (n_kv + n_kc_want - 1)/n_kc_want)),
+            2*GGML_LIGHTNING_INDEXER_LANES);
+    const int n_kc = (n_kv + n_kt - 1)/n_kt;
+    const int n_tiles = n_stream*n_tb*n_kc;
+
+    if (ith == 0) {
+        // the first tiles are the threads' own, by their numbers
+        ggml_threadpool_chunk_set(params->threadpool, nth);
+    }
+
+    ggml_barrier(params->threadpool);
+
+    int tile = ith;
+
+    while (tile < n_tiles) {
+        const int kc = tile%n_kc;
+        const int tb = (tile/n_kc)%n_tb;
+        const int s  = tile/(n_kc*n_tb);
+
+        ggml_compute_forward_lightning_indexer_tile(params, dst, s,
+                tb*n_tt, MIN((tb + 1)*n_tt, n_tokens),
+                kc*n_kt, MIN((kc + 1)*n_kt, n_kv));
+
+        tile = ggml_threadpool_chunk_add(params->threadpool, 1);
     }
 }
 
