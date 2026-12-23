@@ -515,6 +515,10 @@ static void run_ops() {
         { "sigmoid 3072x512",                            10, 3072, 512 },
         { "tanh 6144",                                   11, 6144,   1 },
         { "tanh 3072x512",                               11, 3072, 512 },
+        { "silu 6144",                                   12, 6144,   1 },
+        { "silu 3072x512",                               12, 3072, 512 },
+        { "soft_max 6144",                               13, 6144,   1 },
+        { "soft_max 2048x512",                           13, 2048, 512 },
     };
     for (const op_case & c : cases) {
         if (!wanted(c.name)) {
@@ -560,9 +564,11 @@ static void run_ops() {
                 out = c.kind == 7 ? ggml_mul(cg, x, y) : c.kind == 8 ? ggml_add(cg, x, y) : ggml_div(cg, x, y);
             } break;
             case 10:
-            case 11: {
+            case 11:
+            case 12:
+            case 13: {
                 ggml_tensor * x = in.add(GGML_TYPE_F32, 0.0f, 2.0f, c.a, c.b);
-                out = c.kind == 10 ? ggml_sigmoid(cg, x) : ggml_tanh(cg, x);
+                out = c.kind == 10 ? ggml_sigmoid(cg, x) : c.kind == 11 ? ggml_tanh(cg, x) : c.kind == 12 ? ggml_silu(cg, x) : ggml_soft_max(cg, x);
             } break;
             default: {
                 ggml_tensor * x = in.add(GGML_TYPE_F32, 0.0f, 1.0f, n_embd, n_tok);
