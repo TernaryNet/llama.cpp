@@ -11531,6 +11531,52 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
 
 // ggml_compute_forward_gated_delta_net
 
+// The exp of the gates of a token, one for each channel of a head (the gate per channel). Through the vector
+// function of vec.h where the build has one, every element the same way: whole vectors, then the end of the row
+// through a padded copy (under a predicate with SVE). A gate's value then does not depend on its place in the row
+// or on the row's length, and the two forms of the op, which both call this, agree bit for bit. exp(0) is 1 and
+// exp(-inf) is 0 in every form. A build without a vector function takes the C library's.
+static inline void ggml_gated_delta_net_gate(const int64_t n, float * y, const float * x) {
+    int64_t i = 0;
+#if defined(__ARM_FEATURE_SVE) && defined(__aarch64__)
+    const int64_t step = (int64_t) svcntw();
+    for (; i < n; i += step) {
+        const svbool_t pg = svwhilelt_b32_s64(i, n);
+        svst1_f32(pg, y + i, ggml_v_expf(pg, svld1_f32(pg, x + i)));
+    }
+#elif (defined(__ARM_NEON) && defined(__aarch64__)) || (defined(__AVX512F__) && defined(__AVX512DQ__)) || \
+      (defined(__AVX2__) && defined(__FMA__)) || defined(__SSE2__)
+#if defined(__ARM_NEON) && defined(__aarch64__)
+#define GGML_GATED_DELTA_NET_GATE_STEP 4
+#define GGML_GATED_DELTA_NET_GATE_EXP(dst, src) vst1q_f32(dst, ggml_v_expf(vld1q_f32(src)))
+#elif defined(__AVX512F__) && defined(__AVX512DQ__)
+#define GGML_GATED_DELTA_NET_GATE_STEP 16
+#define GGML_GATED_DELTA_NET_GATE_EXP(dst, src) _mm512_storeu_ps(dst, ggml_v_expf(_mm512_loadu_ps(src)))
+#elif defined(__AVX2__) && defined(__FMA__)
+#define GGML_GATED_DELTA_NET_GATE_STEP 8
+#define GGML_GATED_DELTA_NET_GATE_EXP(dst, src) _mm256_storeu_ps(dst, ggml_v_expf(_mm256_loadu_ps(src)))
+#else
+#define GGML_GATED_DELTA_NET_GATE_STEP 4
+#define GGML_GATED_DELTA_NET_GATE_EXP(dst, src) _mm_storeu_ps(dst, ggml_v_expf(_mm_loadu_ps(src)))
+#endif
+    for (; i + GGML_GATED_DELTA_NET_GATE_STEP <= n; i += GGML_GATED_DELTA_NET_GATE_STEP) {
+        GGML_GATED_DELTA_NET_GATE_EXP(y + i, x + i);
+    }
+    if (i < n) {
+        float pad[GGML_GATED_DELTA_NET_GATE_STEP] = { 0.0f };
+        memcpy(pad, x + i, (n - i) * sizeof(float));
+        GGML_GATED_DELTA_NET_GATE_EXP(pad, pad);
+        memcpy(y + i, pad, (n - i) * sizeof(float));
+    }
+#undef GGML_GATED_DELTA_NET_GATE_STEP
+#undef GGML_GATED_DELTA_NET_GATE_EXP
+#else
+    for (; i < n; ++i) {
+        y[i] = expf(x[i]);
+    }
+#endif
+}
+
 // One token's update of the state of a head, and the token's output when q_d is given, with the vector functions:
 // for head sizes that are no whole number of vector steps and for builds without the vector macros (the others go
 // through ggml_gated_delta_net_tokens below).
@@ -11555,9 +11601,7 @@ static inline void ggml_gated_delta_net_token(
     float g0 = 0.0f;
     if (kda) {
         // S[i][:] *= exp(g[i]): the same vector in every row
-        for (int64_t i = 0; i < S_v; ++i) {
-            gate[i] = expf(g_d[i]);
-        }
+        ggml_gated_delta_net_gate(S_v, gate, g_d);
     } else {
         g0 = expf(g_d[0]);
     }
@@ -11892,9 +11936,7 @@ static void ggml_gated_delta_net_run(
 
             const float * g_d = (const float *) (src.g + (t0 + t)*src.nbg);
             if (kda) {
-                for (int64_t i = 0; i < S_v; ++i) {
-                    bg[t*S_v + i] = expf(g_d[i]);
-                }
+                ggml_gated_delta_net_gate(S_v, bg + t*S_v, g_d);
             } else {
                 g0[t] = expf(g_d[0]);
             }
