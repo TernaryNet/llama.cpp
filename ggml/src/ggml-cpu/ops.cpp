@@ -4234,6 +4234,44 @@ void ggml_compute_forward_norm(
 
 // ggml_compute_forward_group_rms_norm
 
+// The mean of the squares of a row, as one chain of double adds in element order gives it. Such a chain is as slow as
+// the latency of an add, so the squares are summed in lanes. No square is negative, so both sums are within ne*2^-53 of
+// the exact one (as a part of it). If the ends of a range that is twice as wide as the two can lie apart have the same
+// mean in single precision, it is the chain's mean too. The few other rows (and sums that are not finite) take the chain.
+static float ggml_rms_norm_mean(const int64_t ne, const float * x) {
+    constexpr int64_t n_lanes = 16;
+
+    ggml_float sums[n_lanes] = {};
+
+    int64_t i = 0;
+    for (; i + n_lanes <= ne; i += n_lanes) {
+        for (int64_t l = 0; l < n_lanes; l++) {
+            sums[l] += (ggml_float)(x[i + l] * x[i + l]);
+        }
+    }
+
+    ggml_float sum = 0.0;
+    for (int64_t l = 0; l < n_lanes; l++) {
+        sum += sums[l];
+    }
+    for (; i < ne; i++) {
+        sum += (ggml_float)(x[i] * x[i]);
+    }
+
+    const ggml_float d  = sum*ne*0x1p-51;
+    const float      m0 = (sum - d)/ne;
+    const float      m1 = (sum + d)/ne;
+    if (m0 == m1) {
+        return m0;
+    }
+
+    sum = 0.0;
+    for (i = 0; i < ne; i++) {
+        sum += (ggml_float)(x[i] * x[i]);
+    }
+    return sum/ne;
+}
+
 // fusion kinds that can be combined with the rms_norm computation in a single pass.
 // extend this enum when adding new fused variants (e.g. FUSE_ADD, FUSE_MUL_ADD, ...).
 enum ggml_rms_norm_fuse_op {
@@ -4276,73 +4314,34 @@ static void ggml_compute_forward_rms_norm_f32(
     const int64_t ir0 = dr*ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
-    // The sum of a row is one chain of double adds in element order, as slow as the latency of an add. The chains
-    // of different rows are independent, so the sums of a few rows are taken together; each is the same chain.
-    constexpr int64_t n_jam = 4;
+    for (int64_t ir = ir0; ir < ir1; ir++) {
+        const int64_t i01 = ir % ne01;
+        const int64_t i02 = (ir / ne01) % ne02;
+        const int64_t i03 = ir / (ne01*ne02);
 
-    for (int64_t ir = ir0; ir < ir1; ir += n_jam) {
-        const int64_t nj = MIN(n_jam, ir1 - ir);
+        const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+        float       * y = (float *) ((char *) dst->data  + i01*nb1  + i02*nb2  + i03*nb3);
 
-        const float * xs[n_jam];
-        ggml_float    sums[n_jam];
+        const float mean  = ggml_rms_norm_mean(ne00, x);
+        const float scale = 1.0f/sqrtf(mean + eps);
 
-        for (int64_t l = 0; l < nj; l++) {
-            const int64_t i01 = (ir + l) % ne01;
-            const int64_t i02 = ((ir + l) / ne01) % ne02;
-            const int64_t i03 = (ir + l) / (ne01*ne02);
+        // if you hit this, likely you got an inf somewhere earlier
+        assert(scale > 0.0f);
 
-            xs[l] = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
-        }
+        if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL) {
+            const int64_t i11 = i01 % ne11;
+            const int64_t i12 = i02 % ne12;
+            const int64_t i13 = i03 % ne13;
+            const float * w = (float *) ((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13);
 
-        if (nj == n_jam) {
-            for (int64_t l = 0; l < n_jam; l++) {
-                sums[l] = 0.0;
-            }
             for (int64_t i00 = 0; i00 < ne00; i00++) {
-                for (int64_t l = 0; l < n_jam; l++) {
-                    sums[l] += (ggml_float)(xs[l][i00] * xs[l][i00]);
-                }
+                y[i00] = x[i00] * scale * w[i00];
             }
+        } else if (y == x) {
+            ggml_vec_scale_f32(ne00, y, scale);
         } else {
-            for (int64_t l = 0; l < nj; l++) {
-                const float * x = xs[l];
-
-                ggml_float sum = 0.0;
-                for (int64_t i00 = 0; i00 < ne00; i00++) {
-                    sum += (ggml_float)(x[i00] * x[i00]);
-                }
-
-                sums[l] = sum;
-            }
-        }
-
-        for (int64_t l = 0; l < nj; l++) {
-            const int64_t i01 = (ir + l) % ne01;
-            const int64_t i02 = ((ir + l) / ne01) % ne02;
-            const int64_t i03 = (ir + l) / (ne01*ne02);
-
-            const float * x = xs[l];
-
-            const float mean  = sums[l]/ne00;
-            const float scale = 1.0f/sqrtf(mean + eps);
-
-            // if you hit this, likely you got an inf somewhere earlier
-            assert(scale > 0.0f);
-
-            float * y = (float *) ((char *) dst->data + i01*nb1 + i02*nb2 + i03*nb3);
-
-            if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL) {
-                const int64_t i11 = i01 % ne11;
-                const int64_t i12 = i02 % ne12;
-                const int64_t i13 = i03 % ne13;
-                const float * w = (float *) ((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13);
-
-                for (int64_t i00 = 0; i00 < ne00; i00++) {
-                    y[i00] = x[i00] * scale * w[i00];
-                }
-            } else {
-                memcpy(y, x, ne00 * sizeof(float));
-                ggml_vec_scale_f32(ne00, y, scale);
+            for (int64_t i00 = 0; i00 < ne00; i00++) {
+                y[i00] = x[i00] * scale;
             }
         }
     }

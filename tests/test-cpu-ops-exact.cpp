@@ -30,7 +30,8 @@
 //
 // RMS_NORM sums the squares of a row in element order in double precision: the reference is that loop. Shapes with
 // few rows in dimension 1 and many in the others (the split is over all rows), in place, and followed by a MUL
-// (which the CPU backend may fuse).
+// (which the CPU backend may fuse). In some cases the mean of every row lies next to the middle between two floats,
+// where a sum in another order of the additions is often rounded to the other one.
 //
 // GATED_DELTA_NET's dot products are vector code whose order of additions depends on the vector width, so its exact
 // cases use values that make every operation exact (small integers, one-hot keys, power-of-two betas, gates of 0
@@ -610,10 +611,36 @@ static void test_ssm_conv(int64_t d_conv, int64_t d_inner, int64_t n_t, int64_t 
 // ---------------------------------------------------------------------------------------------------------------------
 // RMS_NORM
 
+// Two elements of a row are set so that the mean of its squares lies next to the middle between two floats: the last bits
+// of the sum decide which one it is, and they depend on the order of the additions.
+static void rms_norm_tie(std::vector<float> & x, int64_t r, int64_t n0) {
+    float * xr = x.data() + r*n0;
+    xr[r % n0]          = 0.0f;
+    xr[(r + n0/2) % n0] = 0.0f;
+    double sum = 0.0;
+    for (int64_t i = 0; i < n0; i++) {
+        sum += (double) (xr[i] * xr[i]);
+    }
+    const float m0 = (float) (sum/n0*1.001);
+    const float m1 = nextafterf(m0, INFINITY);
+    const double target = ((double) m0 + (double) m1)/2*n0;
+    for (int64_t i : { r % n0, (r + n0/2) % n0 }) {
+        // the largest float whose square, in single precision, is not above what is missing
+        const double miss = target - sum;
+        float v = (float) sqrt(miss);
+        while ((double) (v*v) > miss) {
+            v = nextafterf(v, 0.0f);
+        }
+        xr[i] = v;
+        sum += (double) (v*v);
+    }
+}
+
 // mode 0: rms_norm; 1: rms_norm in place; 2: rms_norm * w with w [n0, n1]; 3: w * rms_norm with w of the full shape
-static void test_rms_norm(int64_t n0, int64_t n1, int64_t n2, int64_t n3, int mode) {
-    const std::string name = format("rms_norm [%lld, %lld, %lld, %lld] mode=%d",
-                                    (long long) n0, (long long) n1, (long long) n2, (long long) n3, mode);
+// tie: rows whose mean is hard to round
+static void test_rms_norm(int64_t n0, int64_t n1, int64_t n2, int64_t n3, int mode, bool tie = false) {
+    const std::string name = format("rms_norm [%lld, %lld, %lld, %lld] mode=%d%s",
+                                    (long long) n0, (long long) n1, (long long) n2, (long long) n3, mode, tie ? " tie" : "");
     case_begin(name);
 
     const float eps = 1e-6f;
@@ -623,6 +650,9 @@ static void test_rms_norm(int64_t n0, int64_t n1, int64_t n2, int64_t n3, int mo
 
     std::vector<float> ref(x.size());
     for (int64_t r = 0; r < n1*n2*n3; r++) {
+        if (tie) {
+            rms_norm_tie(x, r, n0);
+        }
         const float * xr = x.data() + r*n0;
         double sum = 0.0;
         for (int64_t i = 0; i < n0; i++) {
@@ -1446,6 +1476,9 @@ int main(int argc, char ** argv) {
         test_rms_norm(17, 2, 3, 2, mode);
         test_rms_norm(1, 5, 5, 1, mode);
         test_rms_norm(129, 37, 1, 1, mode);
+        test_rms_norm(40, 100, 1, 1, mode, true);
+        test_rms_norm(300, 50, 1, 1, mode, true);
+        test_rms_norm(5120, 8, 1, 1, mode, true);
     }
 
     for (int64_t S : { 5, 16, 24, 32, 64, 100, 128 }) {
