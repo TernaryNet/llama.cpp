@@ -91,10 +91,10 @@
 // precision, with the output beside the source and in its place.
 //
 // CONT and CONCAT of tensors with permuted dimensions copy the bits (random ones, of 1, 2, 4 and 8 bytes): rows and
-// columns that are and are not whole blocks of a transposition in vectors. IM2COL is compared with its definition: one and
-// two dimensions, strides, padding wider than the image, dilations, more and fewer channels than places of the kernel.
-// MUL_MAT of BF16 rows of up to 7 elements by F32 rows: src1 rounded to BF16, the products added up in order in double
-// precision.
+// columns that are and are not whole blocks of a transposition in vectors. So do CPY, CONT and CONCAT of rows of a few
+// bytes with other bytes between them. IM2COL is compared with its definition: one and two dimensions, strides, padding
+// wider than the image, dilations, more and fewer channels than places of the kernel. MUL_MAT of BF16 rows of up to 7
+// elements by F32 rows: src1 rounded to BF16, the products added up in order in double precision.
 //
 // Two builds of the CPU backend can be compared with `--hashes` (a line per case with a hash of all its outputs:
 // the cases whose lines differ are the ones that changed; between a build with and one without a fused
@@ -2145,6 +2145,16 @@ static std::vector<float> as_floats(const std::vector<char> & v) {
     return f;
 }
 
+// the rows of one, each followed by the row of the other
+static std::vector<char> rows_of_both(const std::vector<char> & a, size_t ba, const std::vector<char> & b, size_t bb) {
+    std::vector<char> v;
+    for (size_t r = 0; r < a.size()/ba; r++) {
+        v.insert(v.end(), a.begin() + r*ba, a.begin() + (r + 1)*ba);
+        v.insert(v.end(), b.begin() + r*bb, b.begin() + (r + 1)*bb);
+    }
+    return v;
+}
+
 // a tensor of n0 x n1 x n2 x n3 elements with its dimensions permuted: dimension 0 of the source becomes dimension a0, ...
 static void test_copy(ggml_type type, int64_t n0, int64_t n1, int64_t n2, int64_t n3, int a0, int a1, int a2, int a3) {
     const std::string name = format("copy %s [%lld, %lld, %lld, %lld] permute=%d%d%d%d", ggml_type_name(type), (long long) n0, (long long) n1, (long long) n2, (long long) n3, a0, a1, a2, a3);
@@ -2160,21 +2170,44 @@ static void test_copy(ggml_type type, int64_t n0, int64_t n1, int64_t n2, int64_
     const size_t bp = ggml_type_size(type)*p->ne[0];
     const size_t bf = ggml_type_size(type)*3;
 
-    // the rows of one, each followed by the row of the other
-    auto rows_of_both = [](const std::vector<char> & a, size_t ba, const std::vector<char> & b, size_t bb) {
-        std::vector<char> v;
-        for (size_t r = 0; r < a.size()/ba; r++) {
-            v.insert(v.end(), a.begin() + r*ba, a.begin() + (r + 1)*ba);
-            v.insert(v.end(), b.begin() + r*bb, b.begin() + (r + 1)*bb);
-        }
-        return v;
-    };
-
     for (int nth : THREADS) {
         graph g(64*n0*n1*n2*n3);
         check(same_bits(g.run(ggml_cont  (g.ctx, p),       nth), as_floats(vp)),                           name + format(" cont threads=%d", nth));
         check(same_bits(g.run(ggml_concat(g.ctx, f, p, 0), nth), as_floats(rows_of_both(vf, bf, vp, bp))), name + format(" concat behind threads=%d", nth));
         check(same_bits(g.run(ggml_concat(g.ctx, p, f, 0), nth), as_floats(rows_of_both(vp, bp, vf, bf))), name + format(" concat in front threads=%d", nth));
+    }
+}
+
+// m x k rows of n elements, gap0 elements apart in the source and gap1 in the destination: what lies between the rows of the
+// destination stays
+static void test_copy_rows(ggml_type type, int64_t n, int64_t m, int64_t k, int64_t gap0, int64_t gap1) {
+    const std::string name = format("copy_rows %s [%lld, %lld, %lld] gaps=%lld,%lld", ggml_type_name(type), (long long) n, (long long) m, (long long) k, (long long) gap0, (long long) gap1);
+    case_begin(name);
+
+    const size_t es = ggml_type_size(type);
+
+    graph src(64*(n + gap0 + gap1)*m*k);
+    ggml_tensor * a = random_bits(src, type, n + gap0, m, k, 1);
+    ggml_tensor * b = random_bits(src, type, n + gap1, m, k, 1);
+    ggml_tensor * x = ggml_view_3d(src.ctx, a, n, m, k, a->nb[1], a->nb[2], 0);
+
+    const std::vector<char> vx = elements(x);
+    const std::vector<char> vb = elements(b);
+    std::vector<char> vy = vb;
+    for (int64_t r = 0; r < m*k; r++) {
+        std::copy(vx.begin() + r*n*es, vx.begin() + (r + 1)*n*es, vy.begin() + r*(n + gap1)*es);
+    }
+
+    for (int nth : THREADS) {
+        graph g(64*(n + gap0 + gap1)*m*k);
+        ggml_tensor * y = ggml_dup_tensor(g.ctx, b);
+        memcpy(y->data, b->data, ggml_nbytes(b));
+        g.run(ggml_cpy(g.ctx, x, ggml_view_3d(g.ctx, y, n, m, k, y->nb[1], y->nb[2], 0)), nth);
+        check(elements(y) == vy, name + format(" cpy threads=%d", nth));
+        check(same_bits(g.run(ggml_cont  (g.ctx, x),       nth), as_floats(vx)),                                          name + format(" cont threads=%d", nth));
+        check(same_bits(g.run(ggml_cont_1d(g.ctx, x, n*m*k), nth), as_floats(vx)),                                        name + format(" cont to one row threads=%d", nth));
+        check(same_bits(g.run(ggml_concat(g.ctx, x, b, 0), nth), as_floats(rows_of_both(vx, n*es, vb, (n + gap1)*es))), name + format(" concat in front threads=%d", nth));
+        check(same_bits(g.run(ggml_concat(g.ctx, b, x, 0), nth), as_floats(rows_of_both(vb, (n + gap1)*es, vx, n*es))), name + format(" concat behind threads=%d", nth));
     }
 }
 
@@ -2583,6 +2616,16 @@ int main(int argc, char ** argv) {
         test_copy(type, 34,  6,  5, 3, 2, 0, 1, 3);
         test_copy(type, 9,   4,  3, 5, 3, 2, 1, 0);
         test_copy(type, 5,  20, 19, 2, 2, 0, 1, 3);
+    }
+    // rows of 1 to 40 bytes
+    for (ggml_type type : { GGML_TYPE_I8, GGML_TYPE_F16, GGML_TYPE_I32, GGML_TYPE_I64 }) {
+        const int64_t es = ggml_type_size(type);
+        for (int64_t n = 1; n*es <= 18; n++) {
+            test_copy_rows(type, n, 37, 1, 1, 2);
+            test_copy_rows(type, n,  6, 5, 3, 1);
+        }
+        test_copy_rows(type, 40/es, 300, 1, 5, 3);
+        test_copy_rows(type, 16/es, 300, 2, 1, 1);
     }
     for (ggml_type td : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
         for (ggml_type ts : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
