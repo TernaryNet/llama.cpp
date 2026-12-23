@@ -470,10 +470,21 @@ struct op_inputs {
         return t;
     }
 
+    // a tensor whose values the backend does not read: allocated, never written
+    ggml_tensor * add_unset(ggml_type type, int64_t n0, int64_t n1 = 1) {
+        ggml_tensor * t = ggml_new_tensor_2d(ci, type, n0, n1);
+        tensors.push_back(t);
+        values.push_back({});
+        return t;
+    }
+
     // allocates the tensors and writes their values (rounded to half precision for an F16 tensor)
     ggml_backend_buffer_t commit() {
         ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ci, ggml_backend_cpu_buffer_type());
         for (size_t i = 0; i < tensors.size(); i++) {
+            if (values[i].empty()) {
+                continue;
+            }
             if (tensors[i]->type == GGML_TYPE_F16) {
                 std::vector<ggml_fp16_t> h(values[i].size());
                 ggml_fp32_to_fp16_row(values[i].data(), h.data(), (int64_t) h.size());
@@ -543,6 +554,15 @@ static ggml_tensor * build_indexer(op_inputs & in, ggml_context * cg, int64_t d_
     return ggml_lightning_indexer(cg, q, k, w, mask);
 }
 
+// the transform in front of a folded weight: rows of `block` values. The CPU backend reads the hint and not the matrix
+static ggml_tensor * build_fwht(op_inputs & in, ggml_context * cg, int64_t block, int64_t rows) {
+    ggml_tensor * rot = in.add_unset(GGML_TYPE_F32, block, block);
+    ggml_tensor * x   = in.add(GGML_TYPE_F32, 0.0f, 1.0f, block, rows);
+    ggml_tensor * out = ggml_mul_mat(cg, rot, x);
+    ggml_mul_mat_set_hint(out, GGML_HINT_SRC0_IS_HADAMARD);
+    return out;
+}
+
 static void run_ops() {
     struct op_case {
         std::string name;
@@ -588,6 +608,16 @@ static void run_ops() {
         { "lightning_indexer d=128 heads=16/8 tok=512 kv=512 causal",   14, 512,  512, 16,  8, 1, 0 },
         { "lightning_indexer d=128 heads=16/8 tok=64 kv=4096",          14,  64, 4096, 16,  8, 0, 0 },
         { "lightning_indexer d=128 heads=16/8 tok=1 kv=4096",           14,   1, 4096, 16,  8, 0, 0 },
+        // the transform: 512 tokens of width 2304, 5632 and 5120, one token of 5632 and of 5120, 128 tokens of 22528, wide blocks
+        { "fwht block=64 rows=16384",                                    15,   64, 16384 },
+        { "fwht block=256 rows=4608",                                    15,  256,  4608 },
+        { "fwht block=512 rows=5632",                                    15,  512,  5632 },
+        { "fwht block=512 rows=11",                                      15,  512,    11 },
+        { "fwht block=1024 rows=2560",                                   15, 1024,  2560 },
+        { "fwht block=1024 rows=5",                                      15, 1024,     5 },
+        { "fwht block=2048 rows=1408",                                   15, 2048,  1408 },
+        { "fwht block=8192 rows=512",                                    15, 8192,   512 },
+        { "fwht block=8192 rows=1",                                      15, 8192,     1 },
     };
     for (const op_case & c : cases) {
         if (!wanted(c.name)) {
@@ -631,6 +661,9 @@ static void run_ops() {
                 ggml_tensor * x = in.add(GGML_TYPE_F32, 0.0f, 1.0f, n_embd, 8, n_tok);
                 ggml_tensor * y = in.add(GGML_TYPE_F32, 1.0f, 0.1f, 1, 8, n_tok);
                 out = c.kind == 7 ? ggml_mul(cg, x, y) : c.kind == 8 ? ggml_add(cg, x, y) : ggml_div(cg, x, y);
+            } break;
+            case 15: {
+                out = build_fwht(in, cg, c.a, c.b);
             } break;
             case 14: {
                 out = build_indexer(in, cg, 128, c.heads, c.live, c.a, c.b, c.causal != 0, c.f32_keys != 0 ? GGML_TYPE_F32 : GGML_TYPE_F16);
