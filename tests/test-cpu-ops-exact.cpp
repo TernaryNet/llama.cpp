@@ -31,8 +31,9 @@
 // ADD, SUB, MUL and DIV give each element the operation on the two values converted to float, rounded once, and once
 // more where the output is in half precision. src1 with one element a row (an expert's output times its weight) has a loop
 // of its own: rows of one element up to several vectors, src1 broadcast over rows and higher dimensions, a strided src1,
-// in place. A few cases with a whole row or with two elements that repeat along it. On Apple the quotients of
-// single-precision tensors may be vDSP's, which are not always the rounded ones: they get a few ulp.
+// in place. Whole rows with the output beside the sources, in the place of src0 and in the place of src1 (loops of their
+// own too), and a few cases with two elements that repeat along the row. On Apple the quotients of single-precision
+// tensors may be vDSP's, which are not always the rounded ones: they get a few ulp.
 //
 // GATED_DELTA_NET's dot products are vector code whose order of additions depends on the vector width, so its exact
 // cases use values that make every operation exact (small integers, one-hot keys, power-of-two betas, gates of 0
@@ -594,7 +595,8 @@ static const double DIV_ULPS = 4.0;
 
 // x [n0, n1, n2] of type tx, y [m0, m1, m2] of type ty, the output of type tx.
 // stride: y is a view of a tensor with rows of stride*m0 elements
-static void test_binary(ggml_op op, ggml_type tx, ggml_type ty, int64_t n0, int64_t n1, int64_t n2, int64_t m0, int64_t m1, int64_t m2, int64_t stride, bool inplace) {
+// inplace: 1: the output takes the place of x, 2: of y, which then has the shape and the type of x
+static void test_binary(ggml_op op, ggml_type tx, ggml_type ty, int64_t n0, int64_t n1, int64_t n2, int64_t m0, int64_t m1, int64_t m2, int64_t stride, int inplace) {
     const std::string name = format("%s [%lld, %lld, %lld] %s, [%lld, %lld, %lld] %s stride=%lld inplace=%d", ggml_op_name(op),
                                     (long long) n0, (long long) n1, (long long) n2, ggml_type_name(tx),
                                     (long long) m0, (long long) m1, (long long) m2, ggml_type_name(ty), (long long) stride, inplace);
@@ -647,10 +649,15 @@ static void test_binary(ggml_op op, ggml_type tx, ggml_type ty, int64_t n0, int6
         yt = ggml_view_3d(g.ctx, yt, m0, m1, m2, yt->nb[1], yt->nb[2], 0);
         ggml_tensor * out = nullptr;
         switch (op) {
-            case GGML_OP_ADD: out = inplace ? ggml_add_inplace(g.ctx, xt, yt) : ggml_add(g.ctx, xt, yt); break;
-            case GGML_OP_SUB: out = inplace ? ggml_sub_inplace(g.ctx, xt, yt) : ggml_sub(g.ctx, xt, yt); break;
-            case GGML_OP_MUL: out = inplace ? ggml_mul_inplace(g.ctx, xt, yt) : ggml_mul(g.ctx, xt, yt); break;
-            default:          out = inplace ? ggml_div_inplace(g.ctx, xt, yt) : ggml_div(g.ctx, xt, yt); break;
+            case GGML_OP_ADD: out = inplace == 1 ? ggml_add_inplace(g.ctx, xt, yt) : ggml_add(g.ctx, xt, yt); break;
+            case GGML_OP_SUB: out = inplace == 1 ? ggml_sub_inplace(g.ctx, xt, yt) : ggml_sub(g.ctx, xt, yt); break;
+            case GGML_OP_MUL: out = inplace == 1 ? ggml_mul_inplace(g.ctx, xt, yt) : ggml_mul(g.ctx, xt, yt); break;
+            default:          out = inplace == 1 ? ggml_div_inplace(g.ctx, xt, yt) : ggml_div(g.ctx, xt, yt); break;
+        }
+        if (inplace == 2) {
+            // (no function of the API does it, but the graph allocator, where nothing else reads y)
+            out->data     = yt->data;
+            out->view_src = yt;
         }
         // the conversion of a half precision output to float is exact
         out = tx == GGML_TYPE_F32 ? out : ggml_cast(g.ctx, out, GGML_TYPE_F32);
@@ -1412,21 +1419,36 @@ int main(int argc, char ** argv) {
 
     for (ggml_op op : { GGML_OP_ADD, GGML_OP_SUB, GGML_OP_MUL, GGML_OP_DIV }) {
         for (int64_t n0 : { 1, 3, 8, 17, 100, 2048 }) {
-            for (bool inplace : { false, true }) {
+            for (int inplace : { 0, 1 }) {
                 test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, n0, 5, 3, 1, 5, 3, 1, inplace);
                 test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, n0, 5, 3, 1, 5, 3, 4, inplace);
                 test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, n0, 5, 3, 1, 1, 3, 1, inplace);
                 test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, n0, 5, 3, 1, 1, 1, 1, inplace);
                 test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, n0, 6, 4, 1, 3, 2, 1, inplace);
             }
-            test_binary(op, GGML_TYPE_F16,  GGML_TYPE_F16,  n0, 5, 3, 1, 5, 3, 1, false);
-            test_binary(op, GGML_TYPE_F16,  GGML_TYPE_F32,  n0, 5, 3, 1, 5, 3, 1, false);
-            test_binary(op, GGML_TYPE_BF16, GGML_TYPE_BF16, n0, 5, 3, 1, 5, 3, 1, false);
-            test_binary(op, GGML_TYPE_BF16, GGML_TYPE_F32,  n0, 5, 3, 1, 5, 3, 1, false);
+            test_binary(op, GGML_TYPE_F16,  GGML_TYPE_F16,  n0, 5, 3, 1, 5, 3, 1, 0);
+            test_binary(op, GGML_TYPE_F16,  GGML_TYPE_F32,  n0, 5, 3, 1, 5, 3, 1, 0);
+            test_binary(op, GGML_TYPE_BF16, GGML_TYPE_BF16, n0, 5, 3, 1, 5, 3, 1, 0);
+            test_binary(op, GGML_TYPE_BF16, GGML_TYPE_F32,  n0, 5, 3, 1, 5, 3, 1, 0);
         }
         for (int64_t m0 : { 2, 100 }) {
-            test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, 100, 5, 3, m0, 5, 3, 1, false);
-            test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, 100, 5, 3, m0, 1, 3, 2, false);
+            test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, 100, 5, 3, m0, 5, 3, 1, 0);
+            test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, 100, 5, 3, m0, 1, 3, 2, 0);
+        }
+    }
+
+    // whole rows, and half precision in place: the output beside the sources, in the place of src0 and of src1
+    for (ggml_op op : { GGML_OP_ADD, GGML_OP_SUB, GGML_OP_MUL, GGML_OP_DIV }) {
+        for (int64_t n0 : { 1, 3, 8, 17, 100, 2048 }) {
+            for (int inplace : { 0, 1, 2 }) {
+                for (ggml_type t : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+                    test_binary(op, t, t, n0, 5, 3, n0, 5, 3, 1, inplace);
+                }
+            }
+            test_binary(op, GGML_TYPE_F32,  GGML_TYPE_F32, n0, 5, 3, n0, 1, 1, 1, 1);
+            test_binary(op, GGML_TYPE_F16,  GGML_TYPE_F16, n0, 5, 3, 1,  5, 3, 1, 1);
+            test_binary(op, GGML_TYPE_F16,  GGML_TYPE_F32, n0, 5, 3, 1,  5, 3, 1, 1);
+            test_binary(op, GGML_TYPE_BF16, GGML_TYPE_F32, n0, 5, 3, n0, 5, 3, 1, 1);
         }
     }
 

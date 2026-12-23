@@ -28,6 +28,24 @@ static inline void vec_binary_op_contiguous(const int64_t n, dst_t * z, const sr
     constexpr auto src1_to_f32 = type_conversion_table<src1_t>::to_f32;
     constexpr auto f32_to_dst  = type_conversion_table<dst_t >::from_f32;
 
+    // fork: in place. A compiler that cannot see that two pointers are the same takes them for overlapping and runs the
+    // loop in scalar code (clang)
+    if constexpr (std::is_same_v<dst_t, src0_t>) {
+        if (z == x) {
+            for (int64_t i = 0; i < n; i++) {
+                z[i] = f32_to_dst(op(src0_to_f32(z[i]), src1_to_f32(y[i])));
+            }
+            return;
+        }
+    }
+    if constexpr (std::is_same_v<dst_t, src1_t>) {
+        if (z == y) {
+            for (int64_t i = 0; i < n; i++) {
+                z[i] = f32_to_dst(op(src0_to_f32(x[i]), src1_to_f32(z[i])));
+            }
+            return;
+        }
+    }
     for (int i = 0; i < n; i++) {
         z[i] = f32_to_dst(op(src0_to_f32(x[i]), src1_to_f32(y[i])));
     }
@@ -41,6 +59,14 @@ static inline void vec_binary_op_scalar(const int64_t n, dst_t * z, const src0_t
     constexpr auto f32_to_dst  = type_conversion_table<dst_t >::from_f32;
 
     const float v = src1_to_f32(y);
+    if constexpr (std::is_same_v<dst_t, src0_t>) {
+        if (z == x) {
+            for (int64_t i = 0; i < n; i++) {
+                z[i] = f32_to_dst(op(src0_to_f32(z[i]), v));
+            }
+            return;
+        }
+    }
     for (int64_t i = 0; i < n; i++) {
         z[i] = f32_to_dst(op(src0_to_f32(x[i]), v));
     }
