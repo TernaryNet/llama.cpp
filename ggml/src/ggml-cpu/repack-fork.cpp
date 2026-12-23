@@ -656,6 +656,16 @@ static FORK_INLINE void fetch_ahead(const read_order & o, const uint8_t * sb, in
     }
 }
 
+// The sums of a block of groups and columns are stored when the block is done, a few lines each to places that are far
+// apart. A tile (n_g groups from g, n columns) asks for its lines when it computes the block's first sub-block
+static FORK_INLINE void fetch_outs(float * const * out, int64_t g, int n_g, int n) {
+    for (int j = 0; j < n; j++) {
+        for (int i = 0; i < n_g; i++) {
+            _mm_prefetch((const char *) (out[j] + (g + i)*ROWS), _MM_HINT_T0);
+        }
+    }
+}
+
 #else
 
 // NEON's kernels do not ask
@@ -1107,6 +1117,9 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                             fn[n - 1](W, act + j, s, 2, 4, D[1], o);
                         } else {
                             fn[n - 1](W, act + j, s, 0, 4, D[1], o);
+                        }
+                        if (s == 0) {
+                            fetch_outs(out + j, g, n_g, n);
                         }
                         j += n;
                     }
@@ -2295,6 +2308,9 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                             fn[n - 1](W, act + j, s, 2, 4, D[1], o);
                         } else {
                             fn[n - 1](W, act + j, s, 0, 4, D[1], o);
+                        }
+                        if (s == 0) {
+                            fetch_outs(out + j, g, 1, n);
                         }
                         j += n;
                     }
