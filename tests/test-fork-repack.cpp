@@ -18,10 +18,11 @@
 // give the plain product. A view the
 // repack refuses must not run on the plain kernel, which would read repacked bytes: `test-fork-repack --refused-view`
 // runs this program again to compute one on the CPU backend directly, and passes when that run aborts.
-// A 2-D U27_1 grows in its repack (groups of 5-bit codes, 82 bytes a block instead of 80): a view of it must start at its
-// first row, the repack must fit in the buffer's room for it (a neighbour weight allocated just before is repacked
+// A U27_1 grows in its repack (groups of 5-bit codes, 82 bytes a block instead of 80), in two dimensions or as a stack
+// of matrices: a view of it must start at its first row (of a stack: in two dimensions, or with the stack's own
+// matrices), the repack must fit in the buffer's room for it (a neighbour weight allocated just before is repacked
 // last, so writing past its room overwrites the weight under test), and a repack of the tensor's own bytes (in place)
-// must work last group first.
+// must work last group first. A stack has the room of a weight in two dimensions with the same rows.
 // Exact cases: power-of-two weight scales and Q8_0 chunk scales (activations y 2^-e with a |y| = 127 in each chunk)
 // make every float operation exact, so the outputs must equal the reference bit for bit; they also run at 3 and 7
 // threads, where the slices of a column's chunks (decode) are uneven.
@@ -116,6 +117,7 @@ struct case_opts {
     bool inplace = false;   // repack from the weight's own bytes (copied raw into the repack buffer first)
     bool neighbour = false; // a second weight allocated just before, repacked after the weight under test
     bool direct = false;    // the device may refuse the op (no graph places it), but computed directly it must be right
+    bool view = false;      // grouped_case: the weight through a view of the stack without each matrix's last 16 rows
 };
 
 // the squared error over the squared sums of |w y| of each output (not the outputs themselves, which can cancel to
@@ -548,14 +550,20 @@ static result grouped_case(ggml_backend_t backend, ggml_backend_buffer_type_t re
         }
 
         ggml_tensor * b   = permuted ? ggml_permute(ctx_g, b0, 0, 2, 1, 3) : b0;
-        ggml_tensor * or_ = ggml_mul_mat_ext(ctx_g, wr, b, nullptr, xs);
+        // with `view`: the weights through a view of the stack that leaves out the last 16 rows of every matrix (the
+        // stack's own nb[2], so each matrix of the view starts where the stack's does)
+        const int64_t Mv = opts.view ? M - 16 : M;
+        ggml_tensor * ur  = opts.view ? ggml_view_3d(ctx_g, wr, K, Mv, G, wr->nb[1], wr->nb[2], 0) : wr;
+        ggml_tensor * up  = opts.view ? ggml_view_3d(ctx_g, wp, K, Mv, G, wp->nb[1], wp->nb[2], 0) : wp;
+        ggml_tensor * or_ = ggml_mul_mat_ext(ctx_g, ur, b, nullptr, xs);
         ggml_tensor * canary = ggml_new_tensor_1d(ctx_g, GGML_TYPE_F32, 64);
-        ggml_tensor * op_ = ggml_mul_mat_ext(ctx_g, wp, b, nullptr, xs);
-        const bool accepted = ggml_backend_dev_supports_op(ggml_backend_get_device(backend), or_);
+        ggml_tensor * op_ = ggml_mul_mat_ext(ctx_g, up, b, nullptr, xs);
         ggml_cgraph * gf = ggml_new_graph(ctx_g);
         ggml_build_forward_expand(gf, or_);
         ggml_build_forward_expand(gf, op_);
         ggml_backend_buffer_t buf_g = ggml_backend_alloc_ctx_tensors_from_buft(ctx_g, ggml_backend_cpu_buffer_type());
+        // after the allocation: a view of the repacked weight has its buffer (and its traits) only now
+        const bool accepted = ggml_backend_dev_supports_op(ggml_backend_get_device(backend), or_);
         uint8_t * const out_end = (uint8_t *) or_->data + ggml_nbytes(or_);
         const size_t guard = (size_t) ((uint8_t *) canary->data + ggml_nbytes(canary) - out_end);
         memset(out_end, 0xA5, guard);
@@ -572,7 +580,7 @@ static result grouped_case(ggml_backend_t backend, ggml_backend_buffer_type_t re
         ggml_backend_tensor_get(or_, vr.data(), 0, ggml_nbytes(or_));
         ggml_backend_tensor_get(op_, vp.data(), 0, ggml_nbytes(op_));
 
-        // the double reference: output [M, n, nmat], column (i11, i12) of b against matrix i12 / rep of the weight
+        // the double reference: output [Mv, n, nmat], column (i11, i12) of b against matrix i12 / rep of the weight
         const size_t row_size = ggml_row_size(type, K);
         std::vector<float> wf((size_t) G*M*K), yf((size_t) K);
         for (int64_t r = 0; r < G*M; r++) {
@@ -585,7 +593,7 @@ static result grouped_case(ggml_backend_t backend, ggml_backend_buffer_type_t re
                 const float * col = bv.data() + (permuted ? i12 + nmat*i11 : i11 + n*i12)*K;
                 ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float(col, q8.data(), K);
                 ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(q8.data(), yf.data(), K);
-                for (int64_t m = 0; m < M; m++) {
+                for (int64_t m = 0; m < Mv; m++) {
                     const float * wrow = wf.data() + ((i12/rep)*M + m)*K;
                     double acc = 0.0, am = 0.0;
                     for (int64_t k = 0; k < K; k++) {
@@ -593,8 +601,8 @@ static result grouped_case(ggml_backend_t backend, ggml_backend_buffer_type_t re
                         acc += p;
                         am  += std::fabs(p);
                     }
-                    ref[(i12*n + i11)*M + m] = acc;
-                    mag[(i12*n + i11)*M + m] = am;
+                    ref[(i12*n + i11)*Mv + m] = acc;
+                    mag[(i12*n + i11)*Mv + m] = am;
                 }
             }
         }
@@ -683,6 +691,47 @@ static void setenv_no_backtrace() {
 #else
     setenv("GGML_NO_BACKTRACE", "1", 1);
 #endif
+}
+
+// views of a repacked stack of 3 matrices of 32 rows: `from` 0 the first two matrices (the stack's own nb[2]), 1 the
+// last two (from matrix 1), 2 two matrices of 16 rows 16 rows apart (another nb[2]), 3 the first matrix's rows in two
+// dimensions. The view's traits must be none (refuse) or the weight's
+static result stack_view_case(ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K, int from, bool refuse) {
+    result res;
+    ggml_init_params ip = { 8*ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx_w = ggml_init(ip);
+    ggml_context * ctx_i = ggml_init(ip);
+    ggml_tensor * w = ggml_new_tensor_3d(ctx_w, type, K, 32, 3);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, repack_buft);
+    ggml_tensor * v = from == 0 ? ggml_view_3d(ctx_i, w, K, 32, 2, w->nb[1], w->nb[2], 0) :
+                      from == 1 ? ggml_view_3d(ctx_i, w, K, 32, 2, w->nb[1], w->nb[2], w->nb[2]) :
+                      from == 2 ? ggml_view_3d(ctx_i, w, K, 16, 2, w->nb[1], 16*w->nb[1], 0) :
+                                  ggml_view_2d(ctx_i, w, K, 32, w->nb[1], 0);
+    ggml_backend_view_init(v);
+    res.ok = w->extra != nullptr && (v->extra == nullptr) == refuse;
+    res.nmse = res.ok ? 0.0 : INFINITY;
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx_w);
+    ggml_free(ctx_i);
+    return res;
+}
+
+// a stack of 3 matrices of 32 rows that grows in its repack: the room of a weight in two dimensions with its 96 rows,
+// more than its file bytes
+static result stack_room_case(ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K) {
+    result res;
+    ggml_init_params ip = { 8*ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx_w = ggml_init(ip);
+    ggml_tensor * w3 = ggml_new_tensor_3d(ctx_w, type, K, 32, 3);
+    ggml_tensor * w2 = ggml_new_tensor_2d(ctx_w, type, K, 96);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, repack_buft);
+    const size_t room3 = ggml_backend_buffer_get_alloc_size(buf, w3);
+    const size_t room2 = ggml_backend_buffer_get_alloc_size(buf, w2);
+    res.ok = w3->extra != nullptr && w3->extra == w2->extra && room3 == room2 && room3 > ggml_nbytes(w3);
+    res.nmse = res.ok ? 0.0 : INFINITY;
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx_w);
+    return res;
 }
 
 // a view of a repacked weight in 3 dimensions (two of its 16-row groups as two matrices): its traits must be none
@@ -933,6 +982,12 @@ int main(int argc, char ** argv) {
             o.neighbour = false;
             o.xs = true;
             record("MUL_MAT 3 groups n=9 activation scale", grouped_case(backend, repack_buft, tc.type, tc.K, 32, 3, 1, 9, true, rng, o));
+            o.xs = false;
+            o.view = true;
+            for (int64_t n : {1, 9}) {
+                record(("MUL_MAT 3 groups n=" + std::to_string(n) + " through a view of the stack's first 32 rows a matrix").c_str(),
+                       grouped_case(backend, repack_buft, tc.type, tc.K, 48, 3, 1, n, true, rng, o));
+            }
         }
         // rows not a multiple of 16 (only in builds with the fork repack: without it every tensor is refused)
         if (tn) {
@@ -996,6 +1051,17 @@ int main(int argc, char ** argv) {
             record(grown ? "MUL_MAT view at row 16 refused" : "MUL_MAT view at row 16 accepted",
                    view_case(backend, repack_buft, tc.type, tc.K, 16, 1, grown));
             record(grown ? "view in 3 dimensions: no traits" : "view in 3 dimensions: traits", view3d_case(repack_buft, tc.type, tc.K, grown));
+            // a stack: its first matrices and its first matrix's rows for every type; from matrix 1 or with matrices
+            // another distance apart only where the layout keeps its size
+            record("view of a stack's first two matrices: traits", stack_view_case(repack_buft, tc.type, tc.K, 0, false));
+            record(grown ? "view of a stack from matrix 1: no traits" : "view of a stack from matrix 1: traits",
+                   stack_view_case(repack_buft, tc.type, tc.K, 1, grown));
+            record(grown ? "view of a stack, matrices 16 rows apart: no traits" : "view of a stack, matrices 16 rows apart: traits",
+                   stack_view_case(repack_buft, tc.type, tc.K, 2, grown));
+            record("view of a stack's first matrix in 2 dimensions: traits", stack_view_case(repack_buft, tc.type, tc.K, 3, false));
+            if (grown) {
+                record("a stack has the room of a weight in 2 dimensions with the same rows", stack_room_case(repack_buft, tc.type, tc.K));
+            }
             record("MUL_MAT view rows 0 .. 31", view_result_case(backend, repack_buft, tc.type, tc.K, 0, 32, tc.K, rng));
             if (!grown) {
                 record("MUL_MAT view rows 16 .. 47", view_result_case(backend, repack_buft, tc.type, tc.K, 16, 32, tc.K, rng));
