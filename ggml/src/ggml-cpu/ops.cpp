@@ -1553,24 +1553,21 @@ static void ggml_compute_forward_sum_rows_f32(
     // fork: split over the threads by rows
     const auto [ir0, ir1] = get_thread_range(params, src0);
 
-    int64_t i1 = ir0%ne01;
-    int64_t i2 = ir0/ne01%ne02;
-    int64_t i3 = ir0/(ne01*ne02);
+    for (int64_t ir = ir0; ir < ir1; ) {
+        // the rows of this thread that follow each other in dim 1
+        const int64_t i1 = ir%ne01;
+        const int64_t i2 = ir/ne01%ne02;
+        const int64_t i3 = ir/(ne01*ne02);
+        const int64_t n  = MIN(ne01 - i1, ir1 - ir);
 
-    for (int64_t ir = ir0; ir < ir1; ir++) {
-        float * src_row = (float *) ((char *) src0->data + i1*nb01 + i2*nb02 + i3*nb03);
-        float * dst_row = (float *) ((char *) dst->data  + i1*nb1  + i2*nb2  + i3*nb3);
-        float row_sum = 0;
-        ggml_vec_sum_f32(ne00, &row_sum, src_row);
-        dst_row[0] = row_sum;
-
-        if (++i1 == ne01) {
-            i1 = 0;
-            if (++i2 == ne02) {
-                i2 = 0;
-                i3++;
-            }
+        for (int64_t i = i1; i < i1 + n; i++) {
+            float * src_row = (float *) ((char *) src0->data + i*nb01 + i2*nb02 + i3*nb03);
+            float * dst_row = (float *) ((char *) dst->data  + i*nb1  + i2*nb2  + i3*nb3);
+            float row_sum = 0;
+            ggml_vec_sum_f32(ne00, &row_sum, src_row);
+            dst_row[0] = row_sum;
         }
+        ir += n;
     }
 }
 
@@ -13194,6 +13191,11 @@ static int64_t ggml_gated_delta_net_rows(
         const int64_t n,
         const float * s_in,
         const bool    kda) {
+    if (n == 1 && n_state == S_v) {
+        // a single token: the look through the state takes the time that the rows would save
+        return S_v;
+    }
+
     int64_t n_rows = 0;
     for (int64_t t = t0; t < t0 + n; ++t) {
         const float * v = (const float *) (src.v + t*src.nbv);
