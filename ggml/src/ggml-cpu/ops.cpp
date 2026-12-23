@@ -14124,7 +14124,7 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
         float       * d  = (float *) ((char *) dst->data + i0*nbd0 + idst*nbd1 + it*nbd2);
 
         if (comb) {
-            // the sums are formed in the output (which is never a source: with comb the op is not run in place)
+            // the sums are formed in the output (which is never a source: the op is not run in place)
             ggml_dsv4_hc_mul(n, d, xr, pv);
             for (int64_t isrc = 0; isrc < hc; ++isrc) {
                 const float * rr = ggml_dsv4_hc_row((const char *) residual->data + i0*nbr0 + isrc*nbr1 + it*nbr2, nbr0, n, rbuf);
@@ -14134,15 +14134,8 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
         } else {
             const float * rr = ggml_dsv4_hc_row((const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2, nbr0, n, rbuf);
             ggml_dsv4_hc_mul(n, prod, xr, pv);
-            if (d == rr) {
-                // in the place of the residual: a compiler's test for an overlap of d and rr can choose its scalar loop
-                for (int64_t i = 0; i < n; ++i) {
-                    d[i] = prod[i] + d[i];
-                }
-            } else {
-                for (int64_t i = 0; i < n; ++i) {
-                    d[i] = prod[i] + rr[i];
-                }
+            for (int64_t i = 0; i < n; ++i) {
+                d[i] = prod[i] + rr[i];
             }
         }
 

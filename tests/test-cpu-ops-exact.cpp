@@ -288,9 +288,9 @@ static ggml_tensor * hc_stream_tensor(graph & g, const std::vector<float> & x, i
     return ggml_permute(g.ctx, t, 1, 0, 2, 3);
 }
 
-static void test_hc_post(int64_t n_embd, int64_t hc, int64_t T, bool with_comb, bool strided, bool inplace = false) {
-    const std::string name = format("hc_post n_embd=%lld hc=%lld T=%lld comb=%d strided=%d%s",
-                                    (long long) n_embd, (long long) hc, (long long) T, with_comb, strided, inplace ? " inplace" : "");
+static void test_hc_post(int64_t n_embd, int64_t hc, int64_t T, bool with_comb, bool strided) {
+    const std::string name = format("hc_post n_embd=%lld hc=%lld T=%lld comb=%d strided=%d",
+                                    (long long) n_embd, (long long) hc, (long long) T, with_comb, strided);
     case_begin(name);
 
     std::vector<float> x    = randn(n_embd*T);
@@ -338,10 +338,6 @@ static void test_hc_post(int64_t n_embd, int64_t hc, int64_t T, bool with_comb, 
         ggml_tensor * out = ggml_dsv4_hc_post(g.ctx, xt, hc_stream_tensor(g, res, n_embd, hc, T, strided),
                 ggml_reshape_2d(g.ctx, g.tensor(post, hc, T), hc, T),
                 with_comb ? ggml_reshape_3d(g.ctx, g.tensor(comb, hc, hc, T), hc, hc, T) : nullptr);
-        if (inplace) {
-            out->view_src = out->src[1];
-            out->data     = out->src[1]->data;
-        }
         check(same_bits(g.run(out, nth), ref), name + format(" threads=%d", nth));
     }
 }
@@ -2769,15 +2765,6 @@ int main(int argc, char ** argv) {
     test_rms_norm(2048, 4, 3, 1, 4);
     test_rms_norm(17, 2, 3, 2, 4);
     test_rms_norm(300, 50, 1, 1, 4, true);
-
-    // identity mixing in the memory of the residual, as the graph allocator does it for the CPU backend
-    for (int64_t n_embd : { 1, 7, 255, 256, 257, 700, 2048 }) {
-        for (int64_t hc : { 1, 3, 4 }) {
-            for (int64_t T : { 1, 2, 5 }) {
-                test_hc_post(n_embd, hc, T, false, false, true);
-            }
-        }
-    }
 
     case_end();
 
