@@ -1062,7 +1062,10 @@ struct fa_case {
     int64_t B;      // sequences
     bool    f16;    // k and v in half precision
     int     mask;   // 0 none, 1 causal (query i sees the keys up to NKV - N + i), 2 causal with every third key before the diagonal hidden,
-                    // 3 each query sees a few blocks of 16 keys and the last ones up to its own, query 2 none at all
+                    // 3 each query sees a few blocks of 16 keys and the last ones up to its own, query 2 none at all,
+                    // 4 of some stretches of 256 keys it sees two in eleven blocks of 4, of others all or none, the same ones as the
+                    // next queries up to a multiple of 4; the last ones and query 2 as in 3
+                    // 5 of each 64 keys it sees four that all queries see and two others; the last ones and query 2 as in 3
     float   softcap;
     int     with;   // FA_*
 
@@ -1102,6 +1105,13 @@ struct fa_case {
         }
         if ((with & FA_HEADS) && ik < last && (ik + 2*h) % 5 == 0) {
             return true;
+        }
+        if (mask == 4) {
+            const int64_t part = (ik/256 + iq/4) % 4;
+            return iq == 2 || (ik < last - 8 && part != 2 && (part == 3 || (ik/4*7 + iq/4*5) % 11 >= 2));
+        }
+        if (mask == 5) {
+            return iq == 2 || (ik < last - 8 && ik % 16 != 5 && ik % 32 != 9 + 2*(iq % 4));
         }
         return (mask == 2 && ik < last && ik % 3 == 1) || (mask == 3 && (iq == 2 || (ik < last - 20 && (ik/16*7 + iq*5) % 11 >= 3)));
     }
@@ -1529,6 +1539,24 @@ int main(int argc, char ** argv) {
     test_flash_attn( 32, 4, 2,   1, 5000, 1, true, 3, 0.0f);
     test_flash_attn( 32, 8, 2, 300, 460, 1, false, 1, 0.0f);
     test_flash_attn( 16, 32, 4, 260, 270, 1, true, 1, 0.0f);
+    // a tile gathers its cells from many words of the mask
+    test_flash_attn( 64, 4, 2,   1, 3000, 1, true,  4, 0.0f);
+    test_flash_attn(128, 8, 2,   1, 1100, 1, false, 4, 0.0f);
+    test_flash_attn( 64, 4, 2,   6, 1500, 1, true,  4, 0.0f);
+    test_flash_attn(128, 8, 2,  40, 1300, 1, true,  4, 0.0f, FA_HEADS | FA_SINKS);
+    test_flash_attn( 32, 8, 1,  90, 1100, 1, false, 4, 0.0f);
+    test_flash_attn( 36, 4, 2,   5,  900, 1, true,  4, 0.0f);
+    test_flash_attn( 64, 4, 1,   4,  700, 2, true,  4, 0.0f, FA_BIAS | FA_ROWS);
+    test_flash_attn( 64, 6, 2,   9,  800, 1, false, 4, 4.0f, FA_ALIBI);
+    test_flash_attn( 32, 4, 4,   3, 1200, 1, true,  4, 0.0f, FA_SAME | FA_SHARP);
+    // many rows of queries take the keys of a tile in parts
+    test_flash_attn(128, 4, 1,  20,  200, 1, false, 1, 0.0f);
+    test_flash_attn(256, 6, 2,  11,  150, 1, true,  4, 0.0f);
+    // rows with different keys read them together
+    test_flash_attn( 36, 16, 1, 24, 1500, 1, false, 5, 0.0f);
+    test_flash_attn( 72, 16, 1, 16,  700, 1, true,  4, 0.0f);
+    // the first queries see one key, two keys, ...: every score of some rows is far below 0
+    test_flash_attn( 64, 8, 2,  12,   12, 1, true,  1, 0.0f, FA_SHARP);
 
     case_end();
 
