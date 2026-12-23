@@ -110,6 +110,16 @@ static inline void vec_unary_op(int64_t n, dst_t * y, const src0_t * x) {
         constexpr auto src0_to_f32 = type_conversion_table<src0_t>::to_f32;
         constexpr auto f32_to_dst  = type_conversion_table<dst_t >::from_f32;
 
+        // fork: in place. A compiler that cannot see that the two pointers are the same takes them for overlapping and
+        // runs the loop in scalar code (clang)
+        if constexpr (std::is_same_v<dst_t, src0_t>) {
+            if (y == x) {
+                for (int64_t i = 0; i < n; i++) {
+                    y[i] = f32_to_dst(op(src0_to_f32(y[i])));
+                }
+                return;
+            }
+        }
         for (int i = 0; i < n; i++) {
             y[i] = f32_to_dst(op(src0_to_f32(x[i])));
         }
