@@ -2,14 +2,14 @@
 //
 // The experts of a layer split over two stacks (src/llama-graph.cpp, build_lora_mm_id): MUL_MAT_ID + MUL_MAT_ID + ADD. A
 // slot's expert is in one of the stacks and the other product skips the slot (an id < 0, a row of zeros), so the backend
-// may compute the second product into the memory of the sum, which the allocator puts on the first product. The
-// reference is the same graph with both products marked as outputs: they must then exist, and nothing is fused.
+// may compute both products into the memory of the sum, which the allocator puts on the first product. The reference is
+// the same graph with both products marked as outputs: they must then exist, and nothing is fused.
 // Before a run every node's memory holds a pattern: where the pattern is still there in the second product's memory, the
 // nodes were fused. They must have been, except
 //   - with GGML_CPU_DISABLE_FUSION=1 (nothing is fused then, and every output must be right all the same)
 //   - where a slot has an expert in both stacks: the output is the sum of the two rows
 //   - where the second product reads the first one's output, or the sum lies on the second product
-//   - where the second product's weights are in a repack that zeroes the rows of skipped slots by itself (Q4_0)
+//   - where one stack's weights are in a repack that zeroes the rows of skipped slots by itself (Q4_0)
 // Slots: experts in both stacks, all in the first, all in the second, some in neither (zeros), one in both. Weights in
 // a plain CPU buffer, in CPU_REPACK and one stack in each; one token and more, an input a token or a slot. The graph
 // runs through the scheduler, as a model's does; an eval callback that asks for the products must see each of them.
@@ -166,15 +166,13 @@ static void test_expert_stacks(tester & t, const stacks_case & c, const std::vec
     ggml_backend_buffer_t buf_w[2];
     ggml_tensor *         w[2];
     bool                  packed = true; // the repack buffer has a layout for the weights that go into it
-    bool                  knows  = true; // the second product's kernel leaves the rows of skipped slots alone when told to
-    bool                  any_id = true; // the kernels take every id < 0 as a skipped slot (the repack of Q4_0: only -1)
+    bool                  knows  = true; // both kernels leave the rows of skipped slots alone when they are told to
     for (int i = 0; i < 2; i++) {
         ctx_w[i] = ggml_init(ip);
         w[i]     = ggml_new_tensor_3d(ctx_w[i], c.type[i], c.K, c.M, E);
         buf_w[i] = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w[i], c.repacked[i] ? t.repack : ggml_backend_cpu_buffer_type());
         packed   = packed && (!c.repacked[i] || w[i]->extra != nullptr);
-        knows    = !c.repacked[i] || is_fork_type(c.type[i]);
-        any_id   = any_id && knows;
+        knows    = knows && (!c.repacked[i] || is_fork_type(c.type[i]));
         what    += std::string(" ") + ggml_type_name(c.type[i]) + (c.repacked[i] ? " repacked" : "");
     }
     auto free_weights = [&]() {
@@ -208,7 +206,7 @@ static void test_expert_stacks(tester & t, const stacks_case & c, const std::vec
         // some inputs of zeros: products of +0.0
         ((float *) x->data)[i] = (i/c.K) % 5 == 3 ? 0.0f : nd(t.rng);
     }
-    // every id < 0 skips its slot, not only -1
+    // every id < 0 skips its slot, not only -1 (the repack of Q4_0 takes only -1)
     static const int32_t neg[] = { -1, -2, -1000, INT32_MIN };
     const int64_t both = c.slots == SLOTS_BOTH ? (int64_t) (t.rng() % (U*c.ntok)) : -1;
     for (int64_t i = 0; i < U*c.ntok; i++) {
@@ -217,7 +215,7 @@ static void test_expert_stacks(tester & t, const stacks_case & c, const std::vec
         for (int s = 0; s < 2; s++) {
             // the experts of a token are distinct, as a router's are
             const int32_t e = (int32_t) ((i/U + (i % U)*(s ? 5 : 1)) % E);
-            ((int32_t *) ids[s]->data)[i] = in == s || i == both ? e : neg[any_id ? t.rng() % 4 : 0];
+            ((int32_t *) ids[s]->data)[i] = in == s || i == both ? e : neg[knows ? t.rng() % 4 : 0];
         }
     }
 
