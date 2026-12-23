@@ -383,6 +383,10 @@ static void run_products() {
         { GGML_TYPE_P5_1,   512,  2048,  90, 8, { 512, 1 } },
         { GGML_TYPE_P5_1,  2048,   512,  32, 8, { 512, 1 } },
         { GGML_TYPE_T3_3,  2048,   512,  64, 8, { 512, 1 } },
+        // a few columns: where the types that decode a sub-block at a time pass from the one-column kernels to that
+        { GGML_TYPE_T3_2,  2048,  2048,   0, 0, { 4, 3, 2, 1 } },
+        { GGML_TYPE_P5_1,  2048,  2048,   0, 0, { 4, 3, 2, 1 } },
+        { GGML_TYPE_U9_1,  2048,  2048,   0, 0, { 4, 3, 2, 1 } },
         // the F16 matrix that scores the experts of a token
         { GGML_TYPE_F16,   2048,   256,   0, 0, { 512, 64, 8, 1 } },
         // BF16 and F32 matrices of the sizes of a model's projections
@@ -599,6 +603,7 @@ static void run_ops() {
         { "flash_attn_ext d=128 heads=32/8 q=64 kv=16384 open=2048", 16, 64, 16384, 32, 8, 2048 },
         { "flash_attn_ext d=128 heads=32/8 q=64 kv=3072 open=2048",  16, 64,  3072, 32, 8, 2048 },
         { "flash_attn_ext d=128 heads=32/8 q=64 kv=4096 open=2048",  16, 64,  4096, 32, 8, 2048 },
+        { "flash_attn_ext d=128 heads=32/8 q=64 kv=8192 open=2048",  16, 64,  8192, 32, 8, 2048 },
         { "flash_attn_ext d=128 heads=32/8 q=8 kv=1024",             16,  8,  1024, 32, 8, 0 },
         { "flash_attn_ext d=128 heads=32/8 q=8 kv=16384 open=2048",  16,  8, 16384, 32, 8, 2048 },
         { "flash_attn_ext d=128 heads=32/8 q=1 kv=256",              16,  1,   256, 32, 8, 0 },
@@ -606,6 +611,7 @@ static void run_ops() {
         { "flash_attn_ext d=128 heads=32/8 q=1 kv=16384 open=2048",  16,  1, 16384, 32, 8, 2048 },
         { "flash_attn_ext d=256 heads=16/1 q=1 kv=16384 open=2048",  17,  1, 16384, 16, 1, 2048 },
         { "flash_attn_ext d=256 heads=16/1 q=64 kv=4096 open=2048",  17, 64,  4096, 16, 1, 2048 },
+        { "flash_attn_ext d=256 heads=16/1 q=64 kv=8192 open=2048",  17, 64,  8192, 16, 1, 2048 },
         { "flash_attn_ext d=256 heads=16/1 q=64 kv=16384 open=2048", 17, 64, 16384, 16, 1, 2048 },
         { "gated_delta_net d=128 heads=32 tok=512",       1, 512,    0 },
         { "gated_delta_net d=128 heads=32 tok=64",        1,  64,    0 },
