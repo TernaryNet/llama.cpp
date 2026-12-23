@@ -315,6 +315,9 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
         uint8_t * const out_end = (uint8_t *) or_->data + ggml_nbytes(or_);
         const size_t guard = (size_t) ((uint8_t *) canary->data + ggml_nbytes(canary) - out_end);
         memset(out_end, 0xA5, guard);
+        // NaN: a row that no thread writes shows
+        memset(or_->data, 0xFF, ggml_nbytes(or_));
+        memset(op_->data, 0xFF, ggml_nbytes(op_));
         ggml_backend_graph_compute(backend, gf);
         bool canary_ok = true;
         for (size_t i = 0; i < guard; i++) {
@@ -991,6 +994,22 @@ int main(int argc, char ** argv) {
                     record(("MUL_MAT n=" + std::to_string(n) + " x 3 M=312 exact 33 times").c_str(),
                            run_case(backend, repack_buft, tc.type, tc.K, 312, 0, 0, 0, n, false, rng, o));
                 }
+                // 5 groups on 8 threads: pieces of a part of the columns
+                ggml_backend_cpu_set_n_threads(backend, 8);
+                o.batch = 1;
+                for (int64_t n : {1, 70, 300}) {
+                    record(("MUL_MAT n=" + std::to_string(n) + " M=72 exact 33 times").c_str(),
+                           run_case(backend, repack_buft, tc.type, tc.K, 72, 0, 0, 0, n, false, rng, o));
+                }
+                record("MUL_MAT_ID tok=9 M=48 exact 33 times", run_case(backend, repack_buft, tc.type, tc.K, 48, 6, 4, 1, 9, false, rng, o));
+                // a stack of three matrices: pieces that go on in the next one
+                for (int nth : {2, 8}) {
+                    ggml_backend_cpu_set_n_threads(backend, nth);
+                    for (int64_t n : {1, 40, 130}) {
+                        record(("MUL_MAT 3 groups n=" + std::to_string(n) + " M=48 exact 33 times " + std::to_string(nth) + " threads").c_str(),
+                               grouped_case(backend, repack_buft, tc.type, tc.K, 48, 3, 1, n, true, rng, o));
+                    }
+                }
                 ggml_backend_cpu_set_n_threads(backend, 4);
             }
         }
@@ -1035,6 +1054,31 @@ int main(int argc, char ** argv) {
                     record(("MUL_MAT n=" + std::to_string(n) + th).c_str(), run_case(backend, repack_buft, tc.type, tc.K, 48, 0, 0, 0, n, false, rng, o));
                 }
                 record(("MUL_MAT_ID tok=1" + th).c_str(), run_case(backend, repack_buft, tc.type, tc.K, 32, 6, 4, 1, 1, false, rng, o));
+            }
+            ggml_backend_cpu_set_n_threads(backend, 4);
+        }
+        // the division among the threads, which does not depend on K: 5 groups, the last one padded, where several threads share
+        // groups and divide the columns; the groups of three matrices in one line; 3 groups of each expert, fewer than threads too
+        if (tc.K <= 1024) {
+            case_opts o;
+            o.exact = true;
+            for (int nth : {2, 5, 6, 8, 16}) {
+                ggml_backend_cpu_set_n_threads(backend, nth);
+                const std::string th = " exact " + std::to_string(nth) + " threads";
+                for (int64_t n : {1, 9, 70, 130}) {
+                    record(("MUL_MAT n=" + std::to_string(n) + " M=72" + th).c_str(),
+                           run_case(backend, repack_buft, tc.type, tc.K, 72, 0, 0, 0, n, false, rng, o));
+                }
+                o.batch = 3;
+                for (int64_t n : {1, 9, 34}) {
+                    record(("MUL_MAT n=" + std::to_string(n) + " x 3 M=72" + th).c_str(),
+                           run_case(backend, repack_buft, tc.type, tc.K, 72, 0, 0, 0, n, false, rng, o));
+                }
+                o.batch = 1;
+                for (int64_t ntok : {1, 9, 80}) {
+                    record(("MUL_MAT_ID tok=" + std::to_string(ntok) + " M=48" + th).c_str(),
+                           run_case(backend, repack_buft, tc.type, tc.K, 48, 6, 4, 1, ntok, false, rng, o));
+                }
             }
             ggml_backend_cpu_set_n_threads(backend, 4);
         }
