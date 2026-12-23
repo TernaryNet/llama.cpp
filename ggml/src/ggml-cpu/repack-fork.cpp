@@ -206,27 +206,24 @@ static void act_row(const float * x, act_chunk * a, int64_t K) {
         }
     }
 #else
-    for (int64_t g = 0; g < K/QK8_0; g++) {
-        block_q8_0 b;
-        quantize_row_q8_0(x + g*QK8_0, &b, QK8_0);
-        act_chunk & c = a[g];
-        const int8_t * y = b.qs;
-        int s = 0;
-        for (int i = 0; i < QK8_0; i++) {
-            s += y[i];
+    // NEON: the same steps
+    static const uint8_t k_order[16] = { 0, 1, 2, 3, 4, 8, 5, 9, 6, 10, 7, 11, 12, 13, 14, 15 };
+    const uint8x16_t order = vld1q_u8(k_order);
+    const int8x16_t  ones  = vdupq_n_s8(1);
+    constexpr int NB = 16;
+    block_q8_0 b[NB];
+    for (int64_t g0 = 0; g0 < K/QK8_0; g0 += NB) {
+        const int nb = (int) std::min<int64_t>(NB, K/QK8_0 - g0);
+        quantize_row_q8_0(x + g0*QK8_0, b, nb*QK8_0);
+        for (int g = 0; g < nb; g++) {
+            act_chunk & c = a[g0 + g];
+            const int8x16_t y0 = vld1q_s8(b[g].qs), y1 = vld1q_s8(b[g].qs + 16);
+            vst1q_s8((int8_t *) c.y4, y0);
+            vst1q_s8((int8_t *) (c.y4 + 4), natural ? y1 : vqtbl1q_s8(y1, order));
+            c.ysum = vaddvq_s32(vdotq_s32(vdotq_s32(vdupq_n_s32(0), y0, ones), y1, ones));
+            c.d    = GGML_CPU_FP16_TO_FP32(b[g].d);
+            vst1q_s32(c.start, vdupq_n_s32(SUM_BIAS_BITS - start_offset(NPARTS)*c.ysum));
         }
-        c.ysum = s;
-        c.d    = GGML_CPU_FP16_TO_FP32(b.d);
-        for (int i = 0; i < 4; i++) {
-            c.start[i] = SUM_BIAS_BITS - start_offset(NPARTS)*s;
-        }
-        static constexpr int yh_order[12] = {20, 24, 21, 25, 22, 26, 23, 27, 28, 29, 30, 31};
-        int8_t yh[12];
-        for (int i = 0; i < 12; i++) {
-            yh[i] = y[natural ? 20 + i : yh_order[i]];
-        }
-        memcpy(c.y4, y, 20);
-        memcpy(c.y4 + 5, yh, sizeof(yh));
     }
 #endif
 }

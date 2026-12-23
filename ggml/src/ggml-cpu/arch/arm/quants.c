@@ -67,14 +67,16 @@ void quantize_row_q8_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, i
 
         y[i].d = GGML_CPU_FP32_TO_FP16(d);
 
-        for (int j = 0; j < 8; j++) {
-            const float32x4_t v  = vmulq_n_f32(srcv[j], id);
-            const int32x4_t   vi = vcvtnq_s32_f32(v);
+        // fork: the values narrowed in registers. A store of one byte of a vector takes a vector unit on the Neoverse
+        // cores, and the 32 of a block were most of this function's time (N2: 77 cycles a block)
+        int32x4_t vi[8];
+        for (int j = 0; j < 8; j++) vi[j] = vcvtnq_s32_f32(vmulq_n_f32(srcv[j], id));
 
-            y[i].qs[4*j + 0] = vgetq_lane_s32(vi, 0);
-            y[i].qs[4*j + 1] = vgetq_lane_s32(vi, 1);
-            y[i].qs[4*j + 2] = vgetq_lane_s32(vi, 2);
-            y[i].qs[4*j + 3] = vgetq_lane_s32(vi, 3);
+        // the even elements of two vectors: the low half of every value, as a store of its low byte keeps it
+        for (int j = 0; j < 2; j++) {
+            const int16x8_t v0 = vuzpq_s16(vreinterpretq_s16_s32(vi[4*j + 0]), vreinterpretq_s16_s32(vi[4*j + 1])).val[0];
+            const int16x8_t v1 = vuzpq_s16(vreinterpretq_s16_s32(vi[4*j + 2]), vreinterpretq_s16_s32(vi[4*j + 3])).val[0];
+            vst1q_s8(y[i].qs + 16*j, vuzpq_s8(vreinterpretq_s8_s16(v0), vreinterpretq_s8_s16(v1)).val[0]);
         }
     }
 #else
