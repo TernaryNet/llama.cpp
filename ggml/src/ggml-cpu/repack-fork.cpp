@@ -2566,8 +2566,8 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                 const int64_t n_as = op->src[0]->ne[2];
                 const int64_t ne12 = src1->ne[2];
                 const int64_t n_ids = op->src[2]->ne[0];
-                // the experts in use, and per expert: a count, then (id, token) of each routed slot
-                size = act + sizeof(int32_t)*(n_as + 1) + sizeof(int64_t)*n_as + sizeof(int32_t)*2*n_as*ne12*n_ids + 64;
+                // where each expert's slots begin, the experts in use, two numbers a slot
+                size = act + sizeof(int32_t)*(1 + 2*(n_as + 1 + ne12*n_ids)) + 64;
                 return true;
             }
             default:
@@ -2676,7 +2676,8 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
 #endif
 
     // the activations of every column of src1 (contiguous rows of floats), by the threads
-    static act_chunk * convert_src1(ggml_compute_params * params, const ggml_tensor * src1) {
+    template <typename F>
+    static act_chunk * convert_src1(ggml_compute_params * params, const ggml_tensor * src1, const F & in_use) {
         act_chunk * act = (act_chunk *) GGML_PAD((uintptr_t) params->wdata, 64);
         const int64_t K = src1->ne[0];
         const int64_t ncols = ggml_nrows(src1);
@@ -2690,7 +2691,9 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         };
         if (ncols >= params->nth) {
             for (int64_t col = params->ith; col < ncols; col += params->nth) {
-                act_row<NPARTS>(col_x(col), act + col*stride, K);
+                if (in_use(col)) {
+                    act_row<NPARTS>(col_x(col), act + col*stride, K);
+                }
             }
         } else {
             // fewer columns than threads (decode): every thread converts its slice of each column's chunks, instead of
@@ -2698,7 +2701,9 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
             const int64_t c0 = (params->ith*nchunk)/params->nth;
             const int64_t c1 = ((params->ith + 1)*nchunk)/params->nth;
             for (int64_t col = 0; col < ncols && c0 < c1; col++) {
-                act_row<NPARTS>(col_x(col) + c0*QK8_0, act + col*stride + c0, (c1 - c0)*QK8_0);
+                if (in_use(col)) {
+                    act_row<NPARTS>(col_x(col) + c0*QK8_0, act + col*stride + c0, (c1 - c0)*QK8_0);
+                }
             }
         }
         return act;
@@ -2714,7 +2719,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         GGML_ASSERT(nb0 == sizeof(float));
         GGML_ASSERT(ne03 == 1 && ne13 == 1 && ne12 % ne02 == 0);
 
-        act_chunk * act = convert_src1(params, src1);
+        act_chunk * act = convert_src1(params, src1, [](int64_t) { return true; });
 #if defined(GGML_FORK_REPACK_SME)
         if (ne11 >= SME_MIN && sme_ok()) {
             forward_mul_mat_sme(params, op, act);
@@ -2794,20 +2799,24 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         // the last group of a 2-D weight padded to 16 rows included (MUL_MAT_ID on it: one expert)
         const int64_t ngroup = (ne01 + ROWS - 1)/ROWS;
 
-        act_chunk * act = convert_src1(params, src1);
-        int64_t * counts = (int64_t *) GGML_PAD((uintptr_t) (act + ggml_nrows(src1)*act_stride(ne00)), 64);
-        int32_t * used   = (int32_t *) (counts + n_as);  // [n_as]: the experts in use, after their number
-        int32_t * slots  = used + 1 + n_as;              // [n_as][ne12*n_ids] of (id, token)
-        const int64_t cap = ne12*n_ids;
-
-        shares work(params, slots + 2*n_as*cap);
+        const int64_t nslot  = ids->ne[1]*n_ids;
+        GGML_ASSERT(nb2 == ne1*nb1);
 
         auto expert = [&](int64_t t, int64_t id) {
             return *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + id*ids->nb[0]);
         };
+        // a skipped slot's own column is not read
+        act_chunk * act = convert_src1(params, src1, [&](int64_t col) { return ne11 < n_ids || expert(col/ne11, col % ne11) >= 0; });
+        // the slots by expert, as (column of src1, row of dst): expert e's are number first[e] .. first[e + 1] - 1, after the
+        // skipped ones from first[-1]
+        int32_t * first = (int32_t *) GGML_PAD((uintptr_t) (act + ggml_nrows(src1)*act_stride(ne00)), 64) + 1;
+        int32_t * used  = first + n_as + 1;  // the experts in use, after their number
+        int32_t * slots = used + 1 + n_as;
+
+        shares work(params, slots + 2*nslot);
+
         // every id < 0 skips the slot, as in the plain CPU product: a row of zeros. The threads share them: where the experts
         // of a layer are split over two stacks, every slot is skipped in one of the two products
-        const int64_t nslot = ids->ne[1]*n_ids;
         for (int64_t i = params->ith*nslot/params->nth; i < (params->ith + 1)*nslot/params->nth; i++) {
             const int64_t t = i/n_ids, id = i % n_ids;
             if (expert(t, id) < 0) {
@@ -2816,23 +2825,28 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         }
 
         if (params->ith == 0) {
-            memset(counts, 0, n_as*sizeof(int64_t));
+            // count, add up, fill from the back
+            memset(first - 1, 0, (n_as + 2)*sizeof(int32_t));
             for (int64_t t = 0; t < ids->ne[1]; t++) {
                 for (int64_t id = 0; id < n_ids; id++) {
                     const int32_t e = expert(t, id);
                     GGML_ASSERT(e < n_as);
-                    if (e < 0) {
-                        continue;
-                    }
-                    int32_t * sl = slots + 2*(e*cap + counts[e]);
-                    sl[0] = (int32_t) id;
-                    sl[1] = (int32_t) t;
-                    counts[e]++;
+                    first[std::max(e, -1)]++;
+                }
+            }
+            for (int64_t e = -1; e < n_as; e++) {
+                first[e + 1] += first[e];
+            }
+            for (int64_t t = ids->ne[1] - 1; t >= 0; t--) {
+                for (int64_t id = n_ids - 1, j = ne11 - 1; id >= 0; id--, j = j > 0 ? j - 1 : ne11 - 1) {
+                    int32_t * sl = slots + 2*--first[std::max(expert(t, id), -1)];
+                    sl[0] = (int32_t) (t*ne11 + j);
+                    sl[1] = (int32_t) (t*n_ids + id);
                 }
             }
             used[0] = 0;
             for (int64_t e = 0; e < n_as; e++) {
-                if (counts[e] > 0) {
+                if (first[e] < first[e + 1]) {
                     used[++used[0]] = (int32_t) e;
                 }
             }
@@ -2845,9 +2859,10 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         // threads split the rest and the tasks of the smaller experts, in the digit form
         std::vector<int32_t> big, small;
         for (int64_t e = 0; e < n_as; e++) {
-            if (counts[e] >= SME_MIN) {
+            const int64_t cnt = first[e + 1] - first[e];
+            if (cnt >= SME_MIN) {
                 big.push_back((int32_t) e);
-            } else if (counts[e] > 0) {
+            } else if (cnt > 0) {
                 small.push_back((int32_t) e);
             }
         }
@@ -2867,21 +2882,19 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
             const float * A = nullptr;
             int64_t last_e = -1;
             for (int64_t cur = t0; cur < t1; cur++) {
-                const int64_t e = cur < nbig ? big[cur/ngroup] : small[(cur - nbig)/ngroup], g = cur % ngroup, cnt = counts[e];
+                const int64_t e = cur < nbig ? big[cur/ngroup] : small[(cur - nbig)/ngroup], g = cur % ngroup, cnt = first[e + 1] - first[e];
                 if (e != last_e) {
                     acols.resize(cnt);
                     outs.resize(cnt);
                     for (int64_t k = 0; k < cnt; k++) {
-                        const int32_t * sl = slots + 2*(e*cap + k);
-                        acols[k] = act + ((sl[0] % ne11) + sl[1]*ne11)*act_stride(ne00);
+                        acols[k] = act + slots[2*(first[e] + k)]*act_stride(ne00);
                     }
                     // the SME tasks are the first thread's before n_sme (with one thread: every big expert's)
                     A = params->ith == 0 && cur < n_sme ? pack_thread((int) cnt, acols.data(), ne00/QK8_0) : nullptr;
                     last_e = e;
                 }
                 for (int64_t k = 0; k < cnt; k++) {
-                    const int32_t * sl = slots + 2*(e*cap + k);
-                    outs[k] = (float *) ((char *) dst->data + sl[0]*nb1 + sl[1]*nb2) + g*ROWS;
+                    outs[k] = (float *) ((char *) dst->data + slots[2*(first[e] + k) + 1]*nb1) + g*ROWS;
                 }
                 const uint8_t * w = (const uint8_t *) src0->data + e*nb02 + g*gbytes;
                 const int64_t rem = slot_tail(ne01, g, outs, real, tail);
@@ -2910,7 +2923,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         const int64_t nth = params->nth, nused = used[0];
         for (shares::piece p; (p = work.next((int) nused)).t >= 0; ) {
             for (int64_t i = p.i*nused/p.n; i < (p.i + 1)*nused/p.n; i++) {
-                const int64_t e = used[1 + i], cnt = counts[e], q = (p.t + i) % nth;
+                const int64_t e = used[1 + i], cnt = first[e + 1] - first[e], q = (p.t + i) % nth;
                 const int64_t g0 = q*ngroup/nth, g1 = (q + 1)*ngroup/nth;
                 if (g0 >= g1) {
                     continue;
@@ -2921,10 +2934,9 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                 outs.resize(cnt);
                 const uint8_t * w = (const uint8_t *) src0->data + e*nb02;
                 for (int64_t k = 0; k < cnt; k++) {
-                    const int32_t * sl = slots + 2*(e*cap + k);
-                    const int64_t id = sl[0], t = sl[1];
-                    acols[k] = act + ((id % ne11) + t*ne11)*act_stride(ne00);
-                    outs[k]  = (float *) ((char *) dst->data + id*nb1 + t*nb2) + g0*ROWS;
+                    const int32_t * sl = slots + 2*(first[e] + k);
+                    acols[k] = act + sl[0]*act_stride(ne00);
+                    outs[k]  = (float *) ((char *) dst->data + sl[1]*nb1) + g0*ROWS;
                 }
                 if (g0 < gw) {
                     // the thread goes on with its part of the next expert
