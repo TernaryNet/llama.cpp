@@ -25,7 +25,7 @@
 // the layout of the inputs or the place of an element in its row (the same streams shifted by a few elements, in
 // rows of other lengths).
 //
-// REPEAT copies the bits (random ones): repeats in every dimension, a single element over a row, gaps between the rows of the source,
+// REPEAT copies the bits (random ones): repeats in every dimension, a single element over a row, gaps in dims 1 to 3 of the source,
 // fewer rows than threads. SUM_ROWS adds a row up in element order in double precision (with Accelerate on Apple the reference is
 // one thread).
 //
@@ -599,14 +599,16 @@ static void test_hc_pre_gates_exact(int64_t n_embd, int64_t hc, int64_t T) {
 // ---------------------------------------------------------------------------------------------------------------------
 // REPEAT, SUM_ROWS
 
-// x [n0, n1, n2, n3] repeated r0, r1, r2, r3 times, gap elements between the rows of x
+// x [n0, n1, n2, n3] repeated r0, r1, r2, r3 times. With a gap, x is a view of a tensor that has gap more elements in dim 0, one
+// more row in dim 1 and one more slice in dim 2
 static void test_repeat(ggml_type type, int64_t n0, int64_t n1, int64_t n2, int64_t n3, int64_t r0, int64_t r1, int64_t r2, int64_t r3, int64_t gap) {
     const std::string name = format("repeat %s [%lld, %lld, %lld, %lld] x [%lld, %lld, %lld, %lld] gap=%lld", ggml_type_name(type), (long long) n0, (long long) n1, (long long) n2, (long long) n3,
                                     (long long) r0, (long long) r1, (long long) r2, (long long) r3, (long long) gap);
     case_begin(name);
 
     const size_t es = ggml_type_size(type);
-    std::vector<unsigned char> x(es*(n0 + gap)*n1*n2*n3);
+    const int64_t m0 = n0 + gap, m1 = n1 + (gap > 0), m2 = n2 + (gap > 0);
+    std::vector<unsigned char> x(es*m0*m1*m2*n3);
     for (auto & a : x) {
         a = (unsigned char) (rng() >> 11);
     }
@@ -615,7 +617,7 @@ static void test_repeat(ggml_type type, int64_t n0, int64_t n1, int64_t n2, int6
         for (int64_t i2 = 0; i2 < n2*r2; i2++) {
             for (int64_t i1 = 0; i1 < n1*r1; i1++) {
                 for (int64_t i0 = 0; i0 < n0*r0; i0++) {
-                    const unsigned char * a = x.data() + es*(i0%n0 + (n0 + gap)*(i1%n1 + n1*(i2%n2 + n2*(i3%n3))));
+                    const unsigned char * a = x.data() + es*(i0%n0 + m0*(i1%n1 + m1*(i2%n2 + m2*(i3%n3))));
                     y.insert(y.end(), a, a + es);
                 }
             }
@@ -626,7 +628,7 @@ static void test_repeat(ggml_type type, int64_t n0, int64_t n1, int64_t n2, int6
 
     for (int nth : THREADS) {
         graph g(x.size() + 2*y.size());
-        ggml_tensor * t = ggml_new_tensor_4d(g.ctx, type, n0 + gap, n1, n2, n3);
+        ggml_tensor * t = ggml_new_tensor_4d(g.ctx, type, m0, m1, m2, n3);
         memcpy(t->data, x.data(), x.size());
         t = ggml_view_4d(g.ctx, t, n0, n1, n2, n3, t->nb[1], t->nb[2], t->nb[3], 0);
         check(same_bits(g.run(ggml_repeat_4d(g.ctx, t, n0*r0, n1*r1, n2*r2, n3*r3), nth), ref), name + format(" threads=%d", nth));
@@ -638,13 +640,14 @@ static void test_sum_rows(int64_t n0, int64_t n1, int64_t n2, int64_t n3, int64_
     case_begin(name);
 
     // terms of very different sizes: the last bits show the order and the precision
-    std::vector<float> x = randn((n0 + gap)*n1*n2*n3);
+    const int64_t m0 = n0 + gap, m1 = n1 + (gap > 0), m2 = n2 + (gap > 0);
+    std::vector<float> x = randn(m0*m1*m2*n3);
     for (size_t i = 0; i < x.size(); i += 7) {
         x[i] *= 1e7f;
     }
     auto run = [&](int nth) {
         graph g(4*x.size());
-        ggml_tensor * t = g.tensor(x, n0 + gap, n1, n2, n3);
+        ggml_tensor * t = g.tensor(x, m0, m1, m2, n3);
         t = ggml_view_4d(g.ctx, t, n0, n1, n2, n3, t->nb[1], t->nb[2], t->nb[3], 0);
         return g.run(ggml_sum_rows(g.ctx, t), nth);
     };
@@ -653,9 +656,10 @@ static void test_sum_rows(int64_t n0, int64_t n1, int64_t n2, int64_t n3, int64_
 #else
     std::vector<float> ref(n1*n2*n3);
     for (size_t r = 0; r < ref.size(); r++) {
+        const float * a = x.data() + m0*(r%n1 + m1*(r/n1%n2 + m2*(r/(n1*n2))));
         double sum = 0.0;
         for (int64_t i = 0; i < n0; i++) {
-            sum += (double) x[r*(n0 + gap) + i];
+            sum += (double) a[i];
         }
         ref[r] = (float) sum;
     }
@@ -1619,7 +1623,16 @@ static void test_gdn_zero_rows(int64_t S, int64_t T, bool kda, int64_t P, bool k
         const int64_t j = S - 1 - (Z - 1)/2;
         const size_t  i = S/3;
         if (kind == "state-minus") {
+            // a key below zero in every token keeps the sign: -0 + k*(+0)
             c.state[i + S*(j + S*e)] = -0.0f;
+            for (int64_t u = 0; u < T; u++) {
+                float & k = c.k[i + S*(h%Hk + Hk*(u + T*b))];
+                k = -fabsf(k);
+            }
+            for (int64_t u = 0; u < P; u++) {
+                float & k = c.pk[i + S*(h%Hk + Hk*(u + P*b))];
+                k = -fabsf(k);
+            }
         } else if (kind == "state-tiny") {
             c.state[i + S*(j + S*e)] = std::numeric_limits<float>::denorm_min();
         } else if (kind == "late") {
