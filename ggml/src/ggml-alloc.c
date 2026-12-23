@@ -626,11 +626,19 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
         hn->allocated = true;
         assert(hn->addr.offset == 0);
 
+        // fork: in host memory (the CPU backend) DSV4_HC_POST without a mixing matrix can take the place of its residual
+        const bool hc_post = node->op == GGML_OP_DSV4_HC_POST && node->src[3] == NULL && ggml_backend_buft_is_host(galloc->bufts[buffer_id]);
+
         // try to reuse a parent's buffer (inplace)
-        if (ggml_op_can_inplace(node->op)) {
+        if (ggml_op_can_inplace(node->op) || hc_post) {
             for (int i = 0; i < GGML_MAX_SRC; i++) {
                 struct ggml_tensor * parent = node->src[i];
                 if (parent == NULL) {
+                    continue;
+                }
+
+                // fork: the residual only
+                if (hc_post && parent != node->src[1]) {
                     continue;
                 }
 
