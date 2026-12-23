@@ -86,6 +86,10 @@
 // element the same bits wherever it is: rows of 1 to 70 elements, with and without elements between the rows, in
 // place, at every thread count.
 //
+// ABS, SGN, NEG, STEP, RELU, SQR, SQRT, FLOOR, CEIL and TRUNC have one right value for every element. In the place of
+// their source they run through a loop of their own: rows of one element up to many vectors, in single and in half
+// precision, with the output beside the source and in its place.
+//
 // Two builds of the CPU backend can be compared with `--hashes` (a line per case with a hash of all its outputs:
 // the cases whose lines differ are the ones that changed; between a build with and one without a fused
 // multiply-add, or with another exp, those of the hyper-connection sums differ by the rule above) or `--dump <file>` (every output of every case).
@@ -2014,6 +2018,74 @@ static void test_unary(ggml_unary_op op) {
     }
 }
 
+// functions of one element whose value is exact or rounded once
+struct plain_op {
+    const char * name;
+    ggml_tensor * (*fn)(ggml_context *, ggml_tensor *);
+    ggml_tensor * (*fn_inplace)(ggml_context *, ggml_tensor *);
+    float (*ref)(float);
+};
+
+static const plain_op PLAIN_OPS[] = {
+    { "ABS",   ggml_abs,   ggml_abs_inplace,   [](float x) { return fabsf(x); } },
+    { "SGN",   ggml_sgn,   ggml_sgn_inplace,   [](float x) { return x > 0.0f ? 1.0f : x < 0.0f ? -1.0f : 0.0f; } },
+    { "NEG",   ggml_neg,   ggml_neg_inplace,   [](float x) { return -x; } },
+    { "STEP",  ggml_step,  ggml_step_inplace,  [](float x) { return x > 0.0f ? 1.0f : 0.0f; } },
+    { "RELU",  ggml_relu,  ggml_relu_inplace,  [](float x) { return x > 0.0f ? x : 0.0f; } },
+    { "SQR",   ggml_sqr,   ggml_sqr_inplace,   [](float x) { return x*x; } },
+    { "SQRT",  ggml_sqrt,  ggml_sqrt_inplace,  [](float x) { return sqrtf(x); } },
+    { "FLOOR", ggml_floor, ggml_floor_inplace, [](float x) { return floorf(x); } },
+    { "CEIL",  ggml_ceil,  ggml_ceil_inplace,  [](float x) { return ceilf(x); } },
+    { "TRUNC", ggml_trunc, ggml_trunc_inplace, [](float x) { return truncf(x); } },
+};
+
+// five rows of n0 elements, the output beside the source and in its place
+static void test_plain(const plain_op & op, ggml_type type, int64_t n0) {
+    const std::string name = format("%s [%lld, 5] %s", op.name, (long long) n0, ggml_type_name(type));
+    case_begin(name);
+
+    const float  inf  = std::numeric_limits<float>::infinity();
+    const size_t size = ggml_type_size(type);
+
+    // the bytes of a value of the type
+    auto store = [&](void * p, int64_t i, float v) {
+        if (type == GGML_TYPE_F16) {
+            ((ggml_fp16_t *) p)[i] = ggml_fp32_to_fp16(v);
+        } else if (type == GGML_TYPE_BF16) {
+            ((ggml_bf16_t *) p)[i] = ggml_fp32_to_bf16(v);
+        } else {
+            ((float *) p)[i] = v;
+        }
+    };
+    auto load = [&](const void * p, int64_t i) {
+        return type == GGML_TYPE_F16 ? ggml_fp16_to_fp32(((const ggml_fp16_t *) p)[i]) : type == GGML_TYPE_BF16 ? ggml_bf16_to_fp32(((const ggml_bf16_t *) p)[i]) : ((const float *) p)[i];
+    };
+
+    // (values of a generator of its own: the cases after this one keep their inputs)
+    std::mt19937 r((uint32_t) n0);
+    const int64_t n = 5*n0;
+    std::vector<float> x((n*size + sizeof(float) - 1)/sizeof(float), 0.0f);
+    std::vector<float> want(x.size(), 0.0f);
+    for (int64_t i = 0; i < n; i++) {
+        const uint32_t u = r();
+        float v = u % 37 == 0 ? 0.0f : u % 37 == 1 ? -0.0f : u % 37 == 2 ? inf : u % 37 == 3 ? -inf : ldexpf((float) (int32_t) r(), -29);
+        // (the sign of the NaN of a negative one's root is the build's)
+        v = strcmp(op.name, "SQRT") == 0 ? fabsf(v) : v;
+        store(x.data(), i, v);
+        store(want.data(), i, op.ref(load(x.data(), i)));
+    }
+
+    for (bool inplace : { false, true }) {
+        for (int nth : { 1, 2, 5 }) {
+            graph g(8*x.size());
+            ggml_tensor * xt = ggml_new_tensor_2d(g.ctx, type, n0, 5);
+            memcpy(xt->data, x.data(), n*size);
+            const std::vector<float> got = g.run(inplace ? op.fn_inplace(g.ctx, xt) : op.fn(g.ctx, xt), nth);
+            check(same_bits(got, want), name + format(" inplace=%d threads=%d", inplace, nth));
+        }
+    }
+}
+
 int main(int argc, char ** argv) {
     ggml_time_init();
     ggml_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
@@ -2083,6 +2155,13 @@ int main(int argc, char ** argv) {
 
     test_unary(GGML_UNARY_OP_TANH);
     test_unary(GGML_UNARY_OP_SIGMOID);
+    for (const plain_op & op : PLAIN_OPS) {
+        for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+            for (int64_t n0 : { 1, 3, 8, 17, 100, 2048 }) {
+                test_plain(op, type, n0);
+            }
+        }
+    }
 
     for (int mode = 0; mode < 4; mode++) {
         test_rms_norm(5, 1, 1, 1, mode);
