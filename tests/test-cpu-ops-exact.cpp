@@ -875,7 +875,8 @@ static void rms_norm_tie(std::vector<float> & x, int64_t r, int64_t n0) {
     }
 }
 
-// mode 0: rms_norm; 1: rms_norm in place; 2: rms_norm * w with w [n0, n1]; 3: w * rms_norm with w of the full shape
+// mode 0: rms_norm; 1: rms_norm in place; 2: rms_norm * w with w [n0, n1]; 3: w * rms_norm with w of the full shape;
+// 4: rms_norm * w, both in the memory of the input (where the graph allocator puts them if nothing else reads it)
 // tie: rows whose mean is hard to round
 static void test_rms_norm(int64_t n0, int64_t n1, int64_t n2, int64_t n3, int mode, bool tie = false) {
     const std::string name = format("rms_norm [%lld, %lld, %lld, %lld] mode=%d%s",
@@ -919,6 +920,12 @@ static void test_rms_norm(int64_t n0, int64_t n1, int64_t n2, int64_t n3, int mo
             out = ggml_rms_norm_inplace(g.ctx, xt, eps);
         } else if (mode == 2) {
             out = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, xt, eps), g.tensor(w, n0, n1));
+        } else if (mode == 4) {
+            ggml_tensor * norm = ggml_rms_norm(g.ctx, xt, eps);
+            out = ggml_mul(g.ctx, norm, g.tensor(w, n0, n1));
+            norm->data    = xt->data;
+            out->data     = xt->data;
+            out->view_src = xt;
         } else {
             out = ggml_mul(g.ctx, g.tensor(w, n0, n1, n2, n3), ggml_rms_norm(g.ctx, xt, eps));
         }
@@ -2599,6 +2606,14 @@ int main(int argc, char ** argv) {
         }
         test_fwht(GGML_TYPE_F32, n, 3, 1, 1, 0, true);
     }
+
+    // (after every other case: the cases above keep their inputs)
+    test_rms_norm(5, 1, 1, 1, 4);
+    test_rms_norm(33, 4, 7, 1, 4);
+    test_rms_norm(300, 4, 9, 1, 4);
+    test_rms_norm(2048, 4, 3, 1, 4);
+    test_rms_norm(17, 2, 3, 2, 4);
+    test_rms_norm(300, 50, 1, 1, 4, true);
 
     case_end();
 
