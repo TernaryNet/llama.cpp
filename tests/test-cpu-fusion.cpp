@@ -11,8 +11,9 @@
 //   - where the second product reads the first one's output, or the sum lies on the second product
 //   - where one stack's weights are in a repack that zeroes the rows of skipped slots by itself (Q4_0)
 // Slots: experts in both stacks, all in the first, all in the second, some in neither (zeros), one in both. Weights in
-// a plain CPU buffer, in CPU_REPACK and one stack in each; one token and more, an input a token or a slot. The graph
-// runs through the scheduler, as a model's does; an eval callback that asks for the products must see each of them.
+// a plain CPU buffer, in CPU_REPACK and one stack in each; one token and more, an input a token or a slot; with scales of
+// the weights (a row, an expert, a stack), of which a negative one makes -0.0 of a zero, and the sum +0.0 of that. The
+// graph runs through the scheduler, as a model's does; an eval callback that asks for the products must see each of them.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -154,7 +155,8 @@ struct stacks_case {
     bool       repacked[2];
     int64_t    K, M, ne11, ntok;
     slots_mode slots;
-    graph_form form = FORM_MODEL;
+    graph_form form   = FORM_MODEL;
+    int        scales = 0; // of the weights: 1 a row and expert, 2 an expert, 3 a stack
 };
 
 static void test_expert_stacks(tester & t, const stacks_case & c, const std::vector<int> & threads) {
@@ -190,21 +192,32 @@ static void test_expert_stacks(tester & t, const stacks_case & c, const std::vec
         ggml_backend_tensor_set(w[i], bytes.data(), 0, bytes.size());
     }
 
-    static const char * slot_names[] = { "mixed", "all in the first", "all in the second", "some in neither", "one in both" };
+    static const char * slot_names[]  = { "mixed", "all in the first", "all in the second", "some in neither", "one in both" };
+    static const char * scale_names[] = { "", ", a scale a row", ", a scale an expert", ", a scale a stack" };
     what += " K=" + std::to_string(c.K) + " M=" + std::to_string(c.M) + " ne11=" + std::to_string(c.ne11) + " tok=" +
-            std::to_string(c.ntok) + ", slots " + slot_names[c.slots] + (c.form == FORM_CHAIN ? ", chained" : c.form == FORM_SWAPPED ? ", second + first" : "");
+            std::to_string(c.ntok) + ", slots " + slot_names[c.slots] + (c.form == FORM_CHAIN ? ", chained" : c.form == FORM_SWAPPED ? ", second + first" : "") +
+            scale_names[c.scales];
 
     ggml_context * ctx_i = ggml_init(ip);
     ggml_tensor *  x     = ggml_new_tensor_3d(ctx_i, GGML_TYPE_F32, c.K, c.ne11, c.ntok);
     ggml_tensor *  ids[2];
-    for (auto & t_ids : ids) {
-        t_ids = ggml_new_tensor_2d(ctx_i, GGML_TYPE_I32, U, c.ntok);
+    ggml_tensor *  scale[2] = { nullptr, nullptr };
+    for (int i = 0; i < 2; i++) {
+        ids[i] = ggml_new_tensor_2d(ctx_i, GGML_TYPE_I32, U, c.ntok);
+        if (c.scales) {
+            scale[i] = c.scales == 1 ? ggml_new_tensor_2d(ctx_i, GGML_TYPE_F32, c.M, E) : ggml_new_tensor_1d(ctx_i, GGML_TYPE_F32, c.scales == 2 ? E : 1);
+        }
     }
     ggml_backend_buffer_t buf_i = ggml_backend_alloc_ctx_tensors_from_buft(ctx_i, ggml_backend_cpu_buffer_type());
     std::normal_distribution<float> nd(0.0f, 1.0f);
     for (int64_t i = 0; i < ggml_nelements(x); i++) {
         // some inputs of zeros: products of +0.0
         ((float *) x->data)[i] = (i/c.K) % 5 == 3 ? 0.0f : nd(t.rng);
+    }
+    for (auto * a : scale) {
+        for (int64_t i = 0; a && i < ggml_nelements(a); i++) {
+            ((float *) a->data)[i] = nd(t.rng);
+        }
     }
     // every id < 0 skips its slot, not only -1 (the repack of Q4_0 takes only -1)
     static const int32_t neg[] = { -1, -2, -1000, INT32_MIN };
@@ -223,8 +236,8 @@ static void test_expert_stacks(tester & t, const stacks_case & c, const std::vec
     auto build = [&](ggml_context * ctx, bool outputs) {
         nodes g;
         g.gf   = ggml_new_graph(ctx);
-        g.p[0] = ggml_mul_mat_id(ctx, w[0], x, ids[0]);
-        g.p[1] = ggml_mul_mat_id(ctx, w[1], c.form == FORM_CHAIN ? g.p[0] : x, ids[1]);
+        g.p[0] = ggml_mul_mat_id_ext(ctx, w[0], x, ids[0], scale[0], nullptr);
+        g.p[1] = ggml_mul_mat_id_ext(ctx, w[1], c.form == FORM_CHAIN ? g.p[0] : x, ids[1], scale[1], nullptr);
         g.sum  = c.form == FORM_SWAPPED ? ggml_add(ctx, g.p[1], g.p[0]) : ggml_add(ctx, g.p[0], g.p[1]);
         for (int s = 0; s < 2; s++) {
             if (outputs) {
@@ -247,7 +260,21 @@ static void test_expert_stacks(tester & t, const stacks_case & c, const std::vec
         for (int64_t i = 0; i < ggml_nelements(ref.sum); i++) {
             finite = finite && std::isfinite(((const float *) ref.sum->data)[i]);
         }
-        const bool ref_ok = finite && !holds_pattern(ref.p[1]) && ref.sum->data != ref.p[0]->data;
+        // a product on its own keeps the sign of a zero: that of the scale
+        bool signs = true;
+        for (int64_t i = 0; i < U*c.ntok && c.scales == 1; i++) {
+            const float * in = (const float *) x->data + (i/U*c.ne11 + i % U % c.ne11)*c.K;
+            for (int s = 0; s < 2; s++) {
+                const int32_t e = ((const int32_t *) ids[s]->data)[i];
+                if (e >= 0 && is_fork_type(c.type[s]) && std::all_of(in, in + c.K, [](float v) { return v == 0.0f; })) {
+                    for (int64_t j = 0; j < c.M; j++) {
+                        const float y = ((const float *) ref.p[s]->data)[i*c.M + j];
+                        signs = signs && y == 0.0f && std::signbit(y) == std::signbit(((const float *) scale[s]->data)[e*c.M + j]);
+                    }
+                }
+            }
+        }
+        const bool ref_ok = finite && signs && !holds_pattern(ref.p[1]) && ref.sum->data != ref.p[0]->data;
 
         nodes g = build(ctx_g, false);
         t.compute(g.gf, nullptr);
@@ -298,6 +325,18 @@ int main() {
                 for (int64_t ntok : { 1, 2, 40 }) {
                     for (int64_t ne11 : { 1, 4 }) {
                         test_expert_stacks(t, { { p.first, p.second }, { (where & 1) != 0, (where & 2) != 0 }, 1024, 48, ne11, ntok, slots }, threads);
+                    }
+                }
+            }
+        }
+    }
+    // scales of the weights
+    for (const auto & p : pairs) {
+        for (int where = 0; where < (t.repack ? 4 : 1); where++) {
+            for (slots_mode slots : { SLOTS_MIXED, SLOTS_NEITHER, SLOTS_BOTH }) {
+                for (int64_t ntok : { 2, 40 }) {
+                    for (int scales : { 1, 2, 3 }) {
+                        test_expert_stacks(t, { { p.first, p.second }, { (where & 1) != 0, (where & 2) != 0 }, 1024, 48, 4, ntok, slots, FORM_MODEL, scales }, { 1, 4 });
                     }
                 }
             }

@@ -1777,6 +1777,8 @@ static void ggml_compute_forward_mul_mat_id_scale(
     const char * sd = (const char *) scale->data;
     const bool per_ch_exp = scale->ne[0] == ne0 && scale->ne[1] == ne02;
     const bool per_expert = ggml_nelements(scale) == ne02;
+    // fork: keep_skipped leaves out the sum with the other stack's row of zeros, which turns -0.0 into +0.0; x + -0.0f is x
+    const float   zero = params->keep_skipped ? 0.0f : -0.0f;
     const int64_t nr = ne1 * ne2;
     for (int64_t ir = ith; ir < nr; ir += nth) {
         const int64_t i1 = ir % ne1;
@@ -1789,12 +1791,12 @@ static void ggml_compute_forward_mul_mat_id_scale(
         if (per_ch_exp) {
             const char * sp = sd + expert*scale->nb[1];
             for (int64_t i0 = 0; i0 < ne0; i0++) {
-                dp[i0] *= *(const float *) (sp + i0*scale->nb[0]);
+                dp[i0] = dp[i0] * *(const float *) (sp + i0*scale->nb[0]) + zero;
             }
         } else {
             const float s = *(const float *) (sd + (per_expert ? expert*scale->nb[0] : 0));
             for (int64_t i0 = 0; i0 < ne0; i0++) {
-                dp[i0] *= s;
+                dp[i0] = dp[i0] * s + zero;
             }
         }
     }
