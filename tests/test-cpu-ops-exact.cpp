@@ -47,6 +47,9 @@
 // tokens run one node at a time, each from the state the one before returned, must give the bits of the single
 // node: token counts below, at and above the block size and its multiples, with and without a gate per channel,
 // with snapshots that end blocks early, and as a replay.
+// Rows of zeros at the end of the state whose values are zeros may be left out. The rows of a state do not depend on each other, so
+// the same case with its rows in reverse order (the zeros at the start, where none is left out) must give the same bits: with zeros
+// of either sign, values that start in the middle of a block, and infinities and NaN in the inputs.
 //
 // FLASH_ATTN_EXT with 64 queries or more runs in tiles: sums of products (small matrix products), a vector exp and a
 // running softmax, whose float order differs from build to build. Its outputs are compared with a double reference
@@ -1123,6 +1126,104 @@ static void test_gdn_padded(int64_t S, int64_t Hk, int64_t Hv, int64_t T, int64_
     }
 }
 
+// The case with the rows of the state, and the values with them, in reverse order. The outputs of a run are put into the order of the case
+static std::vector<float> gdn_run_reversed(const gdn_case & c, int nth) {
+    // blocks of n values, S blocks after another in reverse order
+    auto reversed = [&](std::vector<float> v, int64_t n, int64_t from = 0) {
+        for (int64_t e = from; e < (int64_t) v.size(); e += c.S*n) {
+            for (int64_t j = 0; j < c.S/2; j++) {
+                std::swap_ranges(v.begin() + e + j*n, v.begin() + e + (j + 1)*n, v.begin() + e + (c.S - 1 - j)*n);
+            }
+        }
+        return v;
+    };
+    gdn_case r = c;
+    r.v     = reversed(c.v,     1);
+    r.pv    = reversed(c.pv,    1);
+    r.state = reversed(c.state, c.S);
+
+    const std::vector<float> o = gdn_run(r, nth);
+    const int64_t n_attn = c.S*c.Hv*c.T*c.B;
+    std::vector<float> attn(o.begin(), o.begin() + n_attn);
+    std::vector<float> back = reversed(attn, 1);
+    const std::vector<float> state = reversed(o, c.S, n_attn);
+    back.insert(back.end(), state.begin() + n_attn, state.end());
+    return back;
+}
+
+// the last Z rows of the state are zeros and have the values 0
+static void test_gdn_zero_rows(int64_t S, int64_t T, bool kda, int64_t P, bool keep, int64_t Z, const std::string & kind) {
+    const int64_t Hk = 2, Hv = 4, B = 2;
+    const float   inf = std::numeric_limits<float>::infinity();
+    const float   nan = std::numeric_limits<float>::quiet_NaN();
+
+    gdn_case c = gdn_make(S, Hk, Hv, T, B, kda, P, keep, false);
+    const std::string name = gdn_name(c, "zero rows") + format(" Z=%lld ", (long long) Z) + kind;
+    case_begin(name);
+
+    for (std::vector<float> * v : { &c.v, &c.pv }) {
+        for (size_t i = 0; i < v->size(); i++) {
+            if ((int64_t) i % S >= S - Z) {
+                (*v)[i] = kind == "minus" && rng() % 2 ? -0.0f : 0.0f;
+            }
+        }
+    }
+    for (size_t i = 0; i < c.state.size(); i++) {
+        if ((int64_t) i/S % S >= S - Z) {
+            c.state[i] = 0.0f;
+        }
+    }
+    // the other cases have something in the second head of the first sequence and in the last head of the second one
+    for (int64_t e : { (int64_t) 1, 2*Hv - 1 }) {
+        const int64_t b = e/Hv;
+        const int64_t h = e%Hv;
+        const int64_t t = T/2;
+        const int64_t j = S - 1 - (Z - 1)/2;
+        const size_t  i = S/3;
+        if (kind == "state-minus") {
+            // a key below zero in every token keeps the sign: -0 + k*(+0)
+            c.state[i + S*(j + S*e)] = -0.0f;
+            for (int64_t u = 0; u < T; u++) {
+                float & k = c.k[i + S*(h%Hk + Hk*(u + T*b))];
+                k = -fabsf(k);
+            }
+            for (int64_t u = 0; u < P; u++) {
+                float & k = c.pk[i + S*(h%Hk + Hk*(u + P*b))];
+                k = -fabsf(k);
+            }
+        } else if (kind == "state-tiny") {
+            c.state[i + S*(j + S*e)] = std::numeric_limits<float>::denorm_min();
+        } else if (kind == "late") {
+            c.v[j + S*(h + Hv*(t + T*b))] = 1.0f;
+        } else if (kind == "inf-k") {
+            c.k[i + S*(h%Hk + Hk*(t + T*b))] = inf;
+        } else if (kind == "nan-q") {
+            c.q[i + S*(h%Hk + Hk*(t + T*b))] = nan;
+        } else if (kind == "inf-gate") {
+            c.g[(kda ? i : 0) + c.g0()*(h + Hv*(t + T*b))] = 100.0f;
+        } else if (kind == "nan-gate") {
+            c.g[(kda ? i : 0) + c.g0()*(h + Hv*(t + T*b))] = nan;
+        } else if (kind == "inf-beta") {
+            c.beta[h + Hv*(t + T*b)] = -inf;
+        }
+    }
+
+    for (int nth : { 1, 4 }) {
+        const std::vector<float> out = gdn_run(c, nth);
+        check(same_bits(out, gdn_run_reversed(c, nth)), name + format(", bits of the reverse order, threads=%d", nth));
+
+        if (kind == "zero" || kind == "minus") {
+            bool ok = true;
+            for (int64_t e = 0; e < (int64_t) out.size(); e++) {
+                const int64_t j = e < S*Hv*T*B ? e % S : (e - S*Hv*T*B)/S % S;
+                const float zero = 0.0f;
+                ok = ok && (j < S - Z || memcmp(&out[e], &zero, sizeof(float)) == 0);
+            }
+            check(ok, name + format(", the rows stay zeros, threads=%d", nth));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // FLASH_ATTN_EXT
 
@@ -1389,6 +1490,20 @@ int main(int argc, char ** argv) {
 
         test_gdn_padded(64,  2, 4, 3, 2, kda);
         test_gdn_padded(256, 1, 2, 2, 1, kda);
+
+        // S a whole number of vector steps, and not
+        for (int64_t S : { 64, 20 }) {
+            for (const char * kind : { "zero", "minus", "state-minus", "state-tiny", "late", "inf-k", "nan-q", "inf-gate", "nan-gate", "inf-beta" }) {
+                for (int64_t T : { 1, 6, 19 }) {
+                    test_gdn_zero_rows(S, T, kda, 0, false, S/2, kind);
+                    test_gdn_zero_rows(S, T, kda, 0, false, 3, kind);
+                }
+                test_gdn_zero_rows(S, 3, kda, 10, false, S/2 + 1, kind);
+                test_gdn_zero_rows(S, 3, kda, 10, true,  S/2 + 1, kind);
+            }
+            test_gdn_zero_rows(S, 9, kda, 0, false, S, "zero");
+            test_gdn_zero_rows(S, 9, kda, 0, false, 1, "zero");
+        }
     }
 
     // (after every other case: the cases above keep their random values, and their hashes, from build to build)
