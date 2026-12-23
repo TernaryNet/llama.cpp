@@ -113,6 +113,7 @@ struct case_opts {
     bool xs    = false; // an activation scale: a scalar (MUL_MAT) or one per expert (MUL_MAT_ID)
     bool exact = false; // power-of-two scales: the outputs must equal the reference exactly (see the file comment)
     int  rerun = 0;     // compute the graph this many more times: the repacked output must repeat bit for bit
+    int64_t batch = 1;  // MUL_MAT: this many matrices of ntok columns
     bool inplace = false;   // repack from the weight's own bytes (copied raw into the repack buffer first)
     bool neighbour = false; // a second weight allocated just before, repacked after the weight under test
     bool direct = false;    // the device may refuse the op (no graph places it), but computed directly it must be right
@@ -207,7 +208,7 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
     }
     ggml_tensor * wr = E ? ggml_new_tensor_3d(ctx_r, type, K, M, E) : ggml_new_tensor_2d(ctx_r, type, K, M);
     ggml_tensor * wp = E ? ggml_new_tensor_3d(ctx_p, type, K, M, E) : ggml_new_tensor_2d(ctx_p, type, K, M);
-    ggml_tensor * b  = E ? ggml_new_tensor_3d(ctx_i, GGML_TYPE_F32, K, ne11, ntok) : ggml_new_tensor_2d(ctx_i, GGML_TYPE_F32, K, ntok);
+    ggml_tensor * b  = E ? ggml_new_tensor_3d(ctx_i, GGML_TYPE_F32, K, ne11, ntok) : ggml_new_tensor_3d(ctx_i, GGML_TYPE_F32, K, ntok, opts.batch);
     ggml_tensor * ids = E ? ggml_new_tensor_2d(ctx_i, GGML_TYPE_I32, n_used, ntok) : nullptr;
     ggml_tensor * ws  = E && scale ? ggml_new_tensor_2d(ctx_i, GGML_TYPE_F32, M, E) : nullptr;
     ggml_tensor * xs  = opts.xs ? ggml_new_tensor_1d(ctx_i, GGML_TYPE_F32, E ? E : 1) : nullptr;
@@ -320,7 +321,7 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
         ggml_backend_tensor_get(or_, vr.data(), 0, ggml_nbytes(or_));
         ggml_backend_tensor_get(op_, vp.data(), 0, ggml_nbytes(op_));
         std::vector<double> mag;
-        const std::vector<double> ref = reference(type, w, K, M, E, bv, ne11, ntok, n_used, iv, sv, mag);
+        const std::vector<double> ref = reference(type, w, K, M, E, bv, ne11, ntok*opts.batch, n_used, iv, sv, mag);
         res.nmse = std::max(nmse_of(vr, ref, mag), nmse_of(vp, ref, mag));
         res.ok = (accepted || opts.direct) && canary_ok && res.nmse <= NMSE_TOL;
         if (opts.exact) {
@@ -755,6 +756,31 @@ int main(int argc, char ** argv) {
                     record(("MUL_MAT n=" + std::to_string(n) + th).c_str(), run_case(backend, repack_buft, tc.type, tc.K, 48, 0, 0, 0, n, false, rng, o));
                 }
                 record(("MUL_MAT_ID tok=1" + th).c_str(), run_case(backend, repack_buft, tc.type, tc.K, 32, 6, 4, 1, 1, false, rng, o));
+            }
+            ggml_backend_cpu_set_n_threads(backend, 4);
+        }
+        // the division among the threads, which does not depend on K: 5 groups, the last one padded, where several threads share
+        // groups and divide the columns; the groups of three matrices in one line; 3 groups of each expert, fewer than threads too
+        if (tc.K <= 1024) {
+            case_opts o;
+            o.exact = true;
+            for (int nth : {2, 5, 6, 8, 16}) {
+                ggml_backend_cpu_set_n_threads(backend, nth);
+                const std::string th = " exact " + std::to_string(nth) + " threads";
+                for (int64_t n : {1, 9, 70, 130}) {
+                    record(("MUL_MAT n=" + std::to_string(n) + " M=72" + th).c_str(),
+                           run_case(backend, repack_buft, tc.type, tc.K, 72, 0, 0, 0, n, false, rng, o));
+                }
+                o.batch = 3;
+                for (int64_t n : {1, 9, 34}) {
+                    record(("MUL_MAT n=" + std::to_string(n) + " x 3 M=72" + th).c_str(),
+                           run_case(backend, repack_buft, tc.type, tc.K, 72, 0, 0, 0, n, false, rng, o));
+                }
+                o.batch = 1;
+                for (int64_t ntok : {1, 9, 80}) {
+                    record(("MUL_MAT_ID tok=" + std::to_string(ntok) + " M=48" + th).c_str(),
+                           run_case(backend, repack_buft, tc.type, tc.K, 48, 6, 4, 1, ntok, false, rng, o));
+                }
             }
             ggml_backend_cpu_set_n_threads(backend, 4);
         }

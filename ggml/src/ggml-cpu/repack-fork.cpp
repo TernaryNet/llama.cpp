@@ -2329,6 +2329,37 @@ static void groups_dot_n(int nc, int64_t ng, const uint8_t * grp, size_t gbytes,
     }
 }
 
+// How the threads divide the groups of a product (those of all its matrices, one matrix after the other) and its columns.
+// Groups that do not divide evenly, such as 17 for 16 threads, are shared by nc threads, a part of the columns each, if that
+// makes the largest part cheaper. Which thread computes an output does not change it.
+struct division {
+    struct part {
+        int64_t g0, g1, c0, c1;  // the groups g0 .. g1 - 1 for the columns c0 .. c1 - 1
+    };
+
+    const int64_t ngroup, ncol, nth;
+    int64_t       nc = 1;
+
+    division(int64_t ngroup, int64_t ncol, int64_t nth) : ngroup(ngroup), ncol(ncol), nth(nth) {
+        // twice the cost of the largest part, in products of a group and a column: to read and decode a group costs about as
+        // much as 8 columns of it, to read a column as much as half a group of it
+        auto largest = [&](int64_t n) {
+            const int64_t g = (ngroup*n + nth - 1)/nth, c = (ncol + n - 1)/n;
+            return 2*g*c + 16*g + c;
+        };
+        for (int64_t n = 2; n <= std::min(nth, ncol); n++) {
+            if (nth % n == 0 && largest(n) < largest(nc)) {
+                nc = n;
+            }
+        }
+    }
+
+    part of(int64_t ith) const {
+        const int64_t r = ith/nc, c = ith % nc;
+        return { r*ngroup*nc/nth, (r + 1)*ngroup*nc/nth, c*ncol/nc, (c + 1)*ncol/nc };
+    }
+};
+
 template <int NPARTS, int SCALE>
 class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
     const type_desc td;
@@ -2347,12 +2378,12 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
     // last group of a weight padded to 16 rows, a scratch block of 16 rows a column. Returns the rows to copy from the
     // scratch afterwards (flush_tail), 0 for none
     static int64_t group_outs(ggml_tensor * dst, int64_t i12, int64_t g, std::vector<float *> & outs,
-                              std::vector<float> & tail) {
+                              std::vector<float> & tail, int64_t j0 = 0) {
         const int64_t rem = dst->ne[0] - g*ROWS;
         const int64_t ne11 = (int64_t) outs.size();
         if (rem >= ROWS) {
             for (int64_t i11 = 0; i11 < ne11; i11++) {
-                outs[i11] = (float *) ((char *) dst->data + i11*dst->nb[1] + i12*dst->nb[2]) + g*ROWS;
+                outs[i11] = (float *) ((char *) dst->data + (j0 + i11)*dst->nb[1] + i12*dst->nb[2]) + g*ROWS;
             }
             return 0;
         }
@@ -2362,10 +2393,10 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         }
         return rem;
     }
-    static void flush_tail(ggml_tensor * dst, int64_t i12, int64_t g, int64_t rem, const std::vector<float> & tail) {
+    static void flush_tail(ggml_tensor * dst, int64_t i12, int64_t g, int64_t rem, const std::vector<float> & tail, int64_t j0 = 0) {
         const int64_t ne11 = (int64_t) tail.size()/ROWS;
         for (int64_t i11 = 0; i11 < ne11; i11++) {
-            memcpy((float *) ((char *) dst->data + i11*dst->nb[1] + i12*dst->nb[2]) + g*ROWS, tail.data() + i11*ROWS,
+            memcpy((float *) ((char *) dst->data + (j0 + i11)*dst->nb[1] + i12*dst->nb[2]) + g*ROWS, tail.data() + i11*ROWS,
                    (size_t) rem*sizeof(float));
         }
     }
@@ -2577,27 +2608,28 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         // the last group of a 2-D weight padded to 16 rows included
         const int64_t ngroup = (ne01 + ROWS - 1)/ROWS;
         const int64_t r2     = ne12/ne02;
-        const int64_t g0 = (params->ith*ngroup)/params->nth;
-        const int64_t g1 = ((params->ith + 1)*ngroup)/params->nth;
-        // this thread's whole groups end at gw; a weight padded to 16 rows has one more group, the last thread's
-        const int64_t gw = std::min(g1, ne01/ROWS);
-        std::vector<const act_chunk *> acols(ne11);
-        std::vector<float *> outs(ne11);
+        const auto    part   = division(ne12*ngroup, ne11, params->nth).of(params->ith);
+        const int64_t nc     = part.c1 - part.c0;
+        std::vector<const act_chunk *> acols(nc);
+        std::vector<float *> outs(nc);
         std::vector<float> tail;
-        for (int64_t i12 = 0; i12 < ne12; i12++) {
+        for (int64_t i12 = part.g0/ngroup; i12*ngroup < part.g1; i12++) {
+            const int64_t g0 = std::max<int64_t>(part.g0 - i12*ngroup, 0), g1 = std::min(part.g1 - i12*ngroup, ngroup);
+            // the whole groups end at gw; a weight padded to 16 rows has one more group
+            const int64_t gw = std::min(g1, ne01/ROWS);
             const uint8_t * w = (const uint8_t *) src0->data + (i12/r2)*nb02;
-            for (int64_t i11 = 0; i11 < ne11; i11++) {
-                acols[i11] = act + (i11 + i12*ne11)*act_stride(ne00);
-                outs[i11]  = (float *) ((char *) dst->data + i11*nb1 + i12*nb2) + g0*ROWS;
+            for (int64_t j = 0; j < nc; j++) {
+                acols[j] = act + (part.c0 + j + i12*ne11)*act_stride(ne00);
+                outs[j]  = (float *) ((char *) dst->data + (part.c0 + j)*nb1 + i12*nb2) + g0*ROWS;
             }
             if (g0 < gw) {
-                groups_dot_n<NPARTS, SCALE>((int) ne11, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data());
+                groups_dot_n<NPARTS, SCALE>((int) nc, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data());
             }
             if (gw < g1) {
-                const int64_t rem = group_outs(dst, i12, gw, outs, tail);
-                group_dot_n<NPARTS, SCALE>((int) ne11, w + gw*gbytes, nsub, acols.data(), outs.data());
+                const int64_t rem = group_outs(dst, i12, gw, outs, tail, part.c0);
+                group_dot_n<NPARTS, SCALE>((int) nc, w + gw*gbytes, nsub, acols.data(), outs.data());
                 if (rem) {
-                    flush_tail(dst, i12, gw, rem, tail);
+                    flush_tail(dst, i12, gw, rem, tail, part.c0);
                 }
             }
         }
@@ -2709,18 +2741,25 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         }
 #endif
 
-        const int64_t g0 = (params->ith*ngroup)/params->nth;
-        const int64_t g1 = ((params->ith + 1)*ngroup)/params->nth;
-        // this thread's whole groups end at gw; a weight padded to 16 rows has one more group, the last thread's
-        const int64_t gw = std::min(g1, ne01/ROWS);
+        // Every expert's groups are divided among the threads, turned by one thread from one expert in use to the next: the
+        // larger parts of an uneven division are not always the same threads'
+        const int64_t nth = params->nth;
+        int64_t part = params->ith;
         std::vector<const act_chunk *> acols;
         std::vector<float *> outs, real;
         std::vector<float> tail;
         for (int64_t e = 0; e < n_as; e++) {
             const int64_t cnt = counts[e];
-            if (cnt == 0 || g0 >= g1) {
+            if (cnt == 0) {
                 continue;
             }
+            const int64_t g0 = part*ngroup/nth, g1 = (part + 1)*ngroup/nth;
+            part = (part + 1) % nth;
+            if (g0 >= g1) {
+                continue;
+            }
+            // the whole groups end at gw; a weight padded to 16 rows has one more group
+            const int64_t gw = std::min(g1, ne01/ROWS);
             acols.resize(cnt);
             outs.resize(cnt);
             const uint8_t * w = (const uint8_t *) src0->data + e*nb02;
