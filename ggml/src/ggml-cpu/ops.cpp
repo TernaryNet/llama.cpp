@@ -14387,6 +14387,145 @@ static inline float ggml_fwht_load(const ggml_fp16_t value) {
     return ggml_fp16_to_fp32(value);
 }
 
+// fork: a row's passes with several of them at a time: first those inside a vector, then up to three over whole vectors. Every element goes
+// through the additions of the loops in ggml_compute_forward_fwht_impl() in their order, so the bits are the same
+#if defined(__AVX512F__)
+#define GGML_FWHT_EPR 16
+typedef __m512 ggml_fwht_vec;
+
+static inline ggml_fwht_vec ggml_fwht_vec_load (const float * x)              { return _mm512_loadu_ps(x); }
+static inline ggml_fwht_vec ggml_fwht_vec_load (const ggml_fp16_t * x)        { return _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) x)); }
+static inline void          ggml_fwht_vec_store(float * x, ggml_fwht_vec a)   { _mm512_storeu_ps(x, a); }
+static inline ggml_fwht_vec ggml_fwht_vec_set1 (float a)                      { return _mm512_set1_ps(a); }
+static inline ggml_fwht_vec ggml_fwht_vec_mul  (ggml_fwht_vec a, ggml_fwht_vec b) { return _mm512_mul_ps(a, b); }
+static inline ggml_fwht_vec ggml_fwht_vec_add  (ggml_fwht_vec a, ggml_fwht_vec b) { return _mm512_add_ps(a, b); }
+static inline ggml_fwht_vec ggml_fwht_vec_sub  (ggml_fwht_vec a, ggml_fwht_vec b) { return _mm512_sub_ps(a, b); }
+
+// the passes of 1, 2, 4 and 8: [u + v, u - v] is [v, u] plus [u, v] times [1, -1], and a product with 1 or -1 is exact
+static inline ggml_fwht_vec ggml_fwht_vec_inner(ggml_fwht_vec a) {
+    a = _mm512_fmadd_ps(a, _mm512_setr_ps(1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1), _mm512_permute_ps(a, 0xb1));
+    a = _mm512_fmadd_ps(a, _mm512_setr_ps(1, 1, -1, -1, 1, 1, -1, -1, 1, 1, -1, -1, 1, 1, -1, -1), _mm512_permute_ps(a, 0x4e));
+    a = _mm512_fmadd_ps(a, _mm512_setr_ps(1, 1, 1, 1, -1, -1, -1, -1, 1, 1, 1, 1, -1, -1, -1, -1), _mm512_shuffle_f32x4(a, a, 0xb1));
+    a = _mm512_fmadd_ps(a, _mm512_setr_ps(1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1, -1), _mm512_shuffle_f32x4(a, a, 0x4e));
+    return a;
+}
+#elif defined(__AVX__) && defined(__F16C__)
+#define GGML_FWHT_EPR 8
+typedef __m256 ggml_fwht_vec;
+
+static inline ggml_fwht_vec ggml_fwht_vec_load (const float * x)              { return _mm256_loadu_ps(x); }
+static inline ggml_fwht_vec ggml_fwht_vec_load (const ggml_fp16_t * x)        { return _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) x)); }
+static inline void          ggml_fwht_vec_store(float * x, ggml_fwht_vec a)   { _mm256_storeu_ps(x, a); }
+static inline ggml_fwht_vec ggml_fwht_vec_set1 (float a)                      { return _mm256_set1_ps(a); }
+static inline ggml_fwht_vec ggml_fwht_vec_mul  (ggml_fwht_vec a, ggml_fwht_vec b) { return _mm256_mul_ps(a, b); }
+static inline ggml_fwht_vec ggml_fwht_vec_add  (ggml_fwht_vec a, ggml_fwht_vec b) { return _mm256_add_ps(a, b); }
+static inline ggml_fwht_vec ggml_fwht_vec_sub  (ggml_fwht_vec a, ggml_fwht_vec b) { return _mm256_sub_ps(a, b); }
+
+// the passes of 1, 2 and 4
+static inline ggml_fwht_vec ggml_fwht_vec_inner(ggml_fwht_vec a) {
+    a = GGML_F32x8_FMA(_mm256_permute_ps(a, 0xb1), a, _mm256_setr_ps(1, -1, 1, -1, 1, -1, 1, -1));
+    a = GGML_F32x8_FMA(_mm256_permute_ps(a, 0x4e), a, _mm256_setr_ps(1, 1, -1, -1, 1, 1, -1, -1));
+    a = GGML_F32x8_FMA(_mm256_permute2f128_ps(a, a, 1), a, _mm256_setr_ps(1, 1, 1, 1, -1, -1, -1, -1));
+    return a;
+}
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+#define GGML_FWHT_EPR 4
+typedef float32x4_t ggml_fwht_vec;
+
+static inline ggml_fwht_vec ggml_fwht_vec_load (const float * x)              { return vld1q_f32(x); }
+static inline ggml_fwht_vec ggml_fwht_vec_load (const ggml_fp16_t * x)        { return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(x))); }
+static inline void          ggml_fwht_vec_store(float * x, ggml_fwht_vec a)   { vst1q_f32(x, a); }
+static inline ggml_fwht_vec ggml_fwht_vec_set1 (float a)                      { return vdupq_n_f32(a); }
+static inline ggml_fwht_vec ggml_fwht_vec_mul  (ggml_fwht_vec a, ggml_fwht_vec b) { return vmulq_f32(a, b); }
+static inline ggml_fwht_vec ggml_fwht_vec_add  (ggml_fwht_vec a, ggml_fwht_vec b) { return vaddq_f32(a, b); }
+static inline ggml_fwht_vec ggml_fwht_vec_sub  (ggml_fwht_vec a, ggml_fwht_vec b) { return vsubq_f32(a, b); }
+
+// the passes of 1 and 2
+static inline ggml_fwht_vec ggml_fwht_vec_inner(ggml_fwht_vec a) {
+    static const float s1[4] = { 1, -1, 1, -1 };
+    static const float s2[4] = { 1, 1, -1, -1 };
+    a = vfmaq_f32(vrev64q_f32(a), a, vld1q_f32(s1));
+    a = vfmaq_f32(vextq_f32(a, a, 2), a, vld1q_f32(s2));
+    return a;
+}
+#endif
+
+#if defined(GGML_FWHT_EPR)
+static inline void ggml_fwht_pair(ggml_fwht_vec & a, ggml_fwht_vec & b) {
+    const ggml_fwht_vec u = a;
+    a = ggml_fwht_vec_add(u, b);
+    b = ggml_fwht_vec_sub(u, b);
+}
+
+// the passes of len, 2 len and 4 len for G vectors that lie len elements apart (one, two or three passes for G = 2, 4 and 8); the first sweep
+// over a row also loads, scales and does the passes inside the vectors
+template<int G, bool first, typename src_t>
+static inline void ggml_fwht_group(const src_t * x, float * y, int64_t len, ggml_fwht_vec scale) {
+    ggml_fwht_vec v[G];
+    for (int k = 0; k < G; k++) {
+        v[k] = ggml_fwht_vec_load(x + k*len);
+        if (first) {
+            v[k] = ggml_fwht_vec_inner(ggml_fwht_vec_mul(v[k], scale));
+        }
+    }
+    // (constant indices: the compiler keeps the vectors in registers)
+    if constexpr (G >= 2) {
+        for (int k = 0; k < G; k += 2) {
+            ggml_fwht_pair(v[k], v[k + 1]);
+        }
+    }
+    if constexpr (G >= 4) {
+        for (int k = 0; k < G; k += 4) {
+            ggml_fwht_pair(v[k],     v[k + 2]);
+            ggml_fwht_pair(v[k + 1], v[k + 3]);
+        }
+    }
+    if constexpr (G >= 8) {
+        for (int k = 0; k < 4; k++) {
+            ggml_fwht_pair(v[k], v[k + 4]);
+        }
+    }
+    for (int k = 0; k < G; k++) {
+        ggml_fwht_vec_store(y + k*len, v[k]);
+    }
+}
+
+template<int G, bool first, typename src_t>
+static void ggml_fwht_sweep(int64_t n, const src_t * x, float * y, int64_t len, ggml_fwht_vec scale) {
+    for (int64_t i = 0; i < n; i += G*len) {
+        for (int64_t j = i; j < i + len; j += GGML_FWHT_EPR) {
+            ggml_fwht_group<G, first>(x + j, y + j, len, scale);
+        }
+    }
+}
+
+// n: a power of two, GGML_FWHT_EPR or more
+template<typename src_t>
+static void ggml_fwht_row(int64_t n, const src_t * x, float * y, float scale) {
+    const ggml_fwht_vec v_scale = ggml_fwht_vec_set1(scale);
+
+    // the first sweep takes as many passes as leave three at a time to the others
+    int64_t len = GGML_FWHT_EPR;
+    while (len < n) {
+        len *= 8;
+    }
+    int64_t G = 8*n/len;
+    if (n == GGML_FWHT_EPR) {
+        G = 1;
+        ggml_fwht_sweep<1, true>(n, x, y, GGML_FWHT_EPR, v_scale);
+    } else if (G == 2) {
+        ggml_fwht_sweep<2, true>(n, x, y, GGML_FWHT_EPR, v_scale);
+    } else if (G == 4) {
+        ggml_fwht_sweep<4, true>(n, x, y, GGML_FWHT_EPR, v_scale);
+    } else {
+        ggml_fwht_sweep<8, true>(n, x, y, GGML_FWHT_EPR, v_scale);
+    }
+    for (len = G*GGML_FWHT_EPR; len < n; len *= 8) {
+        ggml_fwht_sweep<8, false>(n, y, y, len, v_scale);
+    }
+}
+#endif
+
 template<typename src_t>
 static void ggml_compute_forward_fwht_impl(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
@@ -14421,6 +14560,14 @@ static void ggml_compute_forward_fwht_impl(const ggml_compute_params * params, g
 
         const src_t * src_row = (const src_t *) ((const char *) src1->data + i11 * nb11 + i12 * nb12 + i13 * nb13);
         float * dst_row = (float *) ((char *) dst->data + i11 * nb1 + i12 * nb2 + i13 * nb3);
+
+#if defined(GGML_FWHT_EPR)
+        // fork: several passes at a time
+        if (n >= GGML_FWHT_EPR) {
+            ggml_fwht_row(n, src_row, dst_row, scale);
+            continue;
+        }
+#endif
 
         for (int64_t j = 0; j < n; j++) {
             dst_row[j] = ggml_fwht_load(src_row[j]) * scale;
