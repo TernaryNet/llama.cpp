@@ -803,8 +803,9 @@ ggml_float ggml_vec_soft_max_f32(const int n, float * y, const float * x, float 
     const int vlen = svcntw();
     for (; i < n; i += vlen) {
         const svbool_t pg = svwhilelt_b32_s32(i, n);
+        // fork: svdup_n_f32(max), see ggml_v_expf
         svfloat32_t val = ggml_v_expf(pg, svsub_f32_x(pg, svld1_f32(pg, x + i),
-                                                svdup_n_f32_x(pg, max)));
+                                                svdup_n_f32(max)));
         svst1_f32(pg, y + i, val);
         sum += (ggml_float)svaddv_f32(pg, val);
     }
