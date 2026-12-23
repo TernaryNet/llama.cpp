@@ -323,6 +323,34 @@ static void ggml_compute_forward_dup_to_q(
     }
 }
 
+// fork: rows of sizeof(T) to 2*sizeof(T) bytes: the first and the last sizeof(T) bytes of each
+template <typename T>
+static void ggml_copy_rows_short(char * y, size_t nby, const char * x, size_t nbx, size_t row_size, int64_t n_rows) {
+    const size_t last = row_size - sizeof(T);
+    for (int64_t r = 0; r < n_rows; r++) {
+        T a;
+        T b;
+        memcpy(&a, x + r*nbx,        sizeof(T));
+        memcpy(&b, x + r*nbx + last, sizeof(T));
+        memcpy(y + r*nby,        &a, sizeof(T));
+        memcpy(y + r*nby + last, &b, sizeof(T));
+    }
+}
+
+// fork: copy n_rows rows of row_size bytes, nbx bytes apart in x and nby bytes apart in y. A row of a few values, as in the state of
+// a short convolution, takes less time than a call of memcpy
+static void ggml_copy_rows(char * y, size_t nby, const char * x, size_t nbx, size_t row_size, int64_t n_rows) {
+    if (row_size >= 4 && row_size <= 8) {
+        ggml_copy_rows_short<uint32_t>(y, nby, x, nbx, row_size, n_rows);
+    } else if (row_size > 8 && row_size <= 16) {
+        ggml_copy_rows_short<uint64_t>(y, nby, x, nbx, row_size, n_rows);
+    } else {
+        for (int64_t r = 0; r < n_rows; r++) {
+            memcpy(y + r*nby, x + r*nbx, row_size);
+        }
+    }
+}
+
 static void ggml_concat_copy_rows(char * y, size_t nby, const ggml_tensor * src, const char * x, size_t nbx, int64_t n, int64_t n_rows);
 
 // A simplified version of ggml_compute_forward_dup that doesn't do float upcasting, and just plain old memcpy.
@@ -361,19 +389,16 @@ static void ggml_compute_forward_dup_bytes(
         const size_t rs = ggml_row_size(src0->type, ne00);
         for (int64_t i03 = 0; i03 < ne03; i03++) {
             for (int64_t i02 = 0; i02 < ne02; i02++) {
-                for (int64_t i01 = ir0; i01 < ir1; i01++) {
-                    memcpy(
-                        ((char *)  dst->data + i01*nb1  + i02*nb2  + i03*nb3),
-                        ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03),
-                        rs);
-                }
+                ggml_copy_rows(
+                    ((char *)  dst->data + ir0*nb1  + i02*nb2  + i03*nb3), nb1,
+                    ((char *) src0->data + ir0*nb01 + i02*nb02 + i03*nb03), nb01,
+                    rs, ir1 - ir0);
             }
         }
         return;
     }
 
     if (ggml_is_contiguous(dst)) {
-        size_t id = 0;
         char * dst_ptr = (char *) dst->data;
         const size_t rs = ne00 * type_size;
 
@@ -381,13 +406,8 @@ static void ggml_compute_forward_dup_bytes(
             // src0 is contiguous on first dimension, copy by rows
             for (int64_t i03 = 0; i03 < ne03; i03++) {
                 for (int64_t i02 = 0; i02 < ne02; i02++) {
-                    id += rs * ir0;
-                    for (int64_t i01 = ir0; i01 < ir1; i01++) {
-                        const char * src0_ptr = (char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03;
-                        memcpy(dst_ptr + id, src0_ptr, rs);
-                        id += rs;
-                    }
-                    id += rs * (ne01 - ir1);
+                    const char * src0_ptr = (char *) src0->data + ir0*nb01 + i02*nb02 + i03*nb03;
+                    ggml_copy_rows(dst_ptr + ((i03*ne02 + i02)*ne01 + ir0)*rs, rs, src0_ptr, nb01, rs, ir1 - ir0);
                 }
             }
         } else {
@@ -2030,10 +2050,7 @@ static void ggml_concat_copy_rows(char * y, size_t nby, const ggml_tensor * src,
     const size_t es = ggml_type_size(src->type);
 
     if (src->nb[0] == es) {
-        const size_t row_size = ggml_row_size(src->type, n);
-        for (int64_t r = 0; r < n_rows; r++) {
-            memcpy(y + r*nby, x + r*nbx, row_size);
-        }
+        ggml_copy_rows(y, nby, x, nbx, ggml_row_size(src->type, n), n_rows);
         return;
     }
 
@@ -2071,11 +2088,14 @@ void ggml_compute_forward_concat(
     const int64_t ir0 = dr*params->ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
+    // short rows: 8 KB of them
+    const int64_t tile = MAX(GGML_CONCAT_TILE, (int64_t) (8192/MAX(nb1, 1)));
+
     for (int64_t ir = ir0; ir < ir1; ) {
         int64_t i[4] = { 0, ir % ne1, (ir/ne1) % ne2, ir/(ne1*ne2) };
 
         // a tile of consecutive rows sharing i2, i3 and their source
-        int64_t nt = MIN(MIN(ir1 - ir, ne1 - i[1]), GGML_CONCAT_TILE);
+        int64_t nt = MIN(MIN(ir1 - ir, ne1 - i[1]), tile);
         if (dim == 1 && i[1] < ne01) {
             nt = MIN(nt, ne01 - i[1]);
         }
@@ -10074,20 +10094,142 @@ static void ggml_flash_attn_ext_reduce_partials(
 
 #if defined(SIMD_GEMM_ROWS)
 
+// fork: the scores of a tile (see below) in the vectors of the matrix kernels. GGML_FA_VEC_EXP: where vec.h has the
+// exponential function for these vectors
+#if !defined(GEMM_F32_VEC)
+    // (no vector kernels)
+#elif defined(__AVX512F__)
+    #define GGML_FA_VEC_MIN(a, b) _mm512_min_ps(a, b)
+    #define GGML_FA_VEC_MAX(a, b) _mm512_max_ps(a, b)
+    #define GGML_FA_VEC_ADD(a, b) _mm512_add_ps(a, b)
+    #define GGML_FA_VEC_SUB(a, b) _mm512_sub_ps(a, b)
+    #define GGML_FA_VEC_MUL(a, b) _mm512_mul_ps(a, b)
+    #define GGML_FA_VEC_REDUCE_MAX(x) _mm512_reduce_max_ps(x)
+    #if defined(__AVX512DQ__)
+        #define GGML_FA_VEC_EXP(x)    ggml_v_expf(x)
+    #endif
+#elif defined(__AVX__)
+    #define GGML_FA_VEC_MIN(a, b) _mm256_min_ps(a, b)
+    #define GGML_FA_VEC_MAX(a, b) _mm256_max_ps(a, b)
+    #define GGML_FA_VEC_ADD(a, b) _mm256_add_ps(a, b)
+    #define GGML_FA_VEC_SUB(a, b) _mm256_sub_ps(a, b)
+    #define GGML_FA_VEC_MUL(a, b) _mm256_mul_ps(a, b)
+    #define GGML_FA_VEC_REDUCE_MAX(x) ggml_fa_reduce_max(_mm_max_ps(_mm256_castps256_ps128(x), _mm256_extractf128_ps(x, 1)))
+    #if defined(__AVX2__) && defined(__FMA__)
+        #define GGML_FA_VEC_EXP(x)    ggml_v_expf(x)
+    #endif
+#elif defined(__SSE2__)
+    #define GGML_FA_VEC_MIN(a, b) _mm_min_ps(a, b)
+    #define GGML_FA_VEC_MAX(a, b) _mm_max_ps(a, b)
+    #define GGML_FA_VEC_ADD(a, b) _mm_add_ps(a, b)
+    #define GGML_FA_VEC_SUB(a, b) _mm_sub_ps(a, b)
+    #define GGML_FA_VEC_MUL(a, b) _mm_mul_ps(a, b)
+    #define GGML_FA_VEC_REDUCE_MAX(x) ggml_fa_reduce_max(x)
+    #define GGML_FA_VEC_EXP(x)    ggml_v_expf(x)
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    #define GGML_FA_VEC_MIN(a, b) vminnmq_f32(a, b)
+    #define GGML_FA_VEC_MAX(a, b) vmaxq_f32(a, b)
+    #define GGML_FA_VEC_ADD(a, b) vaddq_f32(a, b)
+    #define GGML_FA_VEC_SUB(a, b) vsubq_f32(a, b)
+    #define GGML_FA_VEC_MUL(a, b) vmulq_f32(a, b)
+    #define GGML_FA_VEC_REDUCE_MAX(x) vmaxvq_f32(x)
+    #if !defined(__ARM_FEATURE_SVE)
+        #define GGML_FA_VEC_EXP(x)    ggml_v_expf(x)
+    #endif
+#endif
+
+#if defined(GGML_FA_VEC_MAX) && defined(__SSE2__)
+static inline float ggml_fa_reduce_max(__m128 x) {
+    x = _mm_max_ps(x, _mm_movehl_ps(x, x));
+    x = _mm_max_ss(x, _mm_shuffle_ps(x, x, 1));
+    return _mm_cvtss_f32(x);
+}
+#endif
+
+static constexpr int GGML_FA_KV = 64; // the most cells of a tile
+
+// x[j] = x[j]*scale for j < n, -INFINITY for the others of GGML_FA_KV. Returns the maximum
+static inline float ggml_fa_scale_max(float * x, const int n, const float scale) {
+    static constexpr int N = GGML_FA_KV;
+#if defined(GGML_FA_VEC_MAX)
+    static constexpr int EPR = GEMM_F32_EPR;
+
+    // INFINITY for the n elements, -INFINITY after them
+    #define GGML_FA_X8(x)  x, x, x, x, x, x, x, x
+    #define GGML_FA_X64(x) GGML_FA_X8(GGML_FA_X8(x))
+    static const float limits[2*N] = { GGML_FA_X64(INFINITY), GGML_FA_X64(-INFINITY) };
+    #undef GGML_FA_X8
+    #undef GGML_FA_X64
+
+    const float      * lim = limits + N - n;
+    const GEMM_F32_VEC vs  = GEMM_F32_VEC_SET1(scale);
+
+    // the elements after the n are not set and may be NaN: the minimum has to be the limit then (on x86 it is the second
+    // value, FMINNM gives the number)
+    GEMM_F32_VEC max[4];
+    for (int j = 0; j < N; j += 4*EPR) {
+        for (int r = 0; r < 4; ++r) {
+            const int i = j + r*EPR;
+            const GEMM_F32_VEC y = GGML_FA_VEC_MIN(GGML_FA_VEC_MUL(GEMM_F32_VEC_LOAD(x + i), vs), GEMM_F32_VEC_LOAD(lim + i));
+            GEMM_F32_VEC_STORE(x + i, y);
+            max[r] = j == 0 ? y : GGML_FA_VEC_MAX(max[r], y);
+        }
+    }
+    return GGML_FA_VEC_REDUCE_MAX(GGML_FA_VEC_MAX(GGML_FA_VEC_MAX(max[0], max[1]), GGML_FA_VEC_MAX(max[2], max[3])));
+#else
+    float res = -INFINITY;
+    for (int j = 0; j < N; ++j) {
+        x[j] = j < n ? x[j]*scale : -INFINITY;
+        res  = MAX(res, x[j]);
+    }
+    return res;
+#endif
+}
+
+// x[j] = exp(x[j] - max) for GGML_FA_KV elements. Returns their sum
+static inline float ggml_fa_exp(float * x, const float max) {
+    static constexpr int N = GGML_FA_KV;
+#if defined(GGML_FA_VEC_EXP)
+    static constexpr int EPR = GEMM_F32_EPR;
+
+    const GEMM_F32_VEC vm = GEMM_F32_VEC_SET1(max);
+
+    GEMM_F32_VEC sum[4];
+    for (int j = 0; j < N; j += 4*EPR) {
+        for (int r = 0; r < 4; ++r) {
+            const int i = j + r*EPR;
+            const GEMM_F32_VEC y = GGML_FA_VEC_EXP(GGML_FA_VEC_SUB(GEMM_F32_VEC_LOAD(x + i), vm));
+            GEMM_F32_VEC_STORE(x + i, y);
+            sum[r] = j == 0 ? y : GGML_FA_VEC_ADD(sum[r], y);
+        }
+    }
+    float s[4];
+    simd_gemm_hsum4(sum[0], sum[1], sum[2], sum[3], s);
+    return (s[0] + s[1]) + (s[2] + s[3]);
+#else
+    return (float) ggml_vec_soft_max_f32(N, x, x, max);
+#endif
+}
+
 // fork: attention with the query rows of a K/V head side by side
 //
 // The rows of q (heads and tokens) that read the same K/V head run together over tiles of its cells: a row of K or V is
-// read once for some or all of them, and the scores are dot products of whole rows of K. The cells that the mask hides
-// from a row of q are left out.
+// read once for some or all of them, and the scores are dot products of whole rows of K. A tile has the next cells that
+// the mask leaves open to a row of q, up to 64 of them, however far they are apart.
 //
 // The rounding: a row of q has sums of its own for every tile, relative to the maximum of its scores there. They are added
-// up in the order of the tiles, scaled to the maximum so far (a running softmax). So its output has the same bits at any
-// thread count, with any other tokens in the batch and with any number of hidden cells.
+// up in the order of the tiles, scaled to the maximum so far (a running softmax). Where a row's tiles end depends on its
+// mask alone, and hidden cells behind its last open one don't matter. So its output has the same bits at any thread count,
+// with any other tokens in the batch and in a cache of any size.
 struct ggml_fa_grouped {
-    static constexpr int64_t KV       = 64;  // cells of a tile: the bits of a uint64_t
-    static constexpr int64_t EPR      = 16;  // rows are padded to a multiple of this, the scores of a tile too
-    static constexpr int64_t MAX_ROWS = 264; // rows of q in a chunk of work
-    static constexpr int64_t MAX_SUMS = 65536; // sums of single tiles in memory
+    static constexpr int64_t KV       = GGML_FA_KV; // also the cells of a word of the mask, the bits of a uint64_t
+    static constexpr int64_t EPR      = 16;         // rows are padded to a multiple of this
+    static constexpr int64_t KX       = KV + EPR;   // from the scores of a row to those of the next (the kernels write past 64)
+    static constexpr int64_t MAX_ROWS = 264;        // rows of q in a chunk of work
+    static constexpr int64_t MAX_SUMS = 65536;      // sums of single tiles in memory
+    static constexpr int64_t MAX_COPY = 128;        // rows of K or V in memory, padded and in F32
+    static constexpr int64_t MAX_PART = 16*1024;    // bytes of K or V that many rows of q read before the next ones
+    static constexpr int64_t MIN_USE  = 40;         // rows of q a cell from which those with different cells run together
 
     ggml_tensor * dst;
 
@@ -10102,20 +10244,22 @@ struct ggml_fa_grouped {
     int64_t DKP; // the padded sizes of a row
     int64_t DVP;
 
-    bool v_is_k; // one tensor for both
+    bool v_is_k;   // one tensor for both
+    bool in_place; // the kernels read the rows of K and V where they are
 
     int64_t n_token;
     int64_t n_cell;
     int64_t n_group;  // rows of q that read a K/V head: [head, token]
     int64_t n_row;    // rows of q:                      [n_group, K/V head, stream]
     int64_t n_mask;   // rows of the mask:               [token, head, stream]
+    int64_t n_word;   // words of a row of the mask
 
-    int64_t n_tile;
-
-    // the work: blocks of rows, times the tiles if there are few rows for the threads
+    // the work: blocks of rows, times ranges of words if there are few rows for the threads
     bool    split;
     int64_t n_block;
     int64_t block;    // rows of a block
+    int64_t n_range;
+    int64_t range;    // words of a range
 
     // floats of the sums of a row: those of V, the maximum of the scores, the sum of the softmax
     int64_t n_sum;
@@ -10127,13 +10271,62 @@ struct ggml_fa_grouped {
     // a row of q and what belongs to it
     struct row {
         const float       * q;
-        const uint64_t    * open; // the cells of each tile that the mask leaves open, a bit each
+        const uint64_t    * open; // the cells that the mask leaves open, a bit each
         const ggml_fp16_t * mask;
         const float       * bias;
         const int32_t     * bins;
         float               slope;
         float             * sum;
     };
+
+    // a tile of a row of the mask
+    struct tile {
+        int64_t i0;        // the word where it starts, n_word: there is none
+        int64_t i1;        // the word after its last cell
+        int64_t next;      // where the next tile starts
+        int     n;         // its cells
+        bool    listed;    // cells is set
+        int32_t cells[KV];
+    };
+
+    // rows of q that have the same cells in their tile
+    struct group {
+        const row * rows;
+        int         n_rows;
+        tile     ** t;
+        float     * x; // their scores     [KX, n_rows]
+        float     * y; // their sums of V  [n_sum, n_rows]
+        int         j; // cells that are done
+    };
+
+    // K or V of a K/V head
+    struct head {
+        const char    * data;
+        size_t          nb;
+        const int32_t * rows; // the rows of the cells if they are not in order
+        int64_t         D;
+        int64_t         DP;
+
+        const void * row(const int64_t c) const {
+            if (!rows) {
+                return data + c*nb;
+            }
+            // (the mask hides the padding of kv_rows)
+            GGML_ASSERT(rows[c] >= 0);
+            return data + rows[c]*nb;
+        }
+    };
+
+    head get_head(const ggml_tensor * kv, const int64_t ig, const int64_t DP) const {
+        const int64_t s = ig/kv->ne[2];
+        head h;
+        h.data = (const char *) kv->data + ig%kv->ne[2]*kv->nb[2] + (s*kv->ne[3]/q->ne[3])*kv->nb[3];
+        h.nb   = kv->nb[1];
+        h.rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + s*kv_rows->nb[1]) : nullptr;
+        h.D    = kv->ne[0];
+        h.DP   = DP;
+        return h;
+    }
 
     ggml_fa_grouped(ggml_tensor * dst, const int nth) : dst(dst) {
         q         = dst->src[0];
@@ -10147,25 +10340,30 @@ struct ggml_fa_grouped {
         DKP = GGML_PAD(k->ne[0], EPR);
         DVP = GGML_PAD(v->ne[0], EPR);
 
-        v_is_k = k->data == v->data && ggml_are_same_shape(k, v) && ggml_are_same_stride(k, v);
+        v_is_k   = k->data == v->data && ggml_are_same_shape(k, v) && ggml_are_same_stride(k, v);
+        in_place = DKP == k->ne[0] && DVP == v->ne[0] && (k->type == GGML_TYPE_F32 || GEMM_ROWS_F16);
 
         n_token = q->ne[1];
         n_cell  = kv_rows ? kv_rows->ne[0] : k->ne[1];
         n_group = q->ne[2]/k->ne[2]*n_token;
         n_row   = q->ne[2]*n_token*q->ne[3];
         n_mask  = mask ? n_token*mask->ne[2]*q->ne[3] : 0;
+        n_word  = (n_cell + KV - 1)/KV;
         n_sum   = DVP + EPR;
-        n_tile  = (n_cell + KV - 1)/KV;
 
-        // Few rows for the threads: the tiles are shared out too, and their sums added up afterwards. That gives the same bits.
-        split = nth > 1 && n_tile > 1 && n_row < 32*nth && n_row*n_tile <= MAX_SUMS;
+        // Few rows for the threads: the cells are shared out too, and the sums of their tiles added up afterwards. That
+        // gives the same bits.
+        split = nth > 1 && n_word > 1 && n_row < 32*nth && n_row*n_word <= MAX_SUMS;
 
         // two chunks a thread, or four of them if they are large: whole K/V heads or whole blocks of the kernels
-        const int64_t n_all   = split ? n_row*n_tile : n_row;
+        const int64_t n_all   = split ? n_row*n_word : n_row;
         const int64_t n_chunk = nth == 1 ? 1 : n_all < 256*nth ? 2*nth : 4*nth;
-        const int64_t n       = MIN((n_all + n_chunk - 1)/n_chunk, MAX_ROWS);
-        block   = n >= n_group ? n/n_group*n_group : MIN(MAX(n/GEMM_ROWS_RM, 1)*GEMM_ROWS_RM, n_group);
+        const int64_t n       = (n_all + n_chunk - 1)/n_chunk;
+        const int64_t n_max   = MIN(n, split ? MIN(n_group, MAX_ROWS) : MAX_ROWS);
+        block   = n_max >= n_group ? n_max/n_group*n_group : MIN(MAX(n_max/GEMM_ROWS_RM, 1)*GEMM_ROWS_RM, n_group);
         n_block = (n_row + block - 1)/block;
+        range   = split ? MAX(n/block, 1) : n_word;
+        n_range = (n_word + range - 1)/range;
 
         scale         = ggml_get_op_params_f32(dst, 0);
         max_bias      = ggml_get_op_params_f32(dst, 1);
@@ -10184,27 +10382,49 @@ struct ggml_fa_grouped {
             k->ne[2] == v->ne[2] && k->ne[3] == v->ne[3];
     }
 
-    // floats of the tiles of a thread: K, V, rows of q, scores and mask
-    int64_t tile_size() const {
-        return KV*(DKP + DVP) + (DKP != k->ne[0] ? MAX_ROWS*DKP : 0) + GEMM_ROWS_RM*KV + KV;
+    // The memory of a thread: copies of rows of K and V, the scores and the sums of V of a tile, padded rows of q, the tiles
+    // of the rows of the mask
+    struct memory {
+        float * copy;
+        float * x;
+        float * y;
+        float * q;
+        tile  * tiles;
+    };
+
+    static constexpr int64_t TILES_SIZE = GGML_PAD((MAX_ROWS + 1)*sizeof(tile), CACHE_LINE_SIZE)/sizeof(float);
+
+    // in floats
+    int64_t buf_size() const {
+        return MAX_COPY*MAX(DKP, DVP) + MAX_ROWS*(KX + n_sum) + (DKP != k->ne[0] ? MAX_ROWS*DKP : 0) + TILES_SIZE;
+    }
+
+    memory get_memory(float * buf) const {
+        memory mem;
+        mem.copy  = buf;
+        mem.x     = mem.copy + MAX_COPY*MAX(DKP, DVP);
+        mem.y     = mem.x    + MAX_ROWS*KX;
+        mem.q     = mem.y    + MAX_ROWS*n_sum;
+        mem.tiles = (tile *) (buf + buf_size() - TILES_SIZE);
+        return mem;
     }
 
     // enough for nth threads or fewer
     size_t work_size(const int nth) const {
-        const int64_t n_sums = MAX(split ? n_row*n_tile : 0, nth*MAX_ROWS);
-        return CACHE_LINE_SIZE*(nth + 2) + sizeof(uint64_t)*n_mask*n_tile + sizeof(float)*(nth*tile_size() + n_sums*n_sum);
+        const int64_t n_sums = MAX(split ? n_row*n_word : 0, nth*MAX_ROWS);
+        return CACHE_LINE_SIZE*(nth + 2) + sizeof(uint64_t)*n_mask*n_word + sizeof(float)*(nth*buf_size() + n_sums*n_sum);
     }
 
     const ggml_fp16_t * mask_row(const int64_t t, const int64_t h, const int64_t s) const {
         return (const ggml_fp16_t *) ((const char *) mask->data + t*mask->nb[1] + (h%mask->ne[2])*mask->nb[2] + (s%mask->ne[3])*mask->nb[3]);
     }
 
-    // the open cells of the tiles i0 .. i1 of all rows of the mask [n_tile, n_mask]. Returns whether the mask is 0 there.
+    // the open cells in the words i0 .. i1 of all rows of the mask [n_word, n_mask]. Returns whether the mask is 0 there.
     bool find_open(const int64_t i0, const int64_t i1, uint64_t * open) const {
         ggml_fp16_t nonzero = 0;
         for (int64_t i = i0; i < i1; ++i) {
-            const int64_t im = i/n_tile;
-            const int64_t ic = i%n_tile*KV;
+            const int64_t im = i/n_word;
+            const int64_t ic = i%n_word*KV;
             const int64_t s  = im/(n_mask/q->ne[3]);
             const int64_t n  = MIN(KV, n_cell - ic);
 
@@ -10238,106 +10458,121 @@ struct ggml_fa_grouped {
         return nonzero == 0;
     }
 
-    // Pointers to the rows of a head of K or V in some cells of a tile: padded, converted to F32 or copied to buf where they
-    // are not. Returns whether they are left in F16.
-    bool load_rows(const ggml_tensor * kv, const int64_t s, const int64_t ik2, const int64_t ic, const uint64_t cells, const bool keep_f16,
-            float * buf, const void ** res) const {
-        const int64_t D  = kv->ne[0];
-        const int64_t DP = GGML_PAD(D, EPR);
-
-        const char    * data = (const char *) kv->data + ik2*kv->nb[2] + (s*kv->ne[3]/q->ne[3])*kv->nb[3];
-        const int32_t * rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + s*kv_rows->nb[1]) + ic : nullptr;
-
-        const bool f16  = kv->type == GGML_TYPE_F16;
-        const bool keep = D == DP && (!f16 || keep_f16);
-
-        for (int64_t i = 0; i < KV; ++i) {
-            if (!((cells >> i) & 1)) {
-                continue;
-            }
-            // (the mask hides the padding of kv_rows)
-            GGML_ASSERT(!rows || rows[i] >= 0);
-            const char * x = data + (rows ? rows[i] : ic + i)*kv->nb[1];
-            if (keep) {
-                res[i] = x;
-                continue;
-            }
-            float * y = buf + i*DP;
-            if (f16) {
-                ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) x, y, D);
-            } else {
-                memcpy(y, x, D*sizeof(float));
-            }
-            for (int64_t j = D; j < DP; ++j) {
-                y[j] = 0.0f;
-            }
-            res[i] = y;
-        }
-        return keep && f16;
+    static int count(const uint64_t bits) {
+        return (int) std::bitset<KV>(bits).count();
     }
 
-    // The scores x of a row in n cells of a tile: from the dot products to what the softmax takes, padded with -INFINITY.
-    // Returns their maximum.
-    float finish_scores(const row & r, const int64_t ic, const uint8_t * cells, const int64_t n, const bool mask_zero, float * x, float * buf) const {
-        ggml_vec_scale_f32((int) n, x, scale);
-        if (logit_softcap != 0.0f) {
-            ggml_vec_tanh_f32((int) n, x, x);
-            ggml_vec_scale_f32((int) n, x, logit_softcap);
-        }
+    // the zeros below the lowest one
+    static int lowest(const uint64_t bits) {
+#if defined(__GNUC__)
+        return __builtin_ctzll(bits);
+#else
+        return count(~bits & (bits - 1));
+#endif
+    }
 
-        if (r.mask && (!mask_zero || bias)) {
-            for (int64_t j = 0; j < n; ++j) {
-                buf[j] = GGML_CPU_FP16_TO_FP32(r.mask[ic + cells[j]]);
-            }
-            if (bias) {
-                for (int64_t j = 0; j < n; ++j) {
-                    const int32_t bin = r.bins[ic + cells[j]];
-                    GGML_ASSERT(bin >= 0 && bin < bias->ne[0]);
-                    buf[j] += r.bias[bin];
+    // word i of a row of the mask
+    uint64_t word(const uint64_t * open, const int64_t i) const {
+        return open ? open[i] : ~(uint64_t) 0 >> (KV - MIN(KV, n_cell - i*KV));
+    }
+
+    // the tile of a row that starts in word i: the next words join it while the open cells of all of them fit in
+    void find_tile(const uint64_t * open, const int64_t i, tile & t) const {
+        t.i0   = i;
+        t.i1   = i + 1;
+        t.next = i + 1;
+        t.n    = count(word(open, i));
+        t.listed = false;
+        for (; t.next < n_word; ++t.next) {
+            const int m = count(word(open, t.next));
+            if (m > 0) {
+                if (t.n + m > KV) {
+                    break;
                 }
-            }
-            for (int64_t j = 0; j < n; ++j) {
-                x[j] += buf[j]*r.slope;
-            }
-        }
-
-        const int64_t np = GGML_PAD(n, EPR);
-        for (int64_t j = n; j < np; ++j) {
-            x[j] = -INFINITY;
-        }
-
-        float m[EPR];
-        memcpy(m, x, sizeof(m));
-        for (int64_t j0 = EPR; j0 < np; j0 += EPR) {
-            for (int64_t j = 0; j < EPR; ++j) {
-                m[j] = MAX(m[j], x[j0 + j]);
+                t.n += m;
+                t.i1 = t.next + 1;
             }
         }
-        float res = m[0];
-        for (int64_t j = 1; j < EPR; ++j) {
-            res = MAX(res, m[j]);
-        }
-        return res;
     }
 
-    // the sums of the rows r0 .. r1 (a chunk of them) over the tiles i0 .. i1
-    void compute(const int64_t r0, const int64_t r1, const int64_t i0, const int64_t i1, const uint64_t * open, const bool mask_zero,
-            float * sums, float * tile) const {
-        float * buf_q = tile + KV*(DKP + DVP) + GEMM_ROWS_RM*KV + KV;
-
-        row rows[MAX_ROWS];
-        for (int64_t r = r0; r < r1; ++r) {
-            rows[r - r0] = get_row(r, open, sums + (r - r0)*n_sum, buf_q + (r - r0)*DKP);
-            clear(rows[r - r0].sum);
+    void next_tile(const uint64_t * open, tile & t) const {
+        if (t.next < n_word) {
+            find_tile(open, t.next, t);
+        } else {
+            t.i0 = n_word;
         }
+    }
 
-        for (int64_t it = i0; it < i1; ++it) {
-            for (int64_t ra = r0; ra < r1; ) {
-                const int64_t rb = MIN((ra/n_group + 1)*n_group, r1);
-                compute_tile(ra/n_group, rows + ra - r0, (int) (rb - ra), it, mask_zero, tile);
-                ra = rb;
+    // the first tile of a row that starts in word i or after it
+    void first_tile(const uint64_t * open, const int64_t i, tile & t) const {
+        t.next = 0;
+        while (t.next < n_word && word(open, t.next) == 0) {
+            ++t.next;
+        }
+        do {
+            next_tile(open, t);
+        } while (t.i0 < i);
+    }
+
+    void list_cells(const uint64_t * open, tile & t) const {
+        if (t.listed) {
+            return;
+        }
+        t.listed = true;
+        if (t.n == KV && t.i1 == t.i0 + 1) {
+            for (int j = 0; j < KV; ++j) {
+                t.cells[j] = (int32_t) (t.i0*KV + j);
+            }
+            return;
+        }
+        int n = 0;
+        for (int64_t i = t.i0; i < t.i1; ++i) {
+            for (uint64_t bits = word(open, i); bits != 0; bits &= bits - 1) {
+                t.cells[n++] = (int32_t) (i*KV + lowest(bits));
             }
         }
+    }
+
+    // a row of K or V, padded and in F32: where it is or in y
+    const void * load_row(const head & h, const int64_t c, float * y) const {
+        const void * x = h.row(c);
+        if (k->type == GGML_TYPE_F16) {
+            ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) x, y, h.D);
+        } else if (h.D == h.DP) {
+            return x;
+        } else {
+            memcpy(y, x, h.D*sizeof(float));
+        }
+        for (int64_t j = h.D; j < h.DP; ++j) {
+            y[j] = 0.0f;
+        }
+        return y;
+    }
+
+    // from the products x of a row in the cells of a tile to its scores. Returns their maximum
+    float finish_scores(const row & r, const tile & t, const bool mask_zero, float * x) const {
+        const int n = t.n;
+
+        float last = scale; // the factor of the last step
+        if (logit_softcap != 0.0f) {
+            ggml_vec_scale_f32(n, x, scale);
+            ggml_vec_tanh_f32(n, x, x);
+            last = logit_softcap;
+        }
+        if (r.mask && (!mask_zero || bias)) {
+            ggml_vec_scale_f32(n, x, last);
+            last = 1.0f;
+            for (int j = 0; j < n; ++j) {
+                float y = GGML_CPU_FP16_TO_FP32(r.mask[t.cells[j]]);
+                if (bias) {
+                    const int32_t bin = r.bins[t.cells[j]];
+                    GGML_ASSERT(bin >= 0 && bin < bias->ne[0]);
+                    y += r.bias[bin];
+                }
+                x[j] += y*r.slope;
+            }
+        }
+        return ggml_fa_scale_max(x, n, last);
     }
 
     void clear(float * sum) const {
@@ -10345,33 +10580,39 @@ struct ggml_fa_grouped {
         sum[DVP] = -INFINITY;
     }
 
-    // The maximum m of the scores and the sum s of the softmax of the next tile join those of the row. Returns what the
-    // sums of V are scaled with: a those of the row, b those of the tile
-    void join(float * sum, const float m, const float s, float & a, float & b) const {
+    // The next tile joins the sums of a row: x are its sums of V, m the maximum of its scores and s the sum of its softmax
+    void join(float * sum, const float * x, const float m, const float s) const {
+        // (every score is -INFINITY)
+        if (m == -INFINITY) {
+            return;
+        }
         float & M = sum[DVP];
         float & S = sum[DVP + 1];
+
+        float a = 1.0f;
+        float b = 1.0f;
         if (m > M) {
             a = expf(M - m);
-            b = 1.0f;
             S = S*a + s;
             M = m;
         } else {
-            a = 1.0f;
             b = expf(m - M);
             S = S + s*b;
         }
+        simd_gemm_rows_join(sum, x, a, b, (int) DVP);
     }
 
-    // adds the sums of single tiles in order
-    void add_tiles(float * sum, const float * tiles, const int64_t stride) const {
-        for (int64_t it = 0; it < n_tile; ++it) {
-            const float * x = tiles + it*stride;
-            if (x[DVP] != -INFINITY) {
-                float a;
-                float b;
-                join(sum, x[DVP], x[DVP + 1], a, b);
-                simd_gemm_rows_join(sum, x, a, b, (int) DVP);
-            }
+    // (split) the sums of the tile of a row that starts in word i, sums: those of its first word
+    float * tile_sum(float * sums, const int64_t i) const {
+        return sums + i*n_row*n_sum;
+    }
+
+    // (split) adds the sums of the single tiles of a row in their order
+    void add_tiles(float * sum, const uint64_t * open, float * sums) const {
+        tile t;
+        for (first_tile(open, 0, t); t.i0 < n_word; next_tile(open, t)) {
+            const float * x = tile_sum(sums, t.i0);
+            join(sum, x, x[DVP], x[DVP + 1]);
         }
     }
 
@@ -10393,7 +10634,7 @@ struct ggml_fa_grouped {
             x.q = buf;
         }
         if (mask) {
-            x.open = open + (h%mask->ne[2]*n_token + t + s*(n_mask/q->ne[3]))*n_tile;
+            x.open = open + (h%mask->ne[2]*n_token + t + s*(n_mask/q->ne[3]))*n_word;
             x.mask = mask_row(t, h, s);
         }
         if (bias) {
@@ -10413,103 +10654,287 @@ struct ggml_fa_grouped {
         return x;
     }
 
-    // adds tile it to the sums of n_rows rows, all of K/V head ig (of all streams)
-    void compute_tile(const int64_t ig, const row * rows, const int n_rows, const int64_t it, const bool mask_zero, float * tile) const {
-        static constexpr int RM = GEMM_ROWS_RM;
-
-        float * buf_k = tile;
-        float * buf_v = buf_k + KV*DKP;
-        float * buf_x = buf_v + KV*DVP;
-        float * buf_m = buf_x + RM*KV;
-
-        const int64_t s   = ig/k->ne[2];
-        const int64_t ik2 = ig%k->ne[2];
-
-        const int64_t  ic  = it*KV;
-        const uint64_t all = ~(uint64_t) 0 >> (KV - MIN(KV, n_cell - ic));
-
-        // the cells of each row, those of any of them, and how often one is used
-        uint64_t cells[MAX_ROWS];
-        uint64_t any    = 0;
-        size_t   n_used = 0;
-        for (int i = 0; i < n_rows; ++i) {
-            cells[i] = rows[i].open ? rows[i].open[it] : all;
-            any     |= cells[i];
-            n_used  += std::bitset<KV>(cells[i]).count();
+    // the products of the rows of a group and n rows of K, those of its cells from j on
+    // ahead: n_ahead other rows of K or V that are needed after these
+    void dot(const group & g, const int j, const int n, const void * const * pk, const void * const * ahead, const int n_ahead, const bool f16) const {
+        for (int i = 0, nr; i < g.n_rows; i += nr) {
+            nr = simd_gemm_rows_next(g.n_rows - i);
+            float       * px[GEMM_ROWS_RM];
+            const float * pq[GEMM_ROWS_RM];
+            for (int l = 0; l < nr; ++l) {
+                px[l] = g.x + (i + l)*KX + j;
+                pq[l] = g.rows[i + l].q;
+            }
+            simd_gemm_rows_dot(px, pq, pk, ahead, i == 0 ? n_ahead : 0, f16, nr, (int) DKP, n);
         }
-        if (any == 0) {
+    }
+
+    // from the products to the softmax of each row, relative to the maximum of its scores in the tile
+    void softmax(const group & g, const bool mask_zero) const {
+        for (int i = 0; i < g.n_rows; ++i) {
+            g.y[i*n_sum + DVP] = finish_scores(g.rows[i], **g.t, mask_zero, g.x + i*KX);
+        }
+        for (int i = 0; i < g.n_rows; ++i) {
+            g.y[i*n_sum + DVP + 1] = ggml_fa_exp(g.x + i*KX, g.y[i*n_sum + DVP]);
+        }
+    }
+
+    // adds the products of the softmax and n rows of V, those of the cells from j on, to the sums of the tile
+    void add(const group & g, const int j, const int n, const void * const * pv, const void * const * ahead, const int n_ahead, const bool f16) const {
+        for (int i = 0, nr; i < g.n_rows; i += nr) {
+            nr = simd_gemm_rows_next(g.n_rows - i);
+            float       * py[GEMM_ROWS_RM];
+            const float * px[GEMM_ROWS_RM];
+            for (int l = 0; l < nr; ++l) {
+                py[l] = g.y + (i + l)*n_sum;
+                px[l] = g.x + (i + l)*KX + j;
+            }
+            simd_gemm_rows_add(py, px, pv, ahead, i == 0 ? n_ahead : 0, j == 0, f16, nr, n, (int) DVP);
+        }
+    }
+
+    // the tile joins the sums of the rows (split: afterwards, see add_tiles)
+    void join(const group & g) const {
+        for (int i = 0; i < g.n_rows && !split; ++i) {
+            const float * y = g.y + i*n_sum;
+            join(g.rows[i].sum, y, y[DVP], y[DVP + 1]);
+        }
+    }
+
+    // Loads K or V part by part, so that the rows of q find them in a near cache: fn(group, j, n, p), p are the rows of the
+    // group's n cells from j on that are in the part
+    template <typename F>
+    void for_parts(group * g, const int n_g, const head & h, float * copy, const F & fn) const {
+        // (the kernels want more pointers than there are rows)
+        const auto pad = [](const void ** p, const int n) {
+            for (int l = 0; l < GEMM_ROWS_PAD; ++l) {
+                p[n + l] = p[0];
+            }
+        };
+
+        if (n_g == 1) {
+            const int n_part = (int) MAX(MIN(MAX_PART/(h.DP*(int64_t) sizeof(float)), KV)/4*4, 4);
+
+            const tile & t = **g[0].t;
+            for (int j = 0; j < t.n; j += n_part) {
+                const void * p[KV + GEMM_ROWS_PAD];
+                const int n = MIN(n_part, t.n - j);
+                for (int l = 0; l < n; ++l) {
+                    p[l] = load_row(h, t.cells[j + l], copy + l*h.DP);
+                }
+                pad(p, n);
+                fn(g[0], j, n, p);
+            }
             return;
         }
 
-        // a few uses convert K and V while they compute, more of them share a converted copy
-        const bool keep_f16 = GEMM_ROWS_F16 && n_used <= 4*RM*std::bitset<KV>(any).count();
-        const void *  pk [KV];
-        const void *  buf[KV];
-        const void ** pv = v_is_k ? pk : buf;
+        // a part has the next MAX_COPY cells that are open in any of the groups, from RANGE words at most
+        static constexpr int64_t RANGE = 8;
+        const void * p[RANGE*KV] = {};
 
-        const bool k_f16 = load_rows(k, s, ik2, ic, any, keep_f16, buf_k, pk);
-        const bool v_f16 = v_is_k ? k_f16 : load_rows(v, s, ik2, ic, any, keep_f16, buf_v, pv);
-
-        for (int i0 = 0, i1 = 0; i0 < n_rows; i0 = i1) {
-            // the next rows with the same cells
-            while (i1 < n_rows && cells[i1] == cells[i0]) {
-                i1++;
-            }
-            if (cells[i0] == 0) {
-                continue;
-            }
-
-            uint8_t      pos[KV];
-            const void * ck [KV + 3];
-            const void * cv [KV];
-            int n = 0;
-            for (int64_t j = 0; j < KV; ++j) {
-                if ((cells[i0] >> j) & 1) {
-                    pos[n] = (uint8_t) j;
-                    ck [n] = pk[j];
-                    cv [n] = pv[j];
+        int64_t i_end = 0;
+        for (int a = 0; a < n_g; ++a) {
+            g[a].j = 0;
+            i_end  = MAX(i_end, (*g[a].t)->i1);
+        }
+        int64_t  i    = (*g[0].t)->i0;
+        uint64_t bits = any_cells(g, n_g, i);
+        while (i < i_end) {
+            const int64_t ic = i*KV;
+            for (int n = 0; i < i_end && i*KV < ic + RANGE*KV; ) {
+                for (; bits != 0 && n < MAX_COPY; bits &= bits - 1) {
+                    const int64_t c = i*KV + lowest(bits);
+                    p[c - ic] = load_row(h, c, copy + n*h.DP);
                     n++;
                 }
-            }
-            for (int j = n; j < GGML_PAD(n, 4); ++j) {
-                ck[j] = ck[0];
-            }
-
-            for (int i = i0; i < i1; i += RM) {
-                const int nr = MIN(RM, i1 - i);
-
-                const float * pq[RM];
-                float       * px[RM];
-                for (int j = 0; j < nr; ++j) {
-                    pq[j] = rows[i + j].q;
-                    px[j] = buf_x + j*KV;
+                if (bits != 0) {
+                    break;
                 }
+                bits = ++i < i_end ? any_cells(g, n_g, i) : 0;
+            }
+            // the cell after the part
+            const int64_t end = i*KV + (bits != 0 ? lowest(bits) : 0);
 
-                simd_gemm_rows_dot(px, pq, ck, k_f16, nr, (int) DKP, GGML_PAD(n, 4));
+            for (int a = 0; a < n_g; ++a) {
+                const tile & t = **g[a].t;
+                const int    j = g[a].j;
 
-                // the softmax, relative to the maximum of the scores here
-                float * py[RM];
-                float   m [RM];
-                float   a [RM];
-                float   b [RM];
-                int na = 0;
-                for (int j = 0; j < nr; ++j) {
-                    m[na] = finish_scores(rows[i + j], ic, pos, n, mask_zero, px[j], buf_m);
-                    if (m[na] != -INFINITY) {
-                        px[na] = px[j];
-                        py[na] = rows[i + j].sum;
-                        na++;
+                const void * pg[KV + GEMM_ROWS_PAD];
+                int n = 0;
+                for (; j + n < t.n && t.cells[j + n] < end; ++n) {
+                    pg[n] = p[t.cells[j + n] - ic];
+                }
+                if (n > 0) {
+                    pad(pg, n);
+                    fn(g[a], j, n, pg);
+                    g[a].j = j + n;
+                }
+            }
+        }
+    }
+
+    // the cells of word i that are in a tile of one of the groups or more
+    uint64_t any_cells(const group * g, const int n_g, const int64_t i) const {
+        uint64_t bits = 0;
+        for (int a = 0; a < n_g; ++a) {
+            bits |= i < (*g[a].t)->i1 ? word(g[a].rows[0].open, i) : 0;
+        }
+        return bits;
+    }
+
+    // adds the tiles of the groups to the sums of their rows
+    void add_groups(group * g, const int n_g, const head & hk, const head & hv, const bool mask_zero, const memory & mem) const {
+        for (int a = 0; a < n_g; ++a) {
+            list_cells(g[a].rows[0].open, **g[a].t);
+        }
+        for_parts(g, n_g, hk, mem.copy, [&](const group & x, const int j, const int n, const void * const * p) {
+            dot(x, j, n, p, nullptr, 0, false);
+        });
+        for (int a = 0; a < n_g; ++a) {
+            softmax(g[a], mask_zero);
+        }
+        for_parts(g, n_g, hv, mem.copy, [&](const group & x, const int j, const int n, const void * const * p) {
+            add(x, j, n, p, nullptr, 0, false);
+        });
+        for (int a = 0; a < n_g; ++a) {
+            join(g[a]);
+        }
+    }
+
+    // the same for one group of a few rows, which read K and V where they are. next: their next tile
+    void add_few(const group & g, tile & next, const head & hk, const head & hv, const bool mask_zero) const {
+        const uint64_t * open = g.rows[0].open;
+        const bool       f16  = k->type == GGML_TYPE_F16;
+        const bool       same = DKP == DVP;
+
+        tile & t = **g.t;
+        list_cells(open, t);
+
+        const void * pk[KV + GEMM_ROWS_PAD];
+        const void * pv[KV];
+        for (int j = 0; j < t.n; ++j) {
+            pk[j] = hk.row(t.cells[j]);
+        }
+        for (int j = 0; j < t.n; ++j) {
+            pv[j] = hv.row(t.cells[j]);
+        }
+        for (int l = 0; l < GEMM_ROWS_PAD; ++l) {
+            pk[t.n + l] = pk[0];
+        }
+        const void * pn[KV];
+        int n_next = 0;
+        if (same && next.i0 < n_word) {
+            list_cells(open, next);
+            n_next = next.n;
+            for (int j = 0; j < n_next; ++j) {
+                pn[j] = hk.row(next.cells[j]);
+            }
+        }
+        dot(g, 0, t.n, pk, pv, same && !v_is_k ? t.n : 0, f16);
+        softmax(g, mask_zero);
+        add(g, 0, t.n, pv, pn, n_next, f16);
+        join(g);
+    }
+
+    // Adds the tiles that start in the words i0 .. i1 to the sums of n_rows rows, all of K/V head ig (of all streams)
+    void add_words(const int64_t ig, const row * rows, const int n_rows, const int64_t i0, const int64_t i1, const bool mask_zero,
+            const memory & mem) const {
+        const head hk = get_head(k, ig, DKP);
+        const head hv = get_head(v, ig, DVP);
+
+        // the rows with the same row of the mask have the same tiles
+        int    first[MAX_ROWS + 1];
+        tile * tiles[MAX_ROWS];
+        int    n_run = 0;
+        for (int i = 0; i < n_rows; ++i) {
+            if (i == 0 || rows[i].open != rows[i - 1].open) {
+                first[n_run] = i;
+                tiles[n_run] = mem.tiles + n_run;
+                first_tile(rows[i].open, i0, *tiles[n_run]);
+                n_run++;
+            }
+        }
+        first[n_run] = n_rows;
+        tile * spare = mem.tiles + n_run;
+
+        for (int64_t iw = i0; iw < i1; ++iw) {
+            // the tiles that start here
+            group   g[MAX_ROWS];
+            int     n_g   = 0;
+            int64_t n_r   = 0; // rows
+            int64_t n_use = 0; // their cells
+            int64_t i_end = iw;
+            for (int a = 0, b; a < n_run; a = b) {
+                b = a + 1;
+                if (tiles[a]->i0 != iw) {
+                    continue;
+                }
+                const uint64_t * open = rows[first[a]].open;
+                const tile     & t    = *tiles[a];
+
+                // the next rows with the same cells
+                for (; b < n_run && tiles[b]->i0 == iw && tiles[b]->i1 == t.i1; ++b) {
+                    if (memcmp(rows[first[b]].open + iw, open + iw, (t.i1 - iw)*sizeof(uint64_t)) != 0) {
+                        break;
+                    }
+                    next_tile(rows[first[b]].open, *tiles[b]);
+                }
+                group & x = g[n_g++];
+                x.rows   = rows + first[a];
+                x.n_rows = first[b] - first[a];
+                x.t      = tiles + a;
+                x.x      = mem.x + n_r*KX;
+                x.y      = split ? tile_sum(x.rows[0].sum, iw) : mem.y + n_r*n_sum;
+                n_r   += x.n_rows;
+                n_use += x.n_rows*t.n;
+                i_end  = MAX(i_end, t.i1);
+            }
+            bool together = false;
+            if (n_g > 1) {
+                int64_t n_any = 0;
+                for (int64_t i = iw; i < i_end; ++i) {
+                    n_any += count(any_cells(g, n_g, i));
+                }
+                together = n_use >= MIN_USE*n_any;
+            }
+            if (together) {
+                add_groups(g, n_g, hk, hv, mask_zero, mem);
+            }
+            for (int a = 0; a < n_g; ++a) {
+                group & x = g[a];
+
+                spare->next = (*x.t)->next;
+                next_tile(x.rows[0].open, *spare);
+                if (!together) {
+                    // (all of them in the same memory, which stays in the first cache)
+                    x.x = mem.x;
+                    x.y = split ? x.y : mem.y;
+                    if (in_place && x.n_rows <= 2*GEMM_ROWS_RM) {
+                        add_few(x, *spare, hk, hv, mask_zero);
+                    } else {
+                        add_groups(&x, 1, hk, hv, mask_zero, mem);
                     }
                 }
-                for (int j = 0; j < na; ++j) {
-                    const float s = (float) ggml_vec_soft_max_f32(GGML_PAD(n, EPR), px[j], px[j], m[j]);
-                    join(py[j], m[j], s, a[j], b[j]);
-                }
-
-                if (na > 0) {
-                    simd_gemm_rows_add(py, px, cv, a, b, v_f16, na, n, (int) DVP);
-                }
+                std::swap(*x.t, spare);
             }
+        }
+    }
+
+    // the sums of the rows r0 .. r1 (a chunk of them) over the tiles that start in the words i0 .. i1
+    void compute(const int64_t r0, const int64_t r1, const int64_t i0, const int64_t i1, const uint64_t * open, const bool mask_zero,
+            float * sums, float * buf) const {
+        const memory mem = get_memory(buf);
+
+        row rows[MAX_ROWS];
+        for (int64_t r = r0; r < r1; ++r) {
+            rows[r - r0] = get_row(r, open, sums + (r - r0)*n_sum, mem.q + (r - r0)*DKP);
+            if (!split) {
+                clear(rows[r - r0].sum);
+            }
+        }
+        for (int64_t ra = r0, rb; ra < r1; ra = rb) {
+            rb = MIN((ra/n_group + 1)*n_group, r1);
+            add_words(ra/n_group, rows + ra - r0, (int) (rb - ra), i0, i1, mask_zero, mem);
         }
     }
 
@@ -10552,18 +10977,18 @@ static void ggml_compute_forward_flash_attn_ext_grouped(const ggml_compute_param
 
     GGML_ASSERT(params->wsize >= fa.work_size(nth));
 
-    // a flag of each thread, the open cells, the tiles of each thread, the sums
+    // a flag of each thread, the open cells, the memory of each thread, the sums
     char     * flags = (char *) GGML_PAD((uintptr_t) params->wdata, CACHE_LINE_SIZE);
     uint64_t * open  = (uint64_t *) (flags + nth*CACHE_LINE_SIZE);
-    float    * tiles = (float *) GGML_PAD((uintptr_t) (open + fa.n_mask*fa.n_tile), CACHE_LINE_SIZE);
-    float    * sums  = tiles + nth*fa.tile_size();
-    float    * tile  = tiles + ith*fa.tile_size();
+    float    * bufs  = (float *) GGML_PAD((uintptr_t) (open + fa.n_mask*fa.n_word), CACHE_LINE_SIZE);
+    float    * sums  = bufs + nth*fa.buf_size();
+    float    * buf   = bufs + ith*fa.buf_size();
 
-    const int64_t n_open = fa.n_mask*fa.n_tile;
+    const int64_t n_open = fa.n_mask*fa.n_word;
     flags[ith*CACHE_LINE_SIZE] = fa.find_open(n_open*ith/nth, n_open*(ith + 1)/nth, open);
 
     // one chunk a thread, then the next one for the thread that is done with its own
-    const int64_t n_chunk = (fa.split ? fa.n_tile : 1)*fa.n_block;
+    const int64_t n_chunk = fa.n_range*fa.n_block;
     const bool    dynamic = !ggml_is_numa();
     if (ith == 0) {
         ggml_threadpool_chunk_set(params->threadpool, nth);
@@ -10578,13 +11003,14 @@ static void ggml_compute_forward_flash_attn_ext_grouped(const ggml_compute_param
     for (int64_t ch = ith; ch < n_chunk; ch = dynamic ? ggml_threadpool_chunk_add(params->threadpool, 1) : ch + nth) {
         const int64_t r0 = ch%fa.n_block*fa.block;
         const int64_t r1 = MIN(r0 + fa.block, fa.n_row);
+        const int64_t i0 = ch/fa.n_block*fa.range;
+        const int64_t i1 = MIN(i0 + fa.range, fa.n_word);
 
         if (fa.split) {
-            const int64_t it = ch/fa.n_block;
-            fa.compute(r0, r1, it, it + 1, open, mask_zero, sums + (it*fa.n_row + r0)*fa.n_sum, tile);
+            fa.compute(r0, r1, i0, i1, open, mask_zero, sums + r0*fa.n_sum, buf);
         } else {
             float * sum = sums + ith*fa.block*fa.n_sum;
-            fa.compute(r0, r1, 0, fa.n_tile, open, mask_zero, sum, tile);
+            fa.compute(r0, r1, i0, i1, open, mask_zero, sum, buf);
             for (int64_t r = r0; r < r1; ++r) {
                 fa.finish(r, sum + (r - r0)*fa.n_sum);
             }
@@ -10595,9 +11021,9 @@ static void ggml_compute_forward_flash_attn_ext_grouped(const ggml_compute_param
         ggml_barrier(params->threadpool);
 
         for (int64_t r = fa.n_row*ith/nth; r < fa.n_row*(ith + 1)/nth; ++r) {
-            fa.clear(tile);
-            fa.add_tiles(tile, sums + r*fa.n_sum, fa.n_row*fa.n_sum);
-            fa.finish(r, tile);
+            fa.clear(buf);
+            fa.add_tiles(buf, fa.get_row(r, open, nullptr, buf + fa.n_sum).open, sums + r*fa.n_sum);
+            fa.finish(r, buf);
         }
     }
 }

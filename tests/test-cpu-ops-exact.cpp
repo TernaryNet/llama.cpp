@@ -91,10 +91,10 @@
 // precision, with the output beside the source and in its place.
 //
 // CONT and CONCAT of tensors with permuted dimensions copy the bits (random ones, of 1, 2, 4 and 8 bytes): rows and
-// columns that are and are not whole blocks of a transposition in vectors. IM2COL is compared with its definition: one and
-// two dimensions, strides, padding wider than the image, dilations, more and fewer channels than places of the kernel.
-// MUL_MAT of BF16 rows of up to 7 elements by F32 rows: src1 rounded to BF16, the products added up in order in double
-// precision.
+// columns that are and are not whole blocks of a transposition in vectors. So do CPY, CONT and CONCAT of rows of a few
+// bytes with other bytes between them. IM2COL is compared with its definition: one and two dimensions, strides, padding
+// wider than the image, dilations, more and fewer channels than places of the kernel. MUL_MAT of BF16 rows of up to 7
+// elements by F32 rows: src1 rounded to BF16, the products added up in order in double precision.
 //
 // Two builds of the CPU backend can be compared with `--hashes` (a line per case with a hash of all its outputs:
 // the cases whose lines differ are the ones that changed; between a build with and one without a fused
@@ -1676,7 +1676,10 @@ struct fa_case {
     int64_t B;      // sequences
     bool    f16;    // k and v in half precision
     int     mask;   // 0 none, 1 causal (query i sees the keys up to NKV - N + i), 2 causal with every third key before the diagonal hidden,
-                    // 3 each query sees a few blocks of 16 keys and the last ones up to its own, query 2 none at all
+                    // 3 each query sees a few blocks of 16 keys and the last ones up to its own, query 2 none at all,
+                    // 4 of some stretches of 256 keys it sees two in eleven blocks of 4, of others all or none, the same ones as the
+                    // next queries up to a multiple of 4; the last ones and query 2 as in 3
+                    // 5 of each 64 keys it sees four that all queries see and two others; the last ones and query 2 as in 3
     float   softcap;
     int     with;   // FA_*
 
@@ -1716,6 +1719,13 @@ struct fa_case {
         }
         if ((with & FA_HEADS) && ik < last && (ik + 2*h) % 5 == 0) {
             return true;
+        }
+        if (mask == 4) {
+            const int64_t part = (ik/256 + iq/4) % 4;
+            return iq == 2 || (ik < last - 8 && part != 2 && (part == 3 || (ik/4*7 + iq/4*5) % 11 >= 2));
+        }
+        if (mask == 5) {
+            return iq == 2 || (ik < last - 8 && ik % 16 != 5 && ik % 32 != 9 + 2*(iq % 4));
         }
         return (mask == 2 && ik < last && ik % 3 == 1) || (mask == 3 && (iq == 2 || (ik < last - 20 && (ik/16*7 + iq*5) % 11 >= 3)));
     }
@@ -2200,6 +2210,16 @@ static std::vector<float> as_floats(const std::vector<char> & v) {
     return f;
 }
 
+// the rows of one, each followed by the row of the other
+static std::vector<char> rows_of_both(const std::vector<char> & a, size_t ba, const std::vector<char> & b, size_t bb) {
+    std::vector<char> v;
+    for (size_t r = 0; r < a.size()/ba; r++) {
+        v.insert(v.end(), a.begin() + r*ba, a.begin() + (r + 1)*ba);
+        v.insert(v.end(), b.begin() + r*bb, b.begin() + (r + 1)*bb);
+    }
+    return v;
+}
+
 // a tensor of n0 x n1 x n2 x n3 elements with its dimensions permuted: dimension 0 of the source becomes dimension a0, ...
 static void test_copy(ggml_type type, int64_t n0, int64_t n1, int64_t n2, int64_t n3, int a0, int a1, int a2, int a3) {
     const std::string name = format("copy %s [%lld, %lld, %lld, %lld] permute=%d%d%d%d", ggml_type_name(type), (long long) n0, (long long) n1, (long long) n2, (long long) n3, a0, a1, a2, a3);
@@ -2215,21 +2235,44 @@ static void test_copy(ggml_type type, int64_t n0, int64_t n1, int64_t n2, int64_
     const size_t bp = ggml_type_size(type)*p->ne[0];
     const size_t bf = ggml_type_size(type)*3;
 
-    // the rows of one, each followed by the row of the other
-    auto rows_of_both = [](const std::vector<char> & a, size_t ba, const std::vector<char> & b, size_t bb) {
-        std::vector<char> v;
-        for (size_t r = 0; r < a.size()/ba; r++) {
-            v.insert(v.end(), a.begin() + r*ba, a.begin() + (r + 1)*ba);
-            v.insert(v.end(), b.begin() + r*bb, b.begin() + (r + 1)*bb);
-        }
-        return v;
-    };
-
     for (int nth : THREADS) {
         graph g(64*n0*n1*n2*n3);
         check(same_bits(g.run(ggml_cont  (g.ctx, p),       nth), as_floats(vp)),                           name + format(" cont threads=%d", nth));
         check(same_bits(g.run(ggml_concat(g.ctx, f, p, 0), nth), as_floats(rows_of_both(vf, bf, vp, bp))), name + format(" concat behind threads=%d", nth));
         check(same_bits(g.run(ggml_concat(g.ctx, p, f, 0), nth), as_floats(rows_of_both(vp, bp, vf, bf))), name + format(" concat in front threads=%d", nth));
+    }
+}
+
+// m x k rows of n elements, gap0 elements apart in the source and gap1 in the destination: what lies between the rows of the
+// destination stays
+static void test_copy_rows(ggml_type type, int64_t n, int64_t m, int64_t k, int64_t gap0, int64_t gap1) {
+    const std::string name = format("copy_rows %s [%lld, %lld, %lld] gaps=%lld,%lld", ggml_type_name(type), (long long) n, (long long) m, (long long) k, (long long) gap0, (long long) gap1);
+    case_begin(name);
+
+    const size_t es = ggml_type_size(type);
+
+    graph src(64*(n + gap0 + gap1)*m*k);
+    ggml_tensor * a = random_bits(src, type, n + gap0, m, k, 1);
+    ggml_tensor * b = random_bits(src, type, n + gap1, m, k, 1);
+    ggml_tensor * x = ggml_view_3d(src.ctx, a, n, m, k, a->nb[1], a->nb[2], 0);
+
+    const std::vector<char> vx = elements(x);
+    const std::vector<char> vb = elements(b);
+    std::vector<char> vy = vb;
+    for (int64_t r = 0; r < m*k; r++) {
+        std::copy(vx.begin() + r*n*es, vx.begin() + (r + 1)*n*es, vy.begin() + r*(n + gap1)*es);
+    }
+
+    for (int nth : THREADS) {
+        graph g(64*(n + gap0 + gap1)*m*k);
+        ggml_tensor * y = ggml_dup_tensor(g.ctx, b);
+        memcpy(y->data, b->data, ggml_nbytes(b));
+        g.run(ggml_cpy(g.ctx, x, ggml_view_3d(g.ctx, y, n, m, k, y->nb[1], y->nb[2], 0)), nth);
+        check(elements(y) == vy, name + format(" cpy threads=%d", nth));
+        check(same_bits(g.run(ggml_cont  (g.ctx, x),       nth), as_floats(vx)),                                          name + format(" cont threads=%d", nth));
+        check(same_bits(g.run(ggml_cont_1d(g.ctx, x, n*m*k), nth), as_floats(vx)),                                        name + format(" cont to one row threads=%d", nth));
+        check(same_bits(g.run(ggml_concat(g.ctx, x, b, 0), nth), as_floats(rows_of_both(vx, n*es, vb, (n + gap1)*es))), name + format(" concat in front threads=%d", nth));
+        check(same_bits(g.run(ggml_concat(g.ctx, b, x, 0), nth), as_floats(rows_of_both(vb, (n + gap1)*es, vx, n*es))), name + format(" concat behind threads=%d", nth));
     }
 }
 
@@ -2574,6 +2617,24 @@ int main(int argc, char ** argv) {
     test_flash_attn( 32, 4, 2,   1, 5000, 1, true, 3, 0.0f);
     test_flash_attn( 32, 8, 2, 300, 460, 1, false, 1, 0.0f);
     test_flash_attn( 16, 32, 4, 260, 270, 1, true, 1, 0.0f);
+    // a tile gathers its cells from many words of the mask
+    test_flash_attn( 64, 4, 2,   1, 3000, 1, true,  4, 0.0f);
+    test_flash_attn(128, 8, 2,   1, 1100, 1, false, 4, 0.0f);
+    test_flash_attn( 64, 4, 2,   6, 1500, 1, true,  4, 0.0f);
+    test_flash_attn(128, 8, 2,  40, 1300, 1, true,  4, 0.0f, FA_HEADS | FA_SINKS);
+    test_flash_attn( 32, 8, 1,  90, 1100, 1, false, 4, 0.0f);
+    test_flash_attn( 36, 4, 2,   5,  900, 1, true,  4, 0.0f);
+    test_flash_attn( 64, 4, 1,   4,  700, 2, true,  4, 0.0f, FA_BIAS | FA_ROWS);
+    test_flash_attn( 64, 6, 2,   9,  800, 1, false, 4, 4.0f, FA_ALIBI);
+    test_flash_attn( 32, 4, 4,   3, 1200, 1, true,  4, 0.0f, FA_SAME | FA_SHARP);
+    // many rows of queries take the keys of a tile in parts
+    test_flash_attn(128, 4, 1,  20,  200, 1, false, 1, 0.0f);
+    test_flash_attn(256, 6, 2,  11,  150, 1, true,  4, 0.0f);
+    // rows with different keys read them together
+    test_flash_attn( 36, 16, 1, 24, 1500, 1, false, 5, 0.0f);
+    test_flash_attn( 72, 16, 1, 16,  700, 1, true,  4, 0.0f);
+    // the first queries see one key, two keys, ...: every score of some rows is far below 0
+    test_flash_attn( 64, 8, 2,  12,   12, 1, true,  1, 0.0f, FA_SHARP);
 
     for (ggml_op op : { GGML_OP_ADD, GGML_OP_SUB, GGML_OP_MUL, GGML_OP_DIV }) {
         for (int64_t n0 : { 1, 3, 8, 17, 100, 2048 }) {
@@ -2622,6 +2683,16 @@ int main(int argc, char ** argv) {
         test_copy(type, 34,  6,  5, 3, 2, 0, 1, 3);
         test_copy(type, 9,   4,  3, 5, 3, 2, 1, 0);
         test_copy(type, 5,  20, 19, 2, 2, 0, 1, 3);
+    }
+    // rows of 1 to 40 bytes
+    for (ggml_type type : { GGML_TYPE_I8, GGML_TYPE_F16, GGML_TYPE_I32, GGML_TYPE_I64 }) {
+        const int64_t es = ggml_type_size(type);
+        for (int64_t n = 1; n*es <= 18; n++) {
+            test_copy_rows(type, n, 37, 1, 1, 2);
+            test_copy_rows(type, n,  6, 5, 3, 1);
+        }
+        test_copy_rows(type, 40/es, 300, 1, 5, 3);
+        test_copy_rows(type, 16/es, 300, 2, 1, 1);
     }
     for (ggml_type td : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
         for (ggml_type ts : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
