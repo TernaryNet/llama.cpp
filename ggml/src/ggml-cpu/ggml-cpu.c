@@ -3281,7 +3281,7 @@ struct ggml_cplan ggml_graph_plan(
 
 // fork: MUL_MAT_ID + MUL_MAT_ID + ADD, the experts of a layer split over two stacks (llm_graph_context::build_lora_mm_id):
 // an expert is in one of the stacks, so each slot is computed by one of the products and skipped, a row of zeros, by the
-// other. The second product can then write the rows of its slots into the sum's memory, which holds the first product.
+// other. Both products can then write into the sum's memory, each the rows of its own slots, without the zeros.
 static bool ggml_cpu_can_fuse_expert_stacks(const struct ggml_cgraph * cgraph, const int node_n) {
     const enum ggml_op fuse_ops[] = { GGML_OP_MUL_MAT_ID, GGML_OP_ADD };
     if (!ggml_can_fuse(cgraph, node_n + 1, fuse_ops, 2)) {
@@ -3300,7 +3300,8 @@ static bool ggml_cpu_can_fuse_expert_stacks(const struct ggml_cgraph * cgraph, c
 
     const struct ggml_tensor * ids_lo = lo->src[2];
     const struct ggml_tensor * ids_hi = hi->src[2];
-    if (!ggml_is_contiguous(ids_lo) || !ggml_is_contiguous(ids_hi) || !ggml_cpu_extra_keeps_skipped(hi)) {
+    if (!ggml_is_contiguous(ids_lo) || !ggml_is_contiguous(ids_hi) ||
+        !ggml_cpu_extra_keeps_skipped(lo) || !ggml_cpu_extra_keeps_skipped(hi)) {
         return false;
     }
 
@@ -3321,13 +3322,24 @@ static void ggml_compute_forward_expert_stacks(
               struct ggml_tensor * lo,
         const struct ggml_tensor * hi) {
 
+    // the slots that both products skip
+    const int32_t * a = (const int32_t *) lo->src[2]->data;
+    const int32_t * b = (const int32_t *) hi->src[2]->data;
+    const int64_t   n = ggml_nelements(lo->src[2]);
+
+    for (int64_t i = params->ith*n/params->nth; i < (params->ith + 1)*n/params->nth; i++) {
+        if (a[i] < 0 && b[i] < 0) {
+            memset((char *) lo->data + i*lo->nb[1], 0, lo->ne[0]*sizeof(float));
+        }
+    }
+
     struct ggml_compute_params p = *params;
+    p.keep_skipped = true;
     ggml_compute_forward(&p, lo);
     ggml_barrier(params->threadpool);
 
     struct ggml_tensor dst = *hi;
     dst.data = lo->data;
-    p.keep_skipped = true;
     ggml_compute_forward(&p, &dst);
 }
 
