@@ -10146,7 +10146,7 @@ struct ggml_fa_grouped {
         const int64_t n_all   = split ? n_row*n_tile : n_row;
         const int64_t n_chunk = nth == 1 ? 1 : n_all < 256*nth ? 2*nth : 4*nth;
         const int64_t n       = MIN((n_all + n_chunk - 1)/n_chunk, MAX_ROWS);
-        block   = n >= n_group ? n/n_group*n_group : MIN((n + 11)/12*12, n_group);
+        block   = n >= n_group ? n/n_group*n_group : MIN(MAX(n/GEMM_ROWS_RM, 1)*GEMM_ROWS_RM, n_group);
         n_block = (n_row + block - 1)/block;
 
         scale         = ggml_get_op_params_f32(dst, 0);
