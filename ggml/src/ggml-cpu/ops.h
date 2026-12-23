@@ -30,16 +30,28 @@ static const size_t CACHE_LINE_SIZE_F32 = CACHE_LINE_SIZE/sizeof(float);
 #define GGML_GATED_DELTA_NET_WORK(S_v) ((5*GGML_GATED_DELTA_NET_TOKENS + GGML_GATED_DELTA_NET_ROWS)*(S_v) + 16)
 
 // LIGHTNING_INDEXER takes the keys in chunks: a thread converts a chunk of keys to float once and takes every token
-// through it. Its work memory holds the chunk: GGML_LIGHTNING_INDEXER_KEYS keys of n values each (64 KB at most, one
-// key at least; F32 keys are read in place). A chunk starts on a multiple of 128 bytes and ends 128 bytes or more
-// before the next thread's, so that no two threads write to neighbouring cache lines.
-#define GGML_LIGHTNING_INDEXER_KEYS_MAX 128
-#define GGML_LIGHTNING_INDEXER_KEYS(n)  ((n) <= 128 ? GGML_LIGHTNING_INDEXER_KEYS_MAX : (n) >= 16384 ? 1 : 16384/(n))
-#define GGML_LIGHTNING_INDEXER_WORK_STRIDE(n) \
-    ((((size_t) GGML_LIGHTNING_INDEXER_KEYS(n)*(size_t) (n)*sizeof(float) + 127) & ~(size_t) 127) + 128)
-#define GGML_LIGHTNING_INDEXER_WORK_SIZE(n, n_tasks) (GGML_LIGHTNING_INDEXER_WORK_STRIDE(n)*(size_t) (n_tasks) + 127)
-#define GGML_LIGHTNING_INDEXER_WORK_AT(wdata, ith, n) \
-    ((void *) ((((uintptr_t) (wdata) + 127) & ~(uintptr_t) 127) + (size_t) (ith)*GGML_LIGHTNING_INDEXER_WORK_STRIDE(n)))
+// through it. Its work memory holds the chunk, GGML_LIGHTNING_INDEXER_KEYS keys of n values each (64 KB at most, one
+// key at least); for heads of up to GGML_LIGHTNING_INDEXER_LANES_N values the keys of a group of lanes
+// (GGML_LIGHTNING_INDEXER_LANES_MAX at most) and one key of zeros; and a pointer and a number a head: the heads of the
+// token in work that have a weight. The kernel in lanes takes GGML_LIGHTNING_INDEXER_KEYS_LANES keys a chunk, 32 KB for
+// heads of 64 to 512 values and a multiple of GGML_LIGHTNING_INDEXER_LANES_MAX. A thread's memory starts on a multiple
+// of 128 bytes and ends 128 bytes or more before the next thread's, so that no two threads write to neighbouring cache
+// lines.
+#define GGML_LIGHTNING_INDEXER_KEYS_MAX  128
+#define GGML_LIGHTNING_INDEXER_KEYS(n)   ((n) <= 128 ? GGML_LIGHTNING_INDEXER_KEYS_MAX : (n) >= 16384 ? 1 : 16384/(n))
+#define GGML_LIGHTNING_INDEXER_LANES_MAX 16
+#define GGML_LIGHTNING_INDEXER_LANES_N   1024
+#define GGML_LIGHTNING_INDEXER_KEYS_LANES(n) \
+    ((n) <= 64 ? GGML_LIGHTNING_INDEXER_KEYS_MAX : (n) >= 512 ? GGML_LIGHTNING_INDEXER_LANES_MAX : \
+     8192/(n)/GGML_LIGHTNING_INDEXER_LANES_MAX*GGML_LIGHTNING_INDEXER_LANES_MAX)
+#define GGML_LIGHTNING_INDEXER_WORK_FLOATS(n) \
+    (((size_t) GGML_LIGHTNING_INDEXER_KEYS(n) + ((n) <= GGML_LIGHTNING_INDEXER_LANES_N ? GGML_LIGHTNING_INDEXER_LANES_MAX + 1 : 0))*(size_t) (n))
+#define GGML_LIGHTNING_INDEXER_WORK_STRIDE(n, n_head) \
+    (((GGML_LIGHTNING_INDEXER_WORK_FLOATS(n)*sizeof(float) + 8 + (size_t) (n_head)*(sizeof(void *) + sizeof(float)) + 127) & ~(size_t) 127) + 128)
+#define GGML_LIGHTNING_INDEXER_WORK_SIZE(n, n_head, n_tasks) \
+    (GGML_LIGHTNING_INDEXER_WORK_STRIDE(n, n_head)*(size_t) (n_tasks) + 127)
+#define GGML_LIGHTNING_INDEXER_WORK_AT(wdata, ith, n, n_head) \
+    ((void *) ((((uintptr_t) (wdata) + 127) & ~(uintptr_t) 127) + (size_t) (ith)*GGML_LIGHTNING_INDEXER_WORK_STRIDE(n, n_head)))
 
 #ifdef __cplusplus
 extern "C" {

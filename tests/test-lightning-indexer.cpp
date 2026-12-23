@@ -2,22 +2,29 @@
 //
 // For every stream, token and key:
 //     score = 0; for every head in order: score = max(q . k, 0)*w + score;   out = score + mask
-// with q . k the F32 dot product of the backend (ggml_get_type_traits_cpu) and a key of another type converted by its
-// type's to_float. The multiply-add follows the backend's rule for its written-out sums: fused where the build has
-// an instruction for it, the product rounded first where it has none. Which of the two this build of the library
-// has is read from one case at the start and compared with what the library says about its build; from then on
-// every output must have exactly the bits of that rule.
+// with a key of another type converted by its type's to_float. The multiply-add follows the backend's rule for its
+// written-out sums: fused where the build has an instruction for it, the product rounded first where it has none.
+// q . k is one sum in the order of the values, one such multiply-add a value, in the builds whose kernel takes the
+// keys in lanes (AVX, AVX-512, 64-bit Arm) and for heads of up to 1024 values; else it is the F32 dot product of the
+// backend (ggml_get_type_traits_cpu). Which of the two rules this build of the library has, for the multiply-add and
+// for the dot product, is read from one case each at the start and compared with what the library says about its
+// build; from then on every output must have exactly the bits of those rules.
 //
 // The reference takes every head and every cell. The kernel may leave out what cannot change the bits while the dot
 // products and weights are finite (a head of weight 0, a cell that the mask hides with -inf): the cases have heads
-// of weight +0 and -0 (a padded tail as a model has it, and scattered ones), tokens whose weights are all 0, masks
-// that hide nothing, the cells after a token, cells at random and whole tokens, and masks with finite values, which
-// are added like any other.
+// of weight +0 and -0 (a padded tail as a model has it, and scattered ones), tokens whose weights are all 0, tokens
+// whose weights are tiny and not 0, masks that hide nothing, the cells after a token, cells at random, runs of cells
+// (as with several sequences in one cache) and whole tokens, and masks with finite values, which are added like any
+// other. The keys of the cells that no token sees hold NaN or an infinite value when the kernel runs: nothing of them
+// may show.
 // Keys in F32, F16, BF16 and two quantized types; head sizes that are and are not a whole number of vector steps;
-// 1 to 3 streams with one mask for all or one each; more threads than keys. The kernel converts the keys of a
-// thread in chunks (128 keys of 128 values, fewer of a larger head size) and a key only when a token sees it: the
-// cases have keys within one chunk, across two and three, a head size whose chunk is 81 keys, and keys that only a
-// later token sees. Outputs start as NaN, so that a cell no thread writes shows.
+// 1 to 3 streams with one mask for all or one each; more threads than keys. The kernel converts keys in chunks (64
+// keys of 128 values, 128 of 64, fewer of a larger head size) and a group of lanes (4, 8 or 16 keys) only when a token
+// sees a key of it: the cases have keys within one chunk, across two and more, a head size whose chunk is 80 keys, cell
+// counts around the ends of the groups and chunks, and keys that only a later token sees. It takes up to 8 heads at a
+// time: the cases have every number of live heads from 1 to 17. Head sizes of 1 to 20 values, and of 1023, 1024 (the
+// largest in lanes) and 1025, are the ends of the transposition's steps.
+// Outputs start as NaN, so that a cell no thread writes shows.
 //
 // `--all` prints every failed check, not the first 40.
 
@@ -72,10 +79,28 @@ static float madd(float a, float b, float sum) {
     return madd_fused ? fmaf(a, b, sum) : sum + mul_rounded(a, b);
 }
 
+// whether the kernel of this build adds up a dot product in the order of the values, and for heads of how many values
+static bool dot_in_order = false;
+
+static const int64_t DOT_IN_ORDER_MAX = 1024;
+
+static float dot_product(int64_t d, const float * q, const float * k) {
+    float sum = 0.0f;
+    if (dot_in_order && d <= DOT_IN_ORDER_MAX) {
+        for (int64_t i = 0; i < d; i++) {
+            sum = madd(q[i], k[i], sum);
+        }
+    } else {
+        ggml_get_type_traits_cpu(GGML_TYPE_F32)->vec_dot((int) d, &sum, 0, q, 0, k, 0, 1);
+    }
+    return sum;
+}
+
 enum mask_kind {
     MASK_NONE,      // nothing hidden
     MASK_CAUSAL,    // the cells after a token are hidden (the last tokens of the cells are the batch)
     MASK_RANDOM,    // two cells in five hidden
+    MASK_RUNS,      // runs of 1 to 40 cells, hidden and not in turn, other ones for every token
     MASK_TOKENS,    // every cell of every second token hidden, a cell in five of the others
     MASK_VALUES,    // finite values and -inf
 };
@@ -84,7 +109,8 @@ enum zero_kind {
     ZERO_NONE,      // no weight is 0
     ZERO_TAIL,      // the heads from `live` on have weight 0 and a q of zeros (padding)
     ZERO_SCATTER,   // a weight in four is +0 or -0
-    ZERO_TOKENS,    // every weight of every third token is 0, and a weight in four of the others
+    ZERO_TOKENS,    // every weight of every third token is 0, and a weight in four of the others; the other weights
+                    // of every third token are tiny (1e-30 and less) and count like any other
 };
 
 struct kase {
@@ -99,6 +125,7 @@ static const char * mask_name(mask_kind m) {
         case MASK_NONE:   return "none hidden";
         case MASK_CAUSAL: return "causal";
         case MASK_RANDOM: return "random";
+        case MASK_RUNS:   return "runs";
         case MASK_TOKENS: return "tokens hidden";
         case MASK_VALUES: return "values";
     }
@@ -161,6 +188,8 @@ static tensors build(const kase & c, std::mt19937 & rng) {
                     v = neg ? -0.0f : 0.0f;
                 } else if (c.zero == ZERO_TOKENS && (tk % 3 == 1 || quarter)) {
                     v = neg ? -0.0f : 0.0f;
+                } else if (c.zero == ZERO_TOKENS && tk % 3 == 2) {
+                    v *= 1e-30f;
                 }
                 w[(s*c.tokens + tk)*c.heads + h] = v;
             }
@@ -185,12 +214,22 @@ static tensors build(const kase & c, std::mt19937 & rng) {
     const int64_t first = c.cells > c.tokens ? c.cells - c.tokens : 0;
     for (int64_t s = 0; s < c.mask_streams; s++) {
         for (int64_t tk = 0; tk < c.tokens; tk++) {
+            bool     hidden = c.mask == MASK_RUNS && rng() % 2 == 0;
+            uint32_t run    = 0;
             for (int64_t i = 0; i < c.cells; i++) {
                 float v = 0.0f;
                 switch (c.mask) {
                     case MASK_NONE:   break;
                     case MASK_CAUSAL: v = i > first + tk ? -INFINITY : 0.0f; break;
                     case MASK_RANDOM: v = rng() % 5 < 2 ? -INFINITY : 0.0f; break;
+                    case MASK_RUNS:
+                        if (run == 0) {
+                            run    = 1 + rng() % 40;
+                            hidden = !hidden;
+                        }
+                        run--;
+                        v = hidden ? -INFINITY : 0.0f;
+                        break;
                     case MASK_TOKENS: v = (tk + s) % 2 == 1 || rng() % 5 == 0 ? -INFINITY : 0.0f; break;
                     case MASK_VALUES: {
                         const uint32_t r = rng() % 6;
@@ -223,7 +262,6 @@ static std::vector<float> compute(const tensors & t, int n_threads) {
 
 // the sum written out, every head and every cell
 static std::vector<float> reference(const kase & c, const tensors & t) {
-    const ggml_vec_dot_t  dot      = ggml_get_type_traits_cpu(GGML_TYPE_F32)->vec_dot;
     const ggml_to_float_t to_float = ggml_get_type_traits(c.ktype)->to_float;
     std::vector<float> out((size_t) (c.cells*c.tokens*c.streams));
     std::vector<float> kf((size_t) c.d);
@@ -239,8 +277,7 @@ static std::vector<float> reference(const kase & c, const tensors & t) {
                 const float * w = (const float *) t.w->data + (s*c.tokens + tk)*c.heads;
                 float score = 0.0f;
                 for (int64_t h = 0; h < c.heads; h++) {
-                    float qk = 0.0f;
-                    dot((int) c.d, &qk, 0, (const float *) t.q->data + ((s*c.tokens + tk)*c.heads + h)*c.d, 0, kf.data(), 0, 1);
+                    const float qk = dot_product(c.d, (const float *) t.q->data + ((s*c.tokens + tk)*c.heads + h)*c.d, kf.data());
                     score = madd(qk > 0.0f ? qk : 0.0f, w[h], score);
                 }
                 const ggml_fp16_t mask = ((const ggml_fp16_t *) t.m->data)[((s % c.mask_streams)*c.tokens + tk)*c.cells + i];
@@ -249,6 +286,36 @@ static std::vector<float> reference(const kase & c, const tensors & t) {
         }
     }
     return out;
+}
+
+// NaN in the keys of the cells that no token sees (every byte 0xff: the values of a float type, the scale of a block
+// of a quantized one), or in every second cell of a float type one infinite value: a ReLU can turn NaN into 0, and an
+// infinite dot product goes through it
+static void poison_unseen_keys(const kase & c, const tensors & t) {
+    const ggml_fp16_t hidden = ggml_fp32_to_fp16(-INFINITY);
+    for (int64_t s = 0; s < c.streams; s++) {
+        for (int64_t i = 0; i < c.cells; i++) {
+            bool seen = false;
+            for (int64_t tk = 0; tk < c.tokens; tk++) {
+                seen = seen || ((const ggml_fp16_t *) t.m->data)[((s % c.mask_streams)*c.tokens + tk)*c.cells + i] != hidden;
+            }
+            if (seen) {
+                continue;
+            }
+            char * key = (char *) t.k->data + (s*c.cells + i)*t.k->nb[2];
+            if (i % 2 == 0 || ggml_is_quantized(c.ktype)) {
+                memset(key, 0xff, ggml_row_size(c.ktype, c.d));
+            } else {
+                const float inf = INFINITY;
+                switch (c.ktype) {
+                    case GGML_TYPE_F32:  ((float *)       key)[i % c.d] = inf;                    break;
+                    case GGML_TYPE_F16:  ((ggml_fp16_t *) key)[i % c.d] = ggml_fp32_to_fp16(inf); break;
+                    case GGML_TYPE_BF16: ((ggml_bf16_t *) key)[i % c.d] = ggml_fp32_to_bf16(inf); break;
+                    default:                                                                      break;
+                }
+            }
+        }
+    }
 }
 
 // which multiply-add the kernel has in this build: -1 + c*c with c = 1 + 2^-12 is 2^-11 + 2^-24 fused and 2^-11 with
@@ -286,11 +353,41 @@ static void probe_madd() {
     ggml_free(t.ctx);
 }
 
+// how the kernel adds up a dot product in this build: 2^24 and 63 ones are 2^24 in one float sum that starts with the
+// large value (each one is lost), and more than that in sums side by side or in a double
+static void probe_dot() {
+    kase c = { 64, 1, 1, 1, 1, 1, 1, GGML_TYPE_F32, MASK_NONE, ZERO_NONE };
+    std::mt19937 rng(2);
+    tensors t = build(c, rng);
+    for (int i = 0; i < 64; i++) {
+        ((float *) t.q->data)[i] = 1.0f;
+        ((float *) t.k->data)[i] = i == 0 ? 0x1p24f : 1.0f;
+    }
+    ((float *) t.w->data)[0] = 1.0f;
+    ((ggml_fp16_t *) t.m->data)[0] = ggml_fp32_to_fp16(0.0f);
+    const float got = compute(t, 1)[0];
+    check(got >= 0x1p24f && got <= 0x1p24f + 64.0f, format("indexer dot product probe: %a", (double) got));
+    dot_in_order = got == 0x1p24f;
+
+    // the kernel in lanes is there in every build with AVX or AVX-512 and in every build for 64-bit Arm
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    const bool expect = ggml_cpu_has_avx() || ggml_cpu_has_avx512();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    const bool expect = ggml_cpu_has_neon() && ggml_cpu_has_arm_fma();
+#else
+    const bool expect = false;
+#endif
+    check(dot_in_order == expect, format("indexer dot product probe: in order=%d, expected %d for this build", dot_in_order, expect));
+    printf("the kernel's dot products in this build: %s\n", dot_in_order ? "one sum in the order of the values" : "the backend's F32 dot product");
+    ggml_free(t.ctx);
+}
+
 static void run(const kase & c, uint32_t seed) {
     std::mt19937 rng(seed);
     tensors t = build(c, rng);
     const std::vector<float> ref = reference(c, t);
     const std::string name = kase_name(c);
+    poison_unseen_keys(c, t);
     for (int nth : THREADS) {
         const std::vector<float> got = compute(t, nth);
         size_t n_diff = 0, at = 0;
@@ -319,13 +416,14 @@ int main(int argc, char ** argv) {
     }
     ggml_cpu_init();
     probe_madd();
+    probe_dot();
 
-    const mask_kind masks[] = { MASK_NONE, MASK_CAUSAL, MASK_RANDOM, MASK_TOKENS, MASK_VALUES };
+    const mask_kind masks[] = { MASK_NONE, MASK_CAUSAL, MASK_RANDOM, MASK_RUNS, MASK_TOKENS, MASK_VALUES };
     const zero_kind zeros[] = { ZERO_NONE, ZERO_TAIL, ZERO_SCATTER, ZERO_TOKENS };
     // head size, heads, live heads
     const int64_t heads[][3] = { { 128, 16, 8 }, { 128, 4, 4 }, { 64, 32, 32 }, { 100, 5, 3 }, { 7, 16, 8 }, { 33, 2, 1 }, { 200, 3, 2 } };
     // tokens, cells
-    const int64_t sizes[][2] = { { 1, 1 }, { 1, 257 }, { 2, 3 }, { 7, 64 }, { 33, 40 }, { 20, 9 }, { 5, 300 }, { 3, 131 } };
+    const int64_t sizes[][2] = { { 1, 1 }, { 1, 257 }, { 2, 1 }, { 2, 3 }, { 7, 64 }, { 33, 40 }, { 20, 9 }, { 5, 300 }, { 3, 131 } };
     uint32_t seed = 100;
     for (const auto & h : heads) {
         for (const auto & z : sizes) {
@@ -359,6 +457,31 @@ int main(int argc, char ** argv) {
             run({ 64, 4, 3, 3, 300, 3, 3, type, m, ZERO_SCATTER }, seed++);
             run({ 64, 4, 4, 4, 150, 2, 1, type, m, ZERO_NONE }, seed++);
         }
+    }
+    // cell counts around the ends of the groups of 4, 8 and 16 keys and of the chunks (128 keys of 64 values, 64 of 128,
+    // 32 of 200, 16 of 512)
+    const int64_t ends[][3] = { { 64, 4, 3 }, { 128, 16, 8 }, { 200, 3, 3 }, { 512, 2, 2 } };
+    for (const auto & x : ends) {
+        for (int64_t cells : { 2, 4, 5, 7, 8, 12, 15, 16, 17, 24, 31, 32, 33, 47, 48, 49, 63, 65, 79, 81, 96, 127, 128, 129, 144, 161 }) {
+            for (int64_t tokens : { 1, 3 }) {
+                run({ x[0], x[1], x[2], tokens, cells, 1, 1, GGML_TYPE_F16, MASK_RANDOM, ZERO_SCATTER }, seed++);
+                run({ x[0], x[1], x[2], tokens, cells, 1, 1, GGML_TYPE_F16, MASK_RUNS,   ZERO_NONE    }, seed++);
+                run({ x[0], x[1], x[2], tokens, cells, 1, 1, GGML_TYPE_F32, MASK_CAUSAL, ZERO_TAIL    }, seed++);
+            }
+        }
+    }
+    // every number of live heads up to 17
+    for (int64_t live = 1; live <= 17; live++) {
+        for (int64_t d : { 32, 128 }) {
+            run({ d, 17, live, 2, 37, 1, 1, GGML_TYPE_F16,  MASK_RANDOM, ZERO_TAIL }, seed++);
+            run({ d, 17, live, 1, 20, 1, 1, GGML_TYPE_F32,  MASK_NONE,   ZERO_TAIL }, seed++);
+            run({ d, live, live, 3, 19, 1, 1, GGML_TYPE_BF16, MASK_VALUES, ZERO_NONE }, seed++);
+        }
+    }
+    // the ends of the transposition's steps
+    for (int64_t d : { 1, 2, 3, 4, 5, 6, 8, 9, 11, 12, 13, 15, 16, 17, 18, 19, 20, 31, 48, 65, 66, 511, 513, 1023, 1024, 1025 }) {
+        run({ d, 3, 3, 2, 21, 1, 1, GGML_TYPE_F16, MASK_RANDOM, ZERO_NONE    }, seed++);
+        run({ d, 9, 9, 1, 35, 1, 1, GGML_TYPE_F32, MASK_NONE,   ZERO_SCATTER }, seed++);
     }
 
     if (n_fail == 0) {
