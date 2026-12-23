@@ -17,6 +17,8 @@
 //  - where the build promises it (batch_invariant below), the same result for a column whatever the number of columns
 //    it is computed with. Elsewhere the number of columns that differ is printed and not judged: a matrix kernel
 //    that takes only some batch sizes sums in another order than the dot product that takes the rest.
+//    In a build that sends a column on its own to the dot product of the type (column_alone_by_rows below), the
+//    promise is for two columns and more, and a column on its own must be that dot product, row for row.
 //
 // Usage: test-mul-mat-float [--threads a,b,..]
 //
@@ -91,10 +93,28 @@ static float rand_act(value_mode mode) {
 // Whether this build promises that a column's result does not depend on the number of columns computed with it.
 static bool batch_invariant(ggml_type type) {
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(_MSC_VER)
-    // these weights take the matrix kernel at every number of columns, or the dot product at every one
+    // these weights take the matrix kernel at every number of columns, or the dot product at every one (where
+    // column_alone_by_rows: at every number from two up)
     return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
 #else
     (void) type;
+    return false;
+#endif
+}
+
+// Whether a column on its own takes the dot product of the type a row in this build, also where the matrix kernel
+// takes two columns and more: SGEMM_FORK_COLUMN_BY_ROWS of llamafile/sgemm.cpp, with its default (set on Apple).
+#if !defined(SGEMM_FORK_COLUMN_BY_ROWS)
+#if defined(__APPLE__)
+#define SGEMM_FORK_COLUMN_BY_ROWS 1
+#else
+#define SGEMM_FORK_COLUMN_BY_ROWS 0
+#endif
+#endif
+static bool column_alone_by_rows() {
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(_MSC_VER)
+    return SGEMM_FORK_COLUMN_BY_ROWS != 0;
+#else
     return false;
 #endif
 }
@@ -211,6 +231,17 @@ static void run_shape(ggml_type type, const shape & s, value_mode values) {
         memcpy(single.data() + j*M, r.data(), (size_t) M*sizeof(float));
     }
 
+    // every column computed as one of two: what the columns of a batch are compared with where a column on its own
+    // goes by rows
+    std::vector<float> paired;
+    if (column_alone_by_rows()) {
+        paired.resize((size_t) (M*MAX_COLS));
+        for (int64_t j = 0; j < MAX_COLS; j += 2) {
+            const std::vector<float> r = product(w, xv, j, 2, 1, false);
+            memcpy(paired.data() + j*M, r.data(), (size_t) (2*M)*sizeof(float));
+        }
+    }
+
     // the dot product of the type for every row and column
     const ggml_type_traits_cpu * tt = ggml_get_type_traits_cpu(type);
     std::vector<float> dots((size_t) (M*MAX_COLS));
@@ -245,15 +276,21 @@ static void run_shape(ggml_type type, const shape & s, value_mode values) {
                         break;
                     }
                 }
+                const bool by_two = column_alone_by_rows() && n > 1;
+                const std::vector<float> & apart = by_two ? paired : single;
                 int64_t n_diff = 0;
                 for (int64_t j = 0; j < n; j++) {
-                    n_diff += memcmp(r.data() + j*M, single.data() + j*M, (size_t) M*sizeof(float)) != 0;
+                    n_diff += memcmp(r.data() + j*M, apart.data() + j*M, (size_t) M*sizeof(float)) != 0;
                 }
                 if (batch_invariant(type)) {
                     if (n_diff) {
                         char buf[160];
-                        snprintf(buf, sizeof(buf), ", %lld columns: %lld of them differ from the column computed alone", (long long) n, (long long) n_diff);
+                        snprintf(buf, sizeof(buf), ", %lld columns: %lld of them differ from the column computed %s", (long long) n, (long long) n_diff,
+                                 by_two ? "as one of two" : "alone");
                         fail(name + buf);
+                    }
+                    if (column_alone_by_rows() && n == 1 && memcmp(r.data(), dots.data(), (size_t) M*sizeof(float)) != 0) {
+                        fail(name + ", 1 column: not the dot product of the type a row");
                     }
                 } else {
                     n_batch_diff[type] += n_diff;
@@ -375,7 +412,10 @@ int main(int argc, char ** argv) {
     }
 
     for (ggml_type type : TYPES) {
-        if (batch_invariant(type)) {
+        if (batch_invariant(type) && column_alone_by_rows()) {
+            printf("%s weights: a column has the same bits at every number of columns from two up, and on its own the dot product's (required)\n",
+                   ggml_type_name(type));
+        } else if (batch_invariant(type)) {
             printf("%s weights: a column has the same bits at every number of columns (required)\n", ggml_type_name(type));
         } else {
             printf("%s weights: %lld of %lld columns have other bits than the column computed alone (not judged)\n",
