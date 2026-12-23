@@ -497,16 +497,33 @@ struct op_inputs {
     }
 };
 
-// attention of n_q queries (the last of the n_kv positions) over keys and values in half precision, causal
-static ggml_tensor * build_attention(op_inputs & in, ggml_context * cg, int64_t d_head, int64_t n_head, int64_t n_head_kv, int64_t n_q, int64_t n_kv) {
+// attention of n_q queries (the last of the n_kv positions) over keys and values in half precision, causal; n_open > 0:
+// a query sees only that many cells, in blocks of 4 at random places, and the newest cells that are no whole block
+static ggml_tensor * build_attention(op_inputs & in, ggml_context * cg, int64_t d_head, int64_t n_head, int64_t n_head_kv, int64_t n_q, int64_t n_kv,
+                                     int64_t n_open = 0) {
     ggml_tensor * q = in.add(GGML_TYPE_F32, 0.0f, 1.0f, d_head, n_q, n_head);
     ggml_tensor * k = in.add(GGML_TYPE_F16, 0.0f, 1.0f, d_head, n_kv, n_head_kv);
     ggml_tensor * v = in.add(GGML_TYPE_F16, 0.0f, 1.0f, d_head, n_kv, n_head_kv);
     ggml_tensor * mask = in.add(GGML_TYPE_F16, 0.0f, 0.0f, n_kv, n_q);
     std::vector<float> & m = in.values.back();
+    std::mt19937 rng(7);
+    std::vector<int64_t> blocks;
     for (int64_t iq = 0; iq < n_q; iq++) {
+        const int64_t n_seen = n_kv - n_q + iq + 1;
         for (int64_t ik = 0; ik < n_kv; ik++) {
-            m[ik + n_kv*iq] = ik > n_kv - n_q + iq ? -INFINITY : 0.0f;
+            m[ik + n_kv*iq] = ik >= n_seen || n_open > 0 ? -INFINITY : 0.0f;
+        }
+        if (n_open > 0) {
+            const int64_t n_blocks = n_seen/4;
+            blocks.resize((size_t) n_blocks);
+            for (int64_t i = 0; i < n_blocks; i++) {
+                blocks[i] = i;
+            }
+            for (int64_t i = 0; i < std::min(n_open/4, n_blocks); i++) {
+                std::swap(blocks[i], blocks[i + rng() % (n_blocks - i)]);
+                std::fill_n(m.begin() + n_kv*iq + 4*blocks[i], 4, 0.0f);
+            }
+            std::fill(m.begin() + n_kv*iq + 4*n_blocks, m.begin() + n_kv*iq + n_seen, 0.0f);
         }
     }
     return ggml_flash_attn_ext(cg, q, k, v, mask, 1.0f/sqrtf((float) d_head), 0.0f, 0.0f);
@@ -568,7 +585,8 @@ static void run_ops() {
         std::string name;
         int         kind;
         int64_t     a, b;
-        // the indexer: heads, heads with a weight, 1 for a causal mask, 1 for F32 keys
+        // the indexer: heads, heads with a weight, 1 for a causal mask, 1 for F32 keys. Attention over open cells
+        // (kind 16): heads, key and value heads, the cells a query sees (0: all up to its own)
         int64_t     heads = 0, live = 0, causal = 0, f32_keys = 0;
     };
     const int64_t n_embd = 2048;
@@ -577,6 +595,13 @@ static void run_ops() {
         { "flash_attn_ext d=256 heads=16/2 q=512 kv=512", 0, 512,  512 },
         { "flash_attn_ext d=256 heads=16/2 q=64 kv=512",  0,  64,  512 },
         { "flash_attn_ext d=256 heads=16/2 q=1 kv=2048",  0,   1, 2048 },
+        { "flash_attn_ext d=128 heads=32/8 q=64 kv=1024",            16, 64,  1024, 32, 8, 0 },
+        { "flash_attn_ext d=128 heads=32/8 q=64 kv=16384 open=2048", 16, 64, 16384, 32, 8, 2048 },
+        { "flash_attn_ext d=128 heads=32/8 q=8 kv=1024",             16,  8,  1024, 32, 8, 0 },
+        { "flash_attn_ext d=128 heads=32/8 q=8 kv=16384 open=2048",  16,  8, 16384, 32, 8, 2048 },
+        { "flash_attn_ext d=128 heads=32/8 q=1 kv=256",              16,  1,   256, 32, 8, 0 },
+        { "flash_attn_ext d=128 heads=32/8 q=1 kv=1024",             16,  1,  1024, 32, 8, 0 },
+        { "flash_attn_ext d=128 heads=32/8 q=1 kv=16384 open=2048",  16,  1, 16384, 32, 8, 2048 },
         { "gated_delta_net d=128 heads=32 tok=512",       1, 512,    0 },
         { "gated_delta_net d=128 heads=32 tok=1",         1,   1,    0 },
         { "gated_delta_net d=128 heads=96 gates=channel tok=512", 6, 512, 0 },
@@ -631,6 +656,9 @@ static void run_ops() {
         switch (c.kind) {
             case 0: {
                 out = build_attention(in, cg, 256, 16, 2, c.a, c.b);
+            } break;
+            case 16: {
+                out = build_attention(in, cg, 128, c.heads, c.live, c.a, c.b, c.causal);
             } break;
             case 1: {
                 out = build_delta_net(in, cg, 128, 16, 32, n_tok, false);
