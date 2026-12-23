@@ -178,21 +178,33 @@ struct graph {
     std::vector<float> run(ggml_tensor * out, int n_threads, bool zero_first = false) {
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, out);
+        if (!out->view_src) {
+            // an element that is not written is seen
+            memset(out->data, 0xff, ggml_nbytes(out));
+        }
         if (zero_first) {
             memset(out->data, 0, ggml_nbytes(out));
         }
-        ggml_graph_compute_with_ctx(ctx, gf, n_threads);
-        const float * d = (const float *) out->data;
+        // the work memory holds NaN at the start: an op that reads what it has not written there is seen
+        ggml_cplan plan = ggml_graph_plan(gf, n_threads, nullptr);
+        std::vector<uint8_t> work(plan.work_size, 0xff);
+        plan.work_data = work.data();
+        // (one thread is planned for a graph whose ops ask for one task each; in the graph of a model all threads come to them)
+        plan.n_threads = n_threads;
+        ggml_graph_compute(gf, &plan);
+        // (as floats, whatever the type; the last one filled up with zeros)
+        std::vector<float> res((ggml_nbytes(out) + sizeof(float) - 1)/sizeof(float), 0.0f);
+        memcpy(res.data(), out->data, ggml_nbytes(out));
         if (dump_file) {
-            fwrite(d, sizeof(float), ggml_nelements(out), dump_file);
+            fwrite(res.data(), sizeof(float), res.size(), dump_file);
         }
         if (print_hashes) {
-            const unsigned char * p = (const unsigned char *) d;
+            const unsigned char * p = (const unsigned char *) out->data;
             for (size_t i = 0; i < ggml_nbytes(out); i++) {
                 case_hash = (case_hash ^ p[i]) * 1099511628211ull;
             }
         }
-        return std::vector<float>(d, d + ggml_nelements(out));
+        return res;
     }
 };
 
