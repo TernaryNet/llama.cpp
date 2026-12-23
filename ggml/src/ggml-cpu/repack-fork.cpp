@@ -2782,6 +2782,14 @@ size_t ggml_repack_fork_alloc_size(const struct ggml_tensor * t) {
     return ggml_nbytes(t);
 }
 
+bool ggml_repack_fork_mul_mat_stack(const struct ggml_tensor * op) {
+    using namespace ggml::cpu::repack_fork;
+    const struct ggml_tensor * w = op->src[0];
+    const struct ggml_tensor * b = op->src[1];
+    // what forward_mul_mat asserts of the two
+    return fork_repack_type(w->type) && ggml_n_dims(w) == 3 && b->ne[3] == 1 && b->ne[2] % w->ne[2] == 0;
+}
+
 const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_tensor * cur) {
     using namespace ggml::cpu::repack_fork;
     static const tensor_traits<1, SC_GRID>  t3_2(GGML_TYPE_T3_2);
@@ -2839,6 +2847,11 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
 
 size_t ggml_repack_fork_alloc_size(const struct ggml_tensor * t) {
     return ggml_nbytes(t);
+}
+
+bool ggml_repack_fork_mul_mat_stack(const struct ggml_tensor * op) {
+    GGML_UNUSED(op);
+    return false;
 }
 
 const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_tensor * cur) {
