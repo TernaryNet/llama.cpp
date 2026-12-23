@@ -7460,10 +7460,15 @@ struct test_mul_mat : public test_case {
 
 // GGML_HINT_SRC0_IS_HADAMARD
 // fork: MUL_MAT of the fork's ternary and nine-level types held to the CPU at an NMSE of 1e-10 (MUL_MAT's own is 5e-4).
-// The activations are whole numbers -127..127 times a power of two in each 32-value block, 127 among them: the CPU's
-// Q8_0 and CUDA's q8_1 then hold the same integers and the same exact scale, and the two backends' sums are the same
-// integers, apart in float rounding only. The mat-vec kernels that dotted code + k and took k d8 sum(q8) off through
-// q8_1's fp16 ds.y were ~3e-4 off a row (an NMSE ~1e-7), which MUL_MAT's own bound does not see.
+// Each 32-value block of the activations is whole numbers -127..127 (127 among them) times a scale d that fp16 holds
+// exactly (k 2^-14, k in 1025..2047, not a power of two): the CPU's Q8_0 and CUDA's q8_1 then hold the same integers,
+// and the scale is the same whether a path keeps it as fp16 (the CPU, q8_1's ds.x) or as a float (MMQ's D4 layout),
+// so the backends' sums are the same integers, apart in float rounding only. d * sum(q8) is not exact in fp16, so a
+// kernel that dots code + k and takes k d8 sum(q8) off through q8_1's fp16 ds.y keeps its rounding here: every other
+// block's values are of one sign (32..127, or their negatives), whose large sums that subtraction cancels against.
+// Such mat-vec kernels were ~3e-4 off a row of a real model; here they are an NMSE of ~1e-6 (a desk emulation of both
+// arithmetics on these inputs: 5e-7..1.6e-6, the exact sums 1e-14). With power-of-two scales and small sums, d8 sum(q8)
+// was exact in fp16, and the old kernels passed: these inputs are what make the test fail before the fix.
 struct test_mul_mat_exact : public test_mul_mat {
     test_mul_mat_exact(ggml_type type_a, int64_t m, int64_t n, int64_t k)
         : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}) {}
@@ -7486,8 +7491,10 @@ struct test_mul_mat_exact : public test_mul_mat {
         test_mul_mat::initialize_tensors(ctx);
         std::mt19937 rng(20261224);
         std::uniform_int_distribution<int> code(-127, 127);
-        std::uniform_int_distribution<int> shift(0, 7);
+        std::uniform_int_distribution<int> one_sign(32, 127);
+        std::uniform_int_distribution<int> scale_k(1025, 2047);
         std::uniform_int_distribution<int> top(0, 31);
+        std::uniform_int_distribution<int> coin(0, 1);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
             if (strcmp(t->name, "b") != 0) {
                 continue;
@@ -7496,10 +7503,13 @@ struct test_mul_mat_exact : public test_mul_mat {
             const int64_t ne = ggml_nelements(t);
             std::vector<float> data(ne);
             for (int64_t i0 = 0; i0 < ne; i0 += 32) {
-                const float scale = ldexpf(1.0f, -shift(rng));
+                const float scale = ldexpf((float) scale_k(rng), -14);
+                const bool biased = (i0 / 32) % 2 == 1;
+                const int sign = coin(rng) ? 1 : -1;
                 const int j_top = top(rng);
                 for (int j = 0; j < 32; ++j) {
-                    data[i0 + j] = (float) (j == j_top ? 127 : code(rng)) * scale;
+                    const int q = j == j_top ? 127 * (biased ? sign : 1) : (biased ? sign * one_sign(rng) : code(rng));
+                    data[i0 + j] = (float) q * scale;
                 }
             }
             ggml_backend_tensor_set(t, data.data(), 0, ne * sizeof(float));
