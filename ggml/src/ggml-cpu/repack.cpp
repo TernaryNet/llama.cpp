@@ -5224,9 +5224,10 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
         // (MUL_MAT src[3], MUL_MAT_ID src[4]) only says how b is quantized (divided by it before, the product multiplied
         // by it after), so with b quantized per block here it leaves the product as it is: the plain CPU product
         // ignores it and so does the repack, and the loader's placement probe (built without it) agrees with the op
+        // fork: MUL_MAT also on a stack of matrices of the fork's types (a weight in groups: repack-fork.h)
         if (    op->op == GGML_OP_MUL_MAT &&
                 op->src[0]->buffer &&
-                (ggml_n_dims(op->src[0]) == 2) &&
+                (ggml_n_dims(op->src[0]) == 2 || ggml_repack_fork_mul_mat_stack(op)) &&
                 op->src[0]->buffer->buft == ggml_backend_cpu_repack_buffer_type() &&
                 ggml_repack_get_optimal_repack_type(op->src[0])
                 ) {
