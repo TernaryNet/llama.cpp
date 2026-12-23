@@ -77,6 +77,23 @@
 #if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC) && !defined(SGEMM_FORK_NO_BFDOT)
 #define SGEMM_FORK_BFDOT
 #endif
+// fork: on Apple's cores one column keeps the dot product of the type a row, as upstream has it. A generated token
+// reads every matrix from memory, and there these cores follow one stream of weights at close to their in-cache
+// rate and the eight streams of tinyBLAS::column well below it (Apple M1, one thread, 470 MB of weights: by rows
+// 1.2 to 1.4 times as fast for F32 rows of 2048 to 7168 values, 1.9 to 2.1 times for F16, 1.1 to 1.2 times for
+// BF16). The Arm server cores measured (Neoverse N2 and V3) are faster with the eight rows.
+// SGEMM_FORK_COLUMN_BY_ROWS=1 or =0 on the compiler's command line gives a build the other route (to compare the
+// two: their last bits differ).
+#if !defined(SGEMM_FORK_COLUMN_BY_ROWS)
+#if defined(__APPLE__)
+#define SGEMM_FORK_COLUMN_BY_ROWS 1
+#else
+#define SGEMM_FORK_COLUMN_BY_ROWS 0
+#endif
+#endif
+#if !SGEMM_FORK_COLUMN_BY_ROWS
+#define SGEMM_FORK_COLUMN
+#endif
 #endif
 
 #if defined(__riscv_v)
@@ -4476,9 +4493,10 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
     assert(params->ith < params->nth);
 
     // only enable sgemm for prompt processing
-#if defined(SGEMM_FORK_AARCH64)
+#if defined(SGEMM_FORK_COLUMN)
     // fork: F32, F16 and BF16 weights take the kernel at one column too, so that a column has the same bits at
-    // every number of columns (tinyBLAS::column)
+    // every number of columns (tinyBLAS::column). Not where SGEMM_FORK_COLUMN_BY_ROWS is set: there one column is
+    // declined below as upstream declines it, and has the bits of the dot product.
     if (n < 2 && Atype != GGML_TYPE_F32 && Atype != GGML_TYPE_F16 && Atype != GGML_TYPE_BF16)
         return false;
 #elif !defined(__MMA__)
