@@ -515,11 +515,41 @@ static ggml_tensor * build_delta_net(op_inputs & in, ggml_context * cg, int64_t 
     return ggml_gated_delta_net_ext(cg, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
 }
 
+// the lightning indexer: n_tok tokens with n_head queries of d_head values each score n_kv cached keys; the first
+// n_live heads of a token have a weight and the others 0 (a model pads its heads that way); causal: the tokens are
+// the last n_tok of the n_kv positions and a token sees no later one
+static ggml_tensor * build_indexer(op_inputs & in, ggml_context * cg, int64_t d_head, int64_t n_head, int64_t n_live, int64_t n_tok,
+                                   int64_t n_kv, bool causal, ggml_type k_type) {
+    ggml_tensor * q = in.add(GGML_TYPE_F32, 0.0f, 1.0f, d_head, n_head, n_tok, 1);
+    ggml_tensor * k = in.add(k_type, 0.0f, 1.0f, d_head, 1, n_kv, 1);
+    ggml_tensor * w = in.add(GGML_TYPE_F32, 0.0f, 0.1f, n_head, n_tok, 1, 1);
+    {
+        std::vector<float> & v = in.values.back();
+        for (int64_t it = 0; it < n_tok; it++) {
+            for (int64_t ih = n_live; ih < n_head; ih++) {
+                v[ih + n_head*it] = 0.0f;
+            }
+        }
+    }
+    ggml_tensor * mask = in.add(GGML_TYPE_F16, 0.0f, 0.0f, n_kv, n_tok, 1, 1);
+    {
+        std::vector<float> & m = in.values.back();
+        for (int64_t it = 0; it < n_tok; it++) {
+            for (int64_t ik = 0; ik < n_kv; ik++) {
+                m[ik + n_kv*it] = causal && ik > n_kv - n_tok + it ? -INFINITY : 0.0f;
+            }
+        }
+    }
+    return ggml_lightning_indexer(cg, q, k, w, mask);
+}
+
 static void run_ops() {
     struct op_case {
         std::string name;
         int         kind;
         int64_t     a, b;
+        // the indexer: heads, heads with a weight, 1 for a causal mask, 1 for F32 keys
+        int64_t     heads = 0, live = 0, causal = 0, f32_keys = 0;
     };
     const int64_t n_embd = 2048;
     const int64_t n_hc   = 4;
@@ -549,6 +579,15 @@ static void run_ops() {
         { "silu 3072x512",                               12, 3072, 512 },
         { "soft_max 6144",                               13, 6144,   1 },
         { "soft_max 2048x512",                           13, 2048, 512 },
+        // tokens by cached keys; heads=16/8: 8 of 16 heads have a weight
+        { "lightning_indexer d=128 heads=32 tok=64 kv=4096",            14,  64, 4096, 32, 32, 0, 0 },
+        { "lightning_indexer d=128 heads=32 tok=1 kv=4096",             14,   1, 4096, 32, 32, 0, 0 },
+        { "lightning_indexer d=128 heads=32 tok=512 kv=512 causal",     14, 512,  512, 32, 32, 1, 0 },
+        { "lightning_indexer d=128 heads=32 tok=512 kv=2048 causal",    14, 512, 2048, 32, 32, 1, 0 },
+        { "lightning_indexer d=128 heads=32 tok=64 kv=4096 keys=f32",   14,  64, 4096, 32, 32, 0, 1 },
+        { "lightning_indexer d=128 heads=16/8 tok=512 kv=512 causal",   14, 512,  512, 16,  8, 1, 0 },
+        { "lightning_indexer d=128 heads=16/8 tok=64 kv=4096",          14,  64, 4096, 16,  8, 0, 0 },
+        { "lightning_indexer d=128 heads=16/8 tok=1 kv=4096",           14,   1, 4096, 16,  8, 0, 0 },
     };
     for (const op_case & c : cases) {
         if (!wanted(c.name)) {
@@ -592,6 +631,9 @@ static void run_ops() {
                 ggml_tensor * x = in.add(GGML_TYPE_F32, 0.0f, 1.0f, n_embd, 8, n_tok);
                 ggml_tensor * y = in.add(GGML_TYPE_F32, 1.0f, 0.1f, 1, 8, n_tok);
                 out = c.kind == 7 ? ggml_mul(cg, x, y) : c.kind == 8 ? ggml_add(cg, x, y) : ggml_div(cg, x, y);
+            } break;
+            case 14: {
+                out = build_indexer(in, cg, 128, c.heads, c.live, c.a, c.b, c.causal != 0, c.f32_keys != 0 ? GGML_TYPE_F32 : GGML_TYPE_F16);
             } break;
             case 10:
             case 11:
