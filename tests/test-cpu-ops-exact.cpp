@@ -19,14 +19,31 @@
 // the layout of the inputs or the place of an element in its row (the same streams shifted by a few elements, in
 // rows of other lengths).
 //
+// REPEAT copies the bits (random ones): repeats in every dimension, a single element over a row, gaps between the rows of the source,
+// fewer rows than threads. SUM_ROWS adds a row up in element order in double precision (with Accelerate on Apple the reference is
+// one thread).
+//
 // SSM_CONV takes each output as the sum over the taps, in tap order, of the same multiply-add (sum = x[t + k]*c[k] +
 // sum, starting from 0). A generated token and a prompt run through different loops of the op (a token at a time, or
 // rows in blocks along their tokens): token counts on both sides of the switch and of the block and vector sizes,
 // 1 to 8 taps, row counts that leave threads without rows or split blocks, several sequences.
 //
+// TOP_K and ARGSORT sort most rows by the digits of a key and leave the others to the standard library. TOP_K has to choose
+// the places that std::partial_sort chooses, also where the k-th value is another one's too, and to return them with the
+// largest value first (but for the first two, which change places); ARGSORT has to give the order of std::sort. Rows of
+// distinct values and of random bits, with equal values, zeros of both signs, infinities and masked parts, rows in order, and
+// rows whose values at regular places are not like the others; k from 1 to the whole row, gaps between the rows, several threads.
+//
 // RMS_NORM sums the squares of a row in element order in double precision: the reference is that loop. Shapes with
 // few rows in dimension 1 and many in the others (the split is over all rows), in place, and followed by a MUL
-// (which the CPU backend may fuse).
+// (which the CPU backend may fuse). In some cases the mean of every row lies next to the middle between two floats,
+// where a sum in another order of the additions is often rounded to the other one.
+//
+// ADD, SUB, MUL and DIV give each element the operation on the two values converted to float, rounded once, and once
+// more where the output is in half precision. src1 with one element a row (an expert's output times its weight) has a loop
+// of its own: rows of one element up to several vectors, src1 broadcast over rows and higher dimensions, a strided src1,
+// in place. A few cases with a whole row or with two elements that repeat along it. On Apple the quotients of
+// single-precision tensors may be vDSP's, which are not always the rounded ones: they get a few ulp.
 //
 // GATED_DELTA_NET's dot products are vector code whose order of additions depends on the vector width, so its exact
 // cases use values that make every operation exact (small integers, one-hot keys, power-of-two betas, gates of 0
@@ -43,14 +60,30 @@
 // tokens run one node at a time, each from the state the one before returned, must give the bits of the single
 // node: token counts below, at and above the block size and its multiples, with and without a gate per channel,
 // with snapshots that end blocks early, and as a replay.
+// Rows of zeros at the end of the state whose values are zeros may be left out. The rows of a state do not depend on each other, so
+// the same case with its rows in reverse order (the zeros at the start, where none is left out) must give the same bits: with zeros
+// of either sign, values that start in the middle of a block, and infinities and NaN in the inputs.
 //
-// FLASH_ATTN_EXT with 64 queries or more runs in tiles: sums of products (small matrix products), a vector exp and a
-// running softmax, whose float order differs from build to build. Its outputs are compared with a double reference
-// (NMSE) and must not depend, bit for bit, on the thread count: the threads split the queries, and a thread's tiles
-// start where its share does, so a query meets other queries in its tile at every count. Keys and values in half and
-// in single precision, causal masks with and without earlier context and with hidden keys, no mask, fewer key heads
-// than query heads, several sequences, a logit soft cap, and head sizes that are and are not a whole number of
-// vectors of each width (an aarch64 build takes the tiles for the sizes that are).
+// FLASH_ATTN_EXT runs in tiles of keys: sums of products (small matrix products), a vector exp and a running softmax,
+// whose float order differs from build to build. Its outputs are compared with a double reference (NMSE) and must not
+// depend, bit for bit, on the thread count, on the other queries of the node or on more keys that are hidden from all of
+// them: a token has the same output alone and in any batch. A few queries and many, keys and values in half and in
+// single precision, causal masks with and without earlier context and with hidden keys, no mask, a mask for each head, a
+// bias, keys through kv_rows, sinks, fewer key heads than query heads, several sequences, a logit soft cap, and head
+// sizes that are and are not a whole number of vectors of each width. A key that is hidden from a query must not touch
+// its output, whatever the key holds.
+//
+// TANH and SIGMOID of single-precision rows take a vector form where the build has one, so their last bits are the
+// build's. They must be within a few ulp of the exact functions (compared with double precision over the range where a
+// float can tell the result from its limit), have the exact value at zeros and infinities, keep a NaN, and give an
+// element the same bits wherever it is: rows of 1 to 70 elements, with and without elements between the rows, in
+// place, at every thread count.
+//
+// CONT and CONCAT of tensors with permuted dimensions copy the bits (random ones, of 1, 2, 4 and 8 bytes): rows and
+// columns that are and are not whole blocks of a transposition in vectors. IM2COL is compared with its definition: one and
+// two dimensions, strides, padding wider than the image, dilations, more and fewer channels than places of the kernel.
+// MUL_MAT of BF16 rows of up to 7 elements by F32 rows: src1 rounded to BF16, the products added up in order in double
+// precision.
 //
 // Two builds of the CPU backend can be compared with `--hashes` (a line per case with a hash of all its outputs:
 // the cases whose lines differ are the ones that changed; between a build with and one without a fused
@@ -147,6 +180,9 @@ static float madd(float a, float b, float sum) {
 // the largest distance of a gate of the gated DSV4_HC_PRE from 1/(1 + exp(-g)), in ulp
 static double hc_gate_ulps = 0.0;
 
+// the largest distance of TANH and of SIGMOID from the exact value, in ulp
+static double unary_ulps[2] = { 0.0, 0.0 };
+
 struct graph {
     ggml_context * ctx;
 
@@ -169,21 +205,33 @@ struct graph {
     std::vector<float> run(ggml_tensor * out, int n_threads, bool zero_first = false) {
         ggml_cgraph * gf = ggml_new_graph(ctx);
         ggml_build_forward_expand(gf, out);
+        if (!out->view_src) {
+            // an element that is not written is seen
+            memset(out->data, 0xff, ggml_nbytes(out));
+        }
         if (zero_first) {
             memset(out->data, 0, ggml_nbytes(out));
         }
-        ggml_graph_compute_with_ctx(ctx, gf, n_threads);
-        const float * d = (const float *) out->data;
+        // the work memory holds NaN at the start: an op that reads what it has not written there is seen
+        ggml_cplan plan = ggml_graph_plan(gf, n_threads, nullptr);
+        std::vector<uint8_t> work(plan.work_size, 0xff);
+        plan.work_data = work.data();
+        // (one thread is planned for a graph whose ops ask for one task each; in the graph of a model all threads come to them)
+        plan.n_threads = n_threads;
+        ggml_graph_compute(gf, &plan);
+        // (as floats, whatever the type; the last one filled up with zeros)
+        std::vector<float> res((ggml_nbytes(out) + sizeof(float) - 1)/sizeof(float), 0.0f);
+        memcpy(res.data(), out->data, ggml_nbytes(out));
         if (dump_file) {
-            fwrite(d, sizeof(float), ggml_nelements(out), dump_file);
+            fwrite(res.data(), sizeof(float), res.size(), dump_file);
         }
         if (print_hashes) {
-            const unsigned char * p = (const unsigned char *) d;
+            const unsigned char * p = (const unsigned char *) out->data;
             for (size_t i = 0; i < ggml_nbytes(out); i++) {
                 case_hash = (case_hash ^ p[i]) * 1099511628211ull;
             }
         }
-        return std::vector<float>(d, d + ggml_nelements(out));
+        return res;
     }
 };
 
@@ -479,6 +527,75 @@ static void test_hc_pre_gates_exact(int64_t n_embd, int64_t hc, int64_t T) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// REPEAT, SUM_ROWS
+
+// x [n0, n1, n2, n3] repeated r0, r1, r2, r3 times, gap elements between the rows of x
+static void test_repeat(ggml_type type, int64_t n0, int64_t n1, int64_t n2, int64_t n3, int64_t r0, int64_t r1, int64_t r2, int64_t r3, int64_t gap) {
+    const std::string name = format("repeat %s [%lld, %lld, %lld, %lld] x [%lld, %lld, %lld, %lld] gap=%lld", ggml_type_name(type), (long long) n0, (long long) n1, (long long) n2, (long long) n3,
+                                    (long long) r0, (long long) r1, (long long) r2, (long long) r3, (long long) gap);
+    case_begin(name);
+
+    const size_t es = ggml_type_size(type);
+    std::vector<unsigned char> x(es*(n0 + gap)*n1*n2*n3);
+    for (auto & a : x) {
+        a = (unsigned char) (rng() >> 11);
+    }
+    std::vector<unsigned char> y;
+    for (int64_t i3 = 0; i3 < n3*r3; i3++) {
+        for (int64_t i2 = 0; i2 < n2*r2; i2++) {
+            for (int64_t i1 = 0; i1 < n1*r1; i1++) {
+                for (int64_t i0 = 0; i0 < n0*r0; i0++) {
+                    const unsigned char * a = x.data() + es*(i0%n0 + (n0 + gap)*(i1%n1 + n1*(i2%n2 + n2*(i3%n3))));
+                    y.insert(y.end(), a, a + es);
+                }
+            }
+        }
+    }
+    std::vector<float> ref((y.size() + sizeof(float) - 1)/sizeof(float), 0.0f);
+    memcpy(ref.data(), y.data(), y.size());
+
+    for (int nth : THREADS) {
+        graph g(x.size() + 2*y.size());
+        ggml_tensor * t = ggml_new_tensor_4d(g.ctx, type, n0 + gap, n1, n2, n3);
+        memcpy(t->data, x.data(), x.size());
+        t = ggml_view_4d(g.ctx, t, n0, n1, n2, n3, t->nb[1], t->nb[2], t->nb[3], 0);
+        check(same_bits(g.run(ggml_repeat_4d(g.ctx, t, n0*r0, n1*r1, n2*r2, n3*r3), nth), ref), name + format(" threads=%d", nth));
+    }
+}
+
+static void test_sum_rows(int64_t n0, int64_t n1, int64_t n2, int64_t n3, int64_t gap) {
+    const std::string name = format("sum_rows [%lld, %lld, %lld, %lld] gap=%lld", (long long) n0, (long long) n1, (long long) n2, (long long) n3, (long long) gap);
+    case_begin(name);
+
+    // terms of very different sizes: the last bits show the order and the precision
+    std::vector<float> x = randn((n0 + gap)*n1*n2*n3);
+    for (size_t i = 0; i < x.size(); i += 7) {
+        x[i] *= 1e7f;
+    }
+    auto run = [&](int nth) {
+        graph g(4*x.size());
+        ggml_tensor * t = g.tensor(x, n0 + gap, n1, n2, n3);
+        t = ggml_view_4d(g.ctx, t, n0, n1, n2, n3, t->nb[1], t->nb[2], t->nb[3], 0);
+        return g.run(ggml_sum_rows(g.ctx, t), nth);
+    };
+#if defined(__APPLE__)
+    const std::vector<float> ref = run(1);
+#else
+    std::vector<float> ref(n1*n2*n3);
+    for (size_t r = 0; r < ref.size(); r++) {
+        double sum = 0.0;
+        for (int64_t i = 0; i < n0; i++) {
+            sum += (double) x[r*(n0 + gap) + i];
+        }
+        ref[r] = (float) sum;
+    }
+#endif
+    for (int nth : THREADS) {
+        check(same_bits(run(nth), ref), name + format(" threads=%d", nth));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // SSM_CONV
 
 // sx [d_conv - 1 + n_t, d_inner, n_s], c [d_conv, d_inner] -> [d_inner, n_t, n_s]
@@ -516,12 +633,183 @@ static void test_ssm_conv(int64_t d_conv, int64_t d_inner, int64_t n_t, int64_t 
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// TOP_K, ARGSORT
+
+// n values of a kind. (from a generator of its own: the cases after these keep their inputs)
+static std::vector<float> sort_row(const std::string & kind, int64_t n, int64_t k, std::mt19937 & r) {
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+
+    // a random order: the value at i is the rank[i]-th largest, from 0
+    std::vector<int64_t> rank(n);
+    for (int64_t i = 0; i < n; i++) {
+        rank[i] = i;
+    }
+    for (int64_t i = n - 1; i > 0; i--) {
+        std::swap(rank[i], rank[r() % (i + 1)]);
+    }
+    if (kind == "sample-high" || kind == "sample-low") {
+        // the places i*n/256 have the highest or the lowest ranks, these and the others in a random order
+        std::vector<char> at(n, 0);
+        for (int64_t i = 0; i < 256; i++) {
+            at[i*n/256] = 1;
+        }
+        const std::vector<int64_t> places = rank;
+        int64_t lo = 0;
+        int64_t hi = n - 1;
+        for (int64_t i : places) {
+            rank[i] = at[i] == (kind == "sample-high") ? lo++ : hi--;
+        }
+    }
+
+    std::vector<float> x(n);
+    for (int64_t i = 0; i < n; i++) {
+        // distinct, of both signs
+        const float    v = 0.75f*(float) (n/3 - rank[i]);
+        const uint32_t u = r();
+        if (kind == "bits") {
+            // any finite float
+            const uint32_t bits = (u & 0x7f800000u) == 0x7f800000u ? u ^ 0x40000000u : u;
+            memcpy(&x[i], &bits, sizeof(float));
+        } else if (kind == "equal") {
+            x[i] = 1.5f;
+        } else if (kind == "two") {
+            x[i] = u % 2 ? 0.25f : -3.0f;
+        } else if (kind == "zeros") {
+            x[i] = u % 5 < 3 ? (u & 0x10000 ? 0.0f : -0.0f) : v;
+        } else if (kind == "zero-pair") {
+            x[i] = rank[i] == n/3 + 1 ? -0.0f : v;
+        } else if (kind == "pairs") {
+            x[i] = (float) -(rank[i]/2);
+        } else if (kind == "few") {
+            x[i] = rank[i] < k - 1 ? v : -inf;
+        } else if (kind == "enough") {
+            x[i] = rank[i] < k + 3 ? v : -inf;
+        } else if (kind == "half") {
+            x[i] = i < n/2 ? v : -inf;
+        } else if (kind == "inf") {
+            x[i] = u % 50 == 0 ? inf : v;
+        } else if (kind == "nan") {
+            x[i] = u % 20 == 0 ? (u & 0x10000 ? nan : -nan) : v;
+        } else if (kind == "up") {
+            x[i] = (float) i;
+        } else if (kind == "down") {
+            x[i] = (float) -i;
+        } else {
+            x[i] = v;
+        }
+    }
+    return x;
+}
+
+// k > 0: TOP_K; 0: ARGSORT in this order
+static void test_sort(const std::string & kind, int64_t n, int64_t k, ggml_sort_order order = GGML_SORT_ORDER_DESC) {
+    const std::string name = k > 0 ? format("TOP_K n=%d k=%d %s", (int) n, (int) k, kind.c_str())
+                                   : format("ARGSORT n=%d %s %s", (int) n, order == GGML_SORT_ORDER_ASC ? "up" : "down", kind.c_str());
+    case_begin(name);
+
+    const int64_t rows = n > 5000 ? 3 : 17;
+    const int64_t n0   = k > 0 ? k : n;
+
+    std::mt19937 r((uint32_t) (n + 7*k));
+    std::vector<std::vector<float>>   x;
+    std::vector<std::vector<int32_t>> ref;
+    for (int64_t i = 0; i < rows; i++) {
+        x.push_back(sort_row(kind, n, k, r));
+        const float * v = x[i].data();
+
+        std::vector<int32_t> p(n);
+        for (int64_t j = 0; j < n; j++) {
+            p[j] = (int32_t) j;
+        }
+        if (k > 0) {
+            std::partial_sort(p.begin(), p.begin() + k, p.end(), [v](int32_t a, int32_t b) { return v[a] > v[b]; });
+            p.resize(k);
+            std::sort(p.begin(), p.end());
+        } else if (order == GGML_SORT_ORDER_ASC) {
+            std::sort(p.begin(), p.end(), [v](int32_t a, int32_t b) { return v[a] < v[b]; });
+        } else {
+            std::sort(p.begin(), p.end(), [v](int32_t a, int32_t b) { return v[a] > v[b]; });
+        }
+        ref.push_back(p);
+    }
+
+    for (int nth : { 1, 2, 5 }) {
+        // what is between two rows would be the largest
+        const int64_t gap = nth == 2 ? 3 : 0;
+        std::vector<float> xs;
+        for (const auto & row : x) {
+            xs.insert(xs.end(), row.begin(), row.end());
+            xs.insert(xs.end(), gap, std::numeric_limits<float>::max());
+        }
+        graph g(4*xs.size()*sizeof(float));
+        ggml_tensor * t = g.tensor(xs, n + gap, rows);
+        t = ggml_view_2d(g.ctx, t, n, rows, t->nb[1], 0);
+        const std::vector<float> out = g.run(k > 0 ? ggml_top_k(g.ctx, t, (int) k) : ggml_argsort(g.ctx, t, order), nth);
+
+        bool same   = (int64_t) out.size() == n0*rows;
+        bool sorted = same;
+        for (int64_t i = 0; i < rows && same; i++) {
+            std::vector<int32_t> p(n0);
+            memcpy(p.data(), out.data() + i*n0, n0*sizeof(int32_t));
+            if (k > 0) {
+                if (k > 1) {
+                    std::swap(p[0], p[1]);
+                }
+                for (int64_t j = 0; j < k; j++) {
+                    same   = same && p[j] >= 0 && p[j] < n;
+                    sorted = sorted && same && (j == 0 || x[i][p[j - 1]] >= x[i][p[j]]);
+                }
+                std::sort(p.begin(), p.end());
+            }
+            if (kind == "nan") {
+                // there is no order: any k places, none of them twice
+                same   = same && std::adjacent_find(p.begin(), p.end()) == p.end();
+                sorted = true;
+            } else {
+                same = same && p == ref[i];
+            }
+        }
+        check(same, name + format(" threads=%d: the places", nth));
+        if (k > 0) {
+            check(sorted, name + format(" threads=%d: their order", nth));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // RMS_NORM
 
+// Two elements of a row are set so that the mean of its squares lies next to the middle between two floats: the last bits
+// of the sum decide which one it is, and they depend on the order of the additions.
+static void rms_norm_tie(std::vector<float> & x, int64_t r, int64_t n0) {
+    float * xr = x.data() + r*n0;
+    xr[r % n0]          = 0.0f;
+    xr[(r + n0/2) % n0] = 0.0f;
+    double sum = 0.0;
+    for (int64_t i = 0; i < n0; i++) {
+        sum += (double) (xr[i] * xr[i]);
+    }
+    const float m0 = (float) (sum/n0*1.001);
+    const float m1 = nextafterf(m0, INFINITY);
+    const double target = ((double) m0 + (double) m1)/2*n0;
+    for (int64_t i : { r % n0, (r + n0/2) % n0 }) {
+        // the largest float whose square, in single precision, is not above what is missing
+        const double miss = target - sum;
+        float v = (float) sqrt(miss);
+        while ((double) (v*v) > miss) {
+            v = nextafterf(v, 0.0f);
+        }
+        xr[i] = v;
+        sum += (double) (v*v);
+    }
+}
+
 // mode 0: rms_norm; 1: rms_norm in place; 2: rms_norm * w with w [n0, n1]; 3: w * rms_norm with w of the full shape
-static void test_rms_norm(int64_t n0, int64_t n1, int64_t n2, int64_t n3, int mode) {
-    const std::string name = format("rms_norm [%lld, %lld, %lld, %lld] mode=%d",
-                                    (long long) n0, (long long) n1, (long long) n2, (long long) n3, mode);
+// tie: rows whose mean is hard to round
+static void test_rms_norm(int64_t n0, int64_t n1, int64_t n2, int64_t n3, int mode, bool tie = false) {
+    const std::string name = format("rms_norm [%lld, %lld, %lld, %lld] mode=%d%s",
+                                    (long long) n0, (long long) n1, (long long) n2, (long long) n3, mode, tie ? " tie" : "");
     case_begin(name);
 
     const float eps = 1e-6f;
@@ -531,6 +819,9 @@ static void test_rms_norm(int64_t n0, int64_t n1, int64_t n2, int64_t n3, int mo
 
     std::vector<float> ref(x.size());
     for (int64_t r = 0; r < n1*n2*n3; r++) {
+        if (tie) {
+            rms_norm_tie(x, r, n0);
+        }
         const float * xr = x.data() + r*n0;
         double sum = 0.0;
         for (int64_t i = 0; i < n0; i++) {
@@ -562,6 +853,97 @@ static void test_rms_norm(int64_t n0, int64_t n1, int64_t n2, int64_t n3, int mo
             out = ggml_mul(g.ctx, g.tensor(w, n0, n1, n2, n3), ggml_rms_norm(g.ctx, xt, eps));
         }
         check(same_bits(g.run(out, nth), ref), name + format(" threads=%d", nth));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// ADD, SUB, MUL, DIV
+
+#if defined(__APPLE__)
+// the largest distance of vDSP's quotients from the rounded ones, in ulp, and its bound (2.00 measured)
+static double       div_ulps = 0.0;
+static const double DIV_ULPS = 4.0;
+#endif
+
+// x [n0, n1, n2] of type tx, y [m0, m1, m2] of type ty, the output of type tx.
+// stride: y is a view of a tensor with rows of stride*m0 elements
+static void test_binary(ggml_op op, ggml_type tx, ggml_type ty, int64_t n0, int64_t n1, int64_t n2, int64_t m0, int64_t m1, int64_t m2, int64_t stride, bool inplace) {
+    const std::string name = format("%s [%lld, %lld, %lld] %s, [%lld, %lld, %lld] %s stride=%lld inplace=%d", ggml_op_name(op),
+                                    (long long) n0, (long long) n1, (long long) n2, ggml_type_name(tx),
+                                    (long long) m0, (long long) m1, (long long) m2, ggml_type_name(ty), (long long) stride, inplace);
+    case_begin(name);
+
+    // values of a type, as floats
+    auto rounded = [](std::vector<float> v, ggml_type t) {
+        for (auto & a : v) {
+            a = t == GGML_TYPE_F16 ? ggml_fp16_to_fp32(ggml_fp32_to_fp16(a)) : t == GGML_TYPE_BF16 ? ggml_bf16_to_fp32(ggml_fp32_to_bf16(a)) : a;
+        }
+        return v;
+    };
+    const std::vector<float> x = rounded(randn(n0*n1*n2, 0.1f, 2.0f), tx);
+    // away from 0: a divisor
+    std::vector<float> y = randn(stride*m0*m1*m2, 0.0f, 0.5f);
+    for (auto & a : y) {
+        a += a < 0.0f ? -0.25f : 0.25f;
+    }
+    y = rounded(y, ty);
+
+    std::vector<float> ref(x.size());
+    for (int64_t i2 = 0; i2 < n2; i2++) {
+        for (int64_t i1 = 0; i1 < n1; i1++) {
+            for (int64_t i0 = 0; i0 < n0; i0++) {
+                const int64_t i = i0 + n0*(i1 + n1*i2);
+                const float   v = y[i0 % m0 + stride*m0*(i1 % m1 + m1*(i2 % m2))];
+                volatile float r = op == GGML_OP_ADD ? x[i] + v : op == GGML_OP_SUB ? x[i] - v : op == GGML_OP_MUL ? x[i]*v : x[i]/v;
+                ref[i] = r;
+            }
+        }
+    }
+    ref = rounded(ref, tx);
+
+    for (int nth : THREADS) {
+        graph g(16*(x.size() + y.size()));
+        // a tensor of the type with those values
+        auto typed = [&](const std::vector<float> & v, ggml_type t, int64_t a, int64_t b, int64_t c) {
+            ggml_tensor * r = ggml_new_tensor_3d(g.ctx, t, a, b, c);
+            if (t == GGML_TYPE_F16) {
+                ggml_fp32_to_fp16_row(v.data(), (ggml_fp16_t *) r->data, v.size());
+            } else if (t == GGML_TYPE_BF16) {
+                ggml_fp32_to_bf16_row(v.data(), (ggml_bf16_t *) r->data, v.size());
+            } else {
+                memcpy(r->data, v.data(), v.size()*sizeof(float));
+            }
+            return r;
+        };
+        ggml_tensor * xt = typed(x, tx, n0, n1, n2);
+        ggml_tensor * yt = typed(y, ty, stride*m0, m1, m2);
+        yt = ggml_view_3d(g.ctx, yt, m0, m1, m2, yt->nb[1], yt->nb[2], 0);
+        ggml_tensor * out = nullptr;
+        switch (op) {
+            case GGML_OP_ADD: out = inplace ? ggml_add_inplace(g.ctx, xt, yt) : ggml_add(g.ctx, xt, yt); break;
+            case GGML_OP_SUB: out = inplace ? ggml_sub_inplace(g.ctx, xt, yt) : ggml_sub(g.ctx, xt, yt); break;
+            case GGML_OP_MUL: out = inplace ? ggml_mul_inplace(g.ctx, xt, yt) : ggml_mul(g.ctx, xt, yt); break;
+            default:          out = inplace ? ggml_div_inplace(g.ctx, xt, yt) : ggml_div(g.ctx, xt, yt); break;
+        }
+        // the conversion of a half precision output to float is exact
+        out = tx == GGML_TYPE_F32 ? out : ggml_cast(g.ctx, out, GGML_TYPE_F32);
+        const std::vector<float> got = g.run(out, nth);
+#if defined(__APPLE__)
+        if (op == GGML_OP_DIV && tx == GGML_TYPE_F32 && ty == GGML_TYPE_F32) {
+            bool   ok   = got.size() == ref.size();
+            double ulps = 0.0;
+            for (size_t i = 0; i < std::min(got.size(), ref.size()); i++) {
+                const double d = fabs((double) got[i] - (double) ref[i])/ldexp(1.0, ilogb(ref[i]) - 23);
+                ulps = std::max(ulps, d);
+                // (false for a NaN)
+                ok = ok && d <= DIV_ULPS;
+            }
+            div_ulps = std::max(div_ulps, ulps);
+            check(ok, name + format(" threads=%d: %.2f ulp from the rounded quotient", nth, ulps));
+            continue;
+        }
+#endif
+        check(same_bits(got, ref), name + format(" threads=%d", nth));
     }
 }
 
@@ -1034,8 +1416,108 @@ static void test_gdn_padded(int64_t S, int64_t Hk, int64_t Hv, int64_t T, int64_
     }
 }
 
+// The case with the rows of the state, and the values with them, in reverse order. The outputs of a run are put into the order of the case
+static std::vector<float> gdn_run_reversed(const gdn_case & c, int nth) {
+    // blocks of n values, S blocks after another in reverse order
+    auto reversed = [&](std::vector<float> v, int64_t n, int64_t from = 0) {
+        for (int64_t e = from; e < (int64_t) v.size(); e += c.S*n) {
+            for (int64_t j = 0; j < c.S/2; j++) {
+                std::swap_ranges(v.begin() + e + j*n, v.begin() + e + (j + 1)*n, v.begin() + e + (c.S - 1 - j)*n);
+            }
+        }
+        return v;
+    };
+    gdn_case r = c;
+    r.v     = reversed(c.v,     1);
+    r.pv    = reversed(c.pv,    1);
+    r.state = reversed(c.state, c.S);
+
+    const std::vector<float> o = gdn_run(r, nth);
+    const int64_t n_attn = c.S*c.Hv*c.T*c.B;
+    std::vector<float> attn(o.begin(), o.begin() + n_attn);
+    std::vector<float> back = reversed(attn, 1);
+    const std::vector<float> state = reversed(o, c.S, n_attn);
+    back.insert(back.end(), state.begin() + n_attn, state.end());
+    return back;
+}
+
+// the last Z rows of the state are zeros and have the values 0
+static void test_gdn_zero_rows(int64_t S, int64_t T, bool kda, int64_t P, bool keep, int64_t Z, const std::string & kind) {
+    const int64_t Hk = 2, Hv = 4, B = 2;
+    const float   inf = std::numeric_limits<float>::infinity();
+    const float   nan = std::numeric_limits<float>::quiet_NaN();
+
+    gdn_case c = gdn_make(S, Hk, Hv, T, B, kda, P, keep, false);
+    const std::string name = gdn_name(c, "zero rows") + format(" Z=%lld ", (long long) Z) + kind;
+    case_begin(name);
+
+    for (std::vector<float> * v : { &c.v, &c.pv }) {
+        for (size_t i = 0; i < v->size(); i++) {
+            if ((int64_t) i % S >= S - Z) {
+                (*v)[i] = kind == "minus" && rng() % 2 ? -0.0f : 0.0f;
+            }
+        }
+    }
+    for (size_t i = 0; i < c.state.size(); i++) {
+        if ((int64_t) i/S % S >= S - Z) {
+            c.state[i] = 0.0f;
+        }
+    }
+    // the other cases have something in the second head of the first sequence and in the last head of the second one
+    for (int64_t e : { (int64_t) 1, 2*Hv - 1 }) {
+        const int64_t b = e/Hv;
+        const int64_t h = e%Hv;
+        const int64_t t = T/2;
+        const int64_t j = S - 1 - (Z - 1)/2;
+        const size_t  i = S/3;
+        if (kind == "state-minus") {
+            c.state[i + S*(j + S*e)] = -0.0f;
+        } else if (kind == "state-tiny") {
+            c.state[i + S*(j + S*e)] = std::numeric_limits<float>::denorm_min();
+        } else if (kind == "late") {
+            c.v[j + S*(h + Hv*(t + T*b))] = 1.0f;
+        } else if (kind == "inf-k") {
+            c.k[i + S*(h%Hk + Hk*(t + T*b))] = inf;
+        } else if (kind == "nan-q") {
+            c.q[i + S*(h%Hk + Hk*(t + T*b))] = nan;
+        } else if (kind == "inf-gate") {
+            c.g[(kda ? i : 0) + c.g0()*(h + Hv*(t + T*b))] = 100.0f;
+        } else if (kind == "nan-gate") {
+            c.g[(kda ? i : 0) + c.g0()*(h + Hv*(t + T*b))] = nan;
+        } else if (kind == "inf-beta") {
+            c.beta[h + Hv*(t + T*b)] = -inf;
+        }
+    }
+
+    for (int nth : { 1, 4 }) {
+        const std::vector<float> out = gdn_run(c, nth);
+        check(same_bits(out, gdn_run_reversed(c, nth)), name + format(", bits of the reverse order, threads=%d", nth));
+
+        if (kind == "zero" || kind == "minus") {
+            bool ok = true;
+            for (int64_t e = 0; e < (int64_t) out.size(); e++) {
+                const int64_t j = e < S*Hv*T*B ? e % S : (e - S*Hv*T*B)/S % S;
+                const float zero = 0.0f;
+                ok = ok && (j < S - Z || memcmp(&out[e], &zero, sizeof(float)) == 0);
+            }
+            check(ok, name + format(", the rows stay zeros, threads=%d", nth));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // FLASH_ATTN_EXT
+
+// what a case has beside q, k, v and one mask for all heads
+enum {
+    FA_HEADS = 1,  // a mask for each head, that hides other keys and, for the later half of the queries, adds a value to the scores of the visible ones
+    FA_ALIBI = 2,  // max_bias: the mask holds the distances, each head has its slope
+    FA_BIAS  = 4,  // bias[bias_idxs[key, query], head, query], which hides one bin from head 0 and every bin from head 1 of some queries
+    FA_SINKS = 8,  // a score for each head that adds to the sum of the softmax only
+    FA_ROWS  = 16, // kv_rows: the keys are rows of a cache that the sequences share, every seventh one is padding (no row)
+    FA_SAME  = 32, // k is also v
+    FA_SHARP = 64, // scores of up to thousands: the softmax overflows unless it starts from their maximum
+};
 
 struct fa_case {
     int64_t D;      // head size (of q, k and v)
@@ -1045,68 +1527,169 @@ struct fa_case {
     int64_t NKV;    // keys (at least N)
     int64_t B;      // sequences
     bool    f16;    // k and v in half precision
-    int     mask;   // 0 none, 1 causal (query i sees the keys up to NKV - N + i), 2 causal with every third key before the diagonal hidden
+    int     mask;   // 0 none, 1 causal (query i sees the keys up to NKV - N + i), 2 causal with every third key before the diagonal hidden,
+                    // 3 each query sees a few blocks of 16 keys and the last ones up to its own, query 2 none at all
     float   softcap;
+    int     with;   // FA_*
 
     std::vector<float> q, k, v;
 
+    std::vector<float>   bias  = {}; // [n_bins, H, N*B]
+    std::vector<int32_t> bins  = {}; // [NKV, N*B]
+    std::vector<float>   sinks = {}; // [H]
+    std::vector<int32_t> rows  = {}; // [NKV, B]
+
+    static const int64_t n_bins = 16;
+
+    // k and v: [D, n_rows(), Hkv, n_kv_seq()]
+    int64_t n_rows()   const { return with & FA_ROWS ? 2*NKV : NKV; }
+    int64_t n_kv_seq() const { return with & FA_ROWS ? 1 : B; }
+
     std::string name(const char * what) const {
-        return format("flash_attn %s D=%lld H=%lld Hkv=%lld N=%lld NKV=%lld B=%lld kv=%s mask=%d softcap=%g",
+        std::string res = format("flash_attn %s D=%lld H=%lld Hkv=%lld N=%lld NKV=%lld B=%lld kv=%s mask=%d softcap=%g",
                 what, (long long) D, (long long) H, (long long) Hkv, (long long) N, (long long) NKV, (long long) B,
                 f16 ? "f16" : "f32", mask, (double) softcap);
+        const char * names[] = { " heads", " alibi", " bias", " sinks", " rows", " same", " sharp" };
+        for (int i = 0; i < 7; i++) {
+            res += with & (1 << i) ? names[i] : "";
+        }
+        return res;
     }
 
-    bool hidden(int64_t ik, int64_t iq) const {
+    // the row of k and v that holds a key of a sequence
+    int64_t row(int64_t ik, int64_t b) const {
+        return with & FA_ROWS ? rows[ik + NKV*b] : ik;
+    }
+
+    bool hidden(int64_t ik, int64_t iq, int64_t h, int64_t b) const {
         const int64_t last = NKV - N + iq;
-        return mask != 0 && (ik > last || (mask == 2 && ik < last && ik % 3 == 1));
+        if (row(ik, b) < 0 || (mask != 0 && ik > last)) {
+            return true;
+        }
+        if ((with & FA_HEADS) && ik < last && (ik + 2*h) % 5 == 0) {
+            return true;
+        }
+        return (mask == 2 && ik < last && ik % 3 == 1) || (mask == 3 && (iq == 2 || (ik < last - 20 && (ik/16*7 + iq*5) % 11 >= 3)));
+    }
+
+    // what the mask adds to the score of a visible key: half precision holds these values
+    float added(int64_t ik, int64_t iq, int64_t h) const {
+        const int64_t last = NKV - N + iq;
+        return with & FA_ALIBI ? (float) (ik - last) : (with & FA_HEADS) && iq >= N/2 ? (float) ((ik*7 + iq*3 + h) % 17 - 8)*0.125f : 0.0f;
     }
 
     // one scale for every head size, a power of two: the same float on every build
     float scale() const {
         return 0.125f;
     }
+
+    float max_bias() const {
+        return with & FA_ALIBI ? 8.0f : 0.0f;
+    }
+
+    // the factor of the mask for head h
+    double slope(int64_t h) const {
+        if (!(with & FA_ALIBI)) {
+            return 1.0;
+        }
+        int64_t n = 1;
+        while (2*n <= H) {
+            n *= 2;
+        }
+        return h < n ? pow(2.0, -8.0/n*(h + 1)) : pow(2.0, -4.0/n*(2*(h - n) + 1));
+    }
 };
 
-static std::vector<float> fa_run(const fa_case & c, int nth) {
-    graph g((c.q.size() + c.k.size() + c.v.size())*sizeof(float) + c.NKV*c.N*sizeof(ggml_fp16_t) + c.D*c.H*c.N*c.B*sizeof(float));
+// the queries iq0 .. iq0 + n of every sequence (all of them for n = 0), n_more keys behind the others are hidden from all of them
+static std::vector<float> fa_run(const fa_case & c, int nth, int64_t iq0 = 0, int64_t n = 0, int64_t n_more = 0) {
+    n = n == 0 ? c.N : n;
 
-    ggml_tensor * q = g.tensor(c.q, c.D, c.N, c.H, c.B);
-    ggml_tensor * k;
-    ggml_tensor * v;
-    if (c.f16) {
-        k = ggml_new_tensor_4d(g.ctx, GGML_TYPE_F16, c.D, c.NKV, c.Hkv, c.B);
-        v = ggml_new_tensor_4d(g.ctx, GGML_TYPE_F16, c.D, c.NKV, c.Hkv, c.B);
-        ggml_fp32_to_fp16_row(c.k.data(), (ggml_fp16_t *) k->data, (int64_t) c.k.size());
-        ggml_fp32_to_fp16_row(c.v.data(), (ggml_fp16_t *) v->data, (int64_t) c.v.size());
-    } else {
-        k = g.tensor(c.k, c.D, c.NKV, c.Hkv, c.B);
-        v = g.tensor(c.v, c.D, c.NKV, c.Hkv, c.B);
-    }
+    // a mask for each head, or each sequence, or one for all
+    const int64_t mh = c.with & FA_HEADS ? c.H : 1;
+    const int64_t mb = c.with & (FA_ROWS | FA_BIAS) ? c.B : 1;
+
+    const int64_t n_kv   = c.NKV + n_more;
+    const int64_t n_rows = c.n_rows() + (c.with & FA_ROWS ? 0 : n_more);
+
+    graph g((c.D*(n*c.H*c.B*2 + n_rows*c.Hkv*c.n_kv_seq()*2) + (c.n_bins*c.H + n_kv)*n*c.B + n_kv*c.B)*sizeof(float) + n_kv*n*mh*mb*sizeof(ggml_fp16_t));
+
+    // some rows of a tensor with N of them
+    auto rows_of = [&](const std::vector<float> & x, int64_t len, int64_t n_rep, int64_t n_rep2) {
+        std::vector<float> res;
+        for (int64_t i = 0; i < n_rep*n_rep2; i++) {
+            res.insert(res.end(), x.begin() + len*(iq0 + c.N*i), x.begin() + len*(iq0 + n + c.N*i));
+        }
+        return res;
+    };
+    // k or v with rows of NaN behind the others
+    auto kv = [&](const std::vector<float> & x) {
+        std::vector<float> y;
+        for (int64_t i = 0; i < c.Hkv*c.n_kv_seq(); i++) {
+            y.insert(y.end(), x.begin() + c.D*c.n_rows()*i, x.begin() + c.D*c.n_rows()*(i + 1));
+            y.insert(y.end(), c.D*(n_rows - c.n_rows()), NAN);
+        }
+        if (!c.f16) {
+            return g.tensor(y, c.D, n_rows, c.Hkv, c.n_kv_seq());
+        }
+        ggml_tensor * t = ggml_new_tensor_4d(g.ctx, GGML_TYPE_F16, c.D, n_rows, c.Hkv, c.n_kv_seq());
+        ggml_fp32_to_fp16_row(y.data(), (ggml_fp16_t *) t->data, (int64_t) y.size());
+        return t;
+    };
+
+    ggml_tensor * q = g.tensor(rows_of(c.q, c.D, c.H, c.B), c.D, n, c.H, c.B);
+    ggml_tensor * k = kv(c.k);
+    ggml_tensor * v = c.with & FA_SAME ? k : kv(c.v);
 
     ggml_tensor * mask = nullptr;
     if (c.mask != 0) {
-        mask = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F16, c.NKV, c.N);
-        std::vector<float> m(c.NKV*c.N);
-        for (int64_t iq = 0; iq < c.N; iq++) {
-            for (int64_t ik = 0; ik < c.NKV; ik++) {
-                m[ik + c.NKV*iq] = c.hidden(ik, iq) ? -INFINITY : 0.0f;
+        mask = ggml_new_tensor_4d(g.ctx, GGML_TYPE_F16, n_kv, n, mh, mb);
+        std::vector<float> m(n_kv*n*mh*mb, -INFINITY);
+        for (int64_t b = 0; b < mb; b++) {
+            for (int64_t h = 0; h < mh; h++) {
+                for (int64_t i = 0; i < n; i++) {
+                    for (int64_t ik = 0; ik < c.NKV; ik++) {
+                        m[ik + n_kv*(i + n*(h + mh*b))] = c.hidden(ik, iq0 + i, h, b) ? -INFINITY : c.added(ik, iq0 + i, h);
+                    }
+                }
             }
         }
         ggml_fp32_to_fp16_row(m.data(), (ggml_fp16_t *) mask->data, (int64_t) m.size());
     }
 
-    return g.run(ggml_flash_attn_ext(g.ctx, q, k, v, mask, c.scale(), 0.0f, c.softcap), nth);
+    ggml_tensor * out;
+    if (c.with & FA_ROWS) {
+        ggml_tensor * rows = ggml_new_tensor_2d(g.ctx, GGML_TYPE_I32, n_kv, c.B);
+        for (int64_t i = 0; i < n_kv*c.B; i++) {
+            ((int32_t *) rows->data)[i] = i % n_kv < c.NKV ? c.rows[i % n_kv + c.NKV*(i/n_kv)] : -1;
+        }
+        out = ggml_flash_attn_ext_rows(g.ctx, q, k, v, mask, rows, c.scale(), c.max_bias(), c.softcap);
+    } else {
+        out = ggml_flash_attn_ext(g.ctx, q, k, v, mask, c.scale(), c.max_bias(), c.softcap);
+    }
+    if (c.with & FA_BIAS) {
+        ggml_tensor * bins = ggml_new_tensor_2d(g.ctx, GGML_TYPE_I32, n_kv, n*c.B);
+        for (int64_t i = 0; i < n_kv*n*c.B; i++) {
+            const int64_t j = i/n_kv;
+            ((int32_t *) bins->data)[i] = i % n_kv < c.NKV ? c.bins[i % n_kv + c.NKV*(iq0 + j % n + c.N*(j/n))] : 0;
+        }
+        ggml_flash_attn_ext_set_bias(out, g.tensor(rows_of(c.bias, c.n_bins*c.H, c.B, 1), c.n_bins, c.H, n*c.B), bins);
+    }
+    if (c.with & FA_SINKS) {
+        ggml_flash_attn_ext_set_sinks(out, g.tensor(c.sinks, c.H));
+    }
+
+    return g.run(out, nth);
 }
 
-// out[d, h, iq, b] = sum over the keys of softmax(scale * k.q (soft-capped), over the visible keys) * v[d]
+// out[d, h, iq, b] = sum over the keys of softmax(scale * k.q (soft-capped) + mask + bias, over the visible keys) * v[d]
 static std::vector<double> fa_reference(const fa_case & c) {
     // the keys and values the op reads: rounded to half precision
-    std::vector<float> k = c.k, v = c.v;
+    std::vector<float> k = c.k, v = c.with & FA_SAME ? c.k : c.v;
     if (c.f16) {
         std::vector<ggml_fp16_t> h(std::max(k.size(), v.size()));
         ggml_fp32_to_fp16_row(c.k.data(), h.data(), (int64_t) k.size());
         ggml_fp16_to_fp32_row(h.data(), k.data(), (int64_t) k.size());
-        ggml_fp32_to_fp16_row(c.v.data(), h.data(), (int64_t) v.size());
+        ggml_fp32_to_fp16_row(v.data(), h.data(), (int64_t) v.size());
         ggml_fp16_to_fp32_row(h.data(), v.data(), (int64_t) v.size());
     }
 
@@ -1119,11 +1702,11 @@ static std::vector<double> fa_reference(const fa_case & c) {
                 const float * qv = c.q.data() + c.D*(iq + c.N*(h + c.H*b));
                 double top = -INFINITY;
                 for (int64_t ik = 0; ik < c.NKV; ik++) {
-                    if (c.hidden(ik, iq)) {
+                    if (c.hidden(ik, iq, h, b)) {
                         sc[ik] = -INFINITY;
                         continue;
                     }
-                    const float * kv = k.data() + c.D*(ik + c.NKV*(hkv + c.Hkv*b));
+                    const float * kv = k.data() + c.D*(c.row(ik, b) + c.n_rows()*(hkv + c.Hkv*(b % c.n_kv_seq())));
                     double dot = 0.0;
                     for (int64_t d = 0; d < c.D; d++) {
                         dot += (double) qv[d]*kv[d];
@@ -1132,17 +1715,31 @@ static std::vector<double> fa_reference(const fa_case & c) {
                     if (c.softcap != 0.0f) {
                         x = c.softcap*tanh(x/c.softcap);
                     }
+                    if (c.mask != 0) {
+                        x += c.added(ik, iq, h)*c.slope(h);
+                    }
+                    if (c.with & FA_BIAS) {
+                        const int64_t j = iq + c.N*b;
+                        x += c.bias[c.bins[ik + c.NKV*j] + c.n_bins*(h + c.H*j)];
+                    }
                     sc[ik] = x;
                     top = std::max(top, x);
                 }
-                double sum = 0.0;
+                if (top == -INFINITY) {
+                    // no visible key: zeros
+                    continue;
+                }
+                double sum = c.with & FA_SINKS ? exp(c.sinks[h] - top) : 0.0;
                 for (int64_t ik = 0; ik < c.NKV; ik++) {
                     sc[ik] = exp(sc[ik] - top);
                     sum += sc[ik];
                 }
                 double * o = out.data() + c.D*(h + c.H*(iq + c.N*b));
                 for (int64_t ik = 0; ik < c.NKV; ik++) {
-                    const float * vv = v.data() + c.D*(ik + c.NKV*(hkv + c.Hkv*b));
+                    if (sc[ik] == 0.0) {
+                        continue;
+                    }
+                    const float * vv = v.data() + c.D*(c.row(ik, b) + c.n_rows()*(hkv + c.Hkv*(b % c.n_kv_seq())));
                     const double w = sc[ik]/sum;
                     for (int64_t d = 0; d < c.D; d++) {
                         o[d] += w*vv[d];
@@ -1154,11 +1751,38 @@ static std::vector<double> fa_reference(const fa_case & c) {
     return out;
 }
 
-static void test_flash_attn(int64_t D, int64_t H, int64_t Hkv, int64_t N, int64_t NKV, int64_t B, bool f16, int mask, float softcap) {
-    fa_case c = { D, H, Hkv, N, NKV, B, f16, mask, softcap, {}, {}, {} };
-    c.q = randn(D*N*H*B);
-    c.k = randn(D*NKV*Hkv*B);
-    c.v = randn(D*NKV*Hkv*B);
+static void test_flash_attn(int64_t D, int64_t H, int64_t Hkv, int64_t N, int64_t NKV, int64_t B, bool f16, int mask, float softcap, int with = 0) {
+    fa_case c = { D, H, Hkv, N, NKV, B, f16, mask, softcap, with, {}, {}, {} };
+    c.q = randn(D*N*H*B, 0.0f, with & FA_SHARP ? 1024.0f : 1.0f);
+    c.k = randn(D*c.n_rows()*Hkv*c.n_kv_seq());
+    c.v = randn(D*c.n_rows()*Hkv*c.n_kv_seq());
+    if (with & FA_BIAS) {
+        c.bias = randn(c.n_bins*H*N*B);
+        for (int64_t j = 0; j < N*B; j++) {
+            c.bias[c.n_bins*H*j + 3] = -INFINITY;
+            for (int64_t i = 0; i < c.n_bins && j % 5 == 1; i++) {
+                c.bias[i + c.n_bins*(1 + H*j)] = -INFINITY;
+            }
+        }
+        for (int64_t i = 0; i < NKV*N*B; i++) {
+            c.bins.push_back((int32_t) (rng() % c.n_bins));
+        }
+    }
+    if (with & FA_SINKS) {
+        c.sinks = randn(H);
+    }
+    if (with & FA_ROWS) {
+        for (int64_t b = 0; b < B; b++) {
+            std::vector<int32_t> all(c.n_rows());
+            for (size_t i = 0; i < all.size(); i++) {
+                all[i] = (int32_t) i;
+            }
+            for (int64_t i = 0; i < NKV; i++) {
+                std::swap(all[i], all[i + rng() % (all.size() - i)]);
+                c.rows.push_back((i + b) % 7 == 3 ? -1 : all[i]);
+            }
+        }
+    }
     case_begin(c.name("random"));
 
     const std::vector<float> out1 = fa_run(c, 1);
@@ -1171,12 +1795,356 @@ static void test_flash_attn(int64_t D, int64_t H, int64_t Hkv, int64_t N, int64_
             num += (out1[i] - ref[i])*(out1[i] - ref[i]);
             den += ref[i]*ref[i];
         }
-        check(num/den < 1e-9, c.name("NMSE against the double reference"));
+        // (rounding moves a score of thousands further)
+        check(num/den < (with & FA_SHARP ? 1e-7 : 1e-9), c.name("NMSE against the double reference"));
     }
 
-    // the thread count
+    // the thread count (a build with the RISC-V vector extension splits the keys of a single query)
+    const bool split_kv = ggml_cpu_has_riscv_v() && N*B == 1 && NKV >= 512;
     for (int nth : THREADS) {
-        check(same_bits(fa_run(c, nth), out1), c.name("bits against one thread") + " threads=" + std::to_string(nth));
+        check(split_kv || same_bits(fa_run(c, nth), out1), c.name("bits against one thread") + " threads=" + std::to_string(nth));
+    }
+
+    // some of the queries by themselves, and with more keys that are hidden from them
+    // (a build with the RISC-V vector extension has other tiles for them)
+    if (!ggml_cpu_has_riscv_v()) {
+        const int64_t some[][2] = { { 0, 1 }, { N/2, 1 }, { std::min(N - 1, (int64_t) 2), 1 }, { N - 1, 1 }, { N/2, N - N/2 }, { 0, std::min(N, (int64_t) 70) } };
+        for (const auto & s : some) {
+            for (int64_t n_more : { 0, 1, 300 }) {
+                if (n_more != 0 && mask == 0) {
+                    continue;
+                }
+                const std::vector<float> out = fa_run(c, 3, s[0], s[1], n_more);
+                bool ok = true;
+                for (int64_t b = 0; b < B; b++) {
+                    ok = ok && memcmp(out.data() + D*H*s[1]*b, out1.data() + D*H*(s[0] + N*b), D*H*s[1]*sizeof(float)) == 0;
+                }
+                check(ok, c.name("bits of some queries") + format(" from=%d n=%d more_keys=%d", (int) s[0], (int) s[1], (int) n_more));
+            }
+        }
+    }
+
+    // with NaN in all the keys and values that are hidden from a query and head, their output has the same bits
+    // (a build with the RISC-V vector extension computes them for the other queries of a tile of 64)
+    if (mask != 0 && !ggml_cpu_has_riscv_v()) {
+        for (int64_t iq : { (int64_t) 0, N/2, N - 1 }) {
+            const int64_t h = (iq + 1) % H;
+            const int64_t b = iq % B;
+            fa_case p = c;
+            std::vector<char> seen(c.n_rows(), 0);
+            for (int64_t ik = 0; ik < NKV; ik++) {
+                if (!c.hidden(ik, iq, h, b)) {
+                    seen[c.row(ik, b)] = 1;
+                }
+            }
+            for (int64_t ir = 0; ir < c.n_rows(); ir++) {
+                const size_t o = D*(ir + c.n_rows()*(h/(H/Hkv) + Hkv*(b % c.n_kv_seq())));
+                for (int64_t d = 0; d < D && !seen[ir]; d++) {
+                    p.k[o + d] = NAN;
+                    p.v[o + d] = NAN;
+                }
+            }
+            const std::vector<float> out = fa_run(p, 2);
+            const size_t o = D*(h + H*(iq + N*b));
+            check(memcmp(out.data() + o, out1.data() + o, D*sizeof(float)) == 0, c.name("bits with NaN in the hidden keys") + format(" query=%d", (int) iq));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// TANH, SIGMOID
+
+// rows of n0 elements of the values v, `gap` other elements between two rows
+static std::vector<float> run_unary(ggml_unary_op op, const std::vector<float> & v, int64_t n0, int64_t gap, bool inplace, int nth) {
+    const int64_t n1 = (int64_t) v.size()/n0;
+    std::vector<float> x((n0 + gap)*n1, 0.5f);
+    for (int64_t i1 = 0; i1 < n1; i1++) {
+        std::copy_n(v.begin() + i1*n0, n0, x.begin() + i1*(n0 + gap));
+    }
+    graph g(8*x.size());
+    ggml_tensor * xt = g.tensor(x, n0 + gap, n1);
+    if (gap > 0) {
+        xt = ggml_view_2d(g.ctx, xt, n0, n1, xt->nb[1], 0);
+    }
+    return g.run(inplace ? ggml_unary_inplace(g.ctx, xt, op) : ggml_unary(g.ctx, xt, op), nth);
+}
+
+// tanhf and expf of the C libraries are within this too
+static const double UNARY_ULPS = 5.0;
+
+static void test_unary(ggml_unary_op op) {
+    const bool        is_tanh = op == GGML_UNARY_OP_TANH;
+    const std::string name    = ggml_unary_op_name(op);
+    case_begin(name);
+
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float tiny = std::numeric_limits<float>::denorm_min();
+
+    // values whose result is exact
+    const std::vector<float> xs = { 0.0f, -0.0f, inf, -inf, 200.0f, -200.0f, 1e38f, -1e38f, tiny, -tiny, 1e-39f, -1e-39f };
+    const std::vector<float> ys = is_tanh ? std::vector<float>{ 0.0f, -0.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, tiny, -tiny, 1e-39f, -1e-39f }
+                                          : std::vector<float>{ 0.5f,  0.5f, 1.0f,  0.0f, 1.0f,  0.0f, 1.0f,  0.0f, 0.5f,  0.5f,  0.5f,   0.5f   };
+    for (int64_t n0 : { 1, 2, 4, 12 }) {
+        check(same_bits(run_unary(op, xs, n0, 0, false, 1), ys), name + format(" exact values in rows of %lld", (long long) n0));
+    }
+
+    // every 1009th float of 2^-20 <= |x| < 128
+    std::vector<float> x;
+    for (uint32_t u = 0x35800000; u < 0x43000000; u += 1009) {
+        float a;
+        memcpy(&a, &u, sizeof(a));
+        x.push_back(a);
+        x.push_back(-a);
+    }
+    const std::vector<float> y = run_unary(op, x, (int64_t) x.size(), 0, false, 1);
+    double max_ulps = 0.0;
+    bool   ok       = y.size() == x.size();
+    for (size_t i = 0; i < y.size(); i++) {
+        if (!is_tanh && x[i] < -87.0f) {
+            // the exact value is below the normal floats, exp(-x) may overflow
+            ok = ok && y[i] >= 0.0f && y[i] < ldexpf(1.0f, -125);
+            continue;
+        }
+        const double want = is_tanh ? tanh((double) x[i]) : 1.0/(1.0 + exp(-(double) x[i]));
+        const double ulps = fabs((double) y[i] - want)/ldexp(1.0, ilogb(want) - 23);
+        max_ulps = std::max(max_ulps, ulps);
+        // (false for a NaN, which the maximum does not take)
+        ok = ok && ulps <= UNARY_ULPS;
+    }
+    check(ok, name + format(" is %.2f ulp from the exact value (the bound is %.0f)", max_ulps, UNARY_ULPS));
+    unary_ulps[is_tanh ? 0 : 1] = max_ulps;
+
+    // An element's bits do not depend on where it is: the reference are rows of one element.
+    // (values of a generator of its own: the cases after this one keep their inputs)
+    std::mt19937 r(op);
+    std::vector<float> v(1000);
+    for (auto & a : v) {
+        a = ldexpf((float) (int32_t) r(), -31 + (int) (r() % 8));
+    }
+    const std::vector<float> ref = run_unary(op, v, 1, 0, false, 1);
+    for (int64_t n0 = 1; n0 <= 70; n0++) {
+        const std::vector<float> want(ref.begin(), ref.begin() + n0*(1000/n0));
+        for (int nth : { 1, 2, 5 }) {
+            const int64_t gap = n0 % 3;
+            check(same_bits(run_unary(op, v, n0, 0, false, nth), want), name + format(" rows of %lld, threads=%d", (long long) n0, nth));
+            check(same_bits(run_unary(op, v, n0, gap, false, nth), want), name + format(" rows of %lld, %lld between, threads=%d", (long long) n0, (long long) gap, nth));
+            check(same_bits(run_unary(op, v, n0, 0, true, nth), want), name + format(" rows of %lld in place, threads=%d", (long long) n0, nth));
+        }
+    }
+
+    // a NaN stays one and its neighbours keep their bits
+    for (int64_t n0 : { 1, 3, 20, 40 }) {
+        for (int64_t at = 0; at < n0; at += 7) {
+            std::vector<float> w(v.begin(), v.begin() + n0);
+            w[at] = nan;
+            std::vector<float> got = run_unary(op, w, n0, 0, false, 1);
+            const bool is_nan = (int64_t) got.size() == n0 && std::isnan(got[at]);
+            if (is_nan) {
+                got[at] = ref[at];
+            }
+            check(is_nan && same_bits(got, std::vector<float>(ref.begin(), ref.begin() + n0)), name + format(" NaN at %lld of %lld", (long long) at, (long long) n0));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// CONT and CONCAT of a source that is not contiguous along its rows
+
+// any bits: NaNs and denormals have to come through a copy unchanged
+static ggml_tensor * random_bits(graph & g, ggml_type type, int64_t n0, int64_t n1, int64_t n2, int64_t n3) {
+    ggml_tensor * t = ggml_new_tensor_4d(g.ctx, type, n0, n1, n2, n3);
+    for (size_t i = 0; i < ggml_nbytes(t); i++) {
+        ((unsigned char *) t->data)[i] = (unsigned char) (rng() >> 11);
+    }
+    return t;
+}
+
+// the elements of a tensor in the order of a contiguous one
+static std::vector<char> elements(const ggml_tensor * t) {
+    const size_t es = ggml_type_size(t->type);
+    std::vector<char> v;
+    v.reserve(ggml_nelements(t)*es);
+    for (int64_t i3 = 0; i3 < t->ne[3]; i3++) {
+        for (int64_t i2 = 0; i2 < t->ne[2]; i2++) {
+            for (int64_t i1 = 0; i1 < t->ne[1]; i1++) {
+                for (int64_t i0 = 0; i0 < t->ne[0]; i0++) {
+                    const char * p = (const char *) t->data + i0*t->nb[0] + i1*t->nb[1] + i2*t->nb[2] + i3*t->nb[3];
+                    v.insert(v.end(), p, p + es);
+                }
+            }
+        }
+    }
+    return v;
+}
+
+static std::vector<float> as_floats(const std::vector<char> & v) {
+    std::vector<float> f((v.size() + sizeof(float) - 1)/sizeof(float), 0.0f);
+    memcpy(f.data(), v.data(), v.size());
+    return f;
+}
+
+// a tensor of n0 x n1 x n2 x n3 elements with its dimensions permuted: dimension 0 of the source becomes dimension a0, ...
+static void test_copy(ggml_type type, int64_t n0, int64_t n1, int64_t n2, int64_t n3, int a0, int a1, int a2, int a3) {
+    const std::string name = format("copy %s [%lld, %lld, %lld, %lld] permute=%d%d%d%d", ggml_type_name(type), (long long) n0, (long long) n1, (long long) n2, (long long) n3, a0, a1, a2, a3);
+    case_begin(name);
+
+    graph src(64*n0*n1*n2*n3);
+    ggml_tensor * t = random_bits(src, type, n0, n1, n2, n3);
+    ggml_tensor * p = ggml_permute(src.ctx, t, a0, a1, a2, a3);
+    ggml_tensor * f = random_bits(src, type, 3, p->ne[1], p->ne[2], p->ne[3]);
+
+    const std::vector<char> vp = elements(p);
+    const std::vector<char> vf = elements(f);
+    const size_t bp = ggml_type_size(type)*p->ne[0];
+    const size_t bf = ggml_type_size(type)*3;
+
+    // the rows of one, each followed by the row of the other
+    auto rows_of_both = [](const std::vector<char> & a, size_t ba, const std::vector<char> & b, size_t bb) {
+        std::vector<char> v;
+        for (size_t r = 0; r < a.size()/ba; r++) {
+            v.insert(v.end(), a.begin() + r*ba, a.begin() + (r + 1)*ba);
+            v.insert(v.end(), b.begin() + r*bb, b.begin() + (r + 1)*bb);
+        }
+        return v;
+    };
+
+    for (int nth : THREADS) {
+        graph g(64*n0*n1*n2*n3);
+        check(same_bits(g.run(ggml_cont  (g.ctx, p),       nth), as_floats(vp)),                           name + format(" cont threads=%d", nth));
+        check(same_bits(g.run(ggml_concat(g.ctx, f, p, 0), nth), as_floats(rows_of_both(vf, bf, vp, bp))), name + format(" concat behind threads=%d", nth));
+        check(same_bits(g.run(ggml_concat(g.ctx, p, f, 0), nth), as_floats(rows_of_both(vp, bp, vf, bf))), name + format(" concat in front threads=%d", nth));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// IM2COL
+
+struct im2col_case {
+    int64_t kw, kh, ic, iw, ih, n; // kernel, channels, image, images (kh = ih = 0: one dimension)
+    int s0, s1, p0, p1, d0, d1;
+    int64_t gap; // channels of the tensor that the image is a view of, not read
+};
+
+static void test_im2col(const im2col_case & c, ggml_type ts, ggml_type td) {
+    const bool    is_2D = c.kh > 0;
+    const int64_t kh = std::max<int64_t>(c.kh, 1);
+    const int64_t ih = std::max<int64_t>(c.ih, 1);
+    const std::string name = format("im2col %s -> %s kernel=[%lld, %lld] channels=%lld image=[%lld, %lld] n=%lld s=%d,%d p=%d,%d d=%d,%d gap=%lld", ggml_type_name(ts), ggml_type_name(td), (long long) c.kw,
+                                    (long long) c.kh, (long long) c.ic, (long long) c.iw, (long long) c.ih, (long long) c.n, c.s0, c.s1, c.p0, c.p1, c.d0, c.d1, (long long) c.gap);
+    case_begin(name);
+
+    // (values that half precision holds)
+    const int64_t nc = c.ic + c.gap;
+    std::vector<float> x(c.iw*ih*nc*c.n);
+    for (float & v : x) {
+        v = (float) ((int) (rng() % 4001) - 2000)/64.0f;
+    }
+
+    const int64_t ow = (c.iw + 2*c.p0 - c.d0*(c.kw - 1) - 1)/c.s0 + 1;
+    const int64_t oh = is_2D ? (ih + 2*c.p1 - c.d1*(kh - 1) - 1)/c.s1 + 1 : 1;
+
+    std::vector<float> ref;
+    for (int64_t in = 0; in < c.n; in++) {
+        for (int64_t y = 0; y < oh; y++) {
+            for (int64_t z = 0; z < ow; z++) {
+                for (int64_t ic = 0; ic < c.ic; ic++) {
+                    for (int64_t k1 = 0; k1 < kh; k1++) {
+                        for (int64_t k0 = 0; k0 < c.kw; k0++) {
+                            const int64_t i0 = z*c.s0 + k0*c.d0 - c.p0;
+                            const int64_t i1 = is_2D ? y*c.s1 + k1*c.d1 - c.p1 : 0;
+                            ref.push_back(i0 < 0 || i0 >= c.iw || i1 < 0 || i1 >= ih ? 0.0f : x[i0 + c.iw*(i1 + ih*(ic + nc*in))]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (int nth : THREADS) {
+        graph g(16*(x.size() + ref.size()));
+        ggml_tensor * k  = is_2D ? ggml_new_tensor_3d(g.ctx, td, c.kw, kh, c.ic) : ggml_new_tensor_2d(g.ctx, td, c.kw, c.ic);
+        ggml_tensor * im = is_2D ? ggml_new_tensor_4d(g.ctx, ts, c.iw, ih, nc, c.n) : ggml_new_tensor_3d(g.ctx, ts, c.iw, nc, c.n);
+        if (ts == GGML_TYPE_F16) {
+            ggml_fp32_to_fp16_row(x.data(), (ggml_fp16_t *) im->data, x.size());
+        } else {
+            memcpy(im->data, x.data(), x.size()*sizeof(float));
+        }
+        im = is_2D ? ggml_view_4d(g.ctx, im, c.iw, ih, c.ic, c.n, im->nb[1], im->nb[2], im->nb[3], 0) : ggml_view_3d(g.ctx, im, c.iw, c.ic, c.n, im->nb[1], im->nb[2], 0);
+        ggml_tensor * out = ggml_im2col(g.ctx, k, im, c.s0, c.s1, c.p0, c.p1, c.d0, c.d1, is_2D, td);
+        // the conversion of a half precision output to float is exact
+        out = td == GGML_TYPE_F32 ? out : ggml_cast(g.ctx, out, GGML_TYPE_F32);
+        check(same_bits(g.run(out, nth), ref), name + format(" threads=%d", nth));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// MUL_MAT of rows of a few elements
+
+// w [k, m, c, s0], x [k, t, c, s], gap elements between the rows of x
+static void test_mul_mat_few(ggml_type type, int64_t k, int64_t m, int64_t t, int64_t c, int64_t s, int64_t s0, int64_t gap) {
+    const std::string name = format("mul_mat_few %s [%lld, %lld, %lld, %lld] x [%lld, %lld, %lld, %lld] gap=%lld", ggml_type_name(type), (long long) k, (long long) m, (long long) c, (long long) s0,
+                                    (long long) k, (long long) t, (long long) c, (long long) s, (long long) gap);
+    case_begin(name);
+
+    std::vector<float> wf = randn(k*m*c*s0);
+    std::vector<float> x  = randn((k + gap)*t*c*s);
+    if (type == GGML_TYPE_BF16) {
+        // sums whose terms cancel: their last bits show the order and the precision
+        for (size_t i = 1; i < x.size(); i += 3) {
+            x[i] *= 1e4f;
+        }
+        for (int64_t j = 0; j < t*c*s && k > 2; j += 2) {
+            x[(k + gap)*j + k - 1] = x[(k + gap)*j + k - 2] = 0x1p+80f;
+        }
+        for (int64_t r = 0; r < m*c*s0 && k > 2; r += 3) {
+            wf[k*r + k - 2] =  1.0f;
+            wf[k*r + k - 1] = -1.0f;
+        }
+    } else {
+        // small whole numbers: any order and precision gives the same sums
+        for (float & v : wf) {
+            v = (float) ((int) (rng() % 17) - 8);
+        }
+        for (float & v : x) {
+            v = (float) ((int) (rng() % 17) - 8);
+        }
+    }
+    std::vector<ggml_bf16_t> w(wf.size());
+    ggml_fp32_to_bf16_row(wf.data(), w.data(), w.size());
+
+    // src1 rounded to BF16, the products added up in order in double precision
+    std::vector<ggml_bf16_t> xb(x.size());
+    std::vector<float>       xr(x.size());
+    std::vector<float>       wr(w.size());
+    ggml_fp32_to_bf16_row(x.data(), xb.data(), x.size());
+    ggml_bf16_to_fp32_row(xb.data(), xr.data(), x.size());
+    ggml_bf16_to_fp32_row(w.data(), wr.data(), w.size());
+
+    std::vector<float> ref(m*t*c*s);
+    for (int64_t j = 0; j < t*c*s; j++) {
+        for (int64_t r = 0; r < m; r++) {
+            double sum = 0.0;
+            for (int64_t i = 0; i < k; i++) {
+                sum += (double) mul_rounded(wr[i + k*(r + m*(j/t % (c*s0)))], xr[i + (k + gap)*j]);
+            }
+            ref[r + m*j] = (float) sum;
+        }
+    }
+
+    for (int nth : THREADS) {
+        graph g(16*(x.size() + ref.size()));
+        ggml_tensor * wt = ggml_new_tensor_4d(g.ctx, type, k, m, c, s0);
+        if (type == GGML_TYPE_BF16) {
+            memcpy(wt->data, w.data(), w.size()*sizeof(ggml_bf16_t));
+        } else if (type == GGML_TYPE_F16) {
+            ggml_fp32_to_fp16_row(wf.data(), (ggml_fp16_t *) wt->data, wf.size());
+        } else {
+            memcpy(wt->data, wf.data(), wf.size()*sizeof(float));
+        }
+        ggml_tensor * xt = g.tensor(x, k + gap, t, c, s);
+        xt = ggml_view_4d(g.ctx, xt, k, t, c, s, xt->nb[1], xt->nb[2], xt->nb[3], 0);
+        check(same_bits(g.run(ggml_mul_mat(g.ctx, wt, xt), nth), ref), name + format(" threads=%d", nth));
     }
 }
 
@@ -1217,6 +2185,24 @@ int main(int argc, char ** argv) {
         }
     }
 
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+        for (int64_t gap : { 0, 3 }) {
+            test_repeat(type,  1, 1, 1, 1, 100, 7, 1, 1, gap);
+            test_repeat(type, 33, 1, 5, 1,   1, 3, 1, 1, gap);
+            test_repeat(type, 17, 2, 3, 2,   3, 2, 2, 3, gap);
+            test_repeat(type,  5, 3, 1, 4,   1, 1, 6, 1, gap);
+            test_repeat(type, 40, 2, 1, 1,   2, 1, 1, 1, gap);
+            test_repeat(type,  1, 9, 2, 1,  13, 1, 1, 2, gap);
+        }
+    }
+    for (int64_t gap : { 0, 5 }) {
+        for (int64_t n0 : { 1, 2, 31, 128, 1000 }) {
+            test_sum_rows(n0,  1, 1, 1, gap);
+            test_sum_rows(n0, 23, 1, 1, gap);
+            test_sum_rows(n0,  3, 5, 2, gap);
+        }
+    }
+
     for (int64_t n_t : { 1, 2, 15, 16, 17, 31, 255, 256, 257, 300 }) {
         for (int64_t d_inner : { 1, 17, 100 }) {
             test_ssm_conv(4, d_inner, n_t, 1);
@@ -1229,6 +2215,9 @@ int main(int argc, char ** argv) {
         }
     }
 
+    test_unary(GGML_UNARY_OP_TANH);
+    test_unary(GGML_UNARY_OP_SIGMOID);
+
     for (int mode = 0; mode < 4; mode++) {
         test_rms_norm(5, 1, 1, 1, mode);
         test_rms_norm(64, 3, 1, 1, mode);
@@ -1238,6 +2227,28 @@ int main(int argc, char ** argv) {
         test_rms_norm(17, 2, 3, 2, mode);
         test_rms_norm(1, 5, 5, 1, mode);
         test_rms_norm(129, 37, 1, 1, mode);
+        test_rms_norm(40, 100, 1, 1, mode, true);
+        test_rms_norm(300, 50, 1, 1, mode, true);
+        test_rms_norm(5120, 8, 1, 1, mode, true);
+    }
+
+    for (const char * kind : { "distinct", "bits", "equal", "two", "zeros", "zero-pair", "pairs", "few", "enough", "half", "inf", "nan", "up",
+                               "down", "sample-high", "sample-low" }) {
+        const int64_t shapes[][2] = {
+            {     1,    1 }, {   15,   15 }, {   16,   16 }, {   17,   16 }, {  40,  15 }, {   40,   17 }, {   128, 128 }, {  256,   1 },
+            {   256,   16 }, {  300,   16 }, {  400,   32 }, {  512,  512 }, { 700, 301 }, { 1024,  512 }, {  1152, 512 }, { 1535, 1535 },
+            {  1536, 1536 }, { 1601, 1201 }, { 4096,  512 }, { 4100, 2047 }, { 5000, 16 }, { 16384, 512 }, { 70000, 40 }, { 70001, 2048 },
+        };
+        for (const auto & s : shapes) {
+            test_sort(kind, s[0], s[1]);
+        }
+        // (std::sort needs an order)
+        for (int64_t n : { 1, 31, 32, 33, 100, 256, 1535, 1536, 4096, 4097 }) {
+            if (strcmp(kind, "nan") != 0) {
+                test_sort(kind, n, 0, GGML_SORT_ORDER_ASC);
+                test_sort(kind, n, 0, GGML_SORT_ORDER_DESC);
+            }
+        }
     }
 
     for (int64_t S : { 5, 16, 24, 32, 64, 100, 128 }) {
@@ -1282,6 +2293,20 @@ int main(int argc, char ** argv) {
 
         test_gdn_padded(64,  2, 4, 3, 2, kda);
         test_gdn_padded(256, 1, 2, 2, 1, kda);
+
+        // S a whole number of vector steps, and not
+        for (int64_t S : { 64, 20 }) {
+            for (const char * kind : { "zero", "minus", "state-minus", "state-tiny", "late", "inf-k", "nan-q", "inf-gate", "nan-gate", "inf-beta" }) {
+                for (int64_t T : { 1, 6, 19 }) {
+                    test_gdn_zero_rows(S, T, kda, 0, false, S/2, kind);
+                    test_gdn_zero_rows(S, T, kda, 0, false, 3, kind);
+                }
+                test_gdn_zero_rows(S, 3, kda, 10, false, S/2 + 1, kind);
+                test_gdn_zero_rows(S, 3, kda, 10, true,  S/2 + 1, kind);
+            }
+            test_gdn_zero_rows(S, 9, kda, 0, false, S, "zero");
+            test_gdn_zero_rows(S, 9, kda, 0, false, 1, "zero");
+        }
     }
 
     // (after every other case: the cases above keep their random values, and their hashes, from build to build)
@@ -1298,8 +2323,107 @@ int main(int argc, char ** argv) {
     test_flash_attn( 36, 2, 2,  67,  67, 1, true,  1, 0.0f);
     test_flash_attn( 72, 2, 2,  67,  90, 1, false, 2, 0.0f);
     test_flash_attn( 80, 1, 1, 129, 129, 1, true,  1, 0.0f);
-    // fewer queries than a tile: one query at a time
+    // fewer queries than a tile
     test_flash_attn(128, 2, 2,  17,  40, 1, true,  1, 0.0f);
+    test_flash_attn(128, 24, 8, 1, 700, 1, true,  1, 0.0f);
+    test_flash_attn(128, 24, 8, 1, 700, 1, true,  3, 0.0f);
+    test_flash_attn( 64, 4, 2,   1, 640, 1, false, 0, 0.0f);
+    test_flash_attn( 64, 4, 2,   5, 130, 2, false, 3, 0.0f);
+    test_flash_attn( 36, 3, 3,   2, 100, 1, true,  2, 4.0f);
+    test_flash_attn( 72, 4, 1,   8,  65, 1, true,  3, 0.0f, FA_SAME);
+    test_flash_attn(128, 6, 2,   3, 200, 1, true,  3, 0.0f, FA_BIAS);
+    test_flash_attn( 64, 4, 1,   7,  90, 2, true,  1, 0.0f, FA_HEADS);
+    test_flash_attn( 64, 6, 2,   4, 150, 1, false, 1, 0.0f, FA_ALIBI);
+    test_flash_attn( 32, 4, 4,   3,  77, 3, true,  3, 0.0f, FA_ROWS);
+    test_flash_attn( 64, 2, 2,   9,  64, 1, true,  0, 0.0f, FA_SINKS);
+    test_flash_attn( 64, 4, 2,   9,  60, 1, true,  3, 0.0f, FA_SINKS);
+    test_flash_attn( 64, 4, 2,  10, 200, 1, true,  1, 0.0f, FA_SHARP);
+    test_flash_attn( 64, 8, 2,   1, 500, 1, false, 0, 0.0f, FA_SHARP);
+    test_flash_attn( 80, 4, 2,  40, 100, 2, true,  3, 2.0f, FA_BIAS | FA_SINKS | FA_ROWS);
+    // the same with a tile of queries or more
+    test_flash_attn(128, 8, 2,  65, 300, 1, true,  3, 0.0f);
+    test_flash_attn( 64, 4, 2,  70, 100, 2, true,  3, 0.0f, FA_BIAS | FA_ROWS);
+    test_flash_attn( 64, 4, 2,  66, 130, 1, false, 1, 0.0f, FA_HEADS | FA_SINKS);
+    test_flash_attn( 64, 3, 1,  80,  90, 1, true,  2, 0.0f, FA_ALIBI | FA_SAME);
+    // more tiles of keys than parts of the work, and rows of queries enough for a single part
+    test_flash_attn( 32, 4, 2,   1, 5000, 1, true, 3, 0.0f);
+    test_flash_attn( 32, 8, 2, 300, 460, 1, false, 1, 0.0f);
+    test_flash_attn( 16, 32, 4, 260, 270, 1, true, 1, 0.0f);
+
+    for (ggml_op op : { GGML_OP_ADD, GGML_OP_SUB, GGML_OP_MUL, GGML_OP_DIV }) {
+        for (int64_t n0 : { 1, 3, 8, 17, 100, 2048 }) {
+            for (bool inplace : { false, true }) {
+                test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, n0, 5, 3, 1, 5, 3, 1, inplace);
+                test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, n0, 5, 3, 1, 5, 3, 4, inplace);
+                test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, n0, 5, 3, 1, 1, 3, 1, inplace);
+                test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, n0, 5, 3, 1, 1, 1, 1, inplace);
+                test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, n0, 6, 4, 1, 3, 2, 1, inplace);
+            }
+            test_binary(op, GGML_TYPE_F16,  GGML_TYPE_F16,  n0, 5, 3, 1, 5, 3, 1, false);
+            test_binary(op, GGML_TYPE_F16,  GGML_TYPE_F32,  n0, 5, 3, 1, 5, 3, 1, false);
+            test_binary(op, GGML_TYPE_BF16, GGML_TYPE_BF16, n0, 5, 3, 1, 5, 3, 1, false);
+            test_binary(op, GGML_TYPE_BF16, GGML_TYPE_F32,  n0, 5, 3, 1, 5, 3, 1, false);
+        }
+        for (int64_t m0 : { 2, 100 }) {
+            test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, 100, 5, 3, m0, 5, 3, 1, false);
+            test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, 100, 5, 3, m0, 1, 3, 2, false);
+        }
+    }
+
+    for (ggml_type type : { GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_I8, GGML_TYPE_I64 }) {
+        for (int64_t n0 : { 1, 4, 7, 8, 33, 100 }) {
+            for (int64_t n1 : { 1, 3, 8, 32, 45 }) {
+                test_copy(type, n0, n1, 1, 1, 1, 0, 2, 3);
+            }
+        }
+        test_copy(type, 1,  67, 40, 1, 2, 1, 0, 3);
+        test_copy(type, 5,  17,  9, 2, 1, 0, 2, 3);
+        test_copy(type, 11,  6, 37, 2, 1, 2, 0, 3);
+        test_copy(type, 34,  6,  5, 3, 2, 0, 1, 3);
+        test_copy(type, 9,   4,  3, 5, 3, 2, 1, 0);
+        test_copy(type, 5,  20, 19, 2, 2, 0, 1, 3);
+    }
+    for (ggml_type td : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+        for (ggml_type ts : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+            if (td == GGML_TYPE_F32 && ts == GGML_TYPE_F16) {
+                continue;
+            }
+            for (int64_t kw : { 1, 2, 3, 4, 5, 7 }) {
+                test_im2col({ kw, 0,  1, 7*(kw - 1) + 90, 0, 37, 1, 0, 0, 0, 7, 0, 0 }, ts, td);
+                test_im2col({ kw, 0,  1, 40, 0, 5, 2, 0, 3, 0, 1, 0, 0 }, ts, td);
+                test_im2col({ kw, 0,  1,  3, 0, 5, 1, 0, 4, 0, 1, 0, 0 }, ts, td);
+                test_im2col({ kw, 0, 70, 20, 0, 2, 1, 0, 1, 0, 1, 0, 0 }, ts, td);
+            }
+            test_im2col({ 4, 0,  1, 10, 0, 300, 1, 0, 0, 0, 3, 0, 0 }, ts, td);
+            test_im2col({ 5, 0,  1,  3, 0,   7, 1, 0, 4, 0, 2, 0, 0 }, ts, td);
+            test_im2col({ 3, 1,  1, 20, 6,  3, 1, 1, 1, 1, 1, 1, 0 }, ts, td);
+            test_im2col({ 5, 1,  1, 30, 5,  1, 3, 2, 2, 3, 2, 1, 0 }, ts, td);
+            test_im2col({ 3, 3,  1, 17, 9,  2, 1, 1, 1, 1, 1, 1, 0 }, ts, td);
+            test_im2col({ 3, 3, 40,  8, 5,  1, 1, 1, 1, 1, 1, 1, 0 }, ts, td);
+            test_im2col({ 4, 4,  3, 32, 24, 2, 4, 4, 0, 0, 1, 1, 0 }, ts, td);
+            test_im2col({ 3, 2, 90,  5, 4,  1, 2, 1, 2, 1, 2, 2, 0 }, ts, td);
+            test_im2col({ 4, 0,  1, 25, 0,  6, 1, 0, 3, 0, 1, 0, 2 }, ts, td);
+            test_im2col({ 3, 1,  1, 12, 7,  4, 1, 1, 1, 0, 1, 1, 1 }, ts, td);
+            test_im2col({ 3, 3,  2, 12, 7,  4, 1, 1, 1, 0, 1, 1, 1 }, ts, td);
+        }
+    }
+#if !defined(__riscv_v)
+    for (int64_t k = 1; k <= 7; k++) {
+        test_mul_mat_few(GGML_TYPE_BF16, k, 1,   1,  37, 1, 1, 0);
+        test_mul_mat_few(GGML_TYPE_BF16, k, 1,   5,   9, 2, 1, 0);
+        test_mul_mat_few(GGML_TYPE_BF16, k, 1, 300,   3, 1, 1, 0);
+        test_mul_mat_few(GGML_TYPE_BF16, k, 1,  70, 100, 2, 2, 0);
+        test_mul_mat_few(GGML_TYPE_BF16, k, 1,  20,   7, 1, 1, 2);
+        test_mul_mat_few(GGML_TYPE_BF16, k, 3,  20,   7, 1, 1, 0);
+        test_mul_mat_few(GGML_TYPE_F16,  k, 1,  20,   7, 1, 1, 0);
+        test_mul_mat_few(GGML_TYPE_F32,  k, 1,  20,   7, 1, 1, 0);
+    }
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+    // (longer rows that are still summed one by one)
+    test_mul_mat_few(GGML_TYPE_BF16,  8, 1, 40, 9, 1, 1, 0);
+    test_mul_mat_few(GGML_TYPE_BF16, 31, 1, 40, 9, 1, 1, 0);
+#endif
 
     case_end();
 
@@ -1309,6 +2433,10 @@ int main(int argc, char ** argv) {
 
     if (!print_hashes) {
         printf("gates of the gated DSV4_HC_PRE: at most %.2f ulp from 1/(1 + exp(-g))\n", hc_gate_ulps);
+        printf("TANH: at most %.2f ulp from the exact value, SIGMOID: %.2f\n", unary_ulps[0], unary_ulps[1]);
+#if defined(__APPLE__)
+        printf("DIV: at most %.2f ulp from the rounded quotient\n", div_ulps);
+#endif
     }
 
     if (n_fail == 0) {

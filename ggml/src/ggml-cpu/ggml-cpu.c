@@ -1445,6 +1445,12 @@ void ggml_compute_forward_mul_mat(
         return;
     }
 
+    // fork: rows of a few elements (a depthwise convolution)
+    if (!params->use_ref && ggml_compute_forward_mul_mat_few(params, dst)) {
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
+
     // If tiled is supported, it will execute the full op here and we return
     if (ggml_compute_forward_mul_mat_tiled(params, dst)) {
         ggml_compute_forward_mul_mat_scale(params, dst);
@@ -3250,9 +3256,11 @@ struct ggml_cplan ggml_graph_plan(
                         cur += ggml_type_size(node->src[0]->type) * ne00 * ne01 * ne02 * ne03;
 
                     } break;
+                case GGML_OP_ARGSORT: // fork
                 case GGML_OP_TOP_K:
                     {
-                        cur += sizeof(int32_t)*node->src[0]->ne[0]*n_tasks;
+                        // fork: a thread sorts one row at a time
+                        cur += ggml_compute_forward_sort_work(node)*MIN(n_tasks, ggml_nrows(node));
                     } break;
                 case GGML_OP_FLASH_ATTN_EXT:
                     {
@@ -3269,7 +3277,10 @@ struct ggml_cplan ggml_graph_plan(
                         size_t n_chunks = n_tasks;
                         size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
 
-                        cur += MAX(prefill, decode);
+                        // fork: the query rows of a K/V head side by side
+                        size_t grouped  = ggml_compute_forward_flash_attn_ext_grouped_work_size(node, n_tasks);
+
+                        cur += MAX(MAX(prefill, decode), grouped);
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
                     {

@@ -1,4 +1,5 @@
 #include "unary-ops.h"
+#include "vec.h"
 
 static inline float op_abs(float x) {
     return fabsf(x);
@@ -99,11 +100,19 @@ static inline float op_trunc(float x) {
 
 template <float (*op)(float), typename src0_t, typename dst_t>
 static inline void vec_unary_op(int64_t n, dst_t * y, const src0_t * x) {
-    constexpr auto src0_to_f32 = type_conversion_table<src0_t>::to_f32;
-    constexpr auto f32_to_dst  = type_conversion_table<dst_t >::from_f32;
+    constexpr bool is_f32 = std::is_same_v<src0_t, float> && std::is_same_v<dst_t, float>;
 
-    for (int i = 0; i < n; i++) {
-        y[i] = f32_to_dst(op(src0_to_f32(x[i])));
+    if constexpr (is_f32 && op == op_tanh) { // fork: the vector forms, where the build has them
+        ggml_vec_tanh_f32(n, y, x);
+    } else if constexpr (is_f32 && op == op_sigmoid) {
+        ggml_vec_sigmoid_f32(n, y, x);
+    } else {
+        constexpr auto src0_to_f32 = type_conversion_table<src0_t>::to_f32;
+        constexpr auto f32_to_dst  = type_conversion_table<dst_t >::from_f32;
+
+        for (int i = 0; i < n; i++) {
+            y[i] = f32_to_dst(op(src0_to_f32(x[i])));
+        }
     }
 }
 
