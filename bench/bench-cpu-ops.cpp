@@ -251,11 +251,13 @@ struct product {
     int64_t              n_expert;  // 0: one matrix (MUL_MAT); else a matrix an expert (MUL_MAT_ID)
     int64_t              n_used;    // experts a token
     std::vector<int64_t> tokens;
+    const char *         note = ""; // the end of the name ("mem": a matrix that no cache holds)
 };
 
 static std::string product_name(const product & p, int64_t n_tok) {
     if (p.n_expert == 0) {
-        return fmt("mul_mat %s %lldx%lld tok=%lld", ggml_type_name(p.type), (long long) p.n_in, (long long) p.n_out, (long long) n_tok);
+        return fmt("mul_mat %s %lldx%lld tok=%lld%s%s", ggml_type_name(p.type), (long long) p.n_in, (long long) p.n_out, (long long) n_tok,
+                   p.note[0] ? " " : "", p.note);
     }
     return fmt("mul_mat_id %s %lldx%lld experts=%lld used=%lld tok=%lld", ggml_type_name(p.type), (long long) p.n_in,
                (long long) p.n_out, (long long) p.n_expert, (long long) p.n_used, (long long) n_tok);
@@ -403,6 +405,13 @@ static void run_products() {
         // rows 128 and 7168 wide
         { GGML_TYPE_BF16,   128, 12288,   0, 0, { 512, 1 } },
         { GGML_TYPE_F32,   7168,   896,   0, 0, { 512, 1 } },
+        // Matrices that no cache holds (270 to 470 MB), a few columns: the weights come from memory, as every matrix of
+        // a model does when a token is generated. The cases above with one column stay in a cache between the runs.
+        { GGML_TYPE_F32,   2048, 57344,   0, 0, { 4, 3, 2, 1 }, "mem" },
+        { GGML_TYPE_F32,   5120, 22528,   0, 0, { 1 }, "mem" },
+        { GGML_TYPE_F32,   7168, 16384,   0, 0, { 1 }, "mem" },
+        { GGML_TYPE_F32,  20480,  5632,   0, 0, { 1 }, "mem" },
+        { GGML_TYPE_F16,   2048, 65536,   0, 0, { 4, 1 }, "mem" },
     };
     for (const product & p : products) {
         run_product(p, repack);
@@ -496,6 +505,16 @@ static void run_ops() {
         { "dsv4_hc_pre 2048x4 tok=512",                   3, 512,    0 },
         { "mul_mat f16 2048x256 tok=512",                 4, 512,    0 },
         { "rms_norm 2048 tok=512",                        5, 512,    0 },
+        // rows of 2048 by one value a row (8 rows a token), and unary ops over a vector or a batch of rows
+        { "mul 2048x8 by 1x8 tok=1",                      7,   1,    0 },
+        { "mul 2048x8 by 1x8 tok=64",                     7,  64,    0 },
+        { "add 2048x8 by 1x8 tok=64",                     8,  64,    0 },
+        { "div 2048x8 by 1x8 tok=64",                     9,  64,    0 },
+        { "sigmoid 896",                                 10, 896,    1 },
+        { "sigmoid 6144",                                10, 6144,   1 },
+        { "sigmoid 3072x512",                            10, 3072, 512 },
+        { "tanh 6144",                                   11, 6144,   1 },
+        { "tanh 3072x512",                               11, 3072, 512 },
     };
     for (const op_case & c : cases) {
         if (!wanted(c.name)) {
@@ -532,6 +551,18 @@ static void run_ops() {
                 ggml_tensor * w = in.add(GGML_TYPE_F16, 0.0f, 0.02f, n_embd, 256);
                 ggml_tensor * x = in.add(GGML_TYPE_F32, 0.0f, 1.0f, n_embd, n_tok);
                 out = ggml_mul_mat(cg, ggml_reshape_2d(cg, w, n_embd, 256), ggml_reshape_2d(cg, x, n_embd, n_tok));
+            } break;
+            case 7:
+            case 8:
+            case 9: {
+                ggml_tensor * x = in.add(GGML_TYPE_F32, 0.0f, 1.0f, n_embd, 8, n_tok);
+                ggml_tensor * y = in.add(GGML_TYPE_F32, 1.0f, 0.1f, 1, 8, n_tok);
+                out = c.kind == 7 ? ggml_mul(cg, x, y) : c.kind == 8 ? ggml_add(cg, x, y) : ggml_div(cg, x, y);
+            } break;
+            case 10:
+            case 11: {
+                ggml_tensor * x = in.add(GGML_TYPE_F32, 0.0f, 2.0f, c.a, c.b);
+                out = c.kind == 10 ? ggml_sigmoid(cg, x) : ggml_tanh(cg, x);
             } break;
             default: {
                 ggml_tensor * x = in.add(GGML_TYPE_F32, 0.0f, 1.0f, n_embd, n_tok);
