@@ -1,6 +1,12 @@
 // CPU paths of DSV4_HC_PRE, DSV4_HC_POST, SSM_CONV, RMS_NORM and GATED_DELTA_NET against references that write out
 // the order of their float operations, bit for bit (memcmp), at thread counts from 1 to 16.
 //
+// MUL_MAT with the hint that its matrix is a Hadamard matrix runs a fast Walsh-Hadamard transform over each row: the
+// row times 1/sqrt(n), then passes of sums and differences of elements 1, 2, 4, ... apart. The reference does one pass
+// after the other in scalar code: a kernel that takes several passes at a time has to do the same additions. Every
+// power of two from 1 to 8192, single and half precision inputs of very different sizes, rows with gaps between them,
+// zeros of both signs.
+//
 // The hyper-connection ops take their sums in stream order, one multiply-add a stream (sum = a*b + sum). A build
 // that has an instruction for a fused multiply-add (AVX-512, AVX or SSE3 with FMA, Arm with FMA, ...) fuses every
 // one of them (one rounding); a build that has none rounds the product and then adds. Which of the two the library
@@ -313,6 +319,65 @@ static void probe_madd() {
 #endif
     if (!print_hashes) {
         printf("multiply-add of the sums: %s\n", fused ? "fused" : "product rounded, then added");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// MUL_MAT with GGML_HINT_SRC0_IS_HADAMARD
+
+// x [n, n1, n2, n3]. With a gap, x is a view of a tensor that has gap more elements in dim 0, one more row in dim 1 and one more
+// slice in dim 2
+static void test_fwht(ggml_type type, int64_t n, int64_t n1, int64_t n2, int64_t n3, int64_t gap, bool zeros = false) {
+    const std::string name = format("fwht %s [%lld, %lld, %lld, %lld] gap=%lld%s", ggml_type_name(type), (long long) n, (long long) n1,
+                                    (long long) n2, (long long) n3, (long long) gap, zeros ? " zeros" : "");
+    case_begin(name);
+
+    const int64_t m0 = n + gap, m1 = n1 + (gap > 0), m2 = n2 + (gap > 0);
+    std::vector<float> x = randn(m0*m1*m2*n3);
+    for (float & a : x) {
+        // sizes up to 4096 times apart: the last bits show the order of the additions
+        a = zeros ? (rng() % 2 ? 0.0f : -0.0f) : ldexpf(a, (int) (rng() % 13) - 6);
+    }
+    std::vector<ggml_fp16_t> x16(x.size());
+    if (type == GGML_TYPE_F16) {
+        ggml_fp32_to_fp16_row(x.data(), x16.data(), (int64_t) x.size());
+        ggml_fp16_to_fp32_row(x16.data(), x.data(), (int64_t) x.size());
+    }
+    const float scale = 1.0f/sqrtf((float) n);
+    std::vector<float> ref(n*n1*n2*n3);
+    for (int64_t r = 0; r < n1*n2*n3; r++) {
+        const float * a = x.data() + m0*(r%n1 + m1*(r/n1%n2 + m2*(r/(n1*n2))));
+        float       * y = ref.data() + r*n;
+        for (int64_t i = 0; i < n; i++) {
+            y[i] = a[i]*scale;
+        }
+        for (int64_t len = 1; len < n; len *= 2) {
+            for (int64_t i = 0; i < n; i++) {
+                if ((i & len) == 0) {
+                    const float u = y[i], v = y[i + len];
+                    y[i]       = u + v;
+                    y[i + len] = u - v;
+                }
+            }
+        }
+    }
+
+    for (int nth : THREADS) {
+        graph g(8*x.size());
+        ggml_tensor * t = ggml_new_tensor_4d(g.ctx, type, m0, m1, m2, n3);
+        if (type == GGML_TYPE_F16) {
+            memcpy(t->data, x16.data(), ggml_nbytes(t));
+        } else {
+            memcpy(t->data, x.data(), ggml_nbytes(t));
+        }
+        t = ggml_view_4d(g.ctx, t, n, n1, n2, n3, t->nb[1], t->nb[2], t->nb[3], 0);
+        // (the op does not read the matrix)
+        ggml_set_no_alloc(g.ctx, true);
+        ggml_tensor * h = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, n, n);
+        ggml_set_no_alloc(g.ctx, false);
+        ggml_tensor * out = ggml_mul_mat(g.ctx, h, t);
+        ggml_mul_mat_set_hint(out, GGML_HINT_SRC0_IS_HADAMARD);
+        check(same_bits(g.run(out, nth), ref), name + format(" threads=%d", nth));
     }
 }
 
@@ -1300,6 +1365,15 @@ int main(int argc, char ** argv) {
     test_flash_attn( 80, 1, 1, 129, 129, 1, true,  1, 0.0f);
     // fewer queries than a tile: one query at a time
     test_flash_attn(128, 2, 2,  17,  40, 1, true,  1, 0.0f);
+
+    for (int64_t n = 1; n <= 8192; n *= 2) {
+        for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+            test_fwht(type, n, 1, 1, 1, 0);
+            test_fwht(type, n, 7, 1, 1, 0);
+            test_fwht(type, n, 3, 2, 2, 5);
+        }
+        test_fwht(GGML_TYPE_F32, n, 3, 1, 1, 0, true);
+    }
 
     case_end();
 
