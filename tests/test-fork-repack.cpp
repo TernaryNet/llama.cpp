@@ -308,6 +308,9 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
         uint8_t * const out_end = (uint8_t *) or_->data + ggml_nbytes(or_);
         const size_t guard = (size_t) ((uint8_t *) canary->data + ggml_nbytes(canary) - out_end);
         memset(out_end, 0xA5, guard);
+        // NaN: a row that no thread writes shows
+        memset(or_->data, 0xFF, ggml_nbytes(or_));
+        memset(op_->data, 0xFF, ggml_nbytes(op_));
         ggml_backend_graph_compute(backend, gf);
         bool canary_ok = true;
         for (size_t i = 0; i < guard; i++) {
