@@ -481,12 +481,15 @@ static void run_products() {
         { GGML_TYPE_F32,   7168, 16384,   0, 0, { 1 }, "mem" },
         { GGML_TYPE_F32,  20480,  5632,   0, 0, { 1 }, "mem" },
         { GGML_TYPE_F16,   2048, 65536,   0, 0, { 4, 1 }, "mem" },
-        { GGML_TYPE_U27_1, 2048, 393216,  0, 0, { 4, 2, 1 }, "mem" },
+        { GGML_TYPE_U27_1, 2048, 393216,  0, 0, { 64, 16, 8, 4, 2, 1 }, "mem" },
         { GGML_TYPE_T3_2,  2048, 655360,  0, 0, { 4, 2, 1 }, "mem" },
         { GGML_TYPE_P5_1,  2048, 458752,  0, 0, { 4, 2, 1 }, "mem" },
         { GGML_TYPE_U81_1, 2048, 163840,  0, 0, { 4, 2, 1 }, "mem" },
+        { GGML_TYPE_U9_1,  2048, 327680,  0, 0, { 2, 1 }, "mem" },
         // a prompt's tokens over so many experts that most have one column, from memory
         { GGML_TYPE_T3_2,  2048,   512, 8192, 8, { 512 } },
+        // the same with experts of two groups of rows: the part of a larger expert that one thread of 16 has
+        { GGML_TYPE_T3_2,  2048,    32, 65536, 32, { 512 } },
     };
     for (const product & p : products) {
         run_product(p, repack);
