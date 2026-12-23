@@ -78,8 +78,13 @@ static void parts_line(const char * label, const char * what, double cycles) {
 struct parts_data {
     static constexpr int COLS = 64, SUBS = 16;
     alignas(64) uint8_t      sb[8192];                      // sub-blocks one after another
+#if BENCH_PARTS_TEXT == 1
     alignas(64) uint8x16_t   W[4][8][4];                    // codes by row quad
     alignas(64) uint8x16_t   Wo[4][4][8];                   // codes by row pair
+#else
+    alignas(64) quad_codes   W;
+    alignas(64) pair_codes   Wo;
+#endif
     alignas(64) act_chunk    act[COLS][4*SUBS + 1];
     alignas(64) float        acc[COLS][ROWS];
     alignas(64) float        x[COLS*32*4];
@@ -123,6 +128,24 @@ static void parts_stores(const char * label) {
         "str q4, [%0, #64]\n\t" "str q5, [%0, #80]\n\t" "str q6, [%0, #96]\n\t" "str q7, [%0, #112]\n\t" "add %0, %0, #128\n\t"));
     parts_line(label, "8 stores in 4 pairs", PARTS_ASM(
         "stp q0, q1, [%0]\n\t" "stp q2, q3, [%0, #32]\n\t" "stp q4, q5, [%0, #64]\n\t" "stp q6, q7, [%0, #96]\n\t" "add %0, %0, #128\n\t"));
+    // table look-ups by the number of table registers, and the multiplies that can take their place
+    parts_line(label, "8 look-ups, tables of one register", PARTS_ASM(
+        "tbl v0.16b, {v16.16b}, v17.16b\n\t" "tbl v1.16b, {v16.16b}, v18.16b\n\t" "tbl v2.16b, {v16.16b}, v19.16b\n\t" "tbl v3.16b, {v16.16b}, v20.16b\n\t"
+        "tbl v4.16b, {v16.16b}, v21.16b\n\t" "tbl v5.16b, {v16.16b}, v22.16b\n\t" "tbl v6.16b, {v16.16b}, v23.16b\n\t" "tbl v7.16b, {v16.16b}, v17.16b\n\t"));
+    parts_line(label, "8 look-ups, tables of two registers", PARTS_ASM(
+        "tbl v0.16b, {v16.16b, v17.16b}, v18.16b\n\t" "tbl v1.16b, {v16.16b, v17.16b}, v19.16b\n\t" "tbl v2.16b, {v16.16b, v17.16b}, v20.16b\n\t" "tbl v3.16b, {v16.16b, v17.16b}, v21.16b\n\t"
+        "tbl v4.16b, {v16.16b, v17.16b}, v22.16b\n\t" "tbl v5.16b, {v16.16b, v17.16b}, v23.16b\n\t" "tbl v6.16b, {v16.16b, v17.16b}, v18.16b\n\t" "tbl v7.16b, {v16.16b, v17.16b}, v19.16b\n\t"));
+    parts_line(label, "8 look-ups, tables of two registers, loaded for each", PARTS_ASM(
+        "ld1 {v16.16b, v17.16b}, [%0]\n\t" "tbl v0.16b, {v16.16b, v17.16b}, v18.16b\n\t" "ld1 {v16.16b, v17.16b}, [%0]\n\t" "tbl v1.16b, {v16.16b, v17.16b}, v19.16b\n\t"
+        "ld1 {v16.16b, v17.16b}, [%0]\n\t" "tbl v2.16b, {v16.16b, v17.16b}, v20.16b\n\t" "ld1 {v16.16b, v17.16b}, [%0]\n\t" "tbl v3.16b, {v16.16b, v17.16b}, v21.16b\n\t"
+        "ld1 {v16.16b, v17.16b}, [%0]\n\t" "tbl v4.16b, {v16.16b, v17.16b}, v22.16b\n\t" "ld1 {v16.16b, v17.16b}, [%0]\n\t" "tbl v5.16b, {v16.16b, v17.16b}, v23.16b\n\t"
+        "ld1 {v16.16b, v17.16b}, [%0]\n\t" "tbl v6.16b, {v16.16b, v17.16b}, v18.16b\n\t" "ld1 {v16.16b, v17.16b}, [%0]\n\t" "tbl v7.16b, {v16.16b, v17.16b}, v19.16b\n\t"));
+    parts_line(label, "8 look-ups, tables of three registers", PARTS_ASM(
+        "tbl v0.16b, {v16.16b-v18.16b}, v18.16b\n\t" "tbl v1.16b, {v16.16b-v18.16b}, v19.16b\n\t" "tbl v2.16b, {v16.16b-v18.16b}, v20.16b\n\t" "tbl v3.16b, {v16.16b-v18.16b}, v21.16b\n\t"
+        "tbl v4.16b, {v16.16b-v18.16b}, v22.16b\n\t" "tbl v5.16b, {v16.16b-v18.16b}, v23.16b\n\t" "tbl v6.16b, {v16.16b-v18.16b}, v18.16b\n\t" "tbl v7.16b, {v16.16b-v18.16b}, v19.16b\n\t"));
+    parts_line(label, "4 byte multiplies and 4 zips", PARTS_ASM(
+        "mul v0.16b, v16.16b, v17.16b\n\t" "zip1 v1.4s, v16.4s, v17.4s\n\t" "mul v2.16b, v18.16b, v19.16b\n\t" "zip2 v3.4s, v18.4s, v19.4s\n\t"
+        "mul v4.16b, v20.16b, v21.16b\n\t" "zip1 v5.4s, v20.4s, v21.4s\n\t" "mul v6.16b, v22.16b, v23.16b\n\t" "zip2 v7.4s, v22.4s, v23.4s\n\t"));
     parts_line(label, "4 zip pairs by st2 of half registers", PARTS_ASM(
         "st2 {v0.4h, v1.4h}, [%0], #16\n\t" "st2 {v2.4h, v3.4h}, [%0], #16\n\t" "st2 {v4.4h, v5.4h}, [%0], #16\n\t" "st2 {v6.4h, v7.4h}, [%0], #16\n\t"));
 #undef PARTS_ASM
