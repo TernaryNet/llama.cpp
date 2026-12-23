@@ -86,6 +86,10 @@ static bool dummy_backend_buffer_type_is_host(ggml_backend_buffer_type_t /*buft*
     return true;
 }
 
+static bool dummy_backend_buffer_type_is_not_host(ggml_backend_buffer_type_t /*buft*/) {
+    return false;
+}
+
 // ggml_backend_buffer interface
 
 static void dummy_backend_buffer_free_buffer(ggml_backend_buffer_t buffer) {
@@ -448,6 +452,59 @@ static void test_view_inplace() {
     check_no_overlap(graph);
     check_max_size(ctx);
     GGML_ASSERT(backend.context->allocated_total() <= 24);
+}
+
+// fork: DSV4_HC_POST takes the memory of its residual where it has no mixing matrix, the memory is the host's and
+// nothing reads the residual later; in every other case it gets memory of its own
+static void test_hc_post_inplace() {
+    enum { PLAIN, NOT_HOST, COMB, READ_LATER, OUTPUT, ONE_STREAM };
+    for (int what : { PLAIN, NOT_HOST, COMB, READ_LATER, OUTPUT, ONE_STREAM }) {
+        dummy_backend backend      = dummy_backend_init(4096);
+        auto [ctx, graph, ctx_ptr] = make_context();
+        if (what == NOT_HOST) {
+            backend.buffer_type.iface.is_host = dummy_backend_buffer_type_is_not_host;
+        }
+
+        // one stream and one token: the block's output has the layout of the streams as well
+        const int64_t n_embd = 8, hc = what == ONE_STREAM ? 1 : 4, T = what == ONE_STREAM ? 1 : 3;
+
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, T);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, T);
+        ggml_tensor * p = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hc, T);
+        ggml_tensor * m = what == COMB ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hc, hc, T) : nullptr;
+        ggml_set_input(a);
+        ggml_set_input(b);
+        ggml_set_input(p);
+        if (m) {
+            ggml_set_input(m);
+        }
+
+        // pads, so that every source of the op is a node (memory that the allocator may give away)
+        ggml_tensor * residual = ggml_pad(ctx, a, 0, 0, 0, 0);
+        ggml_tensor * x        = ggml_pad(ctx, b, 0, 0, 0, 0);
+        ggml_tensor * post     = ggml_pad(ctx, p, 0, 0, 0, 0);
+        ggml_tensor * out      = ggml_dsv4_hc_post(ctx, x, residual, post, m);
+        ggml_tensor * last     = ggml_pad(ctx, out, 1, 0, 0, 0);
+        if (what == READ_LATER) {
+            last = ggml_add(ctx, last, ggml_pad(ctx, residual, 1, 0, 0, 0));
+        }
+        if (what == OUTPUT) {
+            ggml_set_output(residual);
+        }
+        assign_names(ctx);
+
+        ggml_gallocr_ptr galloc = allocate_graph(graph, last, &backend.buffer_type);
+        check_all_allocated(graph);
+        check_max_size(ctx);
+        const bool inplace = what == PLAIN || what == ONE_STREAM;
+        GGML_ASSERT(memory_overlap(out, residual) == inplace);
+        GGML_ASSERT((out->data == residual->data) == inplace);
+        GGML_ASSERT(!memory_overlap(out, x));
+        GGML_ASSERT(!memory_overlap(out, post));
+        if (!inplace) {
+            check_no_overlap(graph);
+        }
+    }
 }
 
 static void test_reuse_and_free() {
@@ -1205,6 +1262,7 @@ int main() {
     run("test_not_enough_chunks", test_not_enough_chunks);
     run("test_fill_leftover_space", test_fill_leftover_space);
     run("test_view_inplace", test_view_inplace);
+    run("test_hc_post_inplace", test_hc_post_inplace);
     run("test_reuse_and_free", test_reuse_and_free);
     run("test_merge_free_block(32)", []() { test_merge_free_block(32); });
     run("test_merge_free_block(SIZE_MAX)", []() { test_merge_free_block(SIZE_MAX); });
