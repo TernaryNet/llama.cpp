@@ -3746,6 +3746,9 @@ static void ggml_compute_forward_swiglu_clamp_f32(const ggml_compute_params * pa
     const int ir0 = dr * ith;
     const int ir1 = MIN(ir0 + dr, nr);
 
+    constexpr int PART = 128;
+    float gate[PART], up[PART], out[PART];
+
     for (int i1 = ir0; i1 < ir1; i1++) {
         float * src0_p = (float *) (src0_d + i1 * src0_o);
         float * src1_p = (float *) (src1_d + i1 * src1_o);
@@ -3756,10 +3759,18 @@ static void ggml_compute_forward_swiglu_clamp_f32(const ggml_compute_params * pa
             src1_p += swapped ? 0 : nc;
         }
 
-        for (int k = 0; k < nc; k++) {
-            const float gate = std::min(src0_p[k], limit);
-            const float up   = std::clamp(src1_p[k], -limit, limit);
-            dst_p[k]         = gate / (1.f + expf(-gate)) * up;
+        // a few elements at a time: the limits, then SWIGLU's kernel. A last part is filled up to whole vectors, so that no
+        // element's bits depend on its place in the row
+        for (int k = 0; k < nc; k += PART) {
+            const int n = std::min(PART, nc - k);
+            for (int i = 0; i < n; i++) {
+                gate[i] = std::min(src0_p[k + i], limit);
+                up[i]   = std::clamp(src1_p[k + i], -limit, limit);
+            }
+            std::fill(gate + n, gate + PART, 0.0f);
+            std::fill(up + n, up + PART, 0.0f);
+            ggml_vec_swiglu_f32(PART, out, gate, up);
+            memcpy(dst_p + k, out, n*sizeof(float));
         }
 
 #ifndef NDEBUG
