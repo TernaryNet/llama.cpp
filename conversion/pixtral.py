@@ -29,6 +29,12 @@ class PixtralModel(LlavaVisionModel):
                 self.find_vparam(["spatial_merge_size"])
             )
 
+        # the lab's own preprocessing (mistral-common's ImageEncoder) resizes an image whose longest edge is over
+        # max_image_size down to it, and rounds each side up to a whole merged patch: the longest-edge preprocessor
+        longest = self.find_vparam(["max_image_size", "image_size"], optional=True)
+        if longest:
+            self.gguf_writer.add_vision_preproc_image_size(int(longest))
+
     def map_tensor_name(self, name: str, try_suffixes: Sequence[str] = (".weight", ".bias")) -> str:
         if name == "vision_language_adapter.w_in.weight":
             return "mm.1.weight"
