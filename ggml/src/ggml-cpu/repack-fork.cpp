@@ -2802,15 +2802,26 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
 
         shares work(params, slots + 2*n_as*cap);
 
+        auto expert = [&](int64_t t, int64_t id) {
+            return *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + id*ids->nb[0]);
+        };
+        // every id < 0 skips the slot, as in the plain CPU product: a row of zeros. The threads share them: where the experts
+        // of a layer are split over two stacks, every slot is skipped in one of the two products
+        const int64_t nslot = ids->ne[1]*n_ids;
+        for (int64_t i = params->ith*nslot/params->nth; i < (params->ith + 1)*nslot/params->nth; i++) {
+            const int64_t t = i/n_ids, id = i % n_ids;
+            if (expert(t, id) < 0) {
+                memset((char *) dst->data + id*nb1 + t*nb2, 0, ne0*sizeof(float));
+            }
+        }
+
         if (params->ith == 0) {
             memset(counts, 0, n_as*sizeof(int64_t));
             for (int64_t t = 0; t < ids->ne[1]; t++) {
                 for (int64_t id = 0; id < n_ids; id++) {
-                    const int32_t e = *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + id*ids->nb[0]);
-                    // every id < 0 skips the slot, as in the plain CPU product
+                    const int32_t e = expert(t, id);
                     GGML_ASSERT(e < n_as);
                     if (e < 0) {
-                        memset((char *) dst->data + id*nb1 + t*nb2, 0, ne0*sizeof(float));
                         continue;
                     }
                     int32_t * sl = slots + 2*(e*cap + counts[e]);
