@@ -4341,8 +4341,15 @@ static void ggml_compute_forward_rms_norm_f32(
             const int64_t i13 = i03 % ne13;
             const float * w = (float *) ((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13);
 
-            for (int64_t i00 = 0; i00 < ne00; i00++) {
-                y[i00] = x[i00] * scale * w[i00];
+            if (y == x) {
+                // in place: with one pointer, or clang's check for overlaps sends the row to its scalar loop
+                for (int64_t i00 = 0; i00 < ne00; i00++) {
+                    y[i00] = y[i00] * scale * w[i00];
+                }
+            } else {
+                for (int64_t i00 = 0; i00 < ne00; i00++) {
+                    y[i00] = x[i00] * scale * w[i00];
+                }
             }
         } else if (y == x) {
             ggml_vec_scale_f32(ne00, y, scale);
