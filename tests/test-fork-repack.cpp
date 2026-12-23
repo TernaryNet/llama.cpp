@@ -363,18 +363,18 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
 }
 
 // a MUL_MAT on a view of a repacked weight (rows row0 .. row0 + rows of 64, the first ncols columns) and on the same
-// view of a plain copy, both against the double reference of those weights
+// view of a plain copy, both against the double reference of those weights. With `four`: the weight as two matrices of
+// M/2 rows along its fourth dimension
 static result view_result_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, ggml_type type,
                                int64_t K, int64_t row0, int64_t rows, int64_t ncols, std::mt19937 & rng,
-                               int64_t M = 64) {
+                               int64_t M = 64, int64_t ntok = 4, bool four = false) {
     result res;
-    const int64_t ntok = 4;
     ggml_init_params ip = { 16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
     ggml_context * ctx_r = ggml_init(ip);
     ggml_context * ctx_p = ggml_init(ip);
     ggml_context * ctx_g = ggml_init(ip);
-    ggml_tensor * wr = ggml_new_tensor_2d(ctx_r, type, K, M);
-    ggml_tensor * wp = ggml_new_tensor_2d(ctx_p, type, K, M);
+    ggml_tensor * wr = four ? ggml_new_tensor_4d(ctx_r, type, K, M/2, 1, 2) : ggml_new_tensor_2d(ctx_r, type, K, M);
+    ggml_tensor * wp = four ? ggml_new_tensor_4d(ctx_p, type, K, M/2, 1, 2) : ggml_new_tensor_2d(ctx_p, type, K, M);
     ggml_backend_buffer_t buf_r = ggml_backend_alloc_ctx_tensors_from_buft(ctx_r, repack_buft);
     ggml_backend_buffer_t buf_p = ggml_backend_alloc_ctx_tensors_from_buft(ctx_p, ggml_backend_cpu_buffer_type());
     if (wr->extra == nullptr) {
@@ -886,6 +886,11 @@ int main(int argc, char ** argv) {
             record("MUL_MAT view rows 0 .. 31", view_result_case(backend, repack_buft, tc.type, tc.K, 0, 32, tc.K, rng));
             if (!grown) {
                 record("MUL_MAT view rows 16 .. 47", view_result_case(backend, repack_buft, tc.type, tc.K, 16, 32, tc.K, rng));
+            }
+            // rows of both matrices of a weight in four dimensions. A U27_1 does not grow there: its three base-3 parts
+            for (int64_t n : {1, 2, 3, 40}) {
+                record(("MUL_MAT view rows 16 .. 47 of a weight in 4 dimensions, n=" + std::to_string(n)).c_str(),
+                       view_result_case(backend, repack_buft, tc.type, tc.K, 16, 32, tc.K, rng, 64, n, true));
             }
             // a column prefix: whole blocks (T3_2's are 512 weights) and sub-blocks of 128
             const int64_t half = tc.K/2;
