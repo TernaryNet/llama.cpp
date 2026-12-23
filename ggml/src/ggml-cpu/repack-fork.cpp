@@ -2425,6 +2425,8 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         return false;
     }
 
+    bool keeps_skipped() const override { return true; }
+
     bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
         switch (op->op) {
             case GGML_OP_MUL_MAT:
@@ -2634,7 +2636,9 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                     // every id < 0 skips the slot, as in the plain CPU product
                     GGML_ASSERT(e < n_as);
                     if (e < 0) {
-                        memset((char *) dst->data + id*nb1 + t*nb2, 0, ne0*sizeof(float));
+                        if (!params->keep_skipped) {
+                            memset((char *) dst->data + id*nb1 + t*nb2, 0, ne0*sizeof(float));
+                        }
                         continue;
                     }
                     int32_t * sl = slots + 2*(e*cap + counts[e]);
