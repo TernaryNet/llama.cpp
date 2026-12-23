@@ -8942,6 +8942,181 @@ void ggml_compute_forward_timestep_embedding(
 
 // ggml_compute_forward_argsort
 
+// fork: ARGSORT and TOP_K sort by the digits of a key instead of comparing: no branches that depend on the values. A row in which
+// equal values leave the result open (any two for ARGSORT, the k-th and the next one for TOP_K) goes through std::sort or
+// std::partial_sort, as in upstream
+
+struct ggml_sort_item {
+    uint32_t key;
+    int32_t  idx;
+};
+
+// the smaller the key, the larger the value; -0 is 0
+static inline uint32_t ggml_sort_key(float x) {
+    uint32_t u;
+    x += 0.0f;
+    memcpy(&u, &x, sizeof(u));
+    return u ^ (~(uint32_t) ((int32_t) u >> 31) & 0x7fffffffu);
+}
+
+// sorts n items by key, equal keys keep their order. b: space for n more. Returns where they are now, a or b
+template <int BITS>
+static ggml_sort_item * ggml_radix_sort(const int64_t n, ggml_sort_item * a, ggml_sort_item * b) {
+    constexpr int DIGITS = 1 << BITS;
+    constexpr int PASSES = (32 + BITS - 1)/BITS;
+
+    uint32_t count[PASSES][DIGITS] = {};
+    for (int64_t i = 0; i < n; i++) {
+        for (int p = 0; p < PASSES; p++) {
+            count[p][(a[i].key >> p*BITS) & (DIGITS - 1)]++;
+        }
+    }
+    for (int p = 0; p < PASSES; p++) {
+        uint32_t * c = count[p];
+        if (c[(a[0].key >> p*BITS) & (DIGITS - 1)] == (uint32_t) n) {
+            // all have the same digit
+            continue;
+        }
+        uint32_t pos = 0;
+        for (int d = 0; d < DIGITS; d++) {
+            const uint32_t m = c[d];
+            c[d] = pos;
+            pos += m;
+        }
+        for (int64_t i = 0; i < n; i++) {
+            b[c[(a[i].key >> p*BITS) & (DIGITS - 1)]++] = a[i];
+        }
+        std::swap(a, b);
+    }
+    return a;
+}
+
+static ggml_sort_item * ggml_sort_items(const int64_t n, ggml_sort_item * a, ggml_sort_item * b) {
+    return n < 1536 ? ggml_radix_sort<8>(n, a, b) : ggml_radix_sort<11>(n, a, b);
+}
+
+// row lengths of ARGSORT that are sorted in this way: std::sort is as fast below, and in longer rows two values are likely equal
+static constexpr int64_t GGML_ARGSORT_MIN = 32;
+static constexpr int64_t GGML_ARGSORT_MAX = 4096;
+
+// idx = the order of the n values of x. False if two are equal
+static bool ggml_vec_argsort_f32(const int64_t n, const float * x, int32_t * idx, const bool desc, ggml_sort_item * a) {
+    const uint32_t flip = desc ? 0 : ~0u;
+    for (int64_t i = 0; i < n; i++) {
+        a[i] = { ggml_sort_key(x[i]) ^ flip, (int32_t) i };
+    }
+    const ggml_sort_item * r = ggml_sort_items(n, a, a + n);
+
+    bool equal = false;
+    for (int64_t i = 0; i < n; i++) {
+        idx[i] = r[i].idx;
+        equal |= i > 0 && r[i].key == r[i - 1].key;
+    }
+    return !equal;
+}
+
+// for a smaller k the heap of std::partial_sort is as fast
+static constexpr int64_t GGML_TOP_K_MIN = 16;
+
+// TOP_K sorts a sample of the row, takes a value from it that most likely has k others or more above it, and sorts only those
+static constexpr int64_t GGML_TOP_K_SAMPLE = 256;
+
+// 4*sqrt(x/y), rounded up. (Integers: the size of the work buffer and its use have to agree)
+static int64_t ggml_top_k_margin(const int64_t x, const int64_t y) {
+    int64_t s = 0;
+    while (s*s*y < 16*x) {
+        s++;
+    }
+    return s;
+}
+
+// the place of that value in the sorted sample: k in n are r in the sample, more or less sqrt(r). GGML_TOP_K_SAMPLE if sorting
+// the whole row is less work
+static int64_t ggml_top_k_rank(const int64_t n, const int64_t k) {
+    const int64_t rank = k*GGML_TOP_K_SAMPLE/n + ggml_top_k_margin(k*GGML_TOP_K_SAMPLE, n) + 1;
+    return GGML_TOP_K_SAMPLE + (rank + 1)*n/GGML_TOP_K_SAMPLE < n ? rank : GGML_TOP_K_SAMPLE;
+}
+
+// how many items there is room for: more values than this are above it only if the sample is not like the row
+static int64_t ggml_top_k_items(const int64_t n, const int64_t k) {
+    const int64_t m = ggml_top_k_rank(n, k) + 1;
+    return m > GGML_TOP_K_SAMPLE ? n : MIN(n, MAX(GGML_TOP_K_SAMPLE, (m + ggml_top_k_margin(m, 1))*n/GGML_TOP_K_SAMPLE));
+}
+
+// the place of the lowest bit that is set
+static inline int ggml_ctz(const uint32_t x) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    unsigned long i;
+    _BitScanForward(&i, x);
+    return (int) i;
+#else
+    return __builtin_ctz(x);
+#endif
+}
+
+// idx = the places of the k largest of the n values of x, the largest first, equal ones in the order of their places. False if
+// the k-th value is also the next one's, or if the sample was not like the row
+static bool ggml_vec_top_k_f32(const int64_t n, const int64_t k, const float * x, int32_t * idx, ggml_sort_item * a) {
+    const int64_t cap  = ggml_top_k_items(n, k);
+    const int64_t rank = ggml_top_k_rank(n, k);
+
+    int64_t m = 0;
+    if (rank == GGML_TOP_K_SAMPLE) {
+        for (; m < n; m++) {
+            a[m] = { ggml_sort_key(x[m]), (int32_t) m };
+        }
+    } else {
+        for (int64_t i = 0; i < GGML_TOP_K_SAMPLE; i++) {
+            const int64_t p = i*n/GGML_TOP_K_SAMPLE;
+            a[i] = { ggml_sort_key(x[p]), (int32_t) p };
+        }
+        const float v = x[ggml_sort_items(GGML_TOP_K_SAMPLE, a, a + cap)[rank].idx];
+
+        // 32 comparisons at a time: a loop that the compiler makes vectors of
+        int64_t i = 0;
+        for (; i + 32 <= n && m + 32 <= cap; i += 32) {
+            uint32_t above = 0;
+            for (int b = 0; b < 32; b++) {
+                above |= (uint32_t) (x[i + b] > v) << b;
+            }
+            for (; above != 0; above &= above - 1) {
+                a[m++].idx = (int32_t) i + ggml_ctz(above);
+            }
+        }
+        for (; i < n && m < cap; i++) {
+            a[m].idx = (int32_t) i;
+            m += x[i] > v;
+        }
+        if (m < k || i < n) {
+            return false;
+        }
+        for (int64_t i = 0; i < m; i++) {
+            a[i].key = ggml_sort_key(x[a[i].idx]);
+        }
+    }
+    const ggml_sort_item * r = ggml_sort_items(m, a, a + cap);
+    if (k < m && r[k].key == r[k - 1].key) {
+        return false;
+    }
+    for (int64_t i = 0; i < k; i++) {
+        idx[i] = r[i].idx;
+    }
+    return true;
+}
+
+size_t ggml_compute_forward_sort_work(const ggml_tensor * dst) {
+    const int64_t n = dst->src[0]->ne[0];
+    size_t size = 0;
+    if (dst->op == GGML_OP_ARGSORT) {
+        size = n >= GGML_ARGSORT_MIN && n <= GGML_ARGSORT_MAX ? 2*n*sizeof(ggml_sort_item) : 0;
+    } else {
+        // the items, or the indices for std::partial_sort
+        const int64_t k = dst->ne[0];
+        size = MAX(k >= GGML_TOP_K_MIN ? 2*ggml_top_k_items(n, k)*sizeof(ggml_sort_item) : 0, n*sizeof(int32_t));
+    }
+    return GGML_PAD(size, CACHE_LINE_SIZE);
+}
+
 template<enum ggml_sort_order order>
 struct cmp_argsort {
     const float * data;
@@ -8971,10 +9146,19 @@ static void ggml_compute_forward_argsort_f32(
 
     ggml_sort_order order = (ggml_sort_order) ggml_get_op_params_i32(dst, 0);
 
+    // fork
+    ggml_sort_item * work = (ggml_sort_item *) ((char *) params->wdata + ith*ggml_compute_forward_sort_work(dst));
+
     for (int64_t i = ith; i < nr; i += nth) {
         const float * src_data = (float *)((char *) src0->data + i*nb01);
 
         int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);
+
+        // fork
+        if (ne0 >= GGML_ARGSORT_MIN && ne0 <= GGML_ARGSORT_MAX &&
+            ggml_vec_argsort_f32(ne0, src_data, dst_data, order == GGML_SORT_ORDER_DESC, work)) {
+            continue;
+        }
 
         for (int64_t j = 0; j < ne0; j++) {
             dst_data[j] = j;
@@ -9039,20 +9223,23 @@ static void ggml_compute_forward_top_k_f32(
 
     const int top_k = ne0;
 
-    int32_t * tmp = (int32_t *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32) * ith;
+    int32_t * tmp = (int32_t *) ((char *) params->wdata + ith*ggml_compute_forward_sort_work(dst)); // fork
 
     for (int64_t i = ith; i < nr; i += nth) {
         const float * src_data = (float *)((char *) src0->data + i*nb01);
 
-        for (int64_t j = 0; j < ne00; j++) {
-            tmp[j] = j;
-        }
-
-        std::partial_sort(tmp, tmp + top_k, tmp + ne00, cmp_top_k{src_data});
-
         int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);
 
-        std::copy(tmp, tmp + top_k, dst_data);
+        // fork: else as upstream does it
+        if (top_k < GGML_TOP_K_MIN || !ggml_vec_top_k_f32(ne00, top_k, src_data, dst_data, (ggml_sort_item *) tmp)) {
+            for (int64_t j = 0; j < ne00; j++) {
+                tmp[j] = j;
+            }
+
+            std::partial_sort(tmp, tmp + top_k, tmp + ne00, cmp_top_k{src_data});
+
+            std::copy(tmp, tmp + top_k, dst_data);
+        }
 
         // emphasize that the order is not important
         if (top_k > 1) {
