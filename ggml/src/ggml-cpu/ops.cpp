@@ -322,6 +322,34 @@ static void ggml_compute_forward_dup_to_q(
     }
 }
 
+// fork: rows of sizeof(T) to 2*sizeof(T) bytes: the first and the last sizeof(T) bytes of each
+template <typename T>
+static void ggml_copy_rows_short(char * y, size_t nby, const char * x, size_t nbx, size_t row_size, int64_t n_rows) {
+    const size_t last = row_size - sizeof(T);
+    for (int64_t r = 0; r < n_rows; r++) {
+        T a;
+        T b;
+        memcpy(&a, x + r*nbx,        sizeof(T));
+        memcpy(&b, x + r*nbx + last, sizeof(T));
+        memcpy(y + r*nby,        &a, sizeof(T));
+        memcpy(y + r*nby + last, &b, sizeof(T));
+    }
+}
+
+// fork: copy n_rows rows of row_size bytes, nbx bytes apart in x and nby bytes apart in y. A row of a few values, as in the state of
+// a short convolution, takes less time than a call of memcpy
+static void ggml_copy_rows(char * y, size_t nby, const char * x, size_t nbx, size_t row_size, int64_t n_rows) {
+    if (row_size >= 4 && row_size <= 8) {
+        ggml_copy_rows_short<uint32_t>(y, nby, x, nbx, row_size, n_rows);
+    } else if (row_size > 8 && row_size <= 16) {
+        ggml_copy_rows_short<uint64_t>(y, nby, x, nbx, row_size, n_rows);
+    } else {
+        for (int64_t r = 0; r < n_rows; r++) {
+            memcpy(y + r*nby, x + r*nbx, row_size);
+        }
+    }
+}
+
 static void ggml_concat_copy_rows(char * y, size_t nby, const ggml_tensor * src, const char * x, size_t nbx, int64_t n, int64_t n_rows);
 
 // A simplified version of ggml_compute_forward_dup that doesn't do float upcasting, and just plain old memcpy.
@@ -360,19 +388,16 @@ static void ggml_compute_forward_dup_bytes(
         const size_t rs = ggml_row_size(src0->type, ne00);
         for (int64_t i03 = 0; i03 < ne03; i03++) {
             for (int64_t i02 = 0; i02 < ne02; i02++) {
-                for (int64_t i01 = ir0; i01 < ir1; i01++) {
-                    memcpy(
-                        ((char *)  dst->data + i01*nb1  + i02*nb2  + i03*nb3),
-                        ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03),
-                        rs);
-                }
+                ggml_copy_rows(
+                    ((char *)  dst->data + ir0*nb1  + i02*nb2  + i03*nb3), nb1,
+                    ((char *) src0->data + ir0*nb01 + i02*nb02 + i03*nb03), nb01,
+                    rs, ir1 - ir0);
             }
         }
         return;
     }
 
     if (ggml_is_contiguous(dst)) {
-        size_t id = 0;
         char * dst_ptr = (char *) dst->data;
         const size_t rs = ne00 * type_size;
 
@@ -380,13 +405,8 @@ static void ggml_compute_forward_dup_bytes(
             // src0 is contiguous on first dimension, copy by rows
             for (int64_t i03 = 0; i03 < ne03; i03++) {
                 for (int64_t i02 = 0; i02 < ne02; i02++) {
-                    id += rs * ir0;
-                    for (int64_t i01 = ir0; i01 < ir1; i01++) {
-                        const char * src0_ptr = (char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03;
-                        memcpy(dst_ptr + id, src0_ptr, rs);
-                        id += rs;
-                    }
-                    id += rs * (ne01 - ir1);
+                    const char * src0_ptr = (char *) src0->data + ir0*nb01 + i02*nb02 + i03*nb03;
+                    ggml_copy_rows(dst_ptr + ((i03*ne02 + i02)*ne01 + ir0)*rs, rs, src0_ptr, nb01, rs, ir1 - ir0);
                 }
             }
         } else {
@@ -2029,10 +2049,7 @@ static void ggml_concat_copy_rows(char * y, size_t nby, const ggml_tensor * src,
     const size_t es = ggml_type_size(src->type);
 
     if (src->nb[0] == es) {
-        const size_t row_size = ggml_row_size(src->type, n);
-        for (int64_t r = 0; r < n_rows; r++) {
-            memcpy(y + r*nby, x + r*nbx, row_size);
-        }
+        ggml_copy_rows(y, nby, x, nbx, ggml_row_size(src->type, n), n_rows);
         return;
     }
 
@@ -2070,11 +2087,14 @@ void ggml_compute_forward_concat(
     const int64_t ir0 = dr*params->ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
+    // short rows: 8 KB of them
+    const int64_t tile = MAX(GGML_CONCAT_TILE, (int64_t) (8192/MAX(nb1, 1)));
+
     for (int64_t ir = ir0; ir < ir1; ) {
         int64_t i[4] = { 0, ir % ne1, (ir/ne1) % ne2, ir/(ne1*ne2) };
 
         // a tile of consecutive rows sharing i2, i3 and their source
-        int64_t nt = MIN(MIN(ir1 - ir, ne1 - i[1]), GGML_CONCAT_TILE);
+        int64_t nt = MIN(MIN(ir1 - ir, ne1 - i[1]), tile);
         if (dim == 1 && i[1] < ne01) {
             nt = MIN(nt, ne01 - i[1]);
         }
