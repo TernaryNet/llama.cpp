@@ -192,16 +192,27 @@ static bool is_float_type(ggml_type type) {
     return type == GGML_TYPE_F16 || type == GGML_TYPE_BF16 || type == GGML_TYPE_F32;
 }
 
+// values of the size of trained weights: random up to 2^20 of them, then the same ones again (drawing every value of a
+// matrix of hundreds of megabytes takes longer than timing it)
+static std::vector<float> float_values(int64_t n, std::mt19937 & rng) {
+    std::vector<float> values((size_t) n);
+    const int64_t n_rand = std::min<int64_t>(n, (int64_t) 1 << 20);
+    std::normal_distribution<float> nd(0.0f, 0.02f);
+    for (int64_t i = 0; i < n_rand; i++) {
+        values[(size_t) i] = nd(rng);
+    }
+    for (int64_t i = n_rand; i < n; i++) {
+        values[(size_t) i] = values[(size_t) (i - n_rand)];
+    }
+    return values;
+}
+
 // random codes, and a scale in the range of a trained tensor at every place a block holds one; float types: values of
 // the size of trained weights
 static void fill_weights(ggml_tensor * w, std::mt19937 & rng) {
     const ggml_type type = w->type;
     if (type == GGML_TYPE_BF16 || type == GGML_TYPE_F32) {
-        std::vector<float> values(ggml_nelements(w));
-        std::normal_distribution<float> nd(0.0f, 0.02f);
-        for (float & v : values) {
-            v = nd(rng);
-        }
+        const std::vector<float> values = float_values(ggml_nelements(w), rng);
         if (type == GGML_TYPE_F32) {
             ggml_backend_tensor_set(w, values.data(), 0, ggml_nbytes(w));
             return;
@@ -214,10 +225,10 @@ static void fill_weights(ggml_tensor * w, std::mt19937 & rng) {
         return;
     }
     if (type == GGML_TYPE_F16) {
-        std::vector<ggml_fp16_t> values(ggml_nelements(w));
-        std::normal_distribution<float> nd(0.0f, 0.02f);
-        for (ggml_fp16_t & v : values) {
-            v = ggml_fp32_to_fp16(nd(rng));
+        const std::vector<float> floats = float_values(ggml_nelements(w), rng);
+        std::vector<ggml_fp16_t> values(floats.size());
+        for (size_t i = 0; i < floats.size(); i++) {
+            values[i] = ggml_fp32_to_fp16(floats[i]);
         }
         ggml_backend_tensor_set(w, values.data(), 0, ggml_nbytes(w));
         return;

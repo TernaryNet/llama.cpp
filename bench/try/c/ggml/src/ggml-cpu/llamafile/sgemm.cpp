@@ -702,7 +702,10 @@ class tinyBLAS {
 #if defined(SGEMM_FORK_AARCH64)
 // trial: how one column reads its rows. FORK_TRY_COL 0: eight rows side by side; 1: the same, and a line of every row
 // is asked for FORK_TRY_AHEAD bytes ahead (past the end of a row: in the same row of the next eight); 2: four rows
-// side by side; 3: the kernel declines one column (a row at a time through the dot product of the type).
+// side by side; 3: the kernel declines one column (a row at a time through the dot product of the type); 4: a row at
+// a time with eight sums along it (vector l in sum l mod 8), one stream of weights; 5: eight rows side by side, four
+// steps a turn of the loop (a load instruction then moves 64 bytes of float a turn); 6: as 1, with a byte read where
+// 1 asks for a line.
 #if !defined(FORK_TRY_COL)
 #define FORK_TRY_COL 0
 #endif
@@ -712,12 +715,30 @@ class tinyBLAS {
     // fork: a tile of eight rows by one column; every sum as gemm_bloc forms it
     inline void gemm_bloc8x1(int64_t ii, int64_t jj) {
         D c0 = {}, c1 = {}, c2 = {}, c3 = {}, c4 = {}, c5 = {}, c6 = {}, c7 = {};
-#if FORK_TRY_COL == 1
+#if FORK_TRY_COL == 1 || FORK_TRY_COL == 6
         const int64_t row_bytes  = (int64_t) (lda * sizeof(TA));
         const int64_t used_bytes = (int64_t) (k * sizeof(TA));
         const char *  tile       = (const char *) (A + lda * ii);
 #endif
-        for (int64_t l = 0; l + KN <= k; l += KN) {
+        int64_t l = 0;
+#if FORK_TRY_COL == 5
+        for (; l + 4 * KN <= k; l += 4 * KN) {
+#define SGEMM_STEP(u) { \
+            const V b = load<V>(B + ldb * jj + l + u * KN); \
+            c0 = madd(load<V>(A + lda * (ii + 0) + l + u * KN), b, c0); \
+            c1 = madd(load<V>(A + lda * (ii + 1) + l + u * KN), b, c1); \
+            c2 = madd(load<V>(A + lda * (ii + 2) + l + u * KN), b, c2); \
+            c3 = madd(load<V>(A + lda * (ii + 3) + l + u * KN), b, c3); \
+            c4 = madd(load<V>(A + lda * (ii + 4) + l + u * KN), b, c4); \
+            c5 = madd(load<V>(A + lda * (ii + 5) + l + u * KN), b, c5); \
+            c6 = madd(load<V>(A + lda * (ii + 6) + l + u * KN), b, c6); \
+            c7 = madd(load<V>(A + lda * (ii + 7) + l + u * KN), b, c7); \
+        }
+            SGEMM_STEP(0) SGEMM_STEP(1) SGEMM_STEP(2) SGEMM_STEP(3)
+#undef SGEMM_STEP
+        }
+#endif
+        for (; l + KN <= k; l += KN) {
 #if FORK_TRY_COL == 1
             if ((l * (int64_t) sizeof(TA)) % 64 == 0) {
                 const int64_t x   = l * (int64_t) sizeof(TA) + FORK_TRY_AHEAD;
@@ -730,6 +751,19 @@ class tinyBLAS {
                 __builtin_prefetch(at + 5 * row_bytes);
                 __builtin_prefetch(at + 6 * row_bytes);
                 __builtin_prefetch(at + 7 * row_bytes);
+            }
+#endif
+#if FORK_TRY_COL == 6
+            // past the end of a row only where the next eight rows are rows of the matrix
+            if ((l * (int64_t) sizeof(TA)) % 64 == 0) {
+                const int64_t x = l * (int64_t) sizeof(TA) + FORK_TRY_AHEAD;
+                if (x < used_bytes || ii + 16 <= try_rows) {
+                    const char * at = x < used_bytes ? tile + x : tile + 8 * row_bytes + (x - used_bytes);
+                    for (int r = 0; r < 8; r++) {
+                        const unsigned char t = *(const volatile unsigned char *) (at + r * row_bytes);
+                        (void) t;
+                    }
+                }
             }
 #endif
             const V b = load<V>(B + ldb * jj + l);
@@ -752,6 +786,33 @@ class tinyBLAS {
         C[ldc * jj + (ii + 7)] = hsum(c7);
     }
 
+#if FORK_TRY_COL == 4
+    // trial: one row, eight sums along it
+    inline void row_8sums(int64_t ii, int64_t jj) {
+        D c0 = {}, c1 = {}, c2 = {}, c3 = {}, c4 = {}, c5 = {}, c6 = {}, c7 = {};
+        const TA * a = A + lda * ii;
+        const TB * b = B + ldb * jj;
+        int64_t l = 0;
+        for (; l + 8 * KN <= k; l += 8 * KN) {
+            c0 = madd(load<V>(a + l + 0 * KN), load<V>(b + l + 0 * KN), c0);
+            c1 = madd(load<V>(a + l + 1 * KN), load<V>(b + l + 1 * KN), c1);
+            c2 = madd(load<V>(a + l + 2 * KN), load<V>(b + l + 2 * KN), c2);
+            c3 = madd(load<V>(a + l + 3 * KN), load<V>(b + l + 3 * KN), c3);
+            c4 = madd(load<V>(a + l + 4 * KN), load<V>(b + l + 4 * KN), c4);
+            c5 = madd(load<V>(a + l + 5 * KN), load<V>(b + l + 5 * KN), c5);
+            c6 = madd(load<V>(a + l + 6 * KN), load<V>(b + l + 6 * KN), c6);
+            c7 = madd(load<V>(a + l + 7 * KN), load<V>(b + l + 7 * KN), c7);
+        }
+        for (; l + KN <= k; l += KN) {
+            c0 = madd(load<V>(a + l), load<V>(b + l), c0);
+        }
+        C[ldc * jj + ii] = hsum(add(add(add(c0, c1), add(c2, c3)), add(add(c4, c5), add(c6, c7))));
+    }
+#endif
+#if FORK_TRY_COL == 6
+    int64_t try_rows = 0;
+#endif
+
     // fork: one column (a generated token). The rows are split evenly over the threads, in fours, with no job
     // counter: a job of gemm would be a few rows. A thread takes its rows eight at a time, then four. Every output
     // is the sum gemm_bloc forms for it, in its order: a column has the same bits here and in a tile of several
@@ -764,9 +825,16 @@ class tinyBLAS {
 #endif
         const int64_t end = m / 4 * (params->ith + 1) / params->nth * 4;
         int64_t ii = m / 4 * params->ith / params->nth * 4;
+#if FORK_TRY_COL == 6
+        try_rows = m;
+#endif
 #if FORK_TRY_COL == 2
         for (; ii < end; ii += 4) {
             gemm_bloc<4, 1>(ii, 0);
+        }
+#elif FORK_TRY_COL == 4
+        for (; ii < end; ii++) {
+            row_8sums(ii, 0);
         }
 #else
         for (; ii + 8 <= end; ii += 8) {
