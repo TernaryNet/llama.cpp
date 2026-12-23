@@ -3258,9 +3258,11 @@ struct ggml_cplan ggml_graph_plan(
                     }
                 case GGML_OP_LIGHTNING_INDEXER:
                     {
-                        // temp buffer for dequantizing lightning indexer keys
-                        const int64_t ne10 = node->src[1]->ne[0];
-                        cur += sizeof(float)*ne10*n_tasks;
+                        // a chunk of lightning indexer keys converted to float for each thread
+                        if (node->src[1]->type != GGML_TYPE_F32) {
+                            const int64_t ne10 = node->src[1]->ne[0];
+                            cur += GGML_LIGHTNING_INDEXER_WORK_SIZE(ne10, n_tasks);
+                        }
                     } break;
                 default:
                     break;
