@@ -9013,6 +9013,43 @@ struct test_im2col : public test_case {
     }
 };
 
+// GGML_OP_IM2COL with the kernel a zero-stride view of the input: the Pixtral patch merger's unfold, whose kernel
+// gives only its shape (k x k x channels), stride k, no padding
+struct test_im2col_kernel_view : public test_case {
+    const ggml_type dst_type;
+    const std::array<int64_t, 4> ne_input;
+    const int k;
+
+    std::string vars() override {
+        return VARS_TO_STR3(dst_type, ne_input, k) + ",kernel=zero_stride_view";
+    }
+
+    test_im2col_kernel_view(ggml_type dst_type = GGML_TYPE_F32, std::array<int64_t, 4> ne_input = {16, 12, 64, 1}, int k = 2)
+        : dst_type(dst_type), ne_input(ne_input), k(k) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * input = ggml_new_tensor(ctx, GGML_TYPE_F32, 4, ne_input.data());
+        ggml_set_name(input, "input");
+
+        ggml_tensor * kernel = ggml_view_3d(ctx, input, k, k, ne_input[2], 0, 0, 0);
+        ggml_set_name(kernel, "kernel");
+
+        ggml_tensor * out = ggml_im2col(ctx, kernel, input, k, k, 0, 0, 1, 1, true, dst_type);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    // the kernel is a view of the input, which holds the data: a view is not written
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src == nullptr) {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_IM2COL_3D
 struct test_im2col_3d : public test_case {
     const ggml_type type_input;
@@ -13758,6 +13795,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F32, GGML_TYPE_F32, {2, 2, 1536, 729}, {2, 2, 1536, 4096}, 1, 1, 0, 0, 1, 1, true));
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, {128, 128, 1, 2}, {32, 33, 1, 2}, 1, 1, 1, 1, 1, 1, true));
     test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_F16, {128, 128, 2, 1}, {33, 34, 2, 1}, 1, 1, 1, 1, 1, 1, true));
+    // the Pixtral patch merger's unfold: a 2x2 stride-2 im2col whose kernel is a zero-stride view of the input
+    for (ggml_type dst_type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        test_cases.emplace_back(new test_im2col_kernel_view(dst_type, {16, 12, 64, 1}, 2));
+        test_cases.emplace_back(new test_im2col_kernel_view(dst_type, {110, 40, 1024, 1}, 2));
+    }
     // non-overlapping (stride == kernel, no pad/dilation) with IC*KH well above 256, e.g. SD1.5 1x1 convs
     for (ggml_type dst_type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
         test_cases.emplace_back(new test_im2col(GGML_TYPE_F32, GGML_TYPE_F16, dst_type, {64, 64, 320, 1},  {1, 1, 320, 1},  1, 1, 0, 0, 1, 1, true));
