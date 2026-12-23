@@ -24,7 +24,10 @@
 // counts around the ends of the groups and chunks, and keys that only a later token sees. It takes up to 8 heads at a
 // time: the cases have every number of live heads from 1 to 17. Head sizes of 1 to 20 values, and of 1023, 1024 (the
 // largest in lanes) and 1025, are the ends of the transposition's steps.
-// Outputs start as NaN, so that a cell no thread writes shows.
+// With one token a thread takes its share of the keys; with more the threads take tiles of tokens and keys one after
+// another: the cases have one tile and fewer tiles than threads, two and three blocks of tokens with a short last
+// one, tiles of more keys than a chunk (heads of 2048 values) and of fewer, and two streams of tiles. Outputs start
+// as NaN, so that a cell no thread writes shows.
 //
 // `--all` prints every failed check, not the first 40.
 
@@ -458,6 +461,20 @@ int main(int argc, char ** argv) {
             run({ 64, 4, 4, 4, 150, 2, 1, type, m, ZERO_NONE }, seed++);
         }
     }
+    // tiles of tokens and keys: three blocks of tokens (32 + 32 + 6), two blocks in each of two streams, heads of 2048
+    // values (chunks of 8 keys) with three blocks of tokens (8 + 8 + 1), and many tokens for few cells (512 + 88)
+    // head size, heads, live heads, tokens, cells, streams
+    const int64_t tiles[][6] = { { 128, 32, 32, 70, 40, 1 }, { 128, 32, 30, 33, 40, 2 }, { 2048, 8, 8, 17, 60, 1 }, { 64, 4, 4, 600, 9, 1 } };
+    for (const auto & x : tiles) {
+        for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+            for (mask_kind m : { MASK_CAUSAL, MASK_RANDOM, MASK_RUNS }) {
+                run({ x[0], x[1], x[2], x[3], x[4], x[5], x[5], type, m, ZERO_SCATTER }, seed++);
+            }
+        }
+        run({ x[0], x[1], x[2], x[3], x[4], x[5], 1, GGML_TYPE_BF16, MASK_NONE, ZERO_NONE }, seed++);
+        run({ x[0], x[1], x[2], x[3], x[4], x[5], x[5], GGML_TYPE_F16, MASK_TOKENS, ZERO_TOKENS }, seed++);
+    }
+
     // cell counts around the ends of the groups of 4, 8 and 16 keys and of the chunks (128 keys of 64 values, 64 of 128,
     // 32 of 200, 16 of 512)
     const int64_t ends[][3] = { { 64, 4, 3 }, { 128, 16, 8 }, { 200, 3, 3 }, { 512, 2, 2 } };
