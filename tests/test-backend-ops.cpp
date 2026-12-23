@@ -11080,6 +11080,53 @@ struct test_acc : public test_case {
     }
 };
 
+// RMS_NORM, SCALE and PAD on the views of Mistral Large 5's gated DeltaProduct inputs: q, the keys and the values
+// read from a conv output [C, T] whose keys and values are laid out (head, step), in the (step, head) order of the
+// delta rule's steps (head and step strides swapped), the L2 norms and the value's pad writing them contiguous
+struct test_gdp_input_views : public test_case {
+    const int64_t d_k;
+    const int64_t d_v;
+    const int64_t n_head;
+    const int64_t n_hh;
+    const int64_t n_tok;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "GDP_INPUT_VIEWS";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(d_k, d_v, n_head, n_hh, n_tok);
+    }
+
+    test_gdp_input_views(int64_t d_k = 16, int64_t d_v = 8, int64_t n_head = 4, int64_t n_hh = 3, int64_t n_tok = 5)
+        : d_k(d_k), d_v(d_v), n_head(n_head), n_hh(n_hh), n_tok(n_tok) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t key_dim = n_head*d_k;
+        const int64_t C       = key_dim + n_hh*(key_dim + n_head*d_v);
+        const size_t  es      = sizeof(float);
+
+        ggml_tensor * conv = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, n_tok);
+        ggml_set_name(conv, "conv");
+        const size_t row = conv->nb[1];
+
+        ggml_tensor * q = ggml_view_3d(ctx, conv, d_k, n_head, n_tok, d_k*es, row, 0);
+        ggml_tensor * k = ggml_view_4d(ctx, conv, d_k, n_head, n_hh, n_tok, n_hh*d_k*es, d_k*es, row, key_dim*es);
+        ggml_tensor * v = ggml_view_4d(ctx, conv, d_v, n_head, n_hh, n_tok, n_hh*d_v*es, d_v*es, row, (key_dim + n_hh*key_dim)*es);
+
+        q = ggml_scale(ctx, ggml_rms_norm(ctx, q, 1e-6f/d_k), 1.0f/sqrtf((float) d_k));
+        k = ggml_scale(ctx, ggml_rms_norm(ctx, k, 1e-6f/d_k), 1.0f/sqrtf((float) d_k));
+        v = ggml_pad(ctx, v, d_k - d_v, 0, 0, 0);
+
+        ggml_tensor * out = ggml_concat(ctx, ggml_reshape_1d(ctx, q, ggml_nelements(q)), ggml_reshape_1d(ctx, k, ggml_nelements(k)), 0);
+        out = ggml_concat(ctx, out, ggml_reshape_1d(ctx, v, ggml_nelements(v)), 0);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // GGML_OP_PAD
 struct test_pad : public test_case {
     const ggml_type type;
@@ -15067,6 +15114,40 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 32, 509, 2112, {1, 1}, {1, 1}));
 
+    // a tiny inner dimension (the CUDA small-K path): Mistral Large 5's residual streams, read [3, 1] and the update's
+    // gains [1, 3], over many columns
+    for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
+        for (int64_t k : {1, 2, 3, 5, 8}) {
+            for (int64_t m : {1, 3, 16}) {
+                for (int64_t n : {1, 7, 3072}) {
+                    if (type_a == GGML_TYPE_BF16 && n == 1) {
+                        // the CPU rounds src1 to BF16: with so few results, one that cancels to almost 0 fails the NMSE check
+                        continue;
+                    }
+                    test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}));
+                }
+            }
+        }
+        // many columns, the last block not full
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 3, 100003, 3, {1, 1}, {1, 1}));
+    }
+    // just outside the small-K limits, a strided src0 view and a broadcast
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 17, 4096, 3, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 3, 4096, 9, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 3, 4096, 3, {1, 1}, {1, 1}, {0, 1, 2, 3}, 8));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 3, 4096, 3, {2, 1}, {1, 1}));
+    // a weight scale, per tensor and per output channel
+    for (int scale_gran : {1, 2}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 3, 4096, 3, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, scale_gran));
+    }
+    // the gated DeltaProduct's inputs through strided views: the tiny model's heads, Nano's (24 key heads of 128,
+    // values of 64) and Flash's (40)
+    for (int64_t n_tok : {1, 7}) {
+        test_cases.emplace_back(new test_gdp_input_views(16, 8, 4, 3, n_tok));
+        test_cases.emplace_back(new test_gdp_input_views(128, 64, 24, 3, n_tok));
+        test_cases.emplace_back(new test_gdp_input_views(128, 64, 40, 3, n_tok));
+    }
+
     // few src1 rows (speculative verify): odd m, a single K block, long K, every tile width, broadcast batches
     for (int64_t n : {2, 3, 5, 8, 9, 13, 16}) {
         for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{40, 32}, {100, 96}, {1000, 5120}, {3000, 1024}, {6144, 5120}, {17408, 512}}) {
@@ -17341,6 +17422,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // Mistral Large 5's residual streams at Nano's width (3072) and Flash's (5632), one token and a prompt batch of 512:
+    // the read [3 -> 1], the update's gains [1 -> 3]
+    for (int64_t n_embd : {3072, 5632}) {
+        for (int64_t n : {n_embd, n_embd*512}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1, n, 3, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 3, n, 1, {1, 1}, {1, 1}));
+        }
+    }
 
     // MUL_MAT_ID at the Inkling-2-Mini expert shapes (128 experts, top-8; gate/up 2304 -> 1152, down 1152 -> 2304) and the
     // 200058-row head, for the row-tail fix; pattern 0 skips about 2/3 of the slots

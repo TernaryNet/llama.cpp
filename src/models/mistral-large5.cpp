@@ -207,35 +207,48 @@ std::unique_ptr<llm_graph_context> llama_model_mistral_large5::build_arch_graph(
     return std::make_unique<graph>(params);
 }
 
-// read: RMSNorm(sum_r sigmoid(read_logit[r]) * streams[r]) * norm, streams [n_embd, R, n_tokens]
+//
+// The streams are laid out [R, n_embd*n_tokens], the stream the fastest: a read and the update's part of a write are
+// matrix products with an inner dimension of R and of 1 (upstream's nemochonk graph mixes its streams the same way).
+//
+
+// read: RMSNorm(sum_r sigmoid(read_logit[r]) * streams[r]) * norm, as [n_embd, n_tokens]
 ggml_tensor * llama_model_mistral_large5::graph::wres_read(ggml_tensor * streams, ggml_tensor * read_logit,
                                                            ggml_tensor * norm, int il) {
-    const int64_t n_wres = streams->ne[1];
     ggml_tensor * factor = ggml_sigmoid(ctx0, read_logit);
-    ggml_tensor * mix = nullptr;
-    for (int64_t r = 0; r < n_wres; ++r) {
-        ggml_tensor * s = ggml_view_2d(ctx0, streams, streams->ne[0], streams->ne[2], streams->nb[2], r * streams->nb[1]);
-        ggml_tensor * f = ggml_view_1d(ctx0, factor, 1, r * factor->nb[0]);
-        ggml_tensor * t = ggml_mul(ctx0, s, f);
-        mix = mix ? ggml_add(ctx0, mix, t) : t;
-    }
+    ggml_tensor * mix = ggml_mul_mat(ctx0, factor, streams);
+    mix = ggml_reshape_2d(ctx0, mix, n_embd, streams->ne[1] / n_embd);
     return build_norm(mix, norm, nullptr, LLM_NORM_RMS, il);
 }
 
-// write: streams[r] = streams[r] * (1 - max_forget * sigmoid(-retention[r])) + update * 2 * sigmoid(write[r])
+// write: streams[r] = streams[r] * (1 - max_forget * sigmoid(-retention[r])) + update * 2 * sigmoid(write[r]), the
+// retention as (1 - max_forget) + max_forget * sigmoid(retention[r]), the same to the float rounding
 ggml_tensor * llama_model_mistral_large5::graph::wres_write(ggml_tensor * streams, ggml_tensor * update,
                                                             ggml_tensor * write_logit, ggml_tensor * retain_logit) {
-    const int64_t n_wres = streams->ne[1];
+    const int64_t n_wres = streams->ne[0];
+    const float   forget = hparams.ml5_wres_max_forget;
     ggml_tensor * gain   = ggml_scale(ctx0, ggml_sigmoid(ctx0, write_logit), 2.0f);
-    ggml_tensor * retain = ggml_scale_bias(ctx0, ggml_sigmoid(ctx0, ggml_scale(ctx0, retain_logit, -1.0f)),
-                                           -hparams.ml5_wres_max_forget, 1.0f);
-    gain   = ggml_reshape_3d(ctx0, gain,   1, n_wres, 1);
-    retain = ggml_reshape_3d(ctx0, retain, 1, n_wres, 1);
+    ggml_tensor * retain = ggml_scale_bias(ctx0, ggml_sigmoid(ctx0, retain_logit), forget, 1.0f - forget);
 
-    ggml_tensor * upd = ggml_reshape_3d(ctx0, update, streams->ne[0], 1, streams->ne[2]);
-    upd = ggml_repeat_4d(ctx0, upd, streams->ne[0], n_wres, streams->ne[2], 1);
+    // the gain of each stream times the update: [1, R] x [1, n_embd*n_tokens]
+    ggml_tensor * upd = ggml_mul_mat(ctx0, ggml_reshape_2d(ctx0, gain, 1, n_wres),
+                                     ggml_reshape_2d(ctx0, update, 1, ggml_nelements(update)));
 
-    return ggml_add(ctx0, ggml_mul(ctx0, streams, retain), ggml_mul(ctx0, upd, gain));
+    // the element-wise parts on rows of a token's R*n_embd values (the retention repeats along a row), not rows of R
+    const int64_t n_tok = streams->ne[1] / n_embd;
+    ggml_tensor * kept = ggml_mul(ctx0, ggml_reshape_2d(ctx0, streams, n_wres*n_embd, n_tok), retain);
+    ggml_tensor * out  = ggml_add(ctx0, kept, ggml_reshape_2d(ctx0, upd, n_wres*n_embd, n_tok));
+
+    return ggml_reshape_2d(ctx0, out, n_wres, n_embd*n_tok);
+}
+
+// the dumps (llama-readback --dump) name the streams as [n_embd, R, n_tokens], the reference's layout: a view in the
+// graph, no copy
+void llama_model_mistral_large5::graph::cb_streams(ggml_tensor * streams, const char * name, int il) {
+    ggml_tensor * view = ggml_reshape_3d(ctx0, streams, streams->ne[0], n_embd, streams->ne[1] / n_embd);
+    view = ggml_permute(ctx0, view, 1, 0, 2, 3);
+    cb(view, name, il);
+    ggml_build_forward_expand(gf, view);
 }
 
 // r(x) = relu(c * tanh(x / c))^2
@@ -303,19 +316,25 @@ ggml_tensor * llama_model_mistral_large5::graph::build_gdp(ggml_tensor * x, cons
     const size_t es  = ggml_element_size(conv);
     const size_t row = conv->nb[1];
 
-    ggml_tensor * qc = ggml_cont(ctx0, ggml_view_3d(ctx0, conv, d_k, n_head, n_tok, d_k*es, row, 0));
-    ggml_tensor * kc = ggml_cont(ctx0, ggml_view_4d(ctx0, conv, d_k, n_hh, n_head, n_tok, d_k*es, n_hh*d_k*es, row, key_dim*es));
-    ggml_tensor * vc = ggml_view_4d(ctx0, conv, d_v, n_hh, n_head, n_tok, d_v*es, n_hh*d_v*es, row, (key_dim + n_hh*key_dim)*es);
+    // q [d_k, head, token], the keys and the values in the order of the delta rule's steps, [dim, head, step, token],
+    // read from the conv's (head, step) layout through the views' strides: the L2 norms and the value's pad write
+    // them out contiguous, with no copy before
+    ggml_tensor * qc = ggml_view_3d(ctx0, conv, d_k, n_head, n_tok, d_k*es, row, 0);
+    ggml_tensor * kc = ggml_view_4d(ctx0, conv, d_k, n_head, n_hh, n_tok, n_hh*d_k*es, d_k*es, row, key_dim*es);
+    ggml_tensor * vc = ggml_view_4d(ctx0, conv, d_v, n_head, n_hh, n_tok, n_hh*d_v*es, d_v*es, row, (key_dim + n_hh*key_dim)*es);
 
     // L2 norms of q and of each key, x / sqrt(sum x^2 + 1e-6) (FLA l2norm_fwd)
     qc = build_gdn_l2_norm(ctx0, qc, 1e-6f);
     kc = build_gdn_l2_norm(ctx0, kc, 1e-6f);
     cb(qc, "gdp_q", il);
-    cb(kc, "gdp_k", il);
+    {
+        // the dump names the keys as [d_k, step, head, token], the reference's layout: a view, no copy
+        ggml_tensor * k_dump = ggml_permute(ctx0, kc, 0, 2, 1, 3);
+        cb(k_dump, "gdp_k", il);
+        ggml_build_forward_expand(gf, k_dump);
+    }
 
-    // the steps of a token one after the other: [dim, head, step, token]
-    kc = ggml_cont(ctx0, ggml_permute(ctx0, kc, 0, 2, 1, 3));
-    vc = ggml_cont(ctx0, ggml_permute(ctx0, vc, 0, 2, 1, 3));
+    // the value head zero-padded to the key head
     vc = ggml_pad(ctx0, vc, d_k - d_v, 0, 0, 0);
 
     ggml_tensor * qs = ggml_pad_ext(ctx0, ggml_reshape_4d(ctx0, qc, d_k, n_head, 1, n_tok), 0, 0, 0, 0, n_hh - 1, 0, 0, 0);
@@ -451,7 +470,7 @@ ggml_tensor * llama_model_mistral_large5::graph::build_sparse(ggml_tensor * x, c
             cb(score, "indexer_score", il);
 
             const int64_t n_top_k = std::min<int64_t>(score->ne[0], hparams.indexer_top_k);
-            ggml_tensor * top_k = ggml_cont(ctx0, ggml_top_k(ctx0, score, n_top_k));
+            ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_k);
             cb(top_k, "indexer_top_k", il);
 
             sel = build_top_k_mask(inp_attn->self_attn_mask.raw, top_k, il);
@@ -554,8 +573,8 @@ llama_model_mistral_large5::graph::graph(const llm_graph_params & params) :
 
     const int64_t n_wres = hparams.ml5_n_wres;
 
-    // the streams start as the embedding, R times: [n_embd, R, n_tokens]
-    ggml_tensor * streams = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, inpL, n_embd, 1, n_tokens), n_embd, n_wres, n_tokens, 1);
+    // the streams start as the embedding, R times: [R, n_embd*n_tokens]
+    ggml_tensor * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, inpL, 1, n_embd*n_tokens), n_wres, n_embd*n_tokens, 1, 1);
 
     ggml_tensor * sel = nullptr;
 
@@ -579,7 +598,7 @@ llama_model_mistral_large5::graph::graph(const llm_graph_params & params) :
         cb(m, "mixer_out", il);
 
         streams = wres_write(streams, m, layer.wres_attn_write, layer.wres_attn_retain);
-        cb(streams, "streams_mixer", il);
+        cb_streams(streams, "streams_mixer", il);
 
         if (ffn_type != 0) {
             ggml_tensor * y = wres_read(streams, layer.wres_ffn_read, layer.ffn_norm, il);
@@ -592,13 +611,13 @@ llama_model_mistral_large5::graph::graph(const llm_graph_params & params) :
 
             streams = wres_write(streams, u, layer.wres_ffn_write, layer.wres_ffn_retain);
         }
-        cb(streams, "l_out", il);
+        cb_streams(streams, "l_out", il);
     }
 
     if (inp_out_ids) {
         streams = ggml_reshape_2d(ctx0, streams, n_embd * n_wres, n_tokens);
         streams = ggml_get_rows(ctx0, streams, inp_out_ids);
-        streams = ggml_reshape_3d(ctx0, streams, n_embd, n_wres, streams->ne[1]);
+        streams = ggml_reshape_2d(ctx0, streams, n_wres, n_embd * streams->ne[1]);
     }
 
     ggml_tensor * cur = wres_read(streams, model.output_wres_read, model.output_norm, -1);
