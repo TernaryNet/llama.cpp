@@ -10215,7 +10215,12 @@ struct ggml_fa_grouped {
     static constexpr int64_t MAX_SUMS = 65536;      // sums of single tiles in memory
     static constexpr int64_t MAX_COPY = 128;        // rows of K or V in memory, padded and in F32
     static constexpr int64_t MAX_PART = 16*1024;    // bytes of K or V that many rows of q read before the next ones
-    static constexpr int64_t MIN_USE  = 40;         // rows of q a cell from which those with different cells run together
+    // rows of q a cell from which those with different cells run together
+#if defined(__ARM_NEON)
+    static constexpr int64_t MIN_USE  = 12;
+#else
+    static constexpr int64_t MIN_USE  = 40;
+#endif
 
     ggml_tensor * dst;
 
