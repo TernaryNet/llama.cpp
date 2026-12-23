@@ -84,11 +84,18 @@ static uint64_t read_streams(const uint8_t * p, size_t n, int streams, size_t ah
     return vgetq_lane_u64(r, 0) ^ vgetq_lane_u64(r, 1);
 }
 
+// every sum at out counts as used: without this the compiler leaves out the rows that nobody reads
+static inline void used(const float * out) {
+    __asm__ volatile("" : : "r"(out) : "memory");
+}
+
+enum form { GROUPS, SUBS, CHUNKS };
 struct setting {
     const char * name;
     int64_t l1, l2;  // bytes ahead, into the first and the second level cache (0: not asked)
     int     side;    // groups side by side
-    bool    spread;  // the lines of a sub-block asked for a chunk at a time
+    form    how;     // GROUPS: the tree's own call, a group at a time; SUBS: a call and its read-ahead a sub-block;
+                     // CHUNKS: the read-ahead of a sub-block a chunk at a time (5-bit codes only)
 };
 
 // the reading order: side groups at a time, a sub-block of each in turn. at(i): where the i-th sub-block starts
@@ -154,7 +161,7 @@ static inline void u5_sub_spread(const uint8_t * sb, const uint8_t * p1, const u
 template <int NPARTS, int SCALE>
 static void run_kernel(const order & o, int64_t i0, int64_t i1, const setting & st, const rf::act_chunk * act, float * out) {
     const int64_t n1 = (st.l1 + (int64_t) o.sb - 1)/(int64_t) o.sb, n2 = (st.l2 + (int64_t) o.sb - 1)/(int64_t) o.sb;
-    if (NPARTS == rf::U5 && st.spread) {
+    if (NPARTS == rf::U5 && st.how == CHUNKS) {
         if constexpr (NPARTS == rf::U5) {
             alignas(16) float32x4_t acc[4] = { vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0), vdupq_n_f32(0) };
             const int64_t in_block = o.side*o.nsub;
@@ -173,15 +180,17 @@ static void run_kernel(const order & o, int64_t i0, int64_t i1, const setting & 
             for (int k = 0; k < 4; k++) {
                 vst1q_f32(out + 4*k, acc[k]);
             }
+            used(out);
         }
         return;
     }
-    if (st.side == 1 && !n1 && !n2) {
+    if (st.how == GROUPS) {
         // the tree's own call: a group at a time
         for (int64_t i = i0; i + o.nsub <= i1; i += o.nsub) {
             float * oo = out;
             const rf::act_chunk * aa = act;
             rf::group_dot_n<NPARTS, SCALE>(1, o.at(i), o.nsub, &aa, &oo);
+            used(out);
         }
         return;
     }
@@ -196,6 +205,7 @@ static void run_kernel(const order & o, int64_t i0, int64_t i1, const setting & 
         float * oo = out;
         const rf::act_chunk * aa = act + 4*(i % in_block/o.side);
         rf::group_dot_n<NPARTS, SCALE>(1, o.at(i), 1, &aa, &oo);
+        used(out);
     }
 }
 
@@ -222,8 +232,7 @@ static void time_type(const char * label, const char * name, const uint8_t * w, 
                 const double t = on_threads(nth, [&](int th) {
                     alignas(64) float out[16];
                     run_kernel<NPARTS, SCALE>(o, th*blocks*8*nsub, (th + 1)*blocks*8*nsub, sets[i], act.data(), out);
-                    volatile float keep = out[0];
-                    (void) keep;
+                    used(out);
                 });
                 best[i] = std::min(best[i], t);
             }
@@ -297,30 +306,31 @@ void bench_parts(const char * label) {
     }
 
     const std::vector<setting> sets = {
-        { "as it is",                    0,     0, 1, false },
-        { "L1 1 KB ahead",            1024,     0, 1, false },
-        { "L1 2 KB ahead",            2048,     0, 1, false },
-        { "L1 4 KB ahead",            4096,     0, 1, false },
-        { "L1 8 KB ahead",            8192,     0, 1, false },
-        { "L2 2 KB ahead",               0,  2048, 1, false },
-        { "L2 4 KB ahead",               0,  4096, 1, false },
-        { "L2 8 KB ahead",               0,  8192, 1, false },
-        { "L2 16 KB ahead",              0, 16384, 1, false },
-        { "L1 1 KB, L2 8 KB ahead",   1024,  8192, 1, false },
-        { "L1 2 KB, L2 16 KB ahead",  2048, 16384, 1, false },
-        { "2 groups side by side",       0,     0, 2, false },
-        { "4 groups side by side",       0,     0, 4, false },
-        { "8 groups side by side",       0,     0, 8, false },
-        { "2 side by side, L1 4 KB",  4096,     0, 2, false },
-        { "4 side by side, L1 4 KB",  4096,     0, 4, false },
+        { "as it is",                    0,     0, 1, GROUPS },
+        { "a sub-block a call",          0,     0, 1, SUBS },
+        { "L1 1 KB ahead",            1024,     0, 1, SUBS },
+        { "L1 2 KB ahead",            2048,     0, 1, SUBS },
+        { "L1 4 KB ahead",            4096,     0, 1, SUBS },
+        { "L1 8 KB ahead",            8192,     0, 1, SUBS },
+        { "L2 2 KB ahead",               0,  2048, 1, SUBS },
+        { "L2 4 KB ahead",               0,  4096, 1, SUBS },
+        { "L2 8 KB ahead",               0,  8192, 1, SUBS },
+        { "L2 16 KB ahead",              0, 16384, 1, SUBS },
+        { "L1 1 KB, L2 8 KB ahead",   1024,  8192, 1, SUBS },
+        { "L1 2 KB, L2 16 KB ahead",  2048, 16384, 1, SUBS },
+        { "2 groups side by side",       0,     0, 2, SUBS },
+        { "4 groups side by side",       0,     0, 4, SUBS },
+        { "8 groups side by side",       0,     0, 8, SUBS },
+        { "2 side by side, L1 4 KB",  4096,     0, 2, SUBS },
+        { "4 side by side, L1 4 KB",  4096,     0, 4, SUBS },
     };
     std::vector<setting> u5 = sets;
-    u5.push_back({ "a chunk at a time, none",         0,     0, 1, true });
-    u5.push_back({ "a chunk at a time, L1 2 KB",   2048,     0, 1, true });
-    u5.push_back({ "a chunk at a time, L1 4 KB",   4096,     0, 1, true });
-    u5.push_back({ "a chunk at a time, L1 8 KB",   8192,     0, 1, true });
-    u5.push_back({ "a chunk at a time, L2 8 KB",      0,  8192, 1, true });
-    u5.push_back({ "a chunk at a time, L1 2, L2 8", 2048, 8192, 1, true });
+    u5.push_back({ "a chunk at a time, none",         0,     0, 1, CHUNKS });
+    u5.push_back({ "a chunk at a time, L1 2 KB",   2048,     0, 1, CHUNKS });
+    u5.push_back({ "a chunk at a time, L1 4 KB",   4096,     0, 1, CHUNKS });
+    u5.push_back({ "a chunk at a time, L1 8 KB",   8192,     0, 1, CHUNKS });
+    u5.push_back({ "a chunk at a time, L2 8 KB",      0,  8192, 1, CHUNKS });
+    u5.push_back({ "a chunk at a time, L1 2, L2 8", 2048, 8192, 1, CHUNKS });
     time_type<rf::U5, rf::SC_F16  >(label, "u27_1", w, bytes, u5,   threads, rounds);
     time_type<1,      rf::SC_GRID >(label, "t3_2",  w, bytes, sets, threads, rounds);
     time_type<rf::P5, rf::SC_F16  >(label, "p5_1",  w, bytes, sets, threads, rounds);
