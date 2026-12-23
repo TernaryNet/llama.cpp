@@ -43,6 +43,14 @@ foreach (type IN ITEMS U27_2 T3_4 U9_2)
 endforeach()
 unset(CMAKE_REQUIRED_INCLUDES)
 
+# The pieces of one kernel file alone (the group "parts"): -DBENCH_PARTS=repack or attn compiles parts-<name>.cpp into
+# the CPU backend, where it gets the flags and the header files of the tree's own sources
+set(BENCH_PARTS "" CACHE STRING "the kernel file whose pieces the group parts times")
+if (BENCH_PARTS)
+    target_sources(ggml-cpu PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/parts-${BENCH_PARTS}.cpp")
+    target_compile_definitions(bench-cpu-ops PRIVATE BENCH_HAS_PARTS=1)
+endif()
+
 # the probe of the core uses the dot product instructions, whatever the flags of the tree's own libraries are, and
 # one file of it the int8 matrix multiply (run only on a processor that has it)
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")

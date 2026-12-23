@@ -586,7 +586,7 @@ static void run_ops() {
         int         kind;
         int64_t     a, b;
         // the indexer: heads, heads with a weight, 1 for a causal mask, 1 for F32 keys. Attention over open cells
-        // (kind 16): heads, key and value heads, the cells a query sees (0: all up to its own)
+        // (kind 16, and 17 with heads of 256): heads, key and value heads, the cells a query sees (0: all up to its own)
         int64_t     heads = 0, live = 0, causal = 0, f32_keys = 0;
     };
     const int64_t n_embd = 2048;
@@ -597,14 +597,26 @@ static void run_ops() {
         { "flash_attn_ext d=256 heads=16/2 q=1 kv=2048",  0,   1, 2048 },
         { "flash_attn_ext d=128 heads=32/8 q=64 kv=1024",            16, 64,  1024, 32, 8, 0 },
         { "flash_attn_ext d=128 heads=32/8 q=64 kv=16384 open=2048", 16, 64, 16384, 32, 8, 2048 },
+        { "flash_attn_ext d=128 heads=32/8 q=64 kv=3072 open=2048",  16, 64,  3072, 32, 8, 2048 },
+        { "flash_attn_ext d=128 heads=32/8 q=64 kv=4096 open=2048",  16, 64,  4096, 32, 8, 2048 },
         { "flash_attn_ext d=128 heads=32/8 q=8 kv=1024",             16,  8,  1024, 32, 8, 0 },
         { "flash_attn_ext d=128 heads=32/8 q=8 kv=16384 open=2048",  16,  8, 16384, 32, 8, 2048 },
         { "flash_attn_ext d=128 heads=32/8 q=1 kv=256",              16,  1,   256, 32, 8, 0 },
         { "flash_attn_ext d=128 heads=32/8 q=1 kv=1024",             16,  1,  1024, 32, 8, 0 },
         { "flash_attn_ext d=128 heads=32/8 q=1 kv=16384 open=2048",  16,  1, 16384, 32, 8, 2048 },
+        { "flash_attn_ext d=256 heads=16/1 q=1 kv=16384 open=2048",  17,  1, 16384, 16, 1, 2048 },
+        { "flash_attn_ext d=256 heads=16/1 q=64 kv=4096 open=2048",  17, 64,  4096, 16, 1, 2048 },
+        { "flash_attn_ext d=256 heads=16/1 q=64 kv=16384 open=2048", 17, 64, 16384, 16, 1, 2048 },
         { "gated_delta_net d=128 heads=32 tok=512",       1, 512,    0 },
+        { "gated_delta_net d=128 heads=32 tok=64",        1,  64,    0 },
+        { "gated_delta_net d=128 heads=32 tok=16",        1,  16,    0 },
+        { "gated_delta_net d=128 heads=32 tok=8",         1,   8,    0 },
+        { "gated_delta_net d=128 heads=32 tok=4",         1,   4,    0 },
+        { "gated_delta_net d=128 heads=32 tok=2",         1,   2,    0 },
         { "gated_delta_net d=128 heads=32 tok=1",         1,   1,    0 },
         { "gated_delta_net d=128 heads=96 gates=channel tok=512", 6, 512, 0 },
+        { "gated_delta_net d=128 heads=96 gates=channel tok=64",  6,  64, 0 },
+        { "gated_delta_net d=128 heads=96 gates=channel tok=16",  6,  16, 0 },
         { "gated_delta_net d=128 heads=96 gates=channel tok=1",   6,   1, 0 },
         { "dsv4_hc_post 2048x4 tok=512",                  2, 512,    0 },
         { "dsv4_hc_pre 2048x4 tok=512",                   3, 512,    0 },
@@ -659,6 +671,9 @@ static void run_ops() {
             } break;
             case 16: {
                 out = build_attention(in, cg, 128, c.heads, c.live, c.a, c.b, c.causal);
+            } break;
+            case 17: {
+                out = build_attention(in, cg, 256, c.heads, c.live, c.a, c.b, c.causal);
             } break;
             case 1: {
                 out = build_delta_net(in, cg, 128, 16, 32, n_tok, false);
@@ -1066,6 +1081,11 @@ static void run_probe() {
 
 #endif
 
+#if defined(BENCH_HAS_PARTS)
+// the pieces of one kernel file, compiled into the CPU backend: parts-repack.cpp or parts-attn.cpp
+void bench_parts(const char * label);
+#endif
+
 int main(int argc, char ** argv) {
     for (int i = 1; i < argc; i++) {
         const std::string arg = argv[i];
@@ -1115,6 +1135,13 @@ int main(int argc, char ** argv) {
     }
     if (has_group("ops")) {
         run_ops();
+    }
+    if (has_group("parts")) {
+#if defined(BENCH_HAS_PARTS)
+        bench_parts(g_opt.label.c_str());
+#else
+        printf("SKIP %s parts: a build without -DBENCH_PARTS\n", g_opt.label.c_str());
+#endif
     }
     // a text of the filter that no case of this build held (a type the tree does not have, or a misspelling)
     for (const auto & text : g_filter_texts) {

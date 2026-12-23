@@ -13,10 +13,11 @@ import sys
 
 
 def parse(path):
-    """Returns (times, hashes, probes, skips) read from the results file."""
+    """Returns (times, hashes, probes, pieces, skips) read from the results file."""
     times = collections.OrderedDict()
     hashes = collections.OrderedDict()
     probes = collections.OrderedDict()
+    pieces = collections.OrderedDict()
     skips = []
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -35,11 +36,19 @@ def parse(path):
                 value = (float(fields["ns"]), float(fields["cycles"]))
                 if label not in best or value[0] < best[label][0]:
                     best[label] = value
+            elif len(parts) >= 4 and parts[0] == "PART":
+                # a kernel's piece alone: the last word is its time (cycles, or a multiple of the least possible)
+                try:
+                    value = float(parts[-1])
+                except ValueError:
+                    continue
+                best = pieces.setdefault(" ".join(parts[2:-1]), {})
+                best[parts[1]] = min(best.get(parts[1], float("inf")), value)
             elif parts and parts[0] == "SKIP":
                 text = " ".join(parts[1:])
                 if text not in skips:
                     skips.append(text)
-    return times, hashes, probes, skips
+    return times, hashes, probes, pieces, skips
 
 
 def format_us(us):
@@ -57,7 +66,7 @@ def main(argv):
         sys.stderr.write(__doc__)
         return 2
     path, labels = args[0], args[1:]
-    times, hashes, probes, skips = parse(path)
+    times, hashes, probes, pieces, skips = parse(path)
     ref = labels[0]
 
     if probes:
@@ -71,6 +80,15 @@ def main(argv):
             ns, _ = by_label[ref]
             cycle = probes.get("add_chain", {}).get(ref, (ns, 1.0))[0]
             print("| %s | %.4f | %.3f | %.3f |" % (measure, ns, ns / cycle, cycle / ns))
+        print()
+
+    if pieces:
+        print("### Kernels' pieces alone (least of all rounds; what a number counts: the head of bench/parts-*.cpp)")
+        print()
+        print("| Piece | " + " | ".join(labels) + " |")
+        print("|---|" + "---|" * len(labels))
+        for piece, by_label in pieces.items():
+            print("| %s | %s |" % (piece, " | ".join("%.3f" % by_label[x] if x in by_label else "" for x in labels)))
         print()
 
     print("### Best times in microseconds (ratio to %s; above 1 is faster)" % ref)
