@@ -24,6 +24,12 @@
 // rows in blocks along their tokens): token counts on both sides of the switch and of the block and vector sizes,
 // 1 to 8 taps, row counts that leave threads without rows or split blocks, several sequences.
 //
+// TOP_K and ARGSORT sort most rows by the digits of a key and leave the others to the standard library. TOP_K has to choose
+// the places that std::partial_sort chooses, also where the k-th value is another one's too, and to return them with the
+// largest value first (but for the first two, which change places); ARGSORT has to give the order of std::sort. Rows of
+// distinct values and of random bits, with equal values, zeros of both signs, infinities and masked parts, rows in order, and
+// rows whose values at regular places are not like the others; k from 1 to the whole row, gaps between the rows, several threads.
+//
 // RMS_NORM sums the squares of a row in element order in double precision: the reference is that loop. Shapes with
 // few rows in dimension 1 and many in the others (the split is over all rows), in place, and followed by a MUL
 // (which the CPU backend may fuse).
@@ -523,6 +529,151 @@ static void test_ssm_conv(int64_t d_conv, int64_t d_inner, int64_t n_t, int64_t 
         graph g(8*(sx.size() + c.size() + ref.size()));
         ggml_tensor * out = ggml_ssm_conv(g.ctx, g.tensor(sx, ncs, d_inner, n_s), g.tensor(c, d_conv, d_inner));
         check(same_bits(g.run(out, nth), ref), name + format(" threads=%d", nth));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// TOP_K, ARGSORT
+
+// n values of a kind. (from a generator of its own: the cases after these keep their inputs)
+static std::vector<float> sort_row(const std::string & kind, int64_t n, int64_t k, std::mt19937 & r) {
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+
+    // a random order: the value at i is the rank[i]-th largest, from 0
+    std::vector<int64_t> rank(n);
+    for (int64_t i = 0; i < n; i++) {
+        rank[i] = i;
+    }
+    for (int64_t i = n - 1; i > 0; i--) {
+        std::swap(rank[i], rank[r() % (i + 1)]);
+    }
+    if (kind == "sample-high" || kind == "sample-low") {
+        // the places i*n/256 have the highest or the lowest ranks, these and the others in a random order
+        std::vector<char> at(n, 0);
+        for (int64_t i = 0; i < 256; i++) {
+            at[i*n/256] = 1;
+        }
+        const std::vector<int64_t> places = rank;
+        int64_t lo = 0;
+        int64_t hi = n - 1;
+        for (int64_t i : places) {
+            rank[i] = at[i] == (kind == "sample-high") ? lo++ : hi--;
+        }
+    }
+
+    std::vector<float> x(n);
+    for (int64_t i = 0; i < n; i++) {
+        // distinct, of both signs
+        const float    v = 0.75f*(float) (n/3 - rank[i]);
+        const uint32_t u = r();
+        if (kind == "bits") {
+            // any finite float
+            const uint32_t bits = (u & 0x7f800000u) == 0x7f800000u ? u ^ 0x40000000u : u;
+            memcpy(&x[i], &bits, sizeof(float));
+        } else if (kind == "equal") {
+            x[i] = 1.5f;
+        } else if (kind == "two") {
+            x[i] = u % 2 ? 0.25f : -3.0f;
+        } else if (kind == "zeros") {
+            x[i] = u % 5 < 3 ? (u & 0x10000 ? 0.0f : -0.0f) : v;
+        } else if (kind == "zero-pair") {
+            x[i] = rank[i] == n/3 + 1 ? -0.0f : v;
+        } else if (kind == "pairs") {
+            x[i] = (float) -(rank[i]/2);
+        } else if (kind == "few") {
+            x[i] = rank[i] < k - 1 ? v : -inf;
+        } else if (kind == "enough") {
+            x[i] = rank[i] < k + 3 ? v : -inf;
+        } else if (kind == "half") {
+            x[i] = i < n/2 ? v : -inf;
+        } else if (kind == "inf") {
+            x[i] = u % 50 == 0 ? inf : v;
+        } else if (kind == "nan") {
+            x[i] = u % 20 == 0 ? (u & 0x10000 ? nan : -nan) : v;
+        } else if (kind == "up") {
+            x[i] = (float) i;
+        } else if (kind == "down") {
+            x[i] = (float) -i;
+        } else {
+            x[i] = v;
+        }
+    }
+    return x;
+}
+
+// k > 0: TOP_K; 0: ARGSORT in this order
+static void test_sort(const std::string & kind, int64_t n, int64_t k, ggml_sort_order order = GGML_SORT_ORDER_DESC) {
+    const std::string name = k > 0 ? format("TOP_K n=%d k=%d %s", (int) n, (int) k, kind.c_str())
+                                   : format("ARGSORT n=%d %s %s", (int) n, order == GGML_SORT_ORDER_ASC ? "up" : "down", kind.c_str());
+    case_begin(name);
+
+    const int64_t rows = n > 5000 ? 3 : 17;
+    const int64_t n0   = k > 0 ? k : n;
+
+    std::mt19937 r((uint32_t) (n + 7*k));
+    std::vector<std::vector<float>>   x;
+    std::vector<std::vector<int32_t>> ref;
+    for (int64_t i = 0; i < rows; i++) {
+        x.push_back(sort_row(kind, n, k, r));
+        const float * v = x[i].data();
+
+        std::vector<int32_t> p(n);
+        for (int64_t j = 0; j < n; j++) {
+            p[j] = (int32_t) j;
+        }
+        if (k > 0) {
+            std::partial_sort(p.begin(), p.begin() + k, p.end(), [v](int32_t a, int32_t b) { return v[a] > v[b]; });
+            p.resize(k);
+            std::sort(p.begin(), p.end());
+        } else if (order == GGML_SORT_ORDER_ASC) {
+            std::sort(p.begin(), p.end(), [v](int32_t a, int32_t b) { return v[a] < v[b]; });
+        } else {
+            std::sort(p.begin(), p.end(), [v](int32_t a, int32_t b) { return v[a] > v[b]; });
+        }
+        ref.push_back(p);
+    }
+
+    for (int nth : { 1, 2, 5 }) {
+        // what is between two rows would be the largest
+        const int64_t gap = nth == 2 ? 3 : 0;
+        std::vector<float> xs;
+        for (const auto & row : x) {
+            xs.insert(xs.end(), row.begin(), row.end());
+            xs.insert(xs.end(), gap, std::numeric_limits<float>::max());
+        }
+        graph g(4*xs.size()*sizeof(float));
+        ggml_tensor * t = g.tensor(xs, n + gap, rows);
+        t = ggml_view_2d(g.ctx, t, n, rows, t->nb[1], 0);
+        const std::vector<float> out = g.run(k > 0 ? ggml_top_k(g.ctx, t, (int) k) : ggml_argsort(g.ctx, t, order), nth);
+
+        bool same   = (int64_t) out.size() == n0*rows;
+        bool sorted = same;
+        for (int64_t i = 0; i < rows && same; i++) {
+            std::vector<int32_t> p(n0);
+            memcpy(p.data(), out.data() + i*n0, n0*sizeof(int32_t));
+            if (k > 0) {
+                if (k > 1) {
+                    std::swap(p[0], p[1]);
+                }
+                for (int64_t j = 0; j < k; j++) {
+                    same   = same && p[j] >= 0 && p[j] < n;
+                    sorted = sorted && same && (j == 0 || x[i][p[j - 1]] >= x[i][p[j]]);
+                }
+                std::sort(p.begin(), p.end());
+            }
+            if (kind == "nan") {
+                // there is no order: any k places, none of them twice
+                same   = same && std::adjacent_find(p.begin(), p.end()) == p.end();
+                sorted = true;
+            } else {
+                same = same && p == ref[i];
+            }
+        }
+        check(same, name + format(" threads=%d: the places", nth));
+        if (k > 0) {
+            check(sorted, name + format(" threads=%d: their order", nth));
+        }
     }
 }
 
@@ -1540,6 +1691,25 @@ int main(int argc, char ** argv) {
         test_rms_norm(17, 2, 3, 2, mode);
         test_rms_norm(1, 5, 5, 1, mode);
         test_rms_norm(129, 37, 1, 1, mode);
+    }
+
+    for (const char * kind : { "distinct", "bits", "equal", "two", "zeros", "zero-pair", "pairs", "few", "enough", "half", "inf", "nan", "up",
+                               "down", "sample-high", "sample-low" }) {
+        const int64_t shapes[][2] = {
+            {     1,    1 }, {   15,   15 }, {   16,   16 }, {   17,   16 }, {  40,  15 }, {   40,   17 }, {   128, 128 }, {  256,   1 },
+            {   256,   16 }, {  300,   16 }, {  400,   32 }, {  512,  512 }, { 700, 301 }, { 1024,  512 }, {  1152, 512 }, { 1535, 1535 },
+            {  1536, 1536 }, { 1601, 1201 }, { 4096,  512 }, { 4100, 2047 }, { 5000, 16 }, { 16384, 512 }, { 70000, 40 }, { 70001, 2048 },
+        };
+        for (const auto & s : shapes) {
+            test_sort(kind, s[0], s[1]);
+        }
+        // (std::sort needs an order)
+        for (int64_t n : { 1, 31, 32, 33, 100, 256, 1535, 1536, 4096, 4097 }) {
+            if (strcmp(kind, "nan") != 0) {
+                test_sort(kind, n, 0, GGML_SORT_ORDER_ASC);
+                test_sort(kind, n, 0, GGML_SORT_ORDER_DESC);
+            }
+        }
     }
 
     for (int64_t S : { 5, 16, 24, 32, 64, 100, 128 }) {
