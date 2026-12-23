@@ -19,6 +19,10 @@
 // the layout of the inputs or the place of an element in its row (the same streams shifted by a few elements, in
 // rows of other lengths).
 //
+// REPEAT copies the bits (random ones): repeats in every dimension, a single element over a row, gaps between the rows of the source,
+// fewer rows than threads. SUM_ROWS adds a row up in element order in double precision (with Accelerate on Apple the reference is
+// one thread).
+//
 // SSM_CONV takes each output as the sum over the taps, in tap order, of the same multiply-add (sum = x[t + k]*c[k] +
 // sum, starting from 0). A generated token and a prompt run through different loops of the op (a token at a time, or
 // rows in blocks along their tokens): token counts on both sides of the switch and of the block and vector sizes,
@@ -509,6 +513,75 @@ static void test_hc_pre_gates_exact(int64_t n_embd, int64_t hc, int64_t T) {
             check(same_bits(run_hc_pre_gated(x, gate, n_embd, hc, T, scale, strided, nth), ref),
                   name + format(" strided=%d threads=%d", strided, nth));
         }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// REPEAT, SUM_ROWS
+
+// x [n0, n1, n2, n3] repeated r0, r1, r2, r3 times, gap elements between the rows of x
+static void test_repeat(ggml_type type, int64_t n0, int64_t n1, int64_t n2, int64_t n3, int64_t r0, int64_t r1, int64_t r2, int64_t r3, int64_t gap) {
+    const std::string name = format("repeat %s [%lld, %lld, %lld, %lld] x [%lld, %lld, %lld, %lld] gap=%lld", ggml_type_name(type), (long long) n0, (long long) n1, (long long) n2, (long long) n3,
+                                    (long long) r0, (long long) r1, (long long) r2, (long long) r3, (long long) gap);
+    case_begin(name);
+
+    const size_t es = ggml_type_size(type);
+    std::vector<unsigned char> x(es*(n0 + gap)*n1*n2*n3);
+    for (auto & a : x) {
+        a = (unsigned char) (rng() >> 11);
+    }
+    std::vector<unsigned char> y;
+    for (int64_t i3 = 0; i3 < n3*r3; i3++) {
+        for (int64_t i2 = 0; i2 < n2*r2; i2++) {
+            for (int64_t i1 = 0; i1 < n1*r1; i1++) {
+                for (int64_t i0 = 0; i0 < n0*r0; i0++) {
+                    const unsigned char * a = x.data() + es*(i0%n0 + (n0 + gap)*(i1%n1 + n1*(i2%n2 + n2*(i3%n3))));
+                    y.insert(y.end(), a, a + es);
+                }
+            }
+        }
+    }
+    std::vector<float> ref((y.size() + sizeof(float) - 1)/sizeof(float), 0.0f);
+    memcpy(ref.data(), y.data(), y.size());
+
+    for (int nth : THREADS) {
+        graph g(x.size() + 2*y.size());
+        ggml_tensor * t = ggml_new_tensor_4d(g.ctx, type, n0 + gap, n1, n2, n3);
+        memcpy(t->data, x.data(), x.size());
+        t = ggml_view_4d(g.ctx, t, n0, n1, n2, n3, t->nb[1], t->nb[2], t->nb[3], 0);
+        check(same_bits(g.run(ggml_repeat_4d(g.ctx, t, n0*r0, n1*r1, n2*r2, n3*r3), nth), ref), name + format(" threads=%d", nth));
+    }
+}
+
+static void test_sum_rows(int64_t n0, int64_t n1, int64_t n2, int64_t n3, int64_t gap) {
+    const std::string name = format("sum_rows [%lld, %lld, %lld, %lld] gap=%lld", (long long) n0, (long long) n1, (long long) n2, (long long) n3, (long long) gap);
+    case_begin(name);
+
+    // terms of very different sizes: the last bits show the order and the precision
+    std::vector<float> x = randn((n0 + gap)*n1*n2*n3);
+    for (size_t i = 0; i < x.size(); i += 7) {
+        x[i] *= 1e7f;
+    }
+    auto run = [&](int nth) {
+        graph g(4*x.size());
+        ggml_tensor * t = g.tensor(x, n0 + gap, n1, n2, n3);
+        t = ggml_view_4d(g.ctx, t, n0, n1, n2, n3, t->nb[1], t->nb[2], t->nb[3], 0);
+        return g.run(ggml_sum_rows(g.ctx, t), nth);
+    };
+#if defined(__APPLE__)
+    const std::vector<float> ref = run(1);
+#else
+    std::vector<float> ref(n1*n2*n3);
+    for (size_t r = 0; r < ref.size(); r++) {
+        double sum = 0.0;
+        for (int64_t i = 0; i < n0; i++) {
+            sum += (double) x[r*(n0 + gap) + i];
+        }
+        ref[r] = (float) sum;
+    }
+#endif
+    for (int nth : THREADS) {
+        check(same_bits(run(nth), ref), name + format(" threads=%d", nth));
     }
 }
 
@@ -1781,6 +1854,24 @@ int main(int argc, char ** argv) {
                 test_hc_pre_gated(n_embd, hc, T);
                 test_hc_pre_gates_exact(n_embd, hc, T);
             }
+        }
+    }
+
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+        for (int64_t gap : { 0, 3 }) {
+            test_repeat(type,  1, 1, 1, 1, 100, 7, 1, 1, gap);
+            test_repeat(type, 33, 1, 5, 1,   1, 3, 1, 1, gap);
+            test_repeat(type, 17, 2, 3, 2,   3, 2, 2, 3, gap);
+            test_repeat(type,  5, 3, 1, 4,   1, 1, 6, 1, gap);
+            test_repeat(type, 40, 2, 1, 1,   2, 1, 1, 1, gap);
+            test_repeat(type,  1, 9, 2, 1,  13, 1, 1, 2, gap);
+        }
+    }
+    for (int64_t gap : { 0, 5 }) {
+        for (int64_t n0 : { 1, 2, 31, 128, 1000 }) {
+            test_sum_rows(n0,  1, 1, 1, gap);
+            test_sum_rows(n0, 23, 1, 1, gap);
+            test_sum_rows(n0,  3, 5, 2, gap);
         }
     }
 
