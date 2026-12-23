@@ -147,6 +147,8 @@ struct mtmd_hparams {
     // NOTE: these perhaps shouldn't have the architecture prefix
     int32_t muse_glimmer_patch_temporal = 0;
     int32_t muse_glimmer_sparse_factor  = 0;
+    // 1.5+: the position grid is sampled with indexing="ij"; 1.0 swapped height and width
+    bool    muse_glimmer_ij_pos         = false;
 
     // audio
     int32_t n_mel_bins = 0; // whisper preprocessor
