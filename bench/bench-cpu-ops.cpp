@@ -39,6 +39,9 @@
 #include <utility>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 #if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
 #include <arm_neon.h>
 #define BENCH_HAVE_PROBE 1
@@ -255,6 +258,34 @@ static void fill_weights(ggml_tensor * w, std::mt19937 & rng) {
     ggml_backend_tensor_set(w, data.data(), 0, data.size());
 }
 
+// A build with -DBENCH_DEFS=BENCH_HUGE=1 asks for huge pages for a weight's buffer before the weights are written.
+static void ask_huge_pages([[maybe_unused]] ggml_backend_buffer_t buffer) {
+#if defined(BENCH_HUGE) && defined(__linux__)
+    const uintptr_t step = (uintptr_t) 2 << 20;
+    const uintptr_t base = (uintptr_t) ggml_backend_buffer_get_base(buffer);
+    const uintptr_t from = (base + step - 1)/step*step, to = (base + ggml_backend_buffer_get_size(buffer))/step*step;
+    if (from < to && madvise((void *) from, to - from, MADV_HUGEPAGE) != 0) {
+        printf("NOTE %s: no huge pages for a buffer\n", g_opt.label.c_str());
+    }
+#endif
+}
+
+// the process's memory in huge pages, for the weights of a size that no cache holds
+static void print_huge_pages([[maybe_unused]] const char * what) {
+#if defined(__linux__)
+    if (FILE * f = fopen("/proc/self/smaps_rollup", "r")) {
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            if (strncmp(line, "AnonHugePages:", 14) == 0 || strncmp(line, "Rss:", 4) == 0) {
+                line[strcspn(line, "\n")] = 0;
+                printf("NOTE %s %s: %s\n", g_opt.label.c_str(), what, line);
+            }
+        }
+        fclose(f);
+    }
+#endif
+}
+
 struct product {
     ggml_type            type;
     int64_t              n_in;      // K, the length of a row
@@ -308,7 +339,11 @@ static void run_product(const product & p, ggml_backend_buffer_type_t repack) {
         bw = ggml_backend_alloc_ctx_tensors_from_buft(cw, ggml_backend_cpu_buffer_type());
     }
     {
+        ask_huge_pages(bw);
         fill_weights(w, rng);
+        if (ggml_nbytes(w) >= ((size_t) 256 << 20)) {
+            print_huge_pages(product_name(p, p.tokens[0]).c_str());
+        }
         for (int64_t n_tok : p.tokens) {
             const std::string name = product_name(p, n_tok);
             if (!wanted(name)) {
@@ -446,6 +481,9 @@ static void run_products() {
         { GGML_TYPE_F32,   7168, 16384,   0, 0, { 1 }, "mem" },
         { GGML_TYPE_F32,  20480,  5632,   0, 0, { 1 }, "mem" },
         { GGML_TYPE_F16,   2048, 65536,   0, 0, { 4, 1 }, "mem" },
+        { GGML_TYPE_U27_1, 2048, 393216,  0, 0, { 1 }, "mem" },
+        // a prompt's tokens over so many experts that most have one column, from memory
+        { GGML_TYPE_T3_2,  2048,   512, 8192, 8, { 512 } },
     };
     for (const product & p : products) {
         run_product(p, repack);

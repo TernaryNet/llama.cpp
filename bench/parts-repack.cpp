@@ -94,6 +94,41 @@ struct parts_data {
 };
 static parts_data g;
 
+// What stores of vector registers cost beside vector operations: groups of 8 zips, whose results go to memory by single
+// stores, by store pairs, by st1 of two and of four registers, or nowhere. Everything in the first cache, no result
+// used twice, so a group's time counts the slots its instructions take.
+static void parts_stores(const char * label) {
+    alignas(64) static uint8_t mem[4096 + 64];
+#define PARTS_ZIPS "zip1 v0.4s, v16.4s, v17.4s\n\t" "zip2 v1.4s, v16.4s, v17.4s\n\t" "zip1 v2.4s, v18.4s, v19.4s\n\t" "zip2 v3.4s, v18.4s, v19.4s\n\t" \
+                   "zip1 v4.4s, v20.4s, v21.4s\n\t" "zip2 v5.4s, v20.4s, v21.4s\n\t" "zip1 v6.4s, v22.4s, v23.4s\n\t" "zip2 v7.4s, v22.4s, v23.4s\n\t"
+#define PARTS_ASM(body) parts_cycles(16, [&] { \
+        uint8_t * p = mem; \
+        __asm__ volatile(".rept 16\n\t" body ".endr\n\t" : "+r"(p) : : "memory", \
+            "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23"); })
+    parts_line(label, "8 zips", PARTS_ASM(PARTS_ZIPS));
+    parts_line(label, "8 zips, 8 stores, single", PARTS_ASM(PARTS_ZIPS
+        "str q0, [%0]\n\t" "str q1, [%0, #64]\n\t" "str q2, [%0, #128]\n\t" "str q3, [%0, #192]\n\t"
+        "str q4, [%0, #16]\n\t" "str q5, [%0, #80]\n\t" "str q6, [%0, #144]\n\t" "str q7, [%0, #208]\n\t" "add %0, %0, #256\n\t"));
+    parts_line(label, "8 zips, 8 stores, single, addresses in order", PARTS_ASM(PARTS_ZIPS
+        "str q0, [%0]\n\t" "str q1, [%0, #16]\n\t" "str q2, [%0, #32]\n\t" "str q3, [%0, #48]\n\t"
+        "str q4, [%0, #64]\n\t" "str q5, [%0, #80]\n\t" "str q6, [%0, #96]\n\t" "str q7, [%0, #112]\n\t" "add %0, %0, #128\n\t"));
+    parts_line(label, "8 zips, 8 stores in 4 pairs", PARTS_ASM(PARTS_ZIPS
+        "stp q0, q1, [%0]\n\t" "stp q2, q3, [%0, #32]\n\t" "stp q4, q5, [%0, #64]\n\t" "stp q6, q7, [%0, #96]\n\t" "add %0, %0, #128\n\t"));
+    parts_line(label, "8 zips, 8 stores in 4 st1 of two", PARTS_ASM(PARTS_ZIPS
+        "st1 {v0.16b, v1.16b}, [%0], #32\n\t" "st1 {v2.16b, v3.16b}, [%0], #32\n\t" "st1 {v4.16b, v5.16b}, [%0], #32\n\t" "st1 {v6.16b, v7.16b}, [%0], #32\n\t"));
+    parts_line(label, "8 zips, 8 stores in 2 st1 of four", PARTS_ASM(PARTS_ZIPS
+        "st1 {v0.16b-v3.16b}, [%0], #64\n\t" "st1 {v4.16b-v7.16b}, [%0], #64\n\t"));
+    parts_line(label, "8 stores, single", PARTS_ASM(
+        "str q0, [%0]\n\t" "str q1, [%0, #16]\n\t" "str q2, [%0, #32]\n\t" "str q3, [%0, #48]\n\t"
+        "str q4, [%0, #64]\n\t" "str q5, [%0, #80]\n\t" "str q6, [%0, #96]\n\t" "str q7, [%0, #112]\n\t" "add %0, %0, #128\n\t"));
+    parts_line(label, "8 stores in 4 pairs", PARTS_ASM(
+        "stp q0, q1, [%0]\n\t" "stp q2, q3, [%0, #32]\n\t" "stp q4, q5, [%0, #64]\n\t" "stp q6, q7, [%0, #96]\n\t" "add %0, %0, #128\n\t"));
+    parts_line(label, "4 zip pairs by st2 of half registers", PARTS_ASM(
+        "st2 {v0.4h, v1.4h}, [%0], #16\n\t" "st2 {v2.4h, v3.4h}, [%0], #16\n\t" "st2 {v4.4h, v5.4h}, [%0], #16\n\t" "st2 {v6.4h, v7.4h}, [%0], #16\n\t"));
+#undef PARTS_ASM
+#undef PARTS_ZIPS
+}
+
 // the codes of the sub-block at sb by row quad
 template <int NPARTS, int SCALE>
 static inline void codes_by_quad(const uint8_t * sb) {
@@ -198,6 +233,8 @@ void bench_parts(const char * label) {
         g.a[j] = g.act[j];
         g.o[j] = g.out[j];
     }
+
+    parts_stores(label);
 
     // a sub-block (128 weights of 16 rows): codes and scales
     parts_decode<1, SC_GRID>(label, "T3");
