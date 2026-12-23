@@ -391,15 +391,7 @@ ggml_tensor * llama_model_mistral_large5::graph::build_sparse(ggml_tensor * x, c
         const int64_t n_idx_head = hparams.indexer_n_head;
         const int64_t n_idx_dim  = hparams.indexer_head_size;
 
-        ggml_tensor * iq = build_norm(x, layer.indexer_q_norm, layer.indexer_q_norm_b, LLM_NORM, il);
-        iq = build_lora_mm(layer.indexer_attn_q_b, iq);
-        if (hparams.ml5_fp8_indexer) {
-            cb(iq, "indexer_q_pre_fp8", il);
-            iq = ggml_fp8_round(ctx0, iq, n_idx_dim, 1e-10f);
-        }
-        iq = ggml_reshape_3d(ctx0, iq, n_idx_dim, n_idx_head, n_tokens);
-        cb(iq, "indexer_q", il);
-
+        // the indexer's key of every token is cached, also while the selection below is not made: later steps score it
         ggml_tensor * ik = build_lora_mm(layer.indexer_attn_k, x);
         ik = build_norm(ik, layer.indexer_k_norm, layer.indexer_k_norm_b, LLM_NORM, il);
         if (hparams.ml5_fp8_indexer) {
@@ -411,45 +403,60 @@ ggml_tensor * llama_model_mistral_large5::graph::build_sparse(ggml_tensor * x, c
 
         ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, ik, inp_attn->get_k_idxs(), il));
 
-        ggml_tensor * iw = build_lora_mm(layer.indexer_proj, x);
-        iw = ggml_scale(ctx0, iw, 1.0f / sqrtf(float(n_idx_dim * n_idx_head)));
-
-        // the backends' indexer kernels take 4, 16, 32 or 64 heads: pad the rest with heads of weight 0
-        int64_t n_pad = 0;
-        for (int64_t h : {4, 16, 32, 64}) {
-            if (h >= n_idx_head) {
-                n_pad = h - n_idx_head;
-                break;
+        // while the cache holds no more cells than the top-k, the top-k would select every cell and the selection
+        // mask would be the KQ mask: no scores, no top-k and no mask are made, and this block and the shared ones
+        // after it attend with the KQ mask, as dense attention over the whole cache
+        sel = nullptr;
+        if ((int64_t) mctx_idx->get_n_kv() > (int64_t) hparams.indexer_top_k) {
+            ggml_tensor * iq = build_norm(x, layer.indexer_q_norm, layer.indexer_q_norm_b, LLM_NORM, il);
+            iq = build_lora_mm(layer.indexer_attn_q_b, iq);
+            if (hparams.ml5_fp8_indexer) {
+                cb(iq, "indexer_q_pre_fp8", il);
+                iq = ggml_fp8_round(ctx0, iq, n_idx_dim, 1e-10f);
             }
+            iq = ggml_reshape_3d(ctx0, iq, n_idx_dim, n_idx_head, n_tokens);
+            cb(iq, "indexer_q", il);
+
+            ggml_tensor * iw = build_lora_mm(layer.indexer_proj, x);
+            iw = ggml_scale(ctx0, iw, 1.0f / sqrtf(float(n_idx_dim * n_idx_head)));
+
+            // the backends' indexer kernels take 4, 16, 32 or 64 heads: pad the rest with heads of weight 0
+            int64_t n_pad = 0;
+            for (int64_t h : {4, 16, 32, 64}) {
+                if (h >= n_idx_head) {
+                    n_pad = h - n_idx_head;
+                    break;
+                }
+            }
+            if (n_pad > 0) {
+                iq = ggml_pad(ctx0, iq, 0, n_pad, 0, 0);
+                iw = ggml_pad(ctx0, iw, n_pad, 0, 0, 0);
+            }
+            const int64_t n_idx_head_p = n_idx_head + n_pad;
+
+            ik = mctx_idx->get_k(ctx0, il);
+
+            const int64_t n_stream = ik->ne[3];
+            iq = ggml_view_4d(ctx0, iq, n_idx_dim, n_idx_head_p, n_tokens/n_stream, n_stream,
+                    iq->nb[1], iq->nb[2], iq->nb[3]/n_stream, 0);
+            iw = ggml_view_4d(ctx0, iw, n_idx_head_p, n_tokens/n_stream, 1, n_stream,
+                    iw->nb[1], iw->nb[2]/n_stream, iw->nb[2]/n_stream, 0);
+
+            ggml_tensor * kq_mask = inp_attn->self_attn_mask.raw;
+            if (kq_mask->type != GGML_TYPE_F16) {
+                kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F16);
+            }
+
+            ggml_tensor * score = ggml_lightning_indexer(ctx0, iq, ik, iw, kq_mask);
+            cb(score, "indexer_score", il);
+
+            const int64_t n_top_k = std::min<int64_t>(score->ne[0], hparams.indexer_top_k);
+            ggml_tensor * top_k = ggml_cont(ctx0, ggml_top_k(ctx0, score, n_top_k));
+            cb(top_k, "indexer_top_k", il);
+
+            sel = build_top_k_mask(inp_attn->self_attn_mask.raw, top_k, il);
+            cb(sel, "kq_mask_dsa", il);
         }
-        if (n_pad > 0) {
-            iq = ggml_pad(ctx0, iq, 0, n_pad, 0, 0);
-            iw = ggml_pad(ctx0, iw, n_pad, 0, 0, 0);
-        }
-        const int64_t n_idx_head_p = n_idx_head + n_pad;
-
-        ik = mctx_idx->get_k(ctx0, il);
-
-        const int64_t n_stream = ik->ne[3];
-        iq = ggml_view_4d(ctx0, iq, n_idx_dim, n_idx_head_p, n_tokens/n_stream, n_stream,
-                iq->nb[1], iq->nb[2], iq->nb[3]/n_stream, 0);
-        iw = ggml_view_4d(ctx0, iw, n_idx_head_p, n_tokens/n_stream, 1, n_stream,
-                iw->nb[1], iw->nb[2]/n_stream, iw->nb[2]/n_stream, 0);
-
-        ggml_tensor * kq_mask = inp_attn->self_attn_mask.raw;
-        if (kq_mask->type != GGML_TYPE_F16) {
-            kq_mask = ggml_cast(ctx0, kq_mask, GGML_TYPE_F16);
-        }
-
-        ggml_tensor * score = ggml_lightning_indexer(ctx0, iq, ik, iw, kq_mask);
-        cb(score, "indexer_score", il);
-
-        const int64_t n_top_k = std::min<int64_t>(score->ne[0], hparams.indexer_top_k);
-        ggml_tensor * top_k = ggml_cont(ctx0, ggml_top_k(ctx0, score, n_top_k));
-        cb(top_k, "indexer_top_k", il);
-
-        sel = build_top_k_mask(inp_attn->self_attn_mask.raw, top_k, il);
-        cb(sel, "kq_mask_dsa", il);
         *sel_io = sel;
     }
 
