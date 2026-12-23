@@ -158,14 +158,9 @@ static void parts_block(const char * label, const char * type) {
     snprintf(what, sizeof(what), "whole kernel %s, 1 column by the one-column form", type);
     parts_line(label, what, parts_cycles(8.0*parts_data::SUBS*4/2, [&] {
         for (int i = 0; i < 8; i++) {
-            const uint8_t * grp = g.grp + i*gbytes;
-            if constexpr (NPARTS == P5) {
-                group_dot1_p5_neon<SCALE>(grp, parts_data::SUBS, g.a[0], g.out[0] + ROWS*i);
-            } else if constexpr (NPARTS == U5) {
-                group_dot1_u5_neon<SCALE>(grp, parts_data::SUBS, g.a[0], g.out[0] + ROWS*i);
-            } else {
-                group_dot1_neon<NPARTS, SCALE>(grp, parts_data::SUBS, g.a[0], g.out[0] + ROWS*i);
-            }
+            // the form a product of one column takes in this text
+            float * const o = g.out[0] + ROWS*i;
+            group_dot_n<NPARTS, SCALE>(1, g.grp + i*gbytes, parts_data::SUBS, g.a, &o);
         }
         PARTS_KEEP(g.out);
     }));
