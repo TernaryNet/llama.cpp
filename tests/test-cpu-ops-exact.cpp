@@ -1438,6 +1438,71 @@ static void test_gdn_snapshots(int64_t S, int64_t Hk, int64_t Hv, int64_t T, int
     }
 }
 
+// the largest distance of a gate per channel of GATED_DELTA_NET from exp(g), in ulp
+static double gdn_gate_ulps = 0.0;
+
+// The gate per channel is exp(g) with the build's exp (a vector exp where there is one), so its last bits are the
+// build's. The gates are read out of the library: with keys and values of zero and a state of ones, a token leaves
+// its gates in every row of the state. Eight gate values repeat along a row, shifted from head to head. Each must
+// be within GDN_GATE_ULPS ulp of exp(g), exactly 1 for g = 0 and exactly 0 for g = -inf, and have the same bits at
+// every place of a row, in rows of every length (whole vector steps or not, shorter than a vector: the two forms of
+// the op and the end of a row), in every head and at every thread count.
+static const double GDN_GATE_ULPS = 4.0;
+
+static void test_gdn_gates() {
+    static const float base[8] = { 0.0f, -std::numeric_limits<float>::infinity(), -0.3125f, -1.7f, -10.25f, 0.4f, -60.5f, 2.75f };
+    case_begin("gated_delta_net gates");
+    std::vector<float> first;
+    for (int64_t S : { 128, 5, 16, 24, 32, 64, 100, 129, 131, 256 }) {
+        const int64_t Hv = 3;
+        gdn_case c;
+        c.S = S; c.Hk = 1; c.Hv = Hv; c.T = 1; c.B = 1; c.kda = true;
+        c.q.assign(S, 0.0f);
+        c.k.assign(S, 0.0f);
+        c.v.assign(S*Hv, 0.0f);
+        c.beta.assign(Hv, 1.0f);
+        c.state.assign(S*S*Hv, 1.0f);
+        c.g.resize(S*Hv);
+        for (int64_t h = 0; h < Hv; h++) {
+            for (int64_t i = 0; i < S; i++) {
+                c.g[i + S*h] = base[(i + 3*h) % 8];
+            }
+        }
+        const std::string name = format("gated_delta_net gates S=%lld", (long long) S);
+        for (int nth : THREADS) {
+            const std::vector<float> out = gdn_run(c, nth);
+            if ((int64_t) out.size() != S*Hv + S*S*Hv) {
+                check(false, name + ": the size of the output");
+                continue;
+            }
+            // the outputs of the token [S, Hv], then the state [S, S, Hv]
+            const float * st = out.data() + S*Hv;
+            if (first.empty()) {
+                first.assign(st, st + 8);
+                check(first[0] == 1.0f, name + ": exp(0) is 1");
+                check(first[1] == 0.0f, name + ": exp(-inf) is 0");
+                double max_ulps = 0.0;
+                for (int e = 2; e < 8; e++) {
+                    const double want = exp((double) base[e]);
+                    const double ulp  = ldexp(1.0, ilogb(want) - 23);
+                    max_ulps = std::max(max_ulps, fabs((double) first[e] - want)/ulp);
+                }
+                check(max_ulps <= GDN_GATE_ULPS, name + format(": a gate is %.2f ulp from exp(g) (the bound is %.0f)", max_ulps, GDN_GATE_ULPS));
+                gdn_gate_ulps = std::max(gdn_gate_ulps, max_ulps);
+            }
+            bool same = true;
+            for (int64_t h = 0; h < Hv; h++) {
+                for (int64_t j = 0; j < S; j++) {
+                    for (int64_t i = 0; i < S; i++) {
+                        same = same && memcmp(st + i + S*(j + S*h), &first[(i + 3*h) % 8], sizeof(float)) == 0;
+                    }
+                }
+            }
+            check(same, name + format(": a gate has the same bits at every place threads=%d", nth));
+        }
+    }
+}
+
 // The case with one more element in every row and column of the state and in every vector, all of them zero. The
 // larger head size is no whole number of vector steps, so it runs through the vector functions, which add the
 // product of the last element after the sum of the others: no sum changes. The state must have the same bits, and
@@ -2525,6 +2590,8 @@ int main(int argc, char ** argv) {
             test_gdn_zero_rows(S, 9, kda, 0, false, 1, "zero");
         }
     }
+    // no random values: the cases after it keep theirs
+    test_gdn_gates();
 
     // (after every other case: the cases above keep their random values, and their hashes, from build to build)
     //              D  H Hkv   N  NKV B  f16    mask softcap
@@ -2718,6 +2785,7 @@ int main(int argc, char ** argv) {
     }
 
     if (!print_hashes) {
+        printf("gates per channel of GATED_DELTA_NET: at most %.2f ulp from exp(g)\n", gdn_gate_ulps);
         printf("gates of the gated DSV4_HC_PRE: at most %.2f ulp from 1/(1 + exp(-g))\n", hc_gate_ulps);
         printf("TANH: at most %.2f ulp from the exact value, SIGMOID: %.2f\n", unary_ulps[0], unary_ulps[1]);
 #if defined(__APPLE__)
