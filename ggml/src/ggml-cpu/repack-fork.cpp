@@ -710,20 +710,35 @@ struct read_order {
     }
 };
 
-// called when sub-block s of the i-th of the nb groups, sb, is read
+// What a thread asks for while it reads sub-block s of the i-th of the nb groups, sb. A request holds one of the core's buffers
+// for lines on their way to L1 (16 in a Golden Cove core), and the loads behind it wait when all of them are taken. So the
+// kernels ask in each step of a sub-block's work for a part of the lines; up to 16 lines they ask for in the first step.
 template <size_t SB_BYTES, bool L2>
-static FORK_INLINE void fetch_ahead(const read_order & o, const uint8_t * sb, int64_t i, int64_t s) {
-    if (const uint8_t * p = o.after(o.l1, sb, i, s)) {
-        for (size_t n = 0; n < SB_BYTES; n += 64) {
-            _mm_prefetch((const char *) p + n, _MM_HINT_T0);
+struct lines_ahead {
+    const uint8_t * p1 = nullptr;
+    const uint8_t * p2 = nullptr;
+
+    FORK_INLINE lines_ahead() {}
+    FORK_INLINE lines_ahead(const read_order & o, const uint8_t * sb, int64_t i, int64_t s) :
+        p1(o.after(o.l1, sb, i, s)), p2(L2 ? o.after(o.l2, sb, i, s) : nullptr) {}
+
+    // in step k of n
+    FORK_INLINE void ask(int k, int n) const {
+        constexpr int LINES = (int) ((SB_BYTES + 63)/64);
+        const int parts = LINES > 16 ? n : 1;
+        const int l0 = LINES*std::min(k, parts)/parts, l1 = LINES*std::min(k + 1, parts)/parts;
+        if (p1 != nullptr) {
+            for (int l = l0; l < l1; l++) {
+                _mm_prefetch((const char *) p1 + 64*l, _MM_HINT_T0);
+            }
+        }
+        if (p2 != nullptr) {
+            for (int l = l0; l < l1; l++) {
+                _mm_prefetch((const char *) p2 + 64*l, _MM_HINT_T1);
+            }
         }
     }
-    if (const uint8_t * p = L2 ? o.after(o.l2, sb, i, s) : nullptr) {
-        for (size_t n = 0; n < SB_BYTES; n += 64) {
-            _mm_prefetch((const char *) p + n, _MM_HINT_T1);
-        }
-    }
-}
+};
 
 // The sums of a block of groups and columns are stored when the block is done, a few lines each to places that are far
 // apart. A tile (n_g groups from g, n columns) asks for its lines when it computes the block's first sub-block
@@ -1084,8 +1099,9 @@ static FORK_NOINLINE void group_dot1(const uint8_t * grp, int64_t nsub, const ac
     __m512 acc = _mm512_setzero_ps();
     for (int64_t s = 0; s < nsub; s++) {
         const uint8_t * sb = grp + s*SB_BYTES;
+        lines_ahead<SB_BYTES, true> ahead;
         if constexpr (ASK) {
-            fetch_ahead<SB_BYTES, true>(order, sb, 0, s);
+            ahead = { order, sb, 0, s };
         }
         __m512 D[2];
         sub_scales<SCALE>(sb, D);
@@ -1094,8 +1110,10 @@ static FORK_NOINLINE void group_dot1(const uint8_t * grp, int64_t nsub, const ac
         for (int k = 0; k < 2; k++) {
             const act_chunk * a = act + 4*s + 2*k;
             __m512i W[1][2][8];
+            ahead.ask(2*k, 4);
             decode_pair<NPARTS, SCALE>(sb, k, W[0]);
             chunk_dot<1, 1, 2>(W, &a, 0, fsum);
+            ahead.ask(2*k + 1, 4);
             chunk_dot<1, 1, 2>(W, &a, 1, fsum);
             if (k == 1 || SCALE == SC_F16X2) {
                 acc        = _mm512_fmadd_ps(fsum[0][0], D[k], acc);
@@ -1167,14 +1185,17 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                     __m512 D[2][TILE_NG];
                     for (int i = 0; i < n_g; i++) {
                         const uint8_t * sb = grp + (g + i)*gbytes + s*SB_BYTES;
+                        lines_ahead<SB_BYTES, true> ahead;
                         if (kb == 0 && ask) {
-                            fetch_ahead<SB_BYTES, true>(order, sb, g + i - gb, s);
+                            ahead = { order, sb, g + i - gb, s };
                         }
                         __m512 d[2];
                         sub_scales<SCALE>(sb, d);
                         D[0][i] = d[0];
                         D[1][i] = d[1];
+                        ahead.ask(0, 2);
                         decode_pair<NPARTS, SCALE>(sb, 0, W[i]);
+                        ahead.ask(1, 2);
                         decode_pair<NPARTS, SCALE>(sb, 1, W[i] + 2);
                     }
                     const digit_tile_fn * fn = k_tiles.of(n_g);
@@ -3054,14 +3075,16 @@ static FORK_NOINLINE void group_dot1_2(const uint8_t * grp, int64_t nsub, const 
     __m256 acc[2] = { _mm256_setzero_ps(), _mm256_setzero_ps() };
     for (int64_t s = 0; s < nsub; s++) {
         const act_chunk * a = act + 4*s;
+        lines_ahead<SB_BYTES, NPARTS == U5> ahead;
         if constexpr (ASK) {
-            fetch_ahead<SB_BYTES, NPARTS == U5>(order, grp + s*SB_BYTES, 0, s);
+            ahead = { order, grp + s*SB_BYTES, 0, s };
         }
         __m256 D[2][2];
         sub_scales2<SCALE>(grp + s*SB_BYTES, D);
         __m256 fsum[1][2] = { { _mm256_setzero_ps(), _mm256_setzero_ps() } };
         for (int c = 0; c < 4; c++) {
             __m256i Wc[8][2];
+            ahead.ask(c, 4);
             decode_chunk2<NPARTS, SCALE>(grp + s*SB_BYTES, c, Wc);
             chunk_dot2<1, depth16(NPARTS)>(Wc, &a, c, fsum);
             if (c == 3 || (SCALE == SC_F16X2 && c == 1)) {
@@ -3141,12 +3164,14 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
             for (int64_t s = 0; s < nsub; s++) {
                 for (int64_t g = gb; g < ge; g++) {
                     const uint8_t * sb = grp + g*gbytes + s*SB_BYTES;
+                    lines_ahead<SB_BYTES, NPARTS == U5> ahead;
                     if (kb == 0 && ask) {
-                        fetch_ahead<SB_BYTES, NPARTS == U5>(order, sb, g - gb, s);
+                        ahead = { order, sb, g - gb, s };
                     }
                     __m256 D[2][2];
                     sub_scales2<SCALE>(sb, D);
                     for (int c = 0; c < 4; c++) {
+                        ahead.ask(c, 4);
                         decode_chunk2<NPARTS, SCALE>(sb, c, W[c]);
                     }
                     for (int j = jb; j < je; ) {
