@@ -367,31 +367,48 @@ static const uint16_t * qh_lut() {
     return lut.data();
 }
 
-// the bit of a P5 chunk's masks that holds pair j of row r: the kernels' byte lane of weights 24 + j / 28 + j of row r
-static int p5_lane(int r, int j) {
+// the first of the 4 bits of a P5 chunk's masks that hold the pairs of row r: the kernels' byte lane of its weight 24 / 28
+static int p5_lane(int r) {
 #if defined(GGML_FORK_REPACK_512) || defined(GGML_FORK_REPACK_NEON)
-    return 4*r + j;
+    return 4*r;
 #else
     // the AVX2 row halves: rows 0-3 and 8-11, then rows 4-7 and 12-15
-    return 32*((r >> 2) & 1) + 16*(r >> 3) + 4*(r & 3) + j;
+    return 32*((r >> 2) & 1) + 16*(r >> 3) + 4*(r & 3);
 #endif
 }
 
-// row r of a P5_1 sub-block (its 38 code bytes) into the 16-row part at pd
-static void repack_p5_row(uint8_t * pd, int r, const uint8_t * qs) {
-    uint64_t h = 0;
-    memcpy(&h, qs + 32, 6);
-    for (int c = 0; c < 4; c++) {
-        uint8_t * cd = pd + P5_CHUNK*c;
-        memcpy(cd + 4*r,      qs + 8*c,     4);
-        memcpy(cd + 64 + 4*r, qs + 8*c + 4, 4);
-        for (int j = 0; j < 4; j++) {
-            const int t = (int) ((h >> (12*c + 3*j)) & 7);
-            const int l = p5_lane(r, j);
-            for (int k = 0; k < 3; k++) {
-                uint8_t & b = cd[128 + 8*k + l/8];
-                b = (uint8_t) ((b & ~(1 << (l % 8))) | (((t >> k) & 1) << (l % 8)));
+// sub-block s of 16 rows of P5_1 (the first at row0, rsz bytes each) into the P5 sub-block at sb
+static void repack_p5_sub(const uint8_t * row0, size_t rsz, int64_t s, uint8_t * sb) {
+    uint8_t * pd = sb + scale_bytes(SC_F16);
+    uint64_t mask[3][4] = {};
+    for (int r = 0; r < ROWS; r++) {
+        sub_src ss;
+        get_sub(GGML_TYPE_P5_1, row0 + r*rsz, s, ss);
+        memcpy(sb + 2*r, ss.scale, 2);
+        const uint8_t * qs = ss.qs[0];
+        for (int c = 0; c < 4; c++) {
+            memcpy(pd + P5_CHUNK*c + 4*r,      qs + 8*c,     4);
+            memcpy(pd + P5_CHUNK*c + 64 + 4*r, qs + 8*c + 4, 4);
+        }
+        // 16 pairs of 3 bits, four a chunk
+        uint32_t h0;
+        uint16_t h1;
+        memcpy(&h0, qs + 32, 4);
+        memcpy(&h1, qs + 36, 2);
+        const uint64_t h = h0 | (uint64_t) h1 << 32;
+        for (int k = 0; k < 3; k++) {
+            // bit k of every pair: those of chunk c go to bits 12c .. 12c + 3
+            uint64_t x = (h >> k) & 0x249249249249ull;
+            x = (x | x >> 2) & 0x0C30C30C30C3ull;
+            x = (x | x >> 4) & 0x00F00F00F00Full;
+            for (int c = 0; c < 4; c++) {
+                mask[k][c] |= ((x >> 12*c) & 15) << p5_lane(r);
             }
+        }
+    }
+    for (int c = 0; c < 4; c++) {
+        for (int k = 0; k < 3; k++) {
+            memcpy(pd + P5_CHUNK*c + 128 + 8*k, &mask[k][c], 8);
         }
     }
 }
@@ -528,6 +545,10 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
             for (int64_t s = 0; s < nsub; s++) {
                 uint8_t * sb = gd + s*sb_bytes;
                 memset(sb + sc_bytes + part_bytes(td.nparts), 0, pad_bytes(td.nparts));
+                if (td.nparts == P5) {
+                    repack_p5_sub(tmp.data(), rsz, s, sb);
+                    continue;
+                }
                 if (td.nparts == U5) {
                     repack_u5_sub(t->type, tmp.data(), rsz, s, sb);
                     continue;
@@ -546,9 +567,6 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
                             memcpy(sb + 2*r,          ss.scale,     2);
                             memcpy(sb + 2*ROWS + 2*r, ss.scale + 2, 2);
                             break;
-                    }
-                    if (td.nparts == P5) {
-                        repack_p5_row(sb + sc_bytes, r, ss.qs[0]);
                     }
                     for (int p = 0; p < td.nparts; p++) {
                         uint8_t * pd = sb + sc_bytes + p*PART_BYTES;
