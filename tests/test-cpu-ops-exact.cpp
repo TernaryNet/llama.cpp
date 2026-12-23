@@ -280,7 +280,8 @@ static void test_hc_post(int64_t n_embd, int64_t hc, int64_t T, bool with_comb, 
                 ggml_reshape_2d(g.ctx, g.tensor(post, hc, T), hc, T),
                 with_comb ? ggml_reshape_3d(g.ctx, g.tensor(comb, hc, hc, T), hc, hc, T) : nullptr);
         if (inplace) {
-            out->data = out->src[1]->data;
+            out->view_src = out->src[1];
+            out->data     = out->src[1]->data;
         }
         check(same_bits(g.run(out, nth), ref), name + format(" threads=%d", nth));
     }
