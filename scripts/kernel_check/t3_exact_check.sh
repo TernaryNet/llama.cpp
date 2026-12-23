@@ -10,8 +10,9 @@
 #   OUT_DIR    what is kept: logs/, summary.json
 #   WORK_DIR   scratch: both builds
 #
-# Environment: DEADLINE_S (default 4200), JOBS, CUDA_ARCH, NVCC; BEFORE, the commit compared against (default the one
-# that adds the test alone); GGML_CUDA=OFF and TRIAL_BACKEND=CPU for a dry run on a desk with no card.
+# Environment: DEADLINE_S (default 4200), JOBS, CUDA_ARCH, NVCC; BEFORE, the commit compared against (default the
+# release parent's kernels with this branch's MUL_MAT_EXACT, branch t3-mmvq-signed-1-before); GGML_CUDA=OFF and
+# TRIAL_BACKEND=CPU for a dry run on a desk with no card.
 set -uo pipefail
 fork=$(cd "${1:?fork dir}" && pwd); out=${2:?out dir}; work=${3:?work dir}
 mkdir -p "$out/logs" "$work"
@@ -23,7 +24,7 @@ summary="$out/summary.json"
 echo '{}' > "$summary"
 GGML_CUDA=${GGML_CUDA:-ON}
 backend=${TRIAL_BACKEND:-CUDA0}
-BEFORE=${BEFORE:-da6fca9feb36de0cbfe13db3061b0eac1a3e8e22}
+BEFORE=${BEFORE:-ddc056892b3e8221fbada78519d04e0d2f8e17ca}
 FORK_REPO=https://github.com/TernaryNet/llama.cpp
 
 note() { # key value(json)
