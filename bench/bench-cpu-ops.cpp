@@ -263,9 +263,16 @@ struct product {
     int64_t              n_used;    // experts a token
     std::vector<int64_t> tokens;
     const char *         note = ""; // the end of the name ("mem": a matrix that no cache holds)
+    int64_t              n_group = 0;   // not 0: a weight in groups (MUL_MAT of a stack of n_group matrices by b's
+                                        // columns of each group, b a permuted view as a model has it)
+    bool                 plain = false; // the weight in a plain buffer: the dot product of its type a row and a column
 };
 
 static std::string product_name(const product & p, int64_t n_tok) {
+    if (p.n_group != 0) {
+        return fmt("mul_mat %s %lldx%lld groups=%lld tok=%lld%s", ggml_type_name(p.type), (long long) p.n_in, (long long) p.n_out,
+                   (long long) p.n_group, (long long) n_tok, p.plain ? " plain" : "");
+    }
     if (p.n_expert == 0) {
         return fmt("mul_mat %s %lldx%lld tok=%lld%s%s", ggml_type_name(p.type), (long long) p.n_in, (long long) p.n_out, (long long) n_tok,
                    p.note[0] ? " " : "", p.note);
@@ -284,9 +291,11 @@ static void run_product(const product & p, ggml_backend_buffer_type_t repack) {
     }
     std::mt19937 rng(1234);
     ggml_context * cw = new_context(4);
-    ggml_tensor * w = p.n_expert ? ggml_new_tensor_3d(cw, p.type, p.n_in, p.n_out, p.n_expert) : ggml_new_tensor_2d(cw, p.type, p.n_in, p.n_out);
+    // the matrices of the weight: an expert each, a group each, or one
+    const int64_t n_mat = p.n_expert ? p.n_expert : p.n_group;
+    ggml_tensor * w = n_mat ? ggml_new_tensor_3d(cw, p.type, p.n_in, p.n_out, n_mat) : ggml_new_tensor_2d(cw, p.type, p.n_in, p.n_out);
     // float weights have no repacked form: they stay in a plain buffer
-    const bool plain = is_float_type(p.type);
+    const bool plain = p.plain || is_float_type(p.type);
     ggml_backend_buffer_t bw = ggml_backend_alloc_ctx_tensors_from_buft(cw, plain ? ggml_backend_cpu_buffer_type() : repack);
     if (!plain && w->extra == nullptr) {
         // The weights then stay as they are, in a plain buffer (the repack buffer takes only tensors it has a form
@@ -295,7 +304,7 @@ static void run_product(const product & p, ggml_backend_buffer_type_t repack) {
         ggml_backend_buffer_free(bw);
         ggml_free(cw);
         cw = new_context(4);
-        w  = p.n_expert ? ggml_new_tensor_3d(cw, p.type, p.n_in, p.n_out, p.n_expert) : ggml_new_tensor_2d(cw, p.type, p.n_in, p.n_out);
+        w  = n_mat ? ggml_new_tensor_3d(cw, p.type, p.n_in, p.n_out, n_mat) : ggml_new_tensor_2d(cw, p.type, p.n_in, p.n_out);
         bw = ggml_backend_alloc_ctx_tensors_from_buft(cw, ggml_backend_cpu_buffer_type());
     }
     {
@@ -308,7 +317,9 @@ static void run_product(const product & p, ggml_backend_buffer_type_t repack) {
             std::mt19937 rng_in(99 + (uint32_t) n_tok);
             ggml_context * ci = new_context(8);
             ggml_context * cg = new_context(16);
-            ggml_tensor * x   = p.n_expert ? ggml_new_tensor_3d(ci, GGML_TYPE_F32, p.n_in, 1, n_tok) : ggml_new_tensor_2d(ci, GGML_TYPE_F32, p.n_in, n_tok);
+            ggml_tensor * x   = p.n_expert ? ggml_new_tensor_3d(ci, GGML_TYPE_F32, p.n_in, 1, n_tok) :
+                                p.n_group  ? ggml_new_tensor_3d(ci, GGML_TYPE_F32, p.n_in, p.n_group, n_tok) :
+                                             ggml_new_tensor_2d(ci, GGML_TYPE_F32, p.n_in, n_tok);
             ggml_tensor * ids = p.n_expert ? ggml_new_tensor_2d(ci, GGML_TYPE_I32, p.n_used, n_tok) : nullptr;
             ggml_backend_buffer_t bi = ggml_backend_alloc_ctx_tensors_from_buft(ci, ggml_backend_cpu_buffer_type());
 
@@ -337,7 +348,10 @@ static void run_product(const product & p, ggml_backend_buffer_type_t repack) {
                 }
                 ggml_backend_tensor_set(ids, iv.data(), 0, ggml_nbytes(ids));
             }
-            time_output(name, cg, ids ? ggml_mul_mat_id(cg, w, x, ids) : ggml_mul_mat(cg, w, x));
+            // a weight in groups: the groups of a token side by side in memory, the product over the columns of a group
+            time_output(name, cg, ids       ? ggml_mul_mat_id(cg, w, x, ids) :
+                                  p.n_group ? ggml_mul_mat(cg, w, ggml_permute(cg, x, 0, 2, 1, 3)) :
+                                              ggml_mul_mat(cg, w, x));
             ggml_backend_buffer_free(bi);
             ggml_free(cg);
             ggml_free(ci);
@@ -410,6 +424,11 @@ static void run_products() {
         { GGML_TYPE_BF16,  5632,   120,   0, 0, { 512, 1 } },
         { GGML_TYPE_F32,   5120,   384,   0, 0, { 512, 1 } },
         { GGML_TYPE_F32,  20480,    24,   0, 0, { 512, 1 } },
+        // a weight in 8 groups (rows 4096 wide, 1024 rows a group), repacked and in a plain buffer
+        { GGML_TYPE_U27_1, 4096,  1024,   0, 0, { 512, 8, 1 }, "", 8 },
+        { GGML_TYPE_U27_1, 4096,  1024,   0, 0, { 64, 1 }, "", 8, true },
+        // an expert stack in the same type (16 experts of 2048 x 512, 4 a token)
+        { GGML_TYPE_U27_1, 2048,   512,  16, 4, { 64, 8, 1 } },
         // a head of many rows at one token
         { GGML_TYPE_Q6_K,  5120, 16384,   0, 0, { 1 } },
         { GGML_TYPE_BF16,  7168, 16384,   0, 0, { 1 } },
