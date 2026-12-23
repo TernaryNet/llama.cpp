@@ -11575,6 +11575,26 @@ static GGML_MADD_NOINLINE float ggml_mul_rounded_f32(const float a, const float 
 }
 #endif
 
+// one multiply-add of floats by the rule above: a*b + sum
+static inline float ggml_madd_f32(const float a, const float b, const float sum) {
+#if defined(GGML_MADD_VEC) && defined(__FMA__)
+    return _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(a), _mm_set_ss(b), _mm_set_ss(sum)));
+#elif defined(GGML_MADD_VEC) && !defined(__AVX512F__) && (defined(__AVX__) || defined(__SSE3__))
+    return _mm_cvtss_f32(_mm_add_ss(_mm_mul_ss(_mm_set_ss(a), _mm_set_ss(b)), _mm_set_ss(sum)));
+#elif defined(GGML_MADD_VEC) && defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA)
+    return vgetq_lane_f32(vfmaq_f32(vdupq_n_f32(sum), vdupq_n_f32(a), vdupq_n_f32(b)), 0);
+#elif defined(GGML_MADD_VEC)
+    // the vector multiply-add with the values in every lane
+    float lanes[GGML_F32_EPR];
+    GGML_F32_VEC_STORE(lanes, GGML_F32_VEC_FMA(GGML_F32_VEC_SET1(sum), GGML_F32_VEC_SET1(a), GGML_F32_VEC_SET1(b)));
+    return lanes[0];
+#elif defined(GGML_MADD_FMAF)
+    return fmaf(a, b, sum);
+#else
+    return sum + ggml_mul_rounded_f32(a, b);
+#endif
+}
+
 // ggml_compute_forward_ssm_conv
 
 // tokens from which the rows are worked on in blocks, and the rows and tokens of a block
@@ -15097,9 +15117,6 @@ void ggml_compute_forward_lightning_indexer(
     const int ith = params->ith;
     const int nth = params->nth;
 
-    // (temporary) buffer for K converted to float
-    float * k_row_f32 = (float *) params->wdata + ith*(1*n_embd + CACHE_LINE_SIZE_F32);
-
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
 
@@ -15107,29 +15124,66 @@ void ggml_compute_forward_lightning_indexer(
     const int ir0 = dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
 
+    // The keys are taken in chunks, every token through a chunk: a key is converted to float once a chunk and not
+    // once a token (F16 and BF16 keys with the backend's own conversion), and only if a token sees it. F32 keys are
+    // read in place, one chunk for all of them. The chunk is this thread's work memory.
+    const bool k_is_f32 = k->type == GGML_TYPE_F32;
+    const int  n_chunk  = k_is_f32 ? MAX(1, ir1 - ir0) : GGML_LIGHTNING_INDEXER_KEYS(n_embd);
+    float    * k_chunk  = (float *) GGML_LIGHTNING_INDEXER_WORK_AT(params->wdata, ith, n_embd);
+
+    // A cell that the mask hides (-inf) gets -inf without its dot products, and a head of weight 0 is left out (a
+    // model pads its heads with such heads up to a count that the backends have kernels for). With finite dot
+    // products and weights both give the bits of the full sum: the score starts at +0, adding a zero of either sign
+    // leaves it as it is, and a finite score plus -inf is -inf. (An infinite dot product, or a weight that is not
+    // finite at a hidden cell, gives NaN in the full sum and does not here.)
+    // The sum over the heads is one multiply-add a head, by the rule stated in front of SSM_CONV.
     for (int s = 0; s < n_stream; ++s) {
-        for (int t = 0; t < n_tokens; ++t) {
-            const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
-            const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
-            float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
-            for (int ik = ir0; ik < ir1; ++ik) {
-                char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
-                if (k_to_float) {
-                    k_to_float(k_row, k_row_f32, n_embd);
-                } else {
-                    k_row_f32 = (float *) k_row;
+        for (int ic = ir0; ic < ir1; ic += n_chunk) {
+            const int nk = MIN(n_chunk, ir1 - ic);
+            bool k_done[GGML_LIGHTNING_INDEXER_KEYS_MAX];
+            for (int j = 0; j < GGML_LIGHTNING_INDEXER_KEYS_MAX; ++j) {
+                k_done[j] = false;
+            }
+            for (int t = 0; t < n_tokens; ++t) {
+                const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
+                const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
+                float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
+                for (int j = 0; j < nk; ++j) {
+                    const int ik = ic + j;
+                    const float mask = GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                    if (mask == -INFINITY) {
+                        dst_row[ik] = mask;
+                        continue;
+                    }
+                    const char  * k_row = (const char *) k->data + ik*nbk2 + s*nbk3;
+                    const float * k_f32 = (const float *) k_row;
+                    if (!k_is_f32) {
+                        float * k_cnv = k_chunk + (size_t) j*n_embd;
+                        if (!k_done[j]) {
+                            switch (k->type) {
+                                case GGML_TYPE_F16:  ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) k_row, k_cnv, n_embd); break;
+                                case GGML_TYPE_BF16: ggml_cpu_bf16_to_fp32((const ggml_bf16_t *) k_row, k_cnv, n_embd); break;
+                                default:             k_to_float(k_row, k_cnv, n_embd);                                   break;
+                            }
+                            k_done[j] = true;
+                        }
+                        k_f32 = k_cnv;
+                    }
+                    float score = 0.0f;
+                    for (int h = 0; h < n_head; ++h) {
+                        if (w_row[h] == 0.0f) {
+                            continue;
+                        }
+                        // dot product of q and k for head h
+                        float qk = 0.0f;
+                        const float * q_row = (float *) ((char *) q->data + h*nbq1 + t*nbq2 + s*nbq3);
+                        ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, k_f32, 0, 1);
+                        // ReLU and weights (prescaled)
+                        score = ggml_madd_f32(MAX(qk, 0.0f), w_row[h], score);
+                    }
+                    // apply mask
+                    dst_row[ik] = score + mask;
                 }
-                float score = 0.0f;
-                for (int h = 0; h < n_head; ++h) {
-                    // dot product of q and k for head h
-                    float qk = 0.0f;
-                    const float * q_row = (float *) ((char *) q->data + h*nbq1 + t*nbq2 + s*nbq3);
-                    ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, k_row_f32, 0, 1);
-                    // ReLU and weights (prescaled)
-                    score += MAX(qk, 0.0f) * w_row[h];
-                }
-                // apply mask
-                dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
             }
         }
     }
