@@ -1152,12 +1152,10 @@ static inline int32x4_t start_get(const start_s32 & s) {
 #endif
 static constexpr int64_t AHEAD = FORK_NEON_AHEAD;
 
-// how a thread reads its weights: groups of nsub sub-blocks up to end, nb groups at a time, a sub-block of each in turn;
-// then the groups at then (null: not known)
+// how a thread reads its weights: groups of nsub sub-blocks up to end, nb groups at a time, a sub-block of each in turn
 struct read_order {
     int64_t         gbytes, nb, nsub;
     const uint8_t * end;
-    const uint8_t * then;
 };
 
 // The requests that go with one sub-block: K lines with each chunk, the others before the first
@@ -1165,13 +1163,13 @@ template <int NPARTS, size_t SB_BYTES>
 struct ask_lines {
     static constexpr bool ON = AHEAD > 0 && (NPARTS == U5 || NPARTS == 1);
     static constexpr int  N  = (SB_BYTES + 63)/64, K = N/4;
-    const uint8_t * p;  // where the sub-block is that comes so much later; not known: the one at hand
+    const uint8_t * p;  // where the sub-block is that comes so much later; past the end: the one at hand
 
     FORK_INLINE ask_lines(const read_order & o, const uint8_t * sb, int64_t s) : p(sb) {
         if constexpr (ON) {
             constexpr int64_t n = (AHEAD + SB_BYTES - 1)/SB_BYTES*SB_BYTES;
             const uint8_t * q = o.nb == 1 ? sb + n : sb + SB_BYTES + (s + 1 < o.nsub ? 0 : (o.nb - 1)*o.gbytes);
-            p = q < o.end ? q : o.then != nullptr ? o.then + (q - o.end) : sb;
+            p = q < o.end ? q : sb;
             for (int i = 4*K; i < N; i++) {
                 __builtin_prefetch(p + 64*i, 0, 2);
             }
@@ -2217,7 +2215,7 @@ template <int NPARTS, int SCALE>
 static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     const int64_t GB = nc == 1 ? 1 : group_block(std::min(nc, COL_BLOCK), nsub);
-    const read_order order = { (int64_t) gbytes, GB, nsub, grp + (ng - 1)*gbytes + nsub*SB_BYTES, nullptr };
+    const read_order order = { (int64_t) gbytes, GB, nsub, grp + (ng - 1)*gbytes + nsub*SB_BYTES };
     if (nc == 1) {
         groups_dot1_neon<NPARTS, SCALE>(ng, grp, gbytes, nsub, act[0], out[0], order);
         return;
@@ -2286,7 +2284,7 @@ template <int NPARTS, int SCALE>
 static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     const int64_t GB = nc == 1 ? 1 : group_block(std::min(nc, COL_BLOCK), nsub);
-    const read_order order = { (int64_t) gbytes, GB, nsub, grp + (ng - 1)*gbytes + nsub*SB_BYTES, nullptr };
+    const read_order order = { (int64_t) gbytes, GB, nsub, grp + (ng - 1)*gbytes + nsub*SB_BYTES };
     if (nc == 1) {
         groups_dot1_neon<NPARTS, SCALE>(ng, grp, gbytes, nsub, act[0], out[0], order);
         return;
