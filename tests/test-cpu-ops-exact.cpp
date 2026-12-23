@@ -1,6 +1,12 @@
 // CPU paths of DSV4_HC_PRE, DSV4_HC_POST, SSM_CONV, RMS_NORM and GATED_DELTA_NET against references that write out
 // the order of their float operations, bit for bit (memcmp), at thread counts from 1 to 16.
 //
+// MUL_MAT with the hint that its matrix is a Hadamard matrix runs a fast Walsh-Hadamard transform over each row: the
+// row times 1/sqrt(n), then passes of sums and differences of elements 1, 2, 4, ... apart. The reference does one pass
+// after the other in scalar code: a kernel that takes several passes at a time has to do the same additions. Every
+// power of two from 1 to 8192, single and half precision inputs of very different sizes, rows with gaps between them,
+// zeros of both signs.
+//
 // The hyper-connection ops take their sums in stream order, one multiply-add a stream (sum = a*b + sum). A build
 // that has an instruction for a fused multiply-add (AVX-512, AVX or SSE3 with FMA, Arm with FMA, ...) fuses every
 // one of them (one rounding); a build that has none rounds the product and then adds. Which of the two the library
@@ -42,8 +48,9 @@
 // ADD, SUB, MUL and DIV give each element the operation on the two values converted to float, rounded once, and once
 // more where the output is in half precision. src1 with one element a row (an expert's output times its weight) has a loop
 // of its own: rows of one element up to several vectors, src1 broadcast over rows and higher dimensions, a strided src1,
-// in place. A few cases with a whole row or with two elements that repeat along it. On Apple the quotients of
-// single-precision tensors may be vDSP's, which are not always the rounded ones: they get a few ulp.
+// in place. Whole rows with the output beside the sources, in the place of src0 and in the place of src1 (loops of their
+// own too), and a few cases with two elements that repeat along the row. On Apple the quotients of single-precision
+// tensors may be vDSP's, which are not always the rounded ones: they get a few ulp.
 //
 // GATED_DELTA_NET's dot products are vector code whose order of additions depends on the vector width, so its exact
 // cases use values that make every operation exact (small integers, one-hot keys, power-of-two betas, gates of 0
@@ -78,6 +85,10 @@
 // float can tell the result from its limit), have the exact value at zeros and infinities, keep a NaN, and give an
 // element the same bits wherever it is: rows of 1 to 70 elements, with and without elements between the rows, in
 // place, at every thread count.
+//
+// ABS, SGN, NEG, STEP, RELU, SQR, SQRT, FLOOR, CEIL and TRUNC have one right value for every element. In the place of
+// their source they run through a loop of their own: rows of one element up to many vectors, in single and in half
+// precision, with the output beside the source and in its place.
 //
 // CONT and CONCAT of tensors with permuted dimensions copy the bits (random ones, of 1, 2, 4 and 8 bytes): rows and
 // columns that are and are not whole blocks of a transposition in vectors. IM2COL is compared with its definition: one and
@@ -361,6 +372,65 @@ static void probe_madd() {
 #endif
     if (!print_hashes) {
         printf("multiply-add of the sums: %s\n", fused ? "fused" : "product rounded, then added");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// MUL_MAT with GGML_HINT_SRC0_IS_HADAMARD
+
+// x [n, n1, n2, n3]. With a gap, x is a view of a tensor that has gap more elements in dim 0, one more row in dim 1 and one more
+// slice in dim 2
+static void test_fwht(ggml_type type, int64_t n, int64_t n1, int64_t n2, int64_t n3, int64_t gap, bool zeros = false) {
+    const std::string name = format("fwht %s [%lld, %lld, %lld, %lld] gap=%lld%s", ggml_type_name(type), (long long) n, (long long) n1,
+                                    (long long) n2, (long long) n3, (long long) gap, zeros ? " zeros" : "");
+    case_begin(name);
+
+    const int64_t m0 = n + gap, m1 = n1 + (gap > 0), m2 = n2 + (gap > 0);
+    std::vector<float> x = randn(m0*m1*m2*n3);
+    for (float & a : x) {
+        // sizes up to 4096 times apart: the last bits show the order of the additions
+        a = zeros ? (rng() % 2 ? 0.0f : -0.0f) : ldexpf(a, (int) (rng() % 13) - 6);
+    }
+    std::vector<ggml_fp16_t> x16(x.size());
+    if (type == GGML_TYPE_F16) {
+        ggml_fp32_to_fp16_row(x.data(), x16.data(), (int64_t) x.size());
+        ggml_fp16_to_fp32_row(x16.data(), x.data(), (int64_t) x.size());
+    }
+    const float scale = 1.0f/sqrtf((float) n);
+    std::vector<float> ref(n*n1*n2*n3);
+    for (int64_t r = 0; r < n1*n2*n3; r++) {
+        const float * a = x.data() + m0*(r%n1 + m1*(r/n1%n2 + m2*(r/(n1*n2))));
+        float       * y = ref.data() + r*n;
+        for (int64_t i = 0; i < n; i++) {
+            y[i] = a[i]*scale;
+        }
+        for (int64_t len = 1; len < n; len *= 2) {
+            for (int64_t i = 0; i < n; i++) {
+                if ((i & len) == 0) {
+                    const float u = y[i], v = y[i + len];
+                    y[i]       = u + v;
+                    y[i + len] = u - v;
+                }
+            }
+        }
+    }
+
+    for (int nth : THREADS) {
+        graph g(8*x.size());
+        ggml_tensor * t = ggml_new_tensor_4d(g.ctx, type, m0, m1, m2, n3);
+        if (type == GGML_TYPE_F16) {
+            memcpy(t->data, x16.data(), ggml_nbytes(t));
+        } else {
+            memcpy(t->data, x.data(), ggml_nbytes(t));
+        }
+        t = ggml_view_4d(g.ctx, t, n, n1, n2, n3, t->nb[1], t->nb[2], t->nb[3], 0);
+        // (the op does not read the matrix)
+        ggml_set_no_alloc(g.ctx, true);
+        ggml_tensor * h = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F32, n, n);
+        ggml_set_no_alloc(g.ctx, false);
+        ggml_tensor * out = ggml_mul_mat(g.ctx, h, t);
+        ggml_mul_mat_set_hint(out, GGML_HINT_SRC0_IS_HADAMARD);
+        check(same_bits(g.run(out, nth), ref), name + format(" threads=%d", nth));
     }
 }
 
@@ -805,7 +875,8 @@ static void rms_norm_tie(std::vector<float> & x, int64_t r, int64_t n0) {
     }
 }
 
-// mode 0: rms_norm; 1: rms_norm in place; 2: rms_norm * w with w [n0, n1]; 3: w * rms_norm with w of the full shape
+// mode 0: rms_norm; 1: rms_norm in place; 2: rms_norm * w with w [n0, n1]; 3: w * rms_norm with w of the full shape;
+// 4: rms_norm * w, both in the memory of the input (where the graph allocator puts them if nothing else reads it)
 // tie: rows whose mean is hard to round
 static void test_rms_norm(int64_t n0, int64_t n1, int64_t n2, int64_t n3, int mode, bool tie = false) {
     const std::string name = format("rms_norm [%lld, %lld, %lld, %lld] mode=%d%s",
@@ -849,6 +920,12 @@ static void test_rms_norm(int64_t n0, int64_t n1, int64_t n2, int64_t n3, int mo
             out = ggml_rms_norm_inplace(g.ctx, xt, eps);
         } else if (mode == 2) {
             out = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, xt, eps), g.tensor(w, n0, n1));
+        } else if (mode == 4) {
+            ggml_tensor * norm = ggml_rms_norm(g.ctx, xt, eps);
+            out = ggml_mul(g.ctx, norm, g.tensor(w, n0, n1));
+            norm->data    = xt->data;
+            out->data     = xt->data;
+            out->view_src = xt;
         } else {
             out = ggml_mul(g.ctx, g.tensor(w, n0, n1, n2, n3), ggml_rms_norm(g.ctx, xt, eps));
         }
@@ -867,7 +944,8 @@ static const double DIV_ULPS = 4.0;
 
 // x [n0, n1, n2] of type tx, y [m0, m1, m2] of type ty, the output of type tx.
 // stride: y is a view of a tensor with rows of stride*m0 elements
-static void test_binary(ggml_op op, ggml_type tx, ggml_type ty, int64_t n0, int64_t n1, int64_t n2, int64_t m0, int64_t m1, int64_t m2, int64_t stride, bool inplace) {
+// inplace: 1: the output takes the place of x, 2: of y, which then has the shape and the type of x
+static void test_binary(ggml_op op, ggml_type tx, ggml_type ty, int64_t n0, int64_t n1, int64_t n2, int64_t m0, int64_t m1, int64_t m2, int64_t stride, int inplace) {
     const std::string name = format("%s [%lld, %lld, %lld] %s, [%lld, %lld, %lld] %s stride=%lld inplace=%d", ggml_op_name(op),
                                     (long long) n0, (long long) n1, (long long) n2, ggml_type_name(tx),
                                     (long long) m0, (long long) m1, (long long) m2, ggml_type_name(ty), (long long) stride, inplace);
@@ -920,10 +998,15 @@ static void test_binary(ggml_op op, ggml_type tx, ggml_type ty, int64_t n0, int6
         yt = ggml_view_3d(g.ctx, yt, m0, m1, m2, yt->nb[1], yt->nb[2], 0);
         ggml_tensor * out = nullptr;
         switch (op) {
-            case GGML_OP_ADD: out = inplace ? ggml_add_inplace(g.ctx, xt, yt) : ggml_add(g.ctx, xt, yt); break;
-            case GGML_OP_SUB: out = inplace ? ggml_sub_inplace(g.ctx, xt, yt) : ggml_sub(g.ctx, xt, yt); break;
-            case GGML_OP_MUL: out = inplace ? ggml_mul_inplace(g.ctx, xt, yt) : ggml_mul(g.ctx, xt, yt); break;
-            default:          out = inplace ? ggml_div_inplace(g.ctx, xt, yt) : ggml_div(g.ctx, xt, yt); break;
+            case GGML_OP_ADD: out = inplace == 1 ? ggml_add_inplace(g.ctx, xt, yt) : ggml_add(g.ctx, xt, yt); break;
+            case GGML_OP_SUB: out = inplace == 1 ? ggml_sub_inplace(g.ctx, xt, yt) : ggml_sub(g.ctx, xt, yt); break;
+            case GGML_OP_MUL: out = inplace == 1 ? ggml_mul_inplace(g.ctx, xt, yt) : ggml_mul(g.ctx, xt, yt); break;
+            default:          out = inplace == 1 ? ggml_div_inplace(g.ctx, xt, yt) : ggml_div(g.ctx, xt, yt); break;
+        }
+        if (inplace == 2) {
+            // (no function of the API does it, but the graph allocator, where nothing else reads y)
+            out->data     = yt->data;
+            out->view_src = yt;
         }
         // the conversion of a half precision output to float is exact
         out = tx == GGML_TYPE_F32 ? out : ggml_cast(g.ctx, out, GGML_TYPE_F32);
@@ -1948,6 +2031,74 @@ static void test_unary(ggml_unary_op op) {
     }
 }
 
+// functions of one element whose value is exact or rounded once
+struct plain_op {
+    const char * name;
+    ggml_tensor * (*fn)(ggml_context *, ggml_tensor *);
+    ggml_tensor * (*fn_inplace)(ggml_context *, ggml_tensor *);
+    float (*ref)(float);
+};
+
+static const plain_op PLAIN_OPS[] = {
+    { "ABS",   ggml_abs,   ggml_abs_inplace,   [](float x) { return fabsf(x); } },
+    { "SGN",   ggml_sgn,   ggml_sgn_inplace,   [](float x) { return x > 0.0f ? 1.0f : x < 0.0f ? -1.0f : 0.0f; } },
+    { "NEG",   ggml_neg,   ggml_neg_inplace,   [](float x) { return -x; } },
+    { "STEP",  ggml_step,  ggml_step_inplace,  [](float x) { return x > 0.0f ? 1.0f : 0.0f; } },
+    { "RELU",  ggml_relu,  ggml_relu_inplace,  [](float x) { return x > 0.0f ? x : 0.0f; } },
+    { "SQR",   ggml_sqr,   ggml_sqr_inplace,   [](float x) { return x*x; } },
+    { "SQRT",  ggml_sqrt,  ggml_sqrt_inplace,  [](float x) { return sqrtf(x); } },
+    { "FLOOR", ggml_floor, ggml_floor_inplace, [](float x) { return floorf(x); } },
+    { "CEIL",  ggml_ceil,  ggml_ceil_inplace,  [](float x) { return ceilf(x); } },
+    { "TRUNC", ggml_trunc, ggml_trunc_inplace, [](float x) { return truncf(x); } },
+};
+
+// five rows of n0 elements, the output beside the source and in its place
+static void test_plain(const plain_op & op, ggml_type type, int64_t n0) {
+    const std::string name = format("%s [%lld, 5] %s", op.name, (long long) n0, ggml_type_name(type));
+    case_begin(name);
+
+    const float  inf  = std::numeric_limits<float>::infinity();
+    const size_t size = ggml_type_size(type);
+
+    // the bytes of a value of the type
+    auto store = [&](void * p, int64_t i, float v) {
+        if (type == GGML_TYPE_F16) {
+            ((ggml_fp16_t *) p)[i] = ggml_fp32_to_fp16(v);
+        } else if (type == GGML_TYPE_BF16) {
+            ((ggml_bf16_t *) p)[i] = ggml_fp32_to_bf16(v);
+        } else {
+            ((float *) p)[i] = v;
+        }
+    };
+    auto load = [&](const void * p, int64_t i) {
+        return type == GGML_TYPE_F16 ? ggml_fp16_to_fp32(((const ggml_fp16_t *) p)[i]) : type == GGML_TYPE_BF16 ? ggml_bf16_to_fp32(((const ggml_bf16_t *) p)[i]) : ((const float *) p)[i];
+    };
+
+    // (values of a generator of its own: the cases after this one keep their inputs)
+    std::mt19937 r((uint32_t) n0);
+    const int64_t n = 5*n0;
+    std::vector<float> x((n*size + sizeof(float) - 1)/sizeof(float), 0.0f);
+    std::vector<float> want(x.size(), 0.0f);
+    for (int64_t i = 0; i < n; i++) {
+        const uint32_t u = r();
+        float v = u % 37 == 0 ? 0.0f : u % 37 == 1 ? -0.0f : u % 37 == 2 ? inf : u % 37 == 3 ? -inf : ldexpf((float) (int32_t) r(), -29);
+        // (the sign of the NaN of a negative one's root is the build's)
+        v = strcmp(op.name, "SQRT") == 0 ? fabsf(v) : v;
+        store(x.data(), i, v);
+        store(want.data(), i, op.ref(load(x.data(), i)));
+    }
+
+    for (bool inplace : { false, true }) {
+        for (int nth : { 1, 2, 5 }) {
+            graph g(8*x.size());
+            ggml_tensor * xt = ggml_new_tensor_2d(g.ctx, type, n0, 5);
+            memcpy(xt->data, x.data(), n*size);
+            const std::vector<float> got = g.run(inplace ? op.fn_inplace(g.ctx, xt) : op.fn(g.ctx, xt), nth);
+            check(same_bits(got, want), name + format(" inplace=%d threads=%d", inplace, nth));
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // CONT and CONCAT of a source that is not contiguous along its rows
 
@@ -2217,6 +2368,13 @@ int main(int argc, char ** argv) {
 
     test_unary(GGML_UNARY_OP_TANH);
     test_unary(GGML_UNARY_OP_SIGMOID);
+    for (const plain_op & op : PLAIN_OPS) {
+        for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+            for (int64_t n0 : { 1, 3, 8, 17, 100, 2048 }) {
+                test_plain(op, type, n0);
+            }
+        }
+    }
 
     for (int mode = 0; mode < 4; mode++) {
         test_rms_norm(5, 1, 1, 1, mode);
@@ -2352,21 +2510,36 @@ int main(int argc, char ** argv) {
 
     for (ggml_op op : { GGML_OP_ADD, GGML_OP_SUB, GGML_OP_MUL, GGML_OP_DIV }) {
         for (int64_t n0 : { 1, 3, 8, 17, 100, 2048 }) {
-            for (bool inplace : { false, true }) {
+            for (int inplace : { 0, 1 }) {
                 test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, n0, 5, 3, 1, 5, 3, 1, inplace);
                 test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, n0, 5, 3, 1, 5, 3, 4, inplace);
                 test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, n0, 5, 3, 1, 1, 3, 1, inplace);
                 test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, n0, 5, 3, 1, 1, 1, 1, inplace);
                 test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, n0, 6, 4, 1, 3, 2, 1, inplace);
             }
-            test_binary(op, GGML_TYPE_F16,  GGML_TYPE_F16,  n0, 5, 3, 1, 5, 3, 1, false);
-            test_binary(op, GGML_TYPE_F16,  GGML_TYPE_F32,  n0, 5, 3, 1, 5, 3, 1, false);
-            test_binary(op, GGML_TYPE_BF16, GGML_TYPE_BF16, n0, 5, 3, 1, 5, 3, 1, false);
-            test_binary(op, GGML_TYPE_BF16, GGML_TYPE_F32,  n0, 5, 3, 1, 5, 3, 1, false);
+            test_binary(op, GGML_TYPE_F16,  GGML_TYPE_F16,  n0, 5, 3, 1, 5, 3, 1, 0);
+            test_binary(op, GGML_TYPE_F16,  GGML_TYPE_F32,  n0, 5, 3, 1, 5, 3, 1, 0);
+            test_binary(op, GGML_TYPE_BF16, GGML_TYPE_BF16, n0, 5, 3, 1, 5, 3, 1, 0);
+            test_binary(op, GGML_TYPE_BF16, GGML_TYPE_F32,  n0, 5, 3, 1, 5, 3, 1, 0);
         }
         for (int64_t m0 : { 2, 100 }) {
-            test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, 100, 5, 3, m0, 5, 3, 1, false);
-            test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, 100, 5, 3, m0, 1, 3, 2, false);
+            test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, 100, 5, 3, m0, 5, 3, 1, 0);
+            test_binary(op, GGML_TYPE_F32, GGML_TYPE_F32, 100, 5, 3, m0, 1, 3, 2, 0);
+        }
+    }
+
+    // whole rows, and half precision in place: the output beside the sources, in the place of src0 and of src1
+    for (ggml_op op : { GGML_OP_ADD, GGML_OP_SUB, GGML_OP_MUL, GGML_OP_DIV }) {
+        for (int64_t n0 : { 1, 3, 8, 17, 100, 2048 }) {
+            for (int inplace : { 0, 1, 2 }) {
+                for (ggml_type t : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+                    test_binary(op, t, t, n0, 5, 3, n0, 5, 3, 1, inplace);
+                }
+            }
+            test_binary(op, GGML_TYPE_F32,  GGML_TYPE_F32, n0, 5, 3, n0, 1, 1, 1, 1);
+            test_binary(op, GGML_TYPE_F16,  GGML_TYPE_F16, n0, 5, 3, 1,  5, 3, 1, 1);
+            test_binary(op, GGML_TYPE_F16,  GGML_TYPE_F32, n0, 5, 3, 1,  5, 3, 1, 1);
+            test_binary(op, GGML_TYPE_BF16, GGML_TYPE_F32, n0, 5, 3, n0, 5, 3, 1, 1);
         }
     }
 
@@ -2424,6 +2597,23 @@ int main(int argc, char ** argv) {
     test_mul_mat_few(GGML_TYPE_BF16,  8, 1, 40, 9, 1, 1, 0);
     test_mul_mat_few(GGML_TYPE_BF16, 31, 1, 40, 9, 1, 1, 0);
 #endif
+
+    for (int64_t n = 1; n <= 8192; n *= 2) {
+        for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16 }) {
+            test_fwht(type, n, 1, 1, 1, 0);
+            test_fwht(type, n, 7, 1, 1, 0);
+            test_fwht(type, n, 3, 2, 2, 5);
+        }
+        test_fwht(GGML_TYPE_F32, n, 3, 1, 1, 0, true);
+    }
+
+    // (after every other case: the cases above keep their inputs)
+    test_rms_norm(5, 1, 1, 1, 4);
+    test_rms_norm(33, 4, 7, 1, 4);
+    test_rms_norm(300, 4, 9, 1, 4);
+    test_rms_norm(2048, 4, 3, 1, 4);
+    test_rms_norm(17, 2, 3, 2, 4);
+    test_rms_norm(300, 50, 1, 1, 4, true);
 
     case_end();
 
