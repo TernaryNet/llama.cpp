@@ -3318,10 +3318,10 @@ struct ggml_cplan ggml_graph_plan(
                     }
                 case GGML_OP_LIGHTNING_INDEXER:
                     {
-                        // for each thread a chunk of lightning indexer keys converted to float and a number a head
+                        // for each thread a chunk of lightning indexer keys as floats and the heads that have a weight
                         const int64_t ne01 = node->src[0]->ne[1];
                         const int64_t ne10 = node->src[1]->ne[0];
-                        cur += GGML_LIGHTNING_INDEXER_WORK_SIZE(ne10, ne01, node->src[1]->type, n_tasks);
+                        cur += GGML_LIGHTNING_INDEXER_WORK_SIZE(ne10, ne01, n_tasks);
                     } break;
                 default:
                     break;
