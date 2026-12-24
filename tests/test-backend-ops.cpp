@@ -7457,7 +7457,6 @@ struct test_mul_mat : public test_case {
     }
 };
 
-// GGML_HINT_SRC0_IS_HADAMARD
 // fork: MUL_MAT of the fork's ternary and nine-level types held to the CPU at an NMSE of 1e-10 (MUL_MAT's own is 5e-4).
 // Each 32-value block of the activations is whole numbers -127..127 (127 among them) times a scale d that fp16 holds
 // exactly (k 2^-14, k in 1025..2047, not a power of two): the CPU's Q8_0 and CUDA's q8_1 then hold the same integers,
@@ -7516,6 +7515,7 @@ struct test_mul_mat_exact : public test_mul_mat {
     }
 };
 
+// GGML_HINT_SRC0_IS_HADAMARD
 struct test_mul_mat_hadamard : public test_mul_mat {
     test_mul_mat_hadamard(ggml_type type_a = GGML_TYPE_F32, ggml_type type_b = GGML_TYPE_F32,
             int64_t m = 32, int64_t n = 32, int64_t k = 32,
