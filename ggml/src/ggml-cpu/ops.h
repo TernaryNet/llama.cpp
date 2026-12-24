@@ -105,6 +105,10 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
 void ggml_compute_forward_gla(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_gated_delta_net(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_lightning_indexer(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+// fork: MUL_MAT and MUL_MAT_ID with weights of the fork's types that are not repacked: the repack's kernels on copies of 16 rows at a
+// time (repack-fork.cpp). The bytes of the work buffer it needs, 0: not a product that it takes; and the product, false: the same
+size_t ggml_mul_mat_plain_rows_size(int n_threads, const struct ggml_tensor * op);
+bool   ggml_compute_forward_mul_mat_plain_rows(const struct ggml_compute_params * params, struct ggml_tensor * op);
 void ggml_compute_forward_dsv4_hc_comb(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_dsv4_hc_pre(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_dsv4_hc_post(const struct ggml_compute_params * params, struct ggml_tensor * dst);
