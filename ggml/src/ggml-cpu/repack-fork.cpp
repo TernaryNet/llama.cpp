@@ -54,7 +54,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <new>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -3863,6 +3865,111 @@ struct division {
     }
 };
 
+// The threads of a product are not equally fast: there are efficiency cores, and cores that other processes use too. A thread
+// that is slow opens its share, its part of the product, to the others. The share is then cut in pieces: the first half is for
+// the thread alone, of the rest it takes the first piece left, and a thread that is done with its own share the last. The
+// outputs do not depend on who computes them.
+// To hand out a piece costs an atomic addition, which on x86 waits for the loads and stores before it. Equally fast threads
+// do not pay that: in 2 products of PERIOD all shares are open, to find the slow threads. In the others only theirs are. No
+// thread looks at a share that is closed: its line is in the cache of the thread that has just written it.
+class shares {
+  public:
+    struct piece {
+        int t;  // of this thread's share; < 0: no piece
+        int i;  // its number
+        int n;  // of so many
+    };
+
+  private:
+    // written by several threads: no two in a cache line, which has up to 128 bytes
+    struct alignas(128) share {
+        std::atomic<uint64_t> taken;  // pieces of the second half: by its thread and, in the upper 32 bits, by others
+        bool                  open;
+    };
+    static constexpr uint32_t PERIOD  = 31;  // a prime: not always the same products of a graph
+    static constexpr auto     relaxed = std::memory_order_relaxed;
+    // of all products, those of graphs that are computed at the same time too: which shares are open is a matter of speed only
+    struct alignas(128) common {
+        // read in every product, written in few. A bit for a thread, threads 64 apart have the same
+        std::atomic<uint64_t> open;  // whose shares
+        std::atomic<uint64_t> slow;  // the threads that others have helped since all shares were open last
+        alignas(128) std::atomic<uint32_t> products;
+    };
+    static common & now() {
+        static common s;
+        return s;
+    }
+    static uint64_t bit(int t) { return (uint64_t) 1 << (t % 64); }
+
+    share * const c;  // [nth], in the work buffer
+    const int     ith;
+    const int     nth;
+    int           k   = 0;  // shares seen, its own first
+    int           own = 0;  // pieces taken of its own first half
+
+  public:
+    static size_t size(int n_threads) { return ((size_t) n_threads + 1)*sizeof(share); }
+
+    // before a barrier
+    shares(const ggml_compute_params * params, void * mem) :
+        c((share *) GGML_PAD((uintptr_t) mem, alignof(share))), ith(params->ith), nth(params->nth) {
+        if (ith == 0) {
+            // the other threads may see a change one product later
+            const uint32_t i = now().products.fetch_add(1, relaxed) % PERIOD;
+            if (i == 0) {
+                now().slow.store(0, relaxed);
+                now().open.store(~(uint64_t) 0, relaxed);
+            } else if (i == 2) {
+                now().open.store(now().slow.load(relaxed), relaxed);
+            }
+        }
+        const bool open = (now().open.load(relaxed) & bit(ith)) != 0 && nth > 1 && !ggml_is_numa();
+        new (&c[ith]) share{{0}, open};
+    }
+
+    // after it: this thread's next piece. An open share has m of them, a closed one is a single piece
+    piece next(int m) {
+        for (; k <= nth; k++) {
+            int t = ith;
+            if (k > 0) {
+                const uint64_t open = now().open.load(relaxed);
+                if (open == 0) {
+                    break;
+                }
+                for (t += nth/2 + k - 1; t >= nth; ) {
+                    t -= nth;
+                }
+                if ((open & bit(t)) == 0) {
+                    continue;
+                }
+            }
+            share & s = c[t];
+            const int n = s.open ? m : 1, half = s.open ? (n + 1)/2 : n;
+            if (k == 0 && own < half) {
+                return { t, own++, n };
+            }
+            if (half == n) {
+                continue;
+            }
+            auto left = [&](uint64_t x) { return n - half - (int) (x & UINT32_MAX) - (int) (x >> 32); };
+            uint64_t x = s.taken.load(relaxed);
+            // the last piece is left to the share's thread, which is about to take it, unless that one is slow: then it
+            // has taken none of the second half yet, or others have
+            const bool keep = k > 0 && x != 0 && x <= UINT32_MAX;
+            if (left(x) > (keep ? 1 : 0)) {
+                x = s.taken.fetch_add(k == 0 ? 1 : (uint64_t) 1 << 32, relaxed);
+                if (left(x) > 0) {
+                    return { t, k == 0 ? half + (int) (x & UINT32_MAX) : n - 1 - (int) (x >> 32), n };
+                }
+            }
+            if (k == 0 && x > UINT32_MAX && (now().slow.load(relaxed) & bit(ith)) == 0) {
+                now().slow.fetch_or(bit(ith), relaxed);
+            }
+        }
+        return { -1, 0, 0 };
+    }
+};
+
 // Products with repacked weights or, with the TYPE of its rows, with a plain one: there each thread copies the 16 rows of a group
 // into a scratch, as the repack would have stored them, before it computes with them. A copy costs about a third of one column's
 // product, and the thread asks for the next rows in the meantime
@@ -3948,9 +4055,9 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         return (size_t) nsub*(scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS))/ROWS;
     }
 
-    // the outputs of group g of the product's i12-th matrix for its ne11 columns: the destination's rows, or for the
-    // last group of a weight padded to 16 rows, a scratch block of 16 rows a column. Returns the rows to copy from the
-    // scratch afterwards (flush_tail), 0 for none
+    // the outputs of group g of the product's i12-th matrix for its columns j0 .. j0 + outs.size() - 1: the destination's
+    // rows, or for the last group of a weight padded to 16 rows, a scratch block of 16 rows a column. Returns the rows to
+    // copy from the scratch afterwards (flush_tail), 0 for none
     static int64_t group_outs(ggml_tensor * dst, int64_t i12, int64_t g, std::vector<float *> & outs,
                               std::vector<float> & tail, int64_t j0 = 0) {
         const int64_t rem = dst->ne[0] - g*ROWS;
@@ -3967,7 +4074,8 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         }
         return rem;
     }
-    static void flush_tail(ggml_tensor * dst, int64_t i12, int64_t g, int64_t rem, const std::vector<float> & tail, int64_t j0 = 0) {
+    static void flush_tail(ggml_tensor * dst, int64_t i12, int64_t g, int64_t rem, const std::vector<float> & tail,
+                           int64_t j0 = 0) {
         const int64_t ne11 = (int64_t) tail.size()/ROWS;
         for (int64_t i11 = 0; i11 < ne11; i11++) {
             memcpy((float *) ((char *) dst->data + (j0 + i11)*dst->nb[1] + i12*dst->nb[2]) + g*ROWS, tail.data() + i11*ROWS,
@@ -4034,9 +4142,9 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
     }
 
     // what the threads share
-    static bool shared_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) {
+    static bool shared_size(int n_threads, const struct ggml_tensor * op, size_t & size) {
         const ggml_tensor * src1 = op->src[1];
-        const size_t act = act_row_size(src1->ne[0])*ggml_nrows(src1) + 64;
+        const size_t act = act_row_size(src1->ne[0])*ggml_nrows(src1) + shares::size(n_threads) + 64;
         switch (op->op) {
             case GGML_OP_MUL_MAT:
                 size = act;
@@ -4050,8 +4158,8 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                 const int64_t n_as = op->src[0]->ne[2];
                 const int64_t ne12 = src1->ne[2];
                 const int64_t n_ids = op->src[2]->ne[0];
-                // where each expert's slots begin, two numbers a slot
-                size = act + sizeof(int32_t)*(n_as + 2 + 2*ne12*n_ids) + 64;
+                // where each expert's slots begin, the experts in use, two numbers a slot
+                size = act + sizeof(int32_t)*(1 + 2*(n_as + 1 + ne12*n_ids)) + 64;
                 return true;
             }
             default:
@@ -4211,37 +4319,58 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
             return;
         }
 #endif
-        ggml_barrier(params->threadpool);
-
         const int64_t nsub   = ne00/SUB;
         const size_t  gbytes = group_bytes(src0);
         const size_t  mbytes = matrix_bytes(src0);
         // the last group of a 2-D weight padded to 16 rows included
         const int64_t ngroup = (ne01 + ROWS - 1)/ROWS;
         const int64_t r2     = ne12/ne02;
-        const auto    part   = division(ne12*ngroup, ne11, params->nth).of(params->ith);
-        const int64_t nc     = part.c1 - part.c0;
-        std::vector<const act_chunk *> acols(nc);
-        std::vector<float *> outs(nc);
+        shares work(params, act + ggml_nrows(src1)*act_stride(ne00));
+        ggml_barrier(params->threadpool);
+
+        // the groups of all matrices are one line. An open share's pieces: runs of up to GROUP_BLOCK groups, 8 or more if it has
+        // the groups, against blocks of up to COL_BLOCK columns
+        const division div(ne12*ngroup, ne11, params->nth);
+        const int nrow = (int) ((div.ngroup*div.nc + div.nth - 1)/div.nth), ncol = (int) ((ne11 + div.nc - 1)/div.nc);
+        const int cols = (ncol + COL_BLOCK - 1)/COL_BLOCK;
+        const int runs = std::min(nrow, std::max((nrow + GROUP_BLOCK - 1)/GROUP_BLOCK, (8 + cols - 1)/cols));
+        auto group_at = [&](int64_t u) { return (const uint8_t *) src0->data + (u/ngroup/r2)*mbytes + (u % ngroup)*gbytes; };
+
+        const bool ask = asks_ahead(gbytes/nsub, ne11);
+        std::vector<const act_chunk *> acols;
+        std::vector<float *> outs;
         std::vector<float> tail;
         uint8_t * scratch = scratch_of(params, op);
-        for (int64_t i12 = part.g0/ngroup; i12*ngroup < part.g1; i12++) {
-            const int64_t g0 = std::max<int64_t>(part.g0 - i12*ngroup, 0), g1 = std::min(part.g1 - i12*ngroup, ngroup);
-            // the whole groups end at gw; a weight padded to 16 rows has one more group
-            const int64_t gw = std::min(g1, ne01/ROWS);
-            const uint8_t * w = (const uint8_t *) src0->data + (i12/r2)*mbytes;
-            for (int64_t j = 0; j < nc; j++) {
-                acols[j] = act + (part.c0 + j + i12*ne11)*act_stride(ne00);
-                outs[j]  = (float *) ((char *) dst->data + (part.c0 + j)*nb1 + i12*nb2) + g0*ROWS;
-            }
-            if (g0 < gw) {
-                groups_dot((int) nc, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data(), nullptr, asks_ahead(gbytes/nsub, nc), scratch);
-            }
-            if (gw < g1) {
-                const int64_t rem = group_outs(dst, i12, gw, outs, tail, part.c0);
-                last_group_dot((int) nc, ne01 - gw*ROWS, w + gw*gbytes, gbytes, nsub, acols.data(), outs.data(), scratch);
-                if (rem) {
-                    flush_tail(dst, i12, gw, rem, tail, part.c0);
+        const uint8_t * last = nullptr;
+        for (shares::piece p; (p = work.next(runs*cols)).t >= 0; ) {
+            const auto part = div.of(p.t);
+            const int nk = p.n > 1 ? cols : 1, nr = p.n/nk, kb = p.i % nk, r = p.i/nk;
+            const int64_t c0 = part.c0 + kb*(part.c1 - part.c0)/nk, nc = part.c0 + (kb + 1)*(part.c1 - part.c0)/nk - c0;
+            const int64_t u1 = part.g0 + (r + 1)*(part.g1 - part.g0)/nr;
+            acols.resize(nc);
+            outs.resize(nc);
+            for (int64_t u = part.g0 + r*(part.g1 - part.g0)/nr, n; u < u1; u += n) {
+                const int64_t i12 = u/ngroup, g0 = u % ngroup, g1 = std::min(ngroup, g0 + u1 - u);
+                n = g1 - g0;
+                // the whole groups end at gw; a weight padded to 16 rows has one more group
+                const int64_t gw = std::min(g1, ne01/ROWS);
+                const uint8_t * w = group_at(u);
+                for (int64_t j = 0; j < nc; j++) {
+                    acols[j] = act + (c0 + j + i12*ne11)*act_stride(ne00);
+                }
+                if (g0 < gw) {
+                    group_outs(dst, i12, g0, outs, tail, c0);
+                    // the next run of its own share; and nothing if it has just read these groups, for other columns
+                    groups_dot((int) nc, gw - g0, w, gbytes, nsub, acols.data(), outs.data(),
+                               p.t == params->ith && u + n < part.g1 ? group_at(u + n) : nullptr, ask && (nk == 1 || w != last), scratch);
+                    last = w;
+                }
+                if (gw < g1) {
+                    const int64_t rem = group_outs(dst, i12, gw, outs, tail, c0);
+                    last_group_dot((int) nc, ne01 - gw*ROWS, w + (gw - g0)*gbytes, gbytes, nsub, acols.data(), outs.data(), scratch);
+                    if (rem) {
+                        flush_tail(dst, i12, gw, rem, tail, c0);
+                    }
                 }
             }
         }
@@ -4277,7 +4406,10 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         // the slots by expert, as (column of src1, row of dst): expert e's are number first[e] .. first[e + 1] - 1, after the
         // skipped ones from first[-1]
         int32_t * first = (int32_t *) GGML_PAD((uintptr_t) (act + ggml_nrows(src1)*act_stride(ne00)), 64) + 1;
-        int32_t * slots = first + n_as + 1;
+        int32_t * used  = first + n_as + 1;  // the experts in use, after their number
+        int32_t * slots = used + 1 + n_as;
+
+        shares work(params, slots + 2*nslot);
 
         // every id < 0 skips the slot, as in the plain CPU product: a row of zeros. The threads share them: where the experts
         // of a layer are split over two stacks, every slot is skipped in one of the two products
@@ -4306,6 +4438,12 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                     int32_t * sl = slots + 2*--first[std::max(expert(t, id), -1)];
                     sl[0] = (int32_t) (t*ne11 + j);
                     sl[1] = (int32_t) (t*n_ids + id);
+                }
+            }
+            used[0] = 0;
+            for (int64_t e = 0; e < n_as; e++) {
+                if (first[e] < first[e + 1]) {
+                    used[++used[0]] = (int32_t) e;
                 }
             }
         }
@@ -4373,50 +4511,45 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         }
 #endif
 
-        // Every expert's groups are divided among the threads, turned by one thread from one expert in use to the next: the
-        // larger parts of an uneven division are not always the same threads'
-        const int64_t nth = params->nth;
-        int64_t part = params->ith;
         std::vector<const act_chunk *> acols;
         std::vector<float *> outs, real;
         std::vector<float> tail;
         uint8_t * scratch = scratch_of(params, op);
-        for (int64_t e = 0; e < n_as; e++) {
-            const int64_t cnt = first[e + 1] - first[e];
-            if (cnt <= 0) {
-                continue;
-            }
-            const int64_t g0 = part*ngroup/nth, g1 = (part + 1)*ngroup/nth;
-            part = (part + 1) % nth;
-            if (g0 >= g1) {
-                continue;
-            }
-            // the whole groups end at gw; a weight padded to 16 rows has one more group
-            const int64_t gw = std::min(g1, ne01/ROWS);
-            acols.resize(cnt);
-            outs.resize(cnt);
-            const uint8_t * w = (const uint8_t *) src0->data + e*mbytes;
-            for (int64_t k = 0; k < cnt; k++) {
-                const int32_t * sl = slots + 2*(first[e] + k);
-                acols[k] = act + sl[0]*act_stride(ne00);
-                outs[k]  = (float *) ((char *) dst->data + sl[1]*nb1) + g0*ROWS;
-            }
-            int64_t e1 = e + 1;  // the next expert used: the thread goes on with its part of that one
-            while (e1 < n_as && first[e1 + 1] == first[e1]) {
-                e1++;
-            }
-            if (g0 < gw) {
-                groups_dot((int) cnt, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data(),
-                           e1 < n_as ? (const uint8_t *) src0->data + e1*mbytes + part*ngroup/nth*gbytes : nullptr, true, scratch);
-            }
-            if (gw < g1) {
-                for (int64_t k = 0; k < cnt; k++) {
-                    outs[k] += (gw - g0)*ROWS;
+        // Every expert's groups are divided among the threads, turned by one thread from one expert in use to the next: the
+        // larger parts of an uneven division are not always the same threads'. An open share's pieces: an expert each
+        const int64_t nth = params->nth, nused = used[0];
+        for (shares::piece p; (p = work.next((int) nused)).t >= 0; ) {
+            for (int64_t i = p.i*nused/p.n; i < (p.i + 1)*nused/p.n; i++) {
+                const int64_t e = used[1 + i], cnt = first[e + 1] - first[e], q = (p.t + i) % nth;
+                const int64_t g0 = q*ngroup/nth, g1 = (q + 1)*ngroup/nth;
+                if (g0 >= g1) {
+                    continue;
                 }
-                const int64_t rem = slot_tail(ne01, gw, outs, real, tail);
-                last_group_dot((int) cnt, ne01 - gw*ROWS, w + gw*gbytes, gbytes, nsub, acols.data(), outs.data(), scratch);
-                if (rem) {
-                    slot_tail_flush(rem, real, tail);
+                // the whole groups end at gw; a weight padded to 16 rows has one more group
+                const int64_t gw = std::min(g1, ne01/ROWS);
+                acols.resize(cnt);
+                outs.resize(cnt);
+                const uint8_t * w = (const uint8_t *) src0->data + e*mbytes;
+                for (int64_t k = 0; k < cnt; k++) {
+                    const int32_t * sl = slots + 2*(first[e] + k);
+                    acols[k] = act + sl[0]*act_stride(ne00);
+                    outs[k]  = (float *) ((char *) dst->data + sl[1]*nb1) + g0*ROWS;
+                }
+                if (g0 < gw) {
+                    // the thread goes on with its part of the next expert
+                    const bool more = p.t == params->ith && i + 1 < nused;
+                    groups_dot((int) cnt, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data(),
+                               more ? (const uint8_t *) src0->data + used[2 + i]*mbytes + (q + 1) % nth*ngroup/nth*gbytes : nullptr, true, scratch);
+                }
+                if (gw < g1) {
+                    for (int64_t k = 0; k < cnt; k++) {
+                        outs[k] += (gw - g0)*ROWS;
+                    }
+                    const int64_t rem = slot_tail(ne01, gw, outs, real, tail);
+                    last_group_dot((int) cnt, ne01 - gw*ROWS, w + gw*gbytes, gbytes, nsub, acols.data(), outs.data(), scratch);
+                    if (rem) {
+                        slot_tail_flush(rem, real, tail);
+                    }
                 }
             }
         }
