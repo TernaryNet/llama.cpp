@@ -621,6 +621,15 @@ static ggml_tensor * build_attention_shared(op_inputs & in, ggml_context * cg, i
     return ggml_flash_attn_ext(cg, q, kv, kv, mask, 1.0f/sqrtf((float) d_head), 0.0f, 0.0f);
 }
 
+// the attention of an image encoder: every patch sees every patch, a head of keys and values for each query head, no
+// mask; the queries lie token by token as the graph has them, the keys and values are half precision, head by head
+static ggml_tensor * build_attention_patches(op_inputs & in, ggml_context * cg, int64_t d_head, int64_t n_head, int64_t n_q, int64_t n_kv) {
+    ggml_tensor * q = in.add(GGML_TYPE_F32, 0.0f, 1.0f, d_head, n_head, n_q);
+    ggml_tensor * k = in.add(GGML_TYPE_F16, 0.0f, 1.0f, d_head, n_kv, n_head);
+    ggml_tensor * v = in.add(GGML_TYPE_F16, 0.0f, 1.0f, d_head, n_kv, n_head);
+    return ggml_flash_attn_ext(cg, ggml_permute(cg, q, 0, 2, 1, 3), k, v, nullptr, 1.0f/sqrtf((float) d_head), 0.0f, 0.0f);
+}
+
 // a chain of small nodes, each a sum over one vector on the result of the node before: beside the arithmetic of one thread
 // a node costs the meeting of all threads after it. The time is the whole chain's
 static ggml_tensor * build_chain(op_inputs & in, ggml_context * cg, int64_t n_nodes, int64_t n_values) {
@@ -723,6 +732,8 @@ static void run_ops() {
         { "flash_attn_ext d=512 heads=64/1 one q=512 kv=1024",       19, 512, 1024, 64 },
         { "flash_attn_ext d=512 heads=64/1 one q=64 kv=1024",        19,  64, 1024, 64 },
         { "flash_attn_ext d=512 heads=64/1 one q=1 kv=4096",         19,   1, 4096, 64 },
+        { "flash_attn_ext d=72 heads=16 patches=4096",               23, 4096, 4096, 16 },
+        { "flash_attn_ext d=72 heads=16 patches=1024",               23, 1024, 1024, 16 },
         { "gated_delta_net d=128 heads=32 tok=512",       1, 512,    0 },
         { "gated_delta_net d=128 heads=32 tok=64",        1,  64,    0 },
         { "gated_delta_net d=128 heads=32 tok=16",        1,  16,    0 },
@@ -812,6 +823,9 @@ static void run_ops() {
             } break;
             case 20: {
                 out = build_chain(in, cg, c.a, c.b);
+            } break;
+            case 23: {
+                out = build_attention_patches(in, cg, 72, c.heads, c.a, c.b);
             } break;
             case 1: {
                 out = build_delta_net(in, cg, 128, 16, 32, n_tok, false);
