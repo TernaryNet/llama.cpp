@@ -9,6 +9,10 @@
 // (a token at a time, or rows in blocks along their tokens): token counts on both sides of the switch and of the block
 // and vector sizes, 1 to 8 taps, row counts that leave threads without rows or split blocks, several sequences.
 //
+// MUL_MAT of a matrix with rows of up to 32 values (the table of REL_BIAS_MASK is such a product, of rows of 16) adds up the products
+// of a row in their order, starting from 0, one multiply-add each by the same rule: row and column counts on both sides of a
+// vector, a tile, a thread's share and a block of rows, rows with room between them, columns that are not contiguous.
+//
 // REL_BIAS_MASK copies runs of a table: bins in the order of the positions, the same with cells of other sequences in
 // between, random ones and stairs; both types of mask and result, sinks, strided inputs, several streams. CLIP_ROWS and
 // RMS_NORM_CAT add the squares of a row in the order of the row in double precision; in one case another order gives
@@ -264,6 +268,77 @@ static void test_ssm_conv(int64_t d_conv, int64_t d_inner, int64_t n_t, int64_t 
         graph g(8*(sx.size() + c.size() + ref.size()));
         ggml_tensor * out = ggml_ssm_conv(g.ctx, g.tensor(sx, ncs, d_inner, n_s), g.tensor(c, d_conv, d_inner));
         check(same_bits(g.run(out, nth), ref), name + format(" threads=%d", nth));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// MUL_MAT with short rows
+
+// w [n0, m] by x [n0, n, n2, n3] -> [m, n, n2, n3]; gap: other values between the rows of both; turned: the last two dimensions of x are
+// swapped in memory; exact: the product is of the kind that is computed in order (else it is only compared within a tolerance);
+// w2, w3: w is a stack of so many matrices, 1 or n2 and 1 or n3
+static void test_mul_mat_short(int64_t n0, int64_t m, int64_t n, int64_t n2, int64_t n3, int64_t gap, bool turned, bool exact = true,
+                               int64_t w2 = 1, int64_t w3 = 1) {
+    const std::string name = format("mul_mat_short w=[%lld, %lld, %lld, %lld] x=[%lld, %lld, %lld, %lld] gap=%lld turned=%d", (long long) n0, (long long) m,
+                                    (long long) w2, (long long) w3, (long long) n0, (long long) n, (long long) n2, (long long) n3, (long long) gap, turned);
+    case_begin(name);
+
+    const int64_t s0 = n0 + gap;
+    std::vector<float> w = randn(s0*m*w2*w3);
+    const std::vector<float> x = randn(s0*n*n2*n3);
+    // a row of zeros: its sums are +0 whatever the sign of the products
+    for (int64_t i = 0; i < n0; i++) {
+        w[i + s0*(m/2)] = 0.0f;
+    }
+
+    // x is [n2, n3] or [n3, n2] in memory
+    const auto column = [&](int64_t j, int64_t j2, int64_t j3) { return x.data() + s0*(j + n*(turned ? j3 + n3*j2 : j2 + n2*j3)); };
+
+    std::vector<float> ref(m*n*n2*n3);
+    std::vector<float> tol(exact ? 0 : ref.size());
+    for (int64_t j3 = 0; j3 < n3; j3++) {
+        for (int64_t j2 = 0; j2 < n2; j2++) {
+            for (int64_t j = 0; j < n; j++) {
+                const float * y = column(j, j2, j3);
+                for (int64_t r = 0; r < m; r++) {
+                    const int64_t k = r + m*(j + n*(j2 + n2*j3));
+                    float sum = 0.0f;
+                    float big = 0.0f;
+                    const float * v = w.data() + s0*(r + m*(j2 % w2 + w2*(j3 % w3)));
+                    for (int64_t i = 0; i < n0; i++) {
+                        sum  = madd(v[i], y[i], sum);
+                        big += fabsf(v[i]*y[i]);
+                    }
+                    ref[k] = sum;
+                    if (!exact) {
+                        tol[k] = 4e-6f*big;
+                    }
+                }
+            }
+        }
+    }
+
+    for (int nth : THREADS) {
+        graph g(8*(w.size() + x.size() + ref.size()));
+        ggml_tensor * wt = g.tensor(w, s0, m, w2, w3);
+        ggml_tensor * xt = turned ? g.tensor(x, s0, n, n3, n2) : g.tensor(x, s0, n, n2, n3);
+        if (turned) {
+            xt = ggml_permute(g.ctx, xt, 0, 1, 3, 2);
+        }
+        if (gap) {
+            wt = ggml_view_4d(g.ctx, wt, n0, m, w2, w3, wt->nb[1], wt->nb[2], wt->nb[3], 0);
+            xt = ggml_view_4d(g.ctx, xt, n0, n, n2, n3, xt->nb[1], xt->nb[2], xt->nb[3], 0);
+        }
+        const std::vector<float> res = g.run(ggml_mul_mat(g.ctx, wt, xt), nth);
+        bool ok = res.size() == ref.size();
+        if (exact) {
+            ok = same_bits(res, ref);
+        } else {
+            for (size_t k = 0; ok && k < ref.size(); k++) {
+                ok = fabsf(res[k] - ref[k]) <= tol[k];
+            }
+        }
+        check(ok, name + format(" threads=%d", nth));
     }
 }
 
@@ -811,6 +886,36 @@ int main(int argc, char ** argv) {
             test_ssm_conv(d_conv, 19, n_t, 2);
         }
     }
+
+    for (int64_t n0 : { 1, 2, 3, 4, 7, 16, 17, 32 }) {
+        for (int64_t m : { 16, 17, 31, 65, 127, 128, 129, 257 }) {
+            test_mul_mat_short(n0, m, 24, 1, 1, 0, false);
+        }
+        for (int64_t n : { 1, 2, 3, 5, 6, 7, 11, 13, 47, 48, 49, 53, 55 }) {
+            test_mul_mat_short(n0, 145, n, 1, 1, 3, false);
+        }
+        test_mul_mat_short(n0, 67, 5, 3, 2, 0, true);
+        test_mul_mat_short(n0, 67, 5, 3, 2, 1, true);
+        // whole columns for each thread, in more than one share
+        test_mul_mat_short(n0, 150, 24,  5, 1, 0, false);
+        test_mul_mat_short(n0, 150, 11, 11, 1, 0, false);
+        test_mul_mat_short(n0,  40, 13, 31, 2, 2, true);
+        // more rows than a thread turns at once
+        const int64_t block = 1024*16/n0/128*128;
+        test_mul_mat_short(n0, block + 127, 3, 1, 1, 0, false);
+        test_mul_mat_short(n0, block + 128, 3, 1, 1, 0, false);
+        test_mul_mat_short(n0, 2*block + 1, 5, 1, 1, 0, false);
+        test_mul_mat_short(n0, block + 129, 1, 1, 125, 1, false);
+    }
+    test_mul_mat_short(16, 1024, 24,  1, 1, 0, false);
+    test_mul_mat_short(16, 1025, 24,  1, 1, 0, false);
+    test_mul_mat_short(16, 1025, 24,  9, 1, 0, false);
+    // not of this kind: a longer row, fewer rows, a stack of matrices
+    test_mul_mat_short(33, 100, 24, 3, 1, 0, false, false);
+    test_mul_mat_short(16,  15, 24, 3, 1, 0, false, false);
+    test_mul_mat_short(16,  65, 24, 3, 2, 1, false, false, 3, 1);
+    test_mul_mat_short(16,  65, 24, 3, 2, 1, false, false, 1, 2);
+    test_mul_mat_short(16,  65, 24, 3, 2, 0, true,  false, 3, 2);
 
     for (int bins : { 0, 1, 2, 3 }) {
         for (bool strided : { false, true }) {
