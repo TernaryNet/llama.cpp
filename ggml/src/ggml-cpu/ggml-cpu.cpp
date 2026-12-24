@@ -103,6 +103,11 @@ struct ggml_backend_cpu_context {
     uint8_t *           work_data;
     size_t              work_size;
 
+    // fork: the plan of the last graph, that graph's uid (0: none that can be computed again) and the n_threads it was made for
+    struct ggml_cplan   plan;
+    uint64_t            plan_uid;
+    int                 plan_n_threads;
+
     ggml_abort_callback abort_callback;
     void *              abort_callback_data;
 
@@ -170,7 +175,15 @@ static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backe
 static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
 
-    struct ggml_cplan cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool);
+    // fork: a graph with the uid of the last one is the same graph, the one of a token after a token's mostly. Its plan is kept: to
+    // go through some thousand nodes takes about 1 % of a token's time
+    if (cgraph->uid == 0 || cgraph->uid != cpu_ctx->plan_uid || cpu_ctx->n_threads != cpu_ctx->plan_n_threads ||
+            cpu_ctx->threadpool != cpu_ctx->plan.threadpool) {
+        cpu_ctx->plan           = ggml_graph_plan(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool);
+        cpu_ctx->plan_uid       = cgraph->uid;
+        cpu_ctx->plan_n_threads = cpu_ctx->n_threads;
+    }
+    struct ggml_cplan cplan = cpu_ctx->plan;
 
     if (cpu_ctx->work_size < cplan.work_size) {
         delete[] cpu_ctx->work_data;
@@ -227,6 +240,9 @@ ggml_backend_t ggml_backend_cpu_init(void) {
     ctx->threadpool          = NULL;
     ctx->work_data           = NULL;
     ctx->work_size           = 0;
+    ctx->plan                = {};
+    ctx->plan_uid            = 0;
+    ctx->plan_n_threads      = 0;
     ctx->abort_callback      = NULL;
     ctx->abort_callback_data = NULL;
     ctx->use_ref             = false;
