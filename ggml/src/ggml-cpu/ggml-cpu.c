@@ -15,6 +15,7 @@
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
+#include "mul-mat-float.h" // fork: MUL_MAT with float weights
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -1441,6 +1442,12 @@ void ggml_compute_forward_mul_mat(
 
     // If tiled is supported, it will execute the full op here and we return
     if (ggml_compute_forward_mul_mat_tiled(params, dst)) {
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
+
+    // fork: float weights and two columns or more, all matrices of the node in one pool of jobs
+    if (ggml_compute_forward_mul_mat_float(params, dst)) {
         ggml_compute_forward_mul_mat_scale(params, dst);
         return;
     }
