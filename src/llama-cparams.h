@@ -38,6 +38,7 @@ struct llama_cparams {
     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
     bool causal_attn;
     bool offload_kqv;
+    bool kv_direct;          // K and V stay in host memory that the devices read in place, see llama_model::direct_buft()
     bool flash_attn;
     bool auto_fa;
     bool fused_dsv4_hc_pre;

@@ -1188,6 +1188,78 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     return nmse(ref, logits);
 }
 
+// without KV offload, a device that can read host memory in place copies the rows that the indexer picks
+// the logits must match a cache in device memory, for a prompt, single tokens, short batches and two sequences
+// returns a negative value if the device cannot do it
+static double check_kv_direct(const llm_arch arch, const bool moe, const size_t seed, const float stdev, const std::vector<ggml_backend_dev_t> & devs) {
+    for (ggml_backend_dev_t dev : devs) {
+        auto * direct_buft_fn = (ggml_backend_dev_direct_buffer_type_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_direct_buffer_type");
+        if (direct_buft_fn == nullptr || direct_buft_fn(dev) == nullptr) {
+            return -1.0;
+        }
+    }
+
+    // both contexts pick with the same ops on the same device, so a small top-k is stable here
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe);
+    gguf_set_val_u32(gguf_ctx.get(), (std::string(llama_arch_name(arch)) + ".attention.indexer.top_k").c_str(), 64);
+    llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs);
+
+    const uint32_t n_vocab  = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    const uint32_t n_prompt = 700;
+    const uint32_t n_steps  = 12;
+    const std::vector<llama_token> tokens = get_tokens(2*(n_prompt + 3*n_steps), n_vocab, seed);
+
+    double result = 0.0;
+    for (const uint32_t n_seq : {1, 2}) {
+        for (const bool unified : {false, true}) {
+            std::vector<float> logits[2];
+            for (const bool offload : {true, false}) {
+                llama_context_params ctx_params = llama_context_default_params();
+                ctx_params.n_ctx           = 1024*n_seq;
+                ctx_params.n_threads       = 4;
+                ctx_params.n_threads_batch = 4;
+                ctx_params.n_ubatch        = 128;
+                ctx_params.n_seq_max       = n_seq;
+                ctx_params.kv_unified      = unified;
+                ctx_params.offload_kqv     = offload;
+
+                llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+                if (!lctx) {
+                    throw std::runtime_error("failed to create llama context");
+                }
+
+                common_batch batch(lctx.get());
+                auto decode = [&](uint32_t pos, uint32_t n) {
+                    batch.clear();
+                    for (uint32_t s = 0; s < n_seq; s++) {
+                        for (uint32_t i = 0; i < n; i++) {
+                            batch.add(tokens[s*tokens.size()/n_seq + pos + i], pos + i, s, i == n - 1);
+                        }
+                    }
+                    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                        throw std::runtime_error("failed to decode batch");
+                    }
+                    for (uint32_t s = 0; s < n_seq; s++) {
+                        const float * logits_ith = llama_get_logits_ith(lctx.get(), (s + 1)*n - 1);
+                        logits[offload].insert(logits[offload].end(), logits_ith, logits_ith + n_vocab);
+                    }
+                };
+
+                decode(0, n_prompt);
+                uint32_t pos = n_prompt;
+                for (uint32_t i = 0; i < n_steps; i++) {
+                    const uint32_t n = 1 + i % 3;
+                    decode(pos, n);
+                    pos += n;
+                }
+            }
+            result = std::max(result, nmse(logits[1], logits[0]));
+        }
+    }
+
+    return result;
+}
+
 static bool moe_mandatory(const llm_arch arch) {
     switch (arch) {
         case LLM_ARCH_FLINT:
@@ -1636,6 +1708,16 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             if (!(nmse_rollback <= 1e-4)) {
                                 if (test_ok) {
                                     status_nmse = "\033[1;31mFAIL\033[0m (rollback)";
+                                }
+                                test_ok = false;
+                            }
+                        }
+
+                        if (arch == LLM_ARCH_QWEN4EXP && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR && !dc.host_experts) {
+                            const double nmse_kv_direct = check_kv_direct(arch, moe, seed, stdev, dc.devs);
+                            if (nmse_kv_direct > 1e-6 || std::isnan(nmse_kv_direct)) {
+                                if (test_ok) {
+                                    status_nmse = "\033[1;31mFAIL\033[0m (kv direct)";
                                 }
                                 test_ok = false;
                             }

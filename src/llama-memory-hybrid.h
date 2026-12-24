@@ -40,7 +40,9 @@ public:
                      bool   unified,
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
-    const layer_filter_cb & filter_recr = nullptr);
+    const layer_filter_cb & filter_recr = nullptr,
+                            /* K and V in host memory that the devices read in place, all else as with offload */
+                     bool   kv_direct = false);
 
     ~llama_memory_hybrid() = default;
 

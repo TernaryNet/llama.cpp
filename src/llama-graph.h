@@ -1376,6 +1376,12 @@ struct llm_graph_context {
     // attention
     //
 
+    // copy the rows of a cache view [n_embd_head, n_head, n_kv, n_stream] that each token attends to
+    // cells: I32 [n_rows, n_tokens], returns [n_embd_head, n_head, n_rows, n_tokens] of the same type
+    ggml_tensor * build_kv_rows(
+            ggml_tensor * c,
+            ggml_tensor * cells) const;
+
     ggml_tensor * build_attn_mha(
             ggml_tensor * q,       // [n_embd_head_q, n_head_q, n_tokens]
             ggml_tensor * k,       // [n_embd_head_k, n_head_k, n_tokens]

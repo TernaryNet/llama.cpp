@@ -3253,6 +3253,35 @@ ggml_tensor * llm_graph_context::build_pos_bias(ggml_tensor * pos_bucket, ggml_t
     return pos_bias;
 }
 
+ggml_tensor * llm_graph_context::build_kv_rows(
+         ggml_tensor * c,
+         ggml_tensor * cells) const {
+    const int64_t n_rows   = cells->ne[0];
+    const int64_t n_tokens = cells->ne[1];
+    const int64_t n_stream = c->ne[3];
+    const size_t  row_size = ggml_row_size(c->type, c->ne[0])*c->ne[1];
+
+    GGML_ASSERT(n_tokens % n_stream == 0);
+    GGML_ASSERT(row_size == c->nb[2] && row_size % sizeof(int32_t) == 0);
+
+    // get_rows converts to F32, except for I32: view the rows as I32 and back
+    ggml_tensor * src = ggml_view_3d(ctx0, c, c->ne[0]*c->ne[1], c->ne[2], n_stream, c->nb[2], c->nb[3], 0);
+    src->type  = GGML_TYPE_I32;
+    src->ne[0] = row_size/sizeof(int32_t);
+    src->nb[0] = sizeof(int32_t);
+
+    ggml_tensor * rows = ggml_get_rows(ctx0, src, ggml_reshape_2d(ctx0, cells, n_rows*(n_tokens/n_stream), n_stream));
+
+    ggml_tensor * res = ggml_view_4d(ctx0, rows, row_size/sizeof(int32_t), 1, n_rows, n_tokens, row_size, row_size, row_size*n_rows, 0);
+    res->type  = c->type;
+    res->ne[0] = c->ne[0];
+    res->ne[1] = c->ne[1];
+    res->nb[0] = c->nb[0];
+    res->nb[1] = c->nb[1];
+
+    return res;
+}
+
 ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * q,
          ggml_tensor * k,

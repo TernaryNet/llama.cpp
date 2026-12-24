@@ -369,6 +369,22 @@ llama_context::llama_context(
         }
     }
 
+    // without KV offload: a sparse attention needs few rows of K and V for a token, the devices can read them from host memory by themselves
+    {
+        cparams.kv_direct = false;
+
+        const char * LLAMA_KV_DIRECT_DISABLE = getenv("LLAMA_KV_DIRECT_DISABLE");
+        if (!cparams.offload_kqv && cparams.flash_attn && model.arch == LLM_ARCH_QWEN4EXP && !LLAMA_KV_DIRECT_DISABLE) {
+            for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+                cparams.kv_direct = cparams.kv_direct || model.direct_buft(il) != nullptr;
+            }
+        }
+
+        if (cparams.kv_direct) {
+            LLAMA_LOG_INFO("%s: the KV cache stays in pinned host memory, the devices read the rows they need (LLAMA_KV_DIRECT_DISABLE=1 turns this off)\n", __func__);
+        }
+    }
+
     // initialized later
     cparams.pipeline_parallel = false;
     cparams.training = false;

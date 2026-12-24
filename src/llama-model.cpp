@@ -2945,6 +2945,13 @@ ggml_backend_dev_t llama_model::dev_layer(int il) const {
     return pimpl->dev_layer.at(il).dev;
 }
 
+ggml_backend_buffer_type_t llama_model::direct_buft(int il) const {
+    auto * dev = dev_layer(il);
+    auto * reg = ggml_backend_dev_backend_reg(dev);
+    auto * direct_buft_fn = (ggml_backend_dev_direct_buffer_type_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_direct_buffer_type");
+    return direct_buft_fn ? direct_buft_fn(dev) : nullptr;
+}
+
 ggml_backend_dev_t llama_model::dev_output() const {
     return pimpl->dev_output.dev;
 }
@@ -3588,7 +3595,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
-                            /* filter_idx        */ std::move(filter_idx));
+                            /* filter_idx        */ std::move(filter_idx),
+                            /* kv_direct         */ cparams.kv_direct);
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,

@@ -112,6 +112,24 @@ tokens in one step:
     -ngl 99 -fa on -c 16384 -np 1 --spec-type draft-mtp --spec-draft-n-max 1
 ```
 
+### KV cache in system memory
+
+With `--no-kv-offload` the keys and values of the attention layers stay in system memory, and a
+CUDA GPU reads the rows it needs from there by itself. The weights, the index and the recurrent
+state stay on the GPU:
+
+```bash
+./build/bin/llama-server -m T-Qwen4-35B-A3B-00001-of-00002.gguf \
+    --ple T-Qwen4-35B-A3B-00002-of-00002.gguf -ot per_layer_token_embd=CPU \
+    -ngl 99 -fa on -c 262144 -np 1 --no-kv-offload
+```
+
+A token attends to the 2,048 cells that the index picks and to the few newest ones, so a decode
+step reads about 47 MB at any context length. The cache takes 20 KiB of system memory for each
+token of context, 5 GiB at the size above. This memory is pinned: the system cannot page it out.
+`--cache-type-k` and `--cache-type-v` make it smaller. Prompts read the whole cache once for each
+batch, so they lose more speed than decoding does.
+
 ### Benchmark
 
 ```bash
@@ -183,6 +201,7 @@ previous behaviour.
 | `GGML_CUDA_NO_CONCAT_GATHER0=1` | The two-part output head as a concat and a gather |
 | `GGML_CUDA_NO_SIDE_STREAM=1` | One CUDA stream (`GGML_CUDA_SIDE_DEBUG=1` prints the regions that run on the second) |
 | `LLAMA_SPEC_MTP_NO_DEFER=1`, `LLAMA_SPEC_MTP_NO_PAD=1` | Draft head: the catch-up of a verified batch as its own decode; draft batches not kept at one size |
+| `LLAMA_KV_DIRECT_DISABLE=1` | `--no-kv-offload`: the CPU computes the attention, as for other models, in place of the GPU reading the cache in system memory |
 | `LLAMA_FILE_BUFFERS=1` | Metal: weights read from the file without mapping it, as on a device with a small address space |
 
 ## License

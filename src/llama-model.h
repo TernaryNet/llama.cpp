@@ -1056,6 +1056,9 @@ struct llama_model {
 
     ggml_backend_buffer_type_t select_buft(int il) const;
 
+    // host memory that the device of the layer reads and writes in place, nullptr if there is none
+    ggml_backend_buffer_type_t direct_buft(int il) const;
+
     bool has_tensor_overrides() const;
 
     const struct ggml_tensor * get_tensor(const char * name) const;
