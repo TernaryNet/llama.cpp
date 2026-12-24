@@ -7,8 +7,7 @@
 //  - a job is a block of rows by a block of columns of one matrix, and the jobs of all matrices come from one counter,
 //    behind one barrier;
 //  - a job works off a stretch of STRETCH bytes of all its rows and columns before the next stretch, in tiles of four
-//    rows by a few columns: the columns of a tile stay in the first-level cache, the stretch of the whole job in the
-//    second;
+//    rows by a few columns, and all of the job's stretch fits in the second-level cache;
 //  - a sum is formed as the matrix kernel forms it: the same vector of partial sums, added up in the same order. A
 //    product that both take has the same bits from both.
 
@@ -65,7 +64,13 @@ constexpr int  W     = 4;
 constexpr int  TILE  = 6;
 inline vec  vload (const float * p)     { return vld1q_f32(p); }
 inline void vstore(float * p, vec v)    { vst1q_f32(p, v); }
+// b, the value loaded last, has to be the instruction's second factor: as the first one it costs a Neoverse V3 up to two
+// cycles of fourteen. clang writes the factors of the intrinsic the other way round.
+#if defined(__clang__)
+inline vec  vfma  (vec a, vec b, vec c) { return vfmaq_f32(c, b, a); }
+#else
 inline vec  vfma  (vec a, vec b, vec c) { return vfmaq_f32(c, a, b); }
+#endif
 #endif
 
 // What a step of the kernel multiplies: STEP values X of a row and of a column.
@@ -163,8 +168,8 @@ void tile(const char * a, size_t as, const char * b, size_t bs, int64_t n, const
     const int64_t rem = n % T::STEP;
     if (TAILS && rem) {
         // a last step of fewer values, the others zero
-        X ra[RM*T::STEP] = {};
-        X rb[RN*T::STEP] = {};
+        alignas(64) X ra[RM*T::STEP] = {};
+        alignas(64) X rb[RN*T::STEP] = {};
         for (int i = 0; i < RM; i++) {
             memcpy(ra + i*T::STEP, (const X *) (a + i*as) + n - rem, rem*sizeof(X));
         }
@@ -284,8 +289,23 @@ void finish(const float * s, int64_t rn, int64_t rm, char * d, size_t ds) {
 // ---------------------------------------------------------------------------------------------------------------------
 // a job
 
-// bytes of a row or a column that are worked off before the next ones
-constexpr int64_t STRETCH = 3072;
+// STRETCH: bytes of a row or a column that are worked off before the next ones. MOST_ROWS, MOST_COLS: how much of the
+// second-level cache the rows and the columns of a job take.
+#if defined(MUL_MAT_FLOAT_X86)
+// a tile's columns stay in the first-level cache
+constexpr int64_t STRETCH   = 3072;
+constexpr int64_t MOST_ROWS = 256 << 10;
+constexpr int64_t MOST_COLS = 256 << 10;
+#else
+// A NEON tile takes no more than the second-level cache gives, and each stretch starts its ten streams anew: long ones.
+constexpr int64_t STRETCH   = 12288;
+constexpr int64_t MOST_ROWS = 256 << 10;
+constexpr int64_t MOST_COLS = 512 << 10;
+#endif
+// so many columns are few
+constexpr int64_t FEW_COLS = 12;
+// values in a page
+constexpr int64_t PAGE = 4096/sizeof(float);
 // where a row is longer than a stretch the job keeps its sums between stretches, a vector each: at most so many of them
 constexpr int64_t JOB_ROWS = 64;
 constexpr int64_t JOB_COLS = 72;
@@ -315,65 +335,87 @@ void job(const char * a, size_t as, const char * x, size_t xs, int64_t k, int64_
     constexpr bool WIDE_COLS = !std::is_same<COL, X>::value;
 
     const int64_t tiles = (n + TILE - 1)/TILE;
+    // Few columns stay in the first-level cache while the rows come by, four at a time. Of many a tile stays.
+    const bool rows_first = n <= FEW_COLS;
     // the rows of a single tile are read from end to end
     const int64_t ks    = tiles == 1 && !WIDE_ROWS ? k : stretch_values<T>();
     // values from a widened row or column to the next: whole cache lines
     const int64_t kw    = (std::min(ks, k) + 15)/16*16;
 
-    // the sums between stretches, the widened rows, and the widened columns of a tile
+    // the sums between stretches, the widened rows, and the widened columns (of a tile, or all where the rows come first)
     static thread_local std::vector<float> sums_buf, rows_buf, cols_buf;
     float * sums = k > ks    ? aligned(sums_buf, (size_t) ((m + 3)/4*4*n*W)) : nullptr;
-    float * rows = WIDE_ROWS ? aligned(rows_buf, (size_t) (m*kw)) : nullptr;
-    float * cols = WIDE_COLS ? aligned(cols_buf, (size_t) (TILE*kw)) : nullptr;
+    float * rows = WIDE_ROWS ? aligned(rows_buf, (size_t) ((rows_first ? 4 : m)*kw + PAGE)) : nullptr;
+    float * cols = WIDE_COLS ? aligned(cols_buf, (size_t) ((rows_first ? n : TILE)*kw)) : nullptr;
     alignas(64) float last_sums[TILE*4*W];
+    if constexpr (WIDE_ROWS) {
+        // Rows and columns that are read at the same place of a page push each other out of the first-level cache: the
+        // widened rows start half a page and some lines behind the place where the columns start.
+        const uintptr_t at = (uintptr_t) (WIDE_COLS ? (const char *) cols : x)/64;
+        rows += (at + PAGE/32 + 5 - (uintptr_t) rows/64) % (PAGE/16)*16;
+    }
 
     for (int64_t k0 = 0; k0 < k; k0 += ks) {
         const int64_t nk   = std::min(ks, k - k0);
         const bool    last = k0 + nk == k;
 
+        // four rows (or the last ones) from r by the columns of tile t; the sums lie in the order of the tiles
         float * s = sums;
-        for (int64_t t = 0; t < tiles; t++) {
+        auto one_tile = [&](int64_t t, int64_t r) {
             const int64_t c0 = n*t/tiles;
             const int64_t rn = n*(t + 1)/tiles - c0;
+            const int64_t rm = std::min((int64_t) 4, m - r);
 
             const char * b  = x + c0*xs + k0*sizeof(COL);
             size_t       bs = xs;
             if constexpr (WIDE_COLS) {
-                for (int64_t j = 0; j < rn; j++) {
-                    widen((const COL *) (b + j*xs), cols + j*kw, nk);
+                float * y = cols + (rows_first ? c0*kw : 0);
+                if (r == 0) {
+                    for (int64_t j = 0; j < rn; j++) {
+                        widen((const COL *) (b + j*xs), y + j*kw, nk);
+                    }
                 }
-                b  = (const char *) cols;
+                b  = (const char *) y;
                 bs = kw*sizeof(float);
             }
+            const char * w  = a + r*as + k0*sizeof(ROW);
+            size_t       wd = as;
+            if constexpr (WIDE_ROWS) {
+                float * y = rows + (rows_first ? 0 : r*kw);
+                if (t == 0) {
+                    for (int64_t i = 0; i < rm; i++) {
+                        widen((const ROW *) (w + i*as), y + i*kw, nk);
+                    }
+                }
+                w  = (const char *) y;
+                wd = kw*sizeof(float);
+            }
 
+            // the sums of a stretch start where those of the one before it ended
+            const float * in = k0 ? s : nullptr;
+            if (last) {
+                if (rm < 4) {
+                    memset(last_sums, 0, sizeof(last_sums));
+                }
+                tile_of<T>(rm, rn)(w, wd, b, bs, nk, in, last_sums);
+                finish(last_sums, rn, rm, d + c0*ds + r*sizeof(float), ds);
+            } else {
+                tile_of<T>(rm, rn)(w, wd, b, bs, nk, in, s);
+            }
+            if (s) {
+                s += rn*4*W;
+            }
+        };
+        if (rows_first) {
             for (int64_t r = 0; r < m; r += 4) {
-                const int64_t rm = std::min((int64_t) 4, m - r);
-
-                const char * w  = a + r*as + k0*sizeof(ROW);
-                size_t       wd = as;
-                if constexpr (WIDE_ROWS) {
-                    if (t == 0) {
-                        for (int64_t i = 0; i < rm; i++) {
-                            widen((const ROW *) (w + i*as), rows + (r + i)*kw, nk);
-                        }
-                    }
-                    w  = (const char *) (rows + r*kw);
-                    wd = kw*sizeof(float);
+                for (int64_t t = 0; t < tiles; t++) {
+                    one_tile(t, r);
                 }
-
-                // the sums of a stretch start where those of the one before it ended
-                const float * in = k0 ? s : nullptr;
-                if (last) {
-                    if (rm < 4) {
-                        memset(last_sums, 0, sizeof(last_sums));
-                    }
-                    tile_of<T>(rm, rn)(w, wd, b, bs, nk, in, last_sums);
-                    finish(last_sums, rn, rm, d + c0*ds + r*sizeof(float), ds);
-                } else {
-                    tile_of<T>(rm, rn)(w, wd, b, bs, nk, in, s);
-                }
-                if (s) {
-                    s += rn*4*W;
+            }
+        } else {
+            for (int64_t t = 0; t < tiles; t++) {
+                for (int64_t r = 0; r < m; r += 4) {
+                    one_tile(t, r);
                 }
             }
         }
@@ -400,10 +442,11 @@ cut cut_of(int64_t m, int64_t n, int64_t n_mat, int64_t nth, int64_t stretch, bo
     c.ur = m >= 64 && (m + 15)/16*nu*n_mat >= nth ? 16 : 4;
     const int64_t mu = (m + c.ur - 1)/c.ur;
 
-    // the largest job: its rows and its columns take up to 256 KB each of the second-level cache
-    const int64_t most  = ((int64_t) 256 << 10)/stretch;
-    const int64_t max_m = std::max(c.ur, std::min(most, longer ? JOB_ROWS : most)/c.ur*c.ur);
-    const int64_t max_n = std::max(c.uc, std::min(most + c.uc - 1, longer ? JOB_COLS : most + c.uc - 1)/c.uc*c.uc);
+    // the largest job
+    const int64_t most_m = MOST_ROWS/stretch;
+    const int64_t most_n = MOST_COLS/stretch + c.uc - 1;
+    const int64_t max_m  = std::max(c.ur, std::min(most_m, longer ? JOB_ROWS : most_m)/c.ur*c.ur);
+    const int64_t max_n  = std::max(c.uc, std::min(most_n, longer ? JOB_COLS : most_n)/c.uc*c.uc);
     const int64_t min_r = std::min(mu, (m + max_m - 1)/max_m);
     const int64_t min_c = std::min(nu, (n + max_n - 1)/max_n);
 
@@ -514,7 +557,7 @@ bool ggml_compute_forward_mul_mat_float(const struct ggml_compute_params * param
         return false;
     }
     // For a few columns side by side the matrix kernel is as fast, which widens the weights in every tile.
-    const bool few = src1->ne[1] <= 12 && ggml_is_contiguous(src1);
+    const bool few = src1->ne[1] <= FEW_COLS && ggml_is_contiguous(src1);
     switch (src0->type) {
         case GGML_TYPE_F32:
 #if defined(__ARM_FEATURE_SVE)

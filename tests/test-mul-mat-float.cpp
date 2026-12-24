@@ -9,7 +9,8 @@
 //
 // What a rounding bound cannot see, rows with a single 1.0 do: such a row must return one activation of its column to
 // the bit, wherever the 1.0 stands. A permutation matrix puts the 1.0 at every place of a row once, so a kernel that
-// drops, repeats or misplaces an element at some vector step, row or column fails it.
+// drops, repeats or misplaces an element at some vector step, row or column fails it. For long rows the ones stand in
+// the last places only.
 //
 // Required to the bit as well:
 //  - the same result at every thread count;
@@ -28,8 +29,9 @@
 //
 // Shapes: row lengths on both sides of the vector steps (4, 8, 32, 64) and not a multiple of 4 (no matrix kernel takes
 // those), row counts that are a multiple of 16, of 8, of 4 and of none (a matrix kernel packs rows in fours and
-// eights, and its jobs in blocks of rows or in a share of the rows a thread), rows longer than the 768 and 1536 values
-// that a job works off at a time, and the shapes of a model's own float matrices.
+// eights, and its jobs in blocks of rows or in a share of the rows a thread), rows longer than the values that a job
+// works off at a time (768 of F32 and 1536 of BF16 on x86, 3072 and 6144 on Arm), and the shapes of a model's own float
+// matrices.
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -60,15 +62,17 @@ static const shape SHAPES[] = {
     {    4,  16 }, {    8,   4 }, {   12,   7 }, {   28,  32 }, {   32,   8 }, {   36,  12 }, {   60,  48 }, {   64,  64 },
     {   68,   1 }, {  100,  24 }, {  128,   3 }, {  256,  16 }, {   61,  16 }, {   63,  32 }, {   65,   8 }, {  127,   5 },
     {  130,  20 }, {  512, 128 }, { 1024,  40 }, { 2048, 256 }, {   64,  12 }, {   32,  20 }, {   16,  44 }, {   24,  52 },
-    {  772,  72 }, { 1544,  68 }, { 1541,  70 },
+    {  772,  72 }, { 1544,  68 }, { 1541,  70 }, { 3076,  20 }, { 6152,  12 },
 };
 
 // the matrices of a stack and the numbers of columns they are computed with
 static const int64_t STACK        = 3;
 static const int64_t STACK_COLS[] = { 1, 2, 5, 13, 40 };
 
-// the side of the permutation matrices
-static const int64_t PERM_SIDES[] = { 4, 8, 36, 61, 64, 100, 256, 1544 };
+// matrices with a single 1.0 a row, one in each of the last M places: permutation matrices where M is K
+static const shape PICKS[] = {
+    { 4, 4 }, { 8, 8 }, { 36, 36 }, { 61, 61 }, { 64, 64 }, { 100, 100 }, { 256, 256 }, { 1544, 1544 }, { 3136, 128 }, { 6208, 128 },
+};
 
 enum value_mode { V_TRAINED, V_RANGE };
 static const char * const VALUE_NAMES[] = { "trained", "range" };
@@ -436,28 +440,30 @@ static void run_shape(ggml_type type, const shape & s, value_mode values) {
     ggml_free(cw);
 }
 
-// a permutation matrix: row i holds a single 1.0, at perm[i]
-static void run_permutation(ggml_type type, int64_t side) {
-    const std::string name = name_of(type, side, side, "permutation");
+// row i holds a single 1.0, at place[i]: every one of the last M places once
+static void run_picks(ggml_type type, const shape & s) {
+    const int64_t K = s.K;
+    const int64_t M = s.M;
+    const std::string name = name_of(type, K, M, "single ones");
 
-    ggml_init_params ip = { (size_t) (side*side*sizeof(float)) + 1024*1024, nullptr, false };
+    ggml_init_params ip = { (size_t) (K*M*sizeof(float)) + 1024*1024, nullptr, false };
     ggml_context * cw = ggml_init(ip);
-    ggml_tensor * w = ggml_new_tensor_2d(cw, type, side, side);
+    ggml_tensor * w = ggml_new_tensor_2d(cw, type, K, M);
 
-    std::vector<int64_t> perm((size_t) side);
-    for (int64_t i = 0; i < side; i++) {
-        perm[i] = i;
+    std::vector<int64_t> place((size_t) M);
+    for (int64_t i = 0; i < M; i++) {
+        place[i] = K - M + i;
     }
-    std::shuffle(perm.begin(), perm.end(), rng);
-    for (int64_t i = 0; i < side*side; i++) {
+    std::shuffle(place.begin(), place.end(), rng);
+    for (int64_t i = 0; i < K*M; i++) {
         set_weight(w, i, 0.0f);
     }
-    for (int64_t i = 0; i < side; i++) {
-        set_weight(w, i*side + perm[i], 1.0f);
+    for (int64_t i = 0; i < M; i++) {
+        set_weight(w, i*K + place[i], 1.0f);
     }
 
     // activations without a zero: a sum of zeros and one value is that value to the bit
-    std::vector<float> xv((size_t) (side*MAX_COLS));
+    std::vector<float> xv((size_t) (K*MAX_COLS));
     for (float & v : xv) {
         do {
             v = rand_act(V_TRAINED);
@@ -471,13 +477,13 @@ static void run_permutation(ggml_type type, int64_t side) {
                 n_check++;
                 bool ok = true;
                 for (int64_t j = 0; j < n && ok; j++) {
-                    for (int64_t i = 0; i < side && ok; i++) {
-                        ok = same_bits(r[j*side + i], seen_act(type, xv[j*side + perm[i]]));
+                    for (int64_t i = 0; i < M && ok; i++) {
+                        ok = same_bits(r[j*M + i], seen_act(type, xv[j*K + place[i]]));
                         if (!ok) {
                             char buf[200];
                             snprintf(buf, sizeof(buf), ", %lld columns, %d threads%s: row %lld of column %lld is %.9g and not the activation %.9g",
                                      (long long) n, n_threads, use_ref ? ", reference mode" : "", (long long) i, (long long) j,
-                                     r[j*side + i], seen_act(type, xv[j*side + perm[i]]));
+                                     r[j*M + i], seen_act(type, xv[j*K + place[i]]));
                             fail(name + buf);
                         }
                     }
@@ -520,8 +526,8 @@ int main(int argc, char ** argv) {
             run_shape(type, s, V_TRAINED);
             run_shape(type, s, V_RANGE);
         }
-        for (int64_t side : PERM_SIDES) {
-            run_permutation(type, side);
+        for (const shape & s : PICKS) {
+            run_picks(type, s);
         }
         printf("%s weights: %d products so far, %d failed\n", ggml_type_name(type), n_check, n_fail);
         fflush(stdout);
