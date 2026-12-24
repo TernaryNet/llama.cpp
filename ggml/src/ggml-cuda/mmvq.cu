@@ -359,6 +359,28 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
     return MMVQ_MAX_BATCH_SIZE;
 }
 
+// fork: T3_2 at 896 experts, top-16, and 9-64 tokens. Most experts see one token there, so MMQ's tiles run mostly
+// empty; MMVQ's MoE kernel reads the rows of each (token, expert) pair on its own, so groups of its batch limit cost no
+// more weight reads than one launch, and the q8_1 form of the tokens is made once. Timed on the RTX PRO 6000: rows of
+// 6-7 T3_2 blocks (3072 x 3584, 3584 x 3072, 896 x top-16) 1.80x at 9 tokens, 1.60-1.64x at 16, 1.06-1.11x at 64
+// against MMQ; rows of 10 blocks (DeepSeek V4.1 Flash's 2304 x 5120, 384 x top-6) 2.54x at 9 tokens, 2.13x at 16,
+// 1.54x at 64; rows of 1 or 4 blocks (512 x 2048, 2048 x 512, 256 x top-8) gained to 24 tokens but lost at 32-64
+// (0.64-0.95x), so they keep the batch limit, and so do the row lengths not timed. GGML_CUDA_MMID_MMVQ_TOKENS sets the
+// T3_2 limit for every row length (0: the batch limit, as for the other types).
+int ggml_cuda_mmvq_mmid_max_tokens(ggml_type type, int cc, int64_t ne00) {
+    const int batch = get_mmvq_mmid_max_batch(type, cc);
+    if (type != GGML_TYPE_T3_2 || cc != GGML_CUDA_CC_BLACKWELL) {
+        return batch;
+    }
+    static const int forced = [] {
+        const char * e = getenv("GGML_CUDA_MMID_MMVQ_TOKENS");
+        return e ? atoi(e) : -1;
+    }();
+    const bool timed  = ne00 == 6*QK_T3_2 || ne00 == 7*QK_T3_2 || ne00 == 10*QK_T3_2;
+    const int  tokens = forced >= 0 ? forced : timed ? MMVQ_MMID_MAX_TOKENS : batch;
+    return std::max(batch, std::min(tokens, MMVQ_MMID_MAX_TOKENS));
+}
+
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     if (!ggml_is_quantized(type)) {
         return false;
@@ -1723,7 +1745,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
         const int ids_stride, cudaStream_t stream) {
 
     GGML_ASSERT(ncols_x % ggml_blck_size(type) == 0);
-    GGML_ASSERT(ncols_dst <= MMVQ_MAX_BATCH_SIZE);
+    GGML_ASSERT(ncols_dst <= (ids ? MMVQ_MMID_MAX_TOKENS : MMVQ_MAX_BATCH_SIZE));
 
     const uint3 nchannels_y_fd   = ids ? init_fastdiv_values(nchannels_y) : make_uint3(0, 0, 0);
     const uint3 channel_ratio_fd = ids ? make_uint3(0, 0, 0)              : init_fastdiv_values(nchannels_dst / nchannels_x);
@@ -1841,6 +1863,24 @@ static void mul_mat_vec_q_switch_ncols_dst(
                 }
                 return;
             }
+        }
+        // fork: more tokens than a block of the MoE kernel holds (ggml_cuda_mmvq_mmid_max_tokens): even groups, each a
+        // launch over its tokens' ids, q8_1 columns and output columns. No fusion takes this many tokens.
+        const int group = get_mmvq_mmid_max_batch(type, cc);
+        if (ncols_dst > group) {
+            GGML_ASSERT(fusion.gate == nullptr && fusion.x_bias == nullptr && fusion.gate_bias == nullptr &&
+                        fusion.x_scale == nullptr && fusion.gate_scale == nullptr && fusion.shared_up == nullptr);
+            const int ngroups = (ncols_dst + group - 1) / group;
+            const int per     = (ncols_dst + ngroups - 1) / ngroups;
+            for (int t0 = 0; t0 < ncols_dst; t0 += per) {
+                mul_mat_vec_q_moe_launch<type>(
+                    vx, (const block_q8_1 *) vy + (int64_t) t0*stride_col_y, ids + (int64_t) t0*ids_stride, fusion,
+                    dst + (int64_t) t0*stride_col_dst, ncols_x, nchannels_y_fd, nrows_x,
+                    stride_row_x, stride_col_y, stride_col_dst,
+                    stride_channel_x, stride_channel_y, stride_channel_dst,
+                    std::min(per, ncols_dst - t0), ids_stride, warp_size, nchannels_dst, stream);
+            }
+            return;
         }
         // Multi-token MUL_MAT_ID path - dedicated MoE kernel
         mul_mat_vec_q_moe_launch<type>(
@@ -3592,7 +3632,7 @@ void ggml_cuda_mul_mat_vec_q(
     GGML_ASSERT(        nb0        == ts_dst);
     GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
 
-    GGML_ASSERT(!ids || ne12 <= MMVQ_MAX_BATCH_SIZE);
+    GGML_ASSERT(!ids || ne12 <= ggml_cuda_mmvq_mmid_max_tokens(src0->type, ggml_cuda_info().devices[ggml_cuda_get_device()].cc, ne00));
 
     const int32_t *  ids_d = ids ? (const int32_t *)  ids->data : nullptr;
     float         *  dst_d =       (float         *)  dst->data;

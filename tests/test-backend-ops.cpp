@@ -17142,6 +17142,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // T3_2 MUL_MAT_ID past MMVQ's batch limit (on Blackwell MMVQ takes up to ggml_cuda_mmvq_mmid_max_tokens tokens in
+    // groups of the limit; GGML_CUDA_MMID_MMVQ_TOKENS moves it): the MoE kernel (3 or more blocks a row) and the rows
+    // layout (1-2 blocks), uneven groups, an odd row count, skipped slots, a scale per row and expert
+    for (int64_t k : { 5120, 3584, 1536, 1024, 512 }) {
+        for (int64_t n : { 9, 16, 17, 24, 33, 64 }) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_T3_2, GGML_TYPE_F32, 64, 16, false, 96, n, k, 0, false, false, 2));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_T3_2, GGML_TYPE_F32, 64, 16, false, 97, 13, 3584, 0, false, false, 2));
+    for (int64_t n : { 12, 16 }) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_T3_2, GGML_TYPE_F32, 64, 16, false, 96, n, 3584, 0, false, true, 2));
+    }
+
     return test_cases;
 }
 #ifdef _MSC_VER
@@ -17968,6 +17981,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
 
+    // T3_2 experts at 896 stacks, top-16, gate / up 3072 x 3584 and down 3584 x 3072, a scale per row and
+    // expert (.scale); one token, 1-64 streams' decode across MMVQ's batch limit, prompt chunks
+    for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{3072, 3584}, {3584, 3072}}) {
+        for (int64_t n : {1, 2, 4, 8, 9, 12, 16, 24, 32, 64, 512}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_T3_2, GGML_TYPE_F32, 896, 16, false, m, n, k, 0, false, false, 2));
+        }
+    }
+    // Qwen4's T3_2 experts (256 stacks, top-8, gate / up 512 x 2048, down 2048 x 512) across the same limit
+    for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{512, 2048}, {2048, 512}}) {
+        for (int64_t n : {1, 4, 8, 9, 12, 16, 24, 32, 64}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_T3_2, GGML_TYPE_F32, 256, 8, false, m, n, k, 0, false, false, 2));
+        }
+    }
+    // DeepSeek V4.1 Flash's T3_2 experts (384 stacks, top-6, gate / up 2304 x 5120; its down rows of 2304 are not
+    // T3_2's 512-blocks) across the same limit
+    for (int64_t n : {1, 4, 8, 9, 12, 16, 24, 32, 64}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_T3_2, GGML_TYPE_F32, 384, 6, false, 2304, n, 5120, 0, false, false, 2));
+    }
 
     return test_cases;
 }
