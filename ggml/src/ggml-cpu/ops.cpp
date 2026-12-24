@@ -11562,7 +11562,7 @@ void ggml_compute_forward_flash_attn_back(
 
 // GGML_MADD_VEC:  the multiply-add goes through the GGML_F32_VEC macros, a whole vector at a time
 // GGML_MADD_FMAF: it is fmaf (scalar loops on a target with the instruction; the scalable vector extensions are
-//                 among them, their loops here are scalar)
+//                 among them, their loops here are scalar but for NEON's in SSM_CONV)
 // neither:        a rounded product and an add
 #if defined(__ARM_FEATURE_SVE) || defined(__riscv_v)
 #define GGML_MADD_FMAF
@@ -11649,7 +11649,8 @@ static inline float ggml_ssm_conv_one(const int nc, const float * x, const float
 }
 
 // n_t outputs of one row: sum[t] = the taps' multiply-adds over x[t], x[t + 1], ... (x holds n_t + nc - 1 elements)
-static void ggml_ssm_conv_row(const int nc, const int n_t, const float * x, const float * c, float * sum) {
+static inline void ggml_ssm_conv_row_n(
+        const int nc, const int n_t, const float * GGML_RESTRICT x, const float * GGML_RESTRICT c, float * GGML_RESTRICT sum) {
     int t = 0;
 #if defined(GGML_MADD_VEC)
     for (; t + GGML_F32_EPR <= n_t; t += GGML_F32_EPR) {
@@ -11659,9 +11660,27 @@ static void ggml_ssm_conv_row(const int nc, const int n_t, const float * x, cons
         }
         GGML_F32_VEC_STORE(sum + t, acc);
     }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    // a build with SVE: NEON's multiply-add gives an element the bits of fmaf, whatever the length of the SVE registers
+    for (; t + 4 <= n_t; t += 4) {
+        float32x4_t acc = vdupq_n_f32(0.0f);
+        for (int k = 0; k < nc; ++k) {
+            acc = vfmaq_f32(acc, vld1q_f32(x + t + k), vdupq_n_f32(c[k]));
+        }
+        vst1q_f32(sum + t, acc);
+    }
 #endif
     for (; t < n_t; ++t) {
         sum[t] = ggml_ssm_conv_one(nc, x + t, c);
+    }
+}
+
+static void ggml_ssm_conv_row(const int nc, const int n_t, const float * x, const float * c, float * sum) {
+    if (nc == 4) {
+        // the usual kernel: its four taps without a loop
+        ggml_ssm_conv_row_n(4, n_t, x, c, sum);
+    } else {
+        ggml_ssm_conv_row_n(nc, n_t, x, c, sum);
     }
 }
 
