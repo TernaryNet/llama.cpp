@@ -3348,6 +3348,8 @@ static void ggml_compute_forward_expert_stacks(
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
+// fork: whether the experts' products are fused, set there too. On Arm that is not faster (Neoverse N2)
+static bool ggml_cpu_fuse_experts = true;
 
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
@@ -3382,7 +3384,7 @@ static int ggml_cpu_try_fuse_ops(
 
     if (node->op == GGML_OP_MUL_MAT_ID) {
         // fork: MUL_MAT_ID + MUL_MAT_ID + ADD fusion
-        if (ggml_cpu_can_fuse_expert_stacks(cgraph, node_n)) {
+        if (ggml_cpu_fuse_experts && ggml_cpu_can_fuse_expert_stacks(cgraph, node_n)) {
             ggml_compute_forward_expert_stacks(params, node, cgraph->nodes[node_n + 1]);
             return 2;
         }
@@ -4229,6 +4231,12 @@ void ggml_cpu_init(void) {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
         }
+#if defined(__aarch64__) || defined(_M_ARM64)
+        {
+            const char * env = getenv("GGML_CPU_FUSE_EXPERTS"); // fork
+            ggml_cpu_fuse_experts = (env != NULL && atoi(env) == 1);
+        }
+#endif
 
         is_first_call = false;
     }

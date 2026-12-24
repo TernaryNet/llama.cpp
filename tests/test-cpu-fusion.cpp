@@ -14,6 +14,7 @@
 // a plain CPU buffer, in CPU_REPACK and one stack in each; one token and more, an input a token or a slot; with scales of
 // the weights (a row, an expert, a stack), of which a negative one makes -0.0 of a zero, and the sum +0.0 of that. The
 // graph runs through the scheduler, as a model's does; an eval callback that asks for the products must see each of them.
+// On Arm the backend fuses them with GGML_CPU_FUSE_EXPERTS=1 only, which this test sets.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -336,6 +337,13 @@ static void test_expert_stacks(tester & t, const stacks_case & c, const std::vec
 }
 
 int main() {
+    // on Arm these fusions are off otherwise
+#if defined(_WIN32)
+    _putenv_s("GGML_CPU_FUSE_EXPERTS", "1");
+#else
+    setenv("GGML_CPU_FUSE_EXPERTS", "1", 1);
+#endif
+
     tester t;
     t.backend = ggml_backend_cpu_init();
     t.repack  = find_repack_buft(ggml_backend_get_device(t.backend));
