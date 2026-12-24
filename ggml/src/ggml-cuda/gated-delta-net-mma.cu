@@ -408,6 +408,283 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
 #endif // defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE)
 }
 
+// KDA (channel-wise gate, g of D log-decays a token): S <- diag(exp(g_t)) S, delta_t = beta_t (v_t - S^T k_t),
+// S <- S + k_t delta_t^T, o_t = scale S^T q_t. A chunk of C tokens from S0, with G_t the running sum of g over the
+// chunk, channel by channel:
+//   A[t][s] = beta_t sum_d k_td k_sd exp(G_td - G_sd) (s < t),  P[t][s] = scale sum_d q_td k_sd exp(G_td - G_sd) (s <= t)
+//   U = (I + A)^-1 beta (V - (k exp(G)) S0),  O = (scale q exp(G)) S0 + P U,  S = diag(exp(G_last)) S0 + (k exp(G_last - G))^T U
+// A and P are summed one element at a time in FP32 from exponent differences that are never positive, and every
+// operand that meets the state carries a decay <= 1, so no bound on the gate is needed. The state products use the
+// BF16 high / residual pairs of gdn_single.
+template <int C, int V> struct alignas(128) shared_kda {
+    // scale q exp(G) and k exp(G) for the S0 products; k then becomes k exp(G_last - G) for the update
+    matrix<C, D> q, k;
+    matrix<C, C> p, inverse;
+    matrix<C, V> delta;
+
+    union {
+        matrix<D, V> state;
+        matrix<C, V> solved;
+        float        k32[C * D];  // the chunk's keys in FP32, for A and P
+    } scratch;
+
+    float gate[C * D];  // G [token][channel]
+    float lower[C * C], beta[C];
+};
+
+template <int C, int V, int BLOCKS = 1>
+static __global__ __launch_bounds__(256, BLOCKS) void gdn_kda(ggml_cuda_gdn_mma_args a) {
+#if defined(AMPERE_MMA_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    constexpr int warp_size = 32;
+    constexpr int warps     = 256 / warp_size;
+    constexpr int N         = 8;
+    constexpr int DL        = D / warp_size;  // channels a lane holds in the A / P sums
+    static_assert(C == 16 && V % N == 0 && D % V == 0, "invalid KDA tile");
+    static_assert(2 * warps == C, "each warp sums two rows of A and P");
+    extern __shared__ __align__(128) unsigned char bytes[];
+    auto &    s     = *reinterpret_cast<shared_kda<C, V> *>(bytes);
+    const int lane  = threadIdx.x;
+    const int warp  = threadIdx.y;
+    const int tid   = warp * warp_size + lane;
+    const int slice = blockIdx.x % (D / V);
+    const int h     = (blockIdx.x / (D / V)) % a.H;
+    const int seq   = blockIdx.x / ((D / V) * a.H);
+    const int v0    = slice * V;
+    const int64_t soff = ((int64_t) seq * a.H + h) * D * D;
+    const int64_t qoff = (seq / a.rq3) * a.sq3 + (h % a.H_k) * a.sq1;
+    const int64_t voff = seq * a.sv3 + h * a.sv1 + v0;
+    const int64_t goff = seq * a.sb3 + h * a.sb1;
+    float *       out  = a.dst + ((int64_t) seq * a.n_tokens * a.H + h) * D + v0;
+    constexpr int state_tiles = (D / 16) * (V / N);
+    constexpr int PER_WARP    = state_tiles / warps;
+    static_assert(state_tiles % warps == 0, "state must divide across warps");
+    constexpr int out_tiles    = (C / 16) * (V / N);
+    constexpr int OUT_PER_WARP = (out_tiles + warps - 1) / warps;
+    acc           state[PER_WARP];
+#pragma unroll
+    for (int j = 0; j < PER_WARP; ++j) {
+        const int tile_index = warp + j * warps, r = (tile_index / (V / N)) * 16, c = (tile_index % (V / N)) * N;
+#pragma unroll
+        for (int i = 0; i < acc::ne; ++i) {
+            state[j].x[i] = a.state[soff + (v0 + c + acc::get_j(i)) * D + r + acc::get_i(i)];
+        }
+    }
+    for (int64_t t0 = 0; t0 < a.n_tokens; t0 += C) {
+        const int valid = min((int64_t) C, a.n_tokens - t0);
+        // G, one channel a thread; a short last chunk runs on with zero gates (and zero q, k, v, beta)
+        if (tid < D) {
+            const float * g   = a.g + (goff + t0 * a.sb2) * D + tid;
+            float         run = 0.f;
+#pragma unroll
+            for (int t = 0; t < C; ++t) {
+                run += t < valid ? g[(int64_t) t * a.sb2 * D] : 0.f;
+                s.gate[t * D + tid] = run;
+            }
+        }
+        for (int i = tid; i < C * D; i += warps * warp_size) {
+            const int t        = i / D;
+            s.scratch.k32[i] = t < valid ? a.k[qoff + (t0 + t) * a.sq2 + i % D] : 0.f;
+        }
+        if (tid < C) {
+            s.beta[tid] = tid < valid ? a.beta[goff + (t0 + tid) * a.sb2] : 0.f;
+        }
+        __syncthreads();
+        // A (times the row's beta) and P, element by element; warp w sums rows w and C - 1 - w
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int r = half == 0 ? warp : C - 1 - warp;
+            float     qr[DL], kr[DL], gr[DL];
+#pragma unroll
+            for (int j = 0; j < DL; ++j) {
+                const int d = lane + warp_size * j;
+                qr[j]       = r < valid ? a.q[qoff + (t0 + r) * a.sq2 + d] * a.scale : 0.f;
+                kr[j]       = s.scratch.k32[r * D + d];
+                gr[j]       = s.gate[r * D + d];
+            }
+            for (int c = 0; c <= r; ++c) {
+                float kk = 0.f;
+                float qk = 0.f;
+#pragma unroll
+                for (int j = 0; j < DL; ++j) {
+                    const int   d  = lane + warp_size * j;
+                    const float kc = s.scratch.k32[c * D + d] * expf(gr[j] - s.gate[c * D + d]);
+                    kk += kr[j] * kc;
+                    qk += qr[j] * kc;
+                }
+                kk = warp_reduce_sum<warp_size>(kk);
+                qk = warp_reduce_sum<warp_size>(qk);
+                if (lane == 0) {
+                    if (c < r) {
+                        s.lower[r * C + c] = kk * s.beta[r];
+                    }
+                    s.p.store(r, c, qk);
+                }
+            }
+            for (int c = r + 1 + lane; c < C; c += warp_size) {
+                s.p.store(r, c, 0.f);
+            }
+        }
+        // the operands of the S0 products: scale q exp(G) and k exp(G)
+        for (int i = 2 * tid; i < C * D; i += 2 * warps * warp_size) {
+            const int   t  = i / D;
+            const int   d  = i % D;
+            const float e0 = expf(s.gate[i]);
+            const float e1 = expf(s.gate[i + 1]);
+            float2      q  = make_float2(0.f, 0.f);
+            if (t < valid) {
+                q = make_float2(a.q[qoff + (t0 + t) * a.sq2 + d], a.q[qoff + (t0 + t) * a.sq2 + d + 1]);
+            }
+            s.q.store2(t, d, make_float2(q.x * a.scale * e0, q.y * a.scale * e1));
+            s.k.store2(t, d, make_float2(s.scratch.k32[i] * e0, s.scratch.k32[i + 1] * e1));
+        }
+        __syncthreads();
+        // the state replaces the FP32 keys in the scratch space
+#pragma unroll
+        for (int j = 0; j < PER_WARP; ++j) {
+            const int ti = warp + j * warps;
+            store(s.scratch.state, state[j], (ti / (V / N)) * 16, (ti % (V / N)) * N);
+        }
+        __syncthreads();
+        // delta = beta (v - (k exp(G)) S0), base output = (scale q exp(G)) S0
+        acc base_output[OUT_PER_WARP];
+#pragma unroll
+        for (int j = 0; j < OUT_PER_WARP; ++j) {
+            const int ti = warp + j * warps;
+            if (ti < out_tiles) {
+                const int r = (ti / (V / N)) * 16;
+                const int c = (ti % (V / N)) * N;
+                acc       qs;
+                acc       ks;
+                product<D, false, true>(qs, s.q, s.scratch.state, r, c);
+                product<D, false, true>(ks, s.k, s.scratch.state, r, c);
+#pragma unroll
+                for (int i = 0; i < acc::ne; ++i) {
+                    const int   t  = r + acc::get_i(i);
+                    const int   v  = c + acc::get_j(i);
+                    const float vv = t < valid ? a.v[voff + (t0 + t) * a.sv2 + v] : 0.f;
+                    s.delta.store(t, v, s.beta[t] * (vv - ks.x[i]));
+                    base_output[j].x[i] = qs.x[i];
+                }
+            }
+        }
+        // inverse = (I + A)^-1 by forward substitution
+        for (int row = warp; row < C; row += warps) {
+            float x[(C + warp_size - 1) / warp_size];
+#pragma unroll
+            for (int j = 0; j < (C + warp_size - 1) / warp_size; ++j) {
+                const int col = lane + warp_size * j;
+                x[j]          = col == row ? 1.f : (col < row ? -s.lower[row * C + col] : 0.f);
+            }
+            for (int pivot = row - 1; pivot > 0; --pivot) {
+                const float xp = __shfl_sync(0xffffffff, x[pivot / warp_size], pivot % warp_size, warp_size);
+#pragma unroll
+                for (int j = 0; j < (C + warp_size - 1) / warp_size; ++j) {
+                    const int col = lane + warp_size * j;
+                    if (col < pivot) {
+                        x[j] -= xp * s.lower[pivot * C + col];
+                    }
+                }
+            }
+#pragma unroll
+            for (int j = 0; j < (C + warp_size - 1) / warp_size; ++j) {
+                if (lane + warp_size * j < C) {
+                    s.inverse.store(row, lane + warp_size * j, x[j]);
+                }
+            }
+        }
+        __syncthreads();
+        // U = inverse delta, in place of the state in the scratch space
+        for (int ti = warp; ti < out_tiles; ti += warps) {
+            const int r = (ti / (V / N)) * 16;
+            const int c = (ti % (V / N)) * N;
+            acc       x;
+            product<C, false, true>(x, s.inverse, s.delta, r, c);
+            store(s.scratch.solved, x, r, c);
+        }
+        __syncthreads();
+        // out = base output + P U
+#pragma unroll
+        for (int j = 0; j < OUT_PER_WARP; ++j) {
+            const int ti = warp + j * warps;
+            if (ti < out_tiles) {
+                const int r = (ti / (V / N)) * 16;
+                const int c = (ti % (V / N)) * N;
+                acc       x;
+                product<C, false, true>(x, s.p, s.scratch.solved, r, c);
+#pragma unroll
+                for (int i = 0; i < acc::ne; ++i) {
+                    const int t = r + acc::get_i(i);
+                    const int v = c + acc::get_j(i);
+                    if (t < valid) {
+                        out[(t0 + t) * a.H * D + v] = base_output[j].x[i] + x.x[i];
+                    }
+                }
+            }
+        }
+        // the update's key operand, k exp(G_last - G), over k exp(G) (its products are done)
+        const float * glast = s.gate + (valid - 1) * D;
+        for (int i = 2 * tid; i < C * D; i += 2 * warps * warp_size) {
+            const int t = i / D;
+            const int d = i % D;
+            float2    k = make_float2(0.f, 0.f);
+            if (t < valid) {
+                k = make_float2(a.k[qoff + (t0 + t) * a.sq2 + d], a.k[qoff + (t0 + t) * a.sq2 + d + 1]);
+            }
+            s.k.store2(t, d, make_float2(k.x * expf(glast[d] - s.gate[i]), k.y * expf(glast[d + 1] - s.gate[i + 1])));
+        }
+        __syncthreads();
+        // S = diag(exp(G_last)) S + (k exp(G_last - G))^T U
+#pragma unroll
+        for (int j = 0; j < PER_WARP; ++j) {
+            const int ti = warp + j * warps;
+            const int r  = (ti / (V / N)) * 16;
+            const int c  = (ti % (V / N)) * N;
+#pragma unroll
+            for (int i = 0; i < acc::ne; ++i) {
+                state[j].x[i] *= expf(glast[r + acc::get_i(i)]);
+            }
+            product<C, true, true>(state[j], s.k, s.scratch.solved, r, c);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < PER_WARP; ++j) {
+        const int ti = warp + j * warps;
+        const int r  = (ti / (V / N)) * 16;
+        const int c  = (ti % (V / N)) * N;
+#pragma unroll
+        for (int i = 0; i < acc::ne; ++i) {
+            a.state_out[soff + (v0 + c + acc::get_j(i)) * D + r + acc::get_i(i)] = state[j].x[i];
+        }
+    }
+#else
+    GGML_UNUSED_VARS(a);
+    NO_DEVICE_CODE;
+#endif  // defined(AMPERE_MMA_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+}
+
+template <int V, int BLOCKS>
+static bool init_kda(int device) {
+    static std::once_flag once[GGML_CUDA_MAX_DEVICES];
+    static bool           available[GGML_CUDA_MAX_DEVICES] = {};
+    std::call_once(once[device], [device] {
+        ggml_cuda_set_device(device);
+        const auto & info = ggml_cuda_info().devices[device];
+        // BLOCKS > 1 only where that many blocks fit an SM's shared memory (an SM holds smpbo + 1 KiB, each block
+        // reserving 1 KiB, on the NVIDIA parts this path runs on)
+        if (sizeof(shared_kda<16, V>) > info.smpbo || BLOCKS * (sizeof(shared_kda<16, V>) + 1024) > info.smpbo + 1024) {
+            return;
+        }
+        const auto status = cudaFuncSetAttribute((const void *) gdn_kda<16, V, BLOCKS>,
+                                                 cudaFuncAttributeMaxDynamicSharedMemorySize, sizeof(shared_kda<16, V>));
+        available[device] = status == cudaSuccess;
+        if (status != cudaSuccess) {
+            (void) cudaGetLastError();
+        }
+    });
+    return available[device];
+}
+
 template <int C, int V, int BLOCKS = 1>
 static bool init(int device) {
     static std::once_flag once[GGML_CUDA_MAX_DEVICES];
@@ -432,11 +709,69 @@ enum class gdn_path {
     slice32_one_block,
     slice32_two_blocks,
     slice64,
-    whole_head
+    whole_head,
+    kda32_one_block,
+    kda32_two_blocks,
+    kda64
 };
+
+// KDA: chunks of 16 from this many tokens by default; fewer run token by token
+constexpr int64_t kda_min_tokens = 512;
+
+static gdn_path select_gdn_kda_path(int device, const ggml_cuda_gdn_mma_args & a) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(device, a);
+    return gdn_path::ar;
+#else
+    // GGML_CUDA_GDN_KDA: 0 keeps the token-by-token kernel; 32 or 64 forces that many value columns a block, from one
+    // token, on any GPU with BF16 tensor cores. Unset, the chunked kernel runs where it was timed faster: Blackwell,
+    // from kda_min_tokens, with a grid that uses the SMs well (below).
+    static const int forced = [] {
+        const char * e = getenv("GGML_CUDA_GDN_KDA");
+        return e ? atoi(e) : -1;
+    }();
+    const int64_t min_tokens = forced > 0 ? 1 : kda_min_tokens;
+    if (!a.eligible || a.n_tokens < min_tokens || a.n_tokens > INT64_MAX - 32 || a.rq3 <= 0 || a.n_seqs <= 0 ||
+        a.H <= 0 || a.H_k <= 0 || a.H % a.H_k != 0 || a.H * a.n_seqs > INT_MAX / 8) {
+        return gdn_path::ar;
+    }
+    const auto & info = ggml_cuda_info().devices[device];
+    if (forced == 0 || !ampere_mma_available(info.cc) || (forced < 0 && info.cc != GGML_CUDA_CC_BLACKWELL)) {
+        return gdn_path::ar;
+    }
+    if (forced < 0) {
+        // Timed on the RTX PRO 6000 (188 SMs) at 128 a head, 64 columns a block (one block an SM): the chunked kernel
+        // beat the token kernel with at least 32 head-sequences in one wave (32-64 heads: 1.12-1.16x at 2048 tokens),
+        // or over several waves with a short last one (96 heads x 3-8 sequences: 1.13-1.47x). It lost with a last
+        // wave of a few blocks (96 heads x 1 sequence, 192 blocks: 0.92-0.94x; x 2: 0.96-1.01x), with under 32
+        // head-sequences (16 heads: 0.87x) and under 512 tokens at 32 heads (64 tokens: 0.93x).
+        const int64_t blocks = a.H * a.n_seqs * 2;
+        const int64_t waves  = (blocks + info.nsm - 1) / info.nsm;
+        const bool one_wave   = blocks <= info.nsm && a.H * a.n_seqs >= 32;
+        const bool short_tail = blocks > info.nsm && waves * info.nsm * 100 <= blocks * 135;
+        if (a.n_tokens < kda_min_tokens || !(one_wave || short_tail)) {
+            return gdn_path::ar;
+        }
+    }
+    if (forced != 32) {
+        // 64 columns a block: half the A / P work of 32; as fast or faster at every grid timed but 32 heads x 1
+        // sequence (1.12x against 32 columns' 1.21x at 2048 tokens)
+        if (init_kda<64, 1>(device)) {
+            return gdn_path::kda64;
+        }
+    }
+    if (init_kda<32, 2>(device)) {
+        return gdn_path::kda32_two_blocks;
+    }
+    return init_kda<32, 1>(device) ? gdn_path::kda32_one_block : gdn_path::ar;
+#endif  // defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+}
 
 static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args & a) {
     GGML_ASSERT(device >= 0 && device < GGML_CUDA_MAX_DEVICES);
+    if (a.kda) {
+        return select_gdn_kda_path(device, a);
+    }
     if (!a.eligible || a.H_k != 16 || (a.H != 16 && a.H != 32 && a.H != 48 && a.H != 64) || a.n_tokens < 64 ||
         a.n_tokens > INT64_MAX - 32 || a.rq3 <= 0 || a.n_seqs <= 0 || a.n_seqs > INT_MAX / (a.H * 4)) {
         return gdn_path::ar;
@@ -505,7 +840,13 @@ bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args & a, cuda
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
     gdn_single<16, 64><<<a.H * a.n_seqs * 2, dim3(warp_size, 256 / warp_size), sizeof(shared<16, 64>), stream>>>(a);
 #else
-    if (path == gdn_path::slice32_two_blocks) {
+    if (path == gdn_path::kda64) {
+        gdn_kda<16, 64, 1><<<a.H * a.n_seqs * 2, dim3(32, 8), sizeof(shared_kda<16, 64>), stream>>>(a);
+    } else if (path == gdn_path::kda32_two_blocks) {
+        gdn_kda<16, 32, 2><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared_kda<16, 32>), stream>>>(a);
+    } else if (path == gdn_path::kda32_one_block) {
+        gdn_kda<16, 32, 1><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared_kda<16, 32>), stream>>>(a);
+    } else if (path == gdn_path::slice32_two_blocks) {
         gdn_single<16, 32, 2><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared<16, 32>), stream>>>(a);
     } else if (path == gdn_path::slice32_one_block) {
         gdn_single<16, 32, 1><<<a.H * a.n_seqs * 4, dim3(32, 8), sizeof(shared<16, 32>), stream>>>(a);
