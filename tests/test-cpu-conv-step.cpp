@@ -1,0 +1,347 @@
+// The causal convolution over the tokens of a recurrent layer is four nodes: the CONCAT of its state and its input, a copy of
+// the last columns to the state of the next batch, SSM_CONV and SILU. The CPU backend computes them in one step where the graph
+// allows it. Every output must have the bits that the nodes give one by one.
+//
+// Each graph runs twice: as it is, and with the CONCAT marked as an output, which rules the step out. The step leaves the
+// columns of the CONCAT that nobody reads as they are. The test fills them with a pattern before, so it sees whether the step
+// was taken: it has to be in graphs of the form that the models have, and it must not be where it would be wrong (another node
+// reads the CONCAT, or writes into the input's memory before SSM_CONV comes to read it, ...).
+//
+// With GGML_CPU_DISABLE_FUSION=1 no graph may take the step. All tensors lie in allocations of their own.
+
+#include "ggml.h"
+#include "ggml-cpu.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+enum form {
+    SILU,              // the form in the models, each output in memory of its own
+    SILU_ON_X,         // ... all outputs in the place of the input
+    SILU_ON_CONV,      // ... SILU in place
+    NO_SILU,           // the output of SSM_CONV is the end
+    NO_SILU_ON_X,
+    CONV_READ_TWICE,   // SILU and another node read the output of SSM_CONV
+    CONV_IS_OUTPUT,    // the output of SSM_CONV is an output of the graph
+    SILU_ON_CAT,       // the output of SILU lies where the CONCAT lay
+    SILU_ACROSS_X,     // ... or partly where the input lay
+    CONV_ACROSS_X,     // the output of SSM_CONV, which nobody reads but SILU, lies partly on the input
+    OTHER_ACTIVATION,
+    RESHAPED,          // a RESHAPE between SSM_CONV and SILU
+    OTHER_SILU,        // the SILU of another tensor comes first
+    SILU_NOT_SELECTED, // the SILU is not to be computed
+    X_APART,           // the tokens of the input have room between them
+    // the library computes the nodes of the rest one by one. The first would do in one step as well, the others would not:
+    LATE_READER,       // the last columns of the CONCAT are read once more after SSM_CONV
+    X_WRITTEN,         // a node before SSM_CONV writes into the memory of the input
+    X_WRITTEN_IN_PLACE,
+    CAT_READ,          // another node reads the whole CONCAT before SSM_CONV
+    CAT_READ_LATER,    // ... or after it
+    WIDE_VIEW,         // ... or one column more than the last ones
+    ROW_VIEW,          // ... or some of its rows
+    CAT_WRITTEN,       // a node writes into the CONCAT
+    NO_SILU_ACROSS_X,  // the output of SSM_CONV is the end and lies partly on the input
+    NO_SILU_ON_X_APART, // the output of SSM_CONV is the end, has no room between the tokens and lies on an input that has
+    DIAGONAL_VIEW,     // a view that begins in the last columns and leaves them
+    X_BY_CHANNELS,     // the tokens of a channel are side by side in the input
+    STATE_BY_TOKENS,   // the channels of a token are side by side in the state
+    LONGER_STATE,      // a column more than SSM_CONV needs
+    NO_CONV,           // no SSM_CONV after the CONCAT, whose last columns are the only ones that are read
+    N_FORMS,
+};
+
+static const char * form_names[N_FORMS] = {
+    "SILU", "SILU on x", "SILU in place", "no SILU", "no SILU on x", "SSM_CONV read twice", "SSM_CONV an output", "SILU on CONCAT",
+    "SILU across x", "SSM_CONV across x", "GELU", "RESHAPE before SILU", "another SILU first", "SILU not selected", "x with room between tokens",
+    "last columns read later", "x written", "x written in place", "CONCAT read", "CONCAT read later", "view of one more column", "view of rows",
+    "CONCAT written", "no SILU across x", "no SILU on x with room between tokens", "diagonal view", "x by channels", "state by tokens", "longer state",
+    "no SSM_CONV",
+};
+
+struct shape {
+    int64_t n_ch;  // channels
+    int64_t n_t;   // tokens
+    int64_t taps;
+    int64_t n_seq;
+};
+
+static constexpr uint32_t PATTERN = 0x7fc12345; // a NaN that no sum gives
+
+struct rng_t {
+    std::mt19937 gen;
+    explicit rng_t(uint32_t seed) : gen(seed) {}
+    // values of a few sizes, now and then a zero of either sign
+    float value() {
+        const uint32_t r = gen();
+        if (r % 97 == 0) {
+            return r % 2 ? 0.0f : -0.0f;
+        }
+        return ((float) (int32_t) gen()/2147483648.0f)*(r % 13 == 0 ? 60.0f : r % 7 == 0 ? 1e-3f : 3.0f);
+    }
+};
+
+struct outcome {
+    std::vector<std::vector<uint8_t>> outs;
+    enum { NODES, STEP, MIXED, UNKNOWN } taken; // by the columns of the CONCAT that nobody reads (UNKNOWN: y lies on all of them)
+};
+
+struct graph {
+    ggml_context * ctx;
+    std::vector<std::unique_ptr<uint8_t[]>> mem;
+    rng_t rng;
+
+    explicit graph(uint32_t seed) : rng(seed) {
+        ggml_init_params ip = { 512*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ctx = ggml_init(ip);
+    }
+    ~graph() {
+        ggml_free(ctx);
+    }
+
+    // memory of its own, filled with the pattern
+    ggml_tensor * own(ggml_tensor * t) {
+        const size_t n = ggml_nbytes(t);
+        mem.emplace_back(new uint8_t[n]);
+        t->data = mem.back().get();
+        for (size_t i = 0; i + 4 <= n; i += 4) {
+            memcpy((char *) t->data + i, &PATTERN, 4);
+        }
+        return t;
+    }
+
+    ggml_tensor * input(int64_t n0, int64_t n1 = 1, int64_t n2 = 1) {
+        ggml_tensor * t = own(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n0, n1, n2));
+        for (int64_t i = 0; i < n0*n1*n2; i++) {
+            ((float *) t->data)[i] = rng.value();
+        }
+        return t;
+    }
+
+    static ggml_tensor * on(ggml_tensor * t, void * data) {
+        t->data = data;
+        return t;
+    }
+};
+
+static std::vector<uint8_t> bytes(const ggml_tensor * t) {
+    return std::vector<uint8_t>((const uint8_t *) t->data, (const uint8_t *) t->data + ggml_nbytes(t));
+}
+
+static outcome run(const shape & s, const form f, const bool step, const int n_threads, const int n_between) {
+    graph g(1234 + 7*f + 31*(uint32_t) s.n_ch + (uint32_t) s.n_t);
+    ggml_context * ctx = g.ctx;
+    const int64_t n = s.taps - 1;
+
+    // (across x: with room for an output that begins one row after it)
+    const bool    across = f == SILU_ACROSS_X || f == CONV_ACROSS_X || f == NO_SILU_ACROSS_X;
+    const int64_t row    = s.n_ch + (f == X_APART || f == NO_SILU_ON_X_APART ? 7 : 0);
+    ggml_tensor * x_mem = g.input(row*(s.n_t*s.n_seq + across));
+    ggml_tensor * x     = ggml_view_3d(ctx, x_mem, s.n_ch, s.n_t, s.n_seq, row*sizeof(float), row*s.n_t*sizeof(float), 0);
+    ggml_tensor * w     = g.input(s.taps - (f == LONGER_STATE), s.n_ch);
+    ggml_tensor * cache = g.input(n*s.n_ch*s.n_seq);
+    ggml_tensor * other = g.input(s.n_ch);
+
+    ggml_tensor * state = f == STATE_BY_TOKENS ? ggml_transpose(ctx, ggml_reshape_3d(ctx, cache, s.n_ch, n, s.n_seq)) :
+                                                 ggml_reshape_3d(ctx, cache, n, s.n_ch, s.n_seq);
+    ggml_tensor * x_t   = f == X_BY_CHANNELS   ? ggml_reshape_3d(ctx, x_mem, s.n_t, s.n_ch, s.n_seq) : ggml_transpose(ctx, x);
+    ggml_tensor * cat   = g.own(ggml_concat(ctx, state, x_t, 0));
+    if (!step) {
+        ggml_set_output(cat);
+    }
+    // the last columns become the state, in the place of the old one
+    ggml_tensor * last  = ggml_view_3d(ctx, cat, n, s.n_ch, s.n_seq, cat->nb[1], cat->nb[2], s.n_t*sizeof(float));
+    ggml_tensor * store = ggml_cpy(ctx, last, ggml_view_1d(ctx, cache, n*s.n_ch*s.n_seq, 0));
+
+    std::vector<ggml_tensor *> outs = { store };
+    std::vector<ggml_tensor *> before, after;
+    const auto extra = [&](std::vector<ggml_tensor *> & list, ggml_tensor * t) {
+        list.push_back(t);
+        outs.push_back(t);
+    };
+    for (int i = 0; i < n_between; i++) {
+        before.push_back(g.own(ggml_scale(ctx, i ? before.back() : other, 0.75f)));
+    }
+
+    ggml_tensor * conv = ggml_ssm_conv(ctx, cat, w);
+    switch (f) {
+        case SILU_ON_X:
+        case NO_SILU_ON_X:
+        case NO_SILU_ON_X_APART: graph::on(conv, x->data); break;
+        case CONV_ACROSS_X:
+        case NO_SILU_ACROSS_X: graph::on(conv, (float *) x->data + s.n_ch); break;
+        default:            g.own(conv); break;
+    }
+
+    ggml_tensor * y = conv;
+    switch (f) {
+        case NO_SILU:
+        case NO_SILU_ON_X:
+        case NO_SILU_ON_X_APART:
+        case NO_SILU_ACROSS_X: break;
+        case OTHER_ACTIVATION: y = g.own(ggml_gelu(ctx, conv)); break;
+        case NO_CONV:          y = g.own(ggml_silu(ctx, other)); break;
+        case RESHAPED:         y = g.own(ggml_silu(ctx, ggml_reshape_2d(ctx, conv, s.n_ch, s.n_t*s.n_seq))); break;
+        default:               y = ggml_silu(ctx, conv); break;
+    }
+    if (y->data == nullptr) {
+        switch (f) {
+            case SILU_ON_X:
+            case SILU_ON_CONV:  graph::on(y, conv->data); break;
+            case SILU_ON_CAT:   graph::on(y, cat->data); break;
+            case SILU_ACROSS_X: graph::on(y, (float *) x->data + s.n_ch); break;
+            default:            g.own(y); break;
+        }
+    }
+
+    switch (f) {
+        case CONV_READ_TWICE:    extra(after, g.own(ggml_scale(ctx, conv, 2.0f))); break;
+        case CONV_IS_OUTPUT:     ggml_set_output(conv); outs.push_back(conv); break;
+        case LATE_READER:        extra(after, g.own(ggml_scale(ctx, last, 2.0f))); break;
+        case X_WRITTEN:          extra(before, graph::on(ggml_scale(ctx, other, 2.0f), (float *) x->data + s.n_ch*(s.n_t - 5))); outs.pop_back(); break;
+        case X_WRITTEN_IN_PLACE: extra(before, ggml_scale_inplace(ctx, x, 2.0f)); outs.pop_back(); break;
+        case CAT_READ:           extra(before, g.own(ggml_scale(ctx, cat, 2.0f))); break;
+        case CAT_READ_LATER:     extra(after,  g.own(ggml_scale(ctx, cat, 2.0f))); break;
+        case WIDE_VIEW:
+            extra(before, g.own(ggml_scale(ctx, ggml_view_3d(ctx, cat, n + 1, s.n_ch, s.n_seq, cat->nb[1], cat->nb[2], (s.n_t - 1)*sizeof(float)), 2.0f)));
+            break;
+        case ROW_VIEW:
+            extra(before, g.own(ggml_scale(ctx, ggml_view_2d(ctx, cat, cat->ne[0], 1, cat->nb[1], (s.n_ch - 1)*cat->nb[1]), 2.0f)));
+            break;
+        case CAT_WRITTEN:
+            before.push_back(ggml_scale_inplace(ctx, last, 2.0f));
+            break;
+        case DIAGONAL_VIEW: // (a column earlier in every row)
+            extra(before, g.own(ggml_scale(ctx, ggml_view_2d(ctx, cat, 1, std::min(s.n_ch, n + 2), cat->nb[1] - sizeof(float),
+                                                             (s.n_t + n - 1)*sizeof(float)), 2.0f)));
+            break;
+        case OTHER_SILU: {
+            ggml_tensor * t = g.own(ggml_silu(ctx, other));
+            outs.push_back(t);
+            before.push_back(conv);
+            before.push_back(t);
+        } break;
+        default: break;
+    }
+    // (the output of a node that is not computed keeps the pattern)
+    outs.push_back(y);
+    if (f == SILU_NOT_SELECTED) {
+        outs.push_back(conv);
+    }
+
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, store);
+    for (ggml_tensor * t : before) {
+        ggml_build_forward_expand(gf, t);
+    }
+    ggml_build_forward_expand(gf, y);
+    for (ggml_tensor * t : after) {
+        ggml_build_forward_expand(gf, t);
+    }
+    if (f == SILU_NOT_SELECTED) {
+        y->flags &= ~GGML_TENSOR_FLAG_COMPUTE;
+    }
+
+    ggml_cplan plan = ggml_graph_plan(gf, n_threads, nullptr);
+    std::vector<uint8_t> work(plan.work_size + 64);
+    plan.work_data = work.data();
+    GGML_ASSERT(ggml_graph_compute(gf, &plan) == GGML_STATUS_SUCCESS);
+
+    outcome o = {};
+    for (const ggml_tensor * t : outs) {
+        o.outs.push_back(bytes(t));
+    }
+    // the columns between the first and the last ones, where y does not lie on them
+    int64_t n_same = 0, n_all = 0;
+    const char * y0 = (const char *) y->data, * y1 = y0 + ggml_nbytes(y);
+    for (int64_t q = 0; q < s.n_seq; q++) {
+        for (int64_t c = 0; c < s.n_ch; c++) {
+            for (int64_t t = n; t < s.n_t; t++) {
+                const char * p = (const char *) cat->data + q*cat->nb[2] + c*cat->nb[1] + t*cat->nb[0];
+                if (p < y0 || p >= y1) {
+                    n_same += memcmp(p, &PATTERN, 4) == 0;
+                    n_all++;
+                }
+            }
+        }
+    }
+    o.taken = n_all == 0 ? outcome::UNKNOWN : n_same == n_all ? outcome::STEP : n_same == 0 ? outcome::NODES : outcome::MIXED;
+    return o;
+}
+
+int main() {
+    // as in the library: the step is there where SSM_CONV's sums are fused multiply-adds of whole vectors
+#if defined(__aarch64__) || defined(_M_ARM64)
+    bool has_step = ggml_cpu_has_neon();
+#else
+    bool has_step = ggml_cpu_has_avx512() || (ggml_cpu_has_avx2() && ggml_cpu_has_fma());
+#endif
+    const char * env = getenv("GGML_CPU_DISABLE_FUSION");
+    if (env && atoi(env) == 1) {
+        has_step = false;
+    }
+
+    int n_run = 0, n_step = 0, n_fail = 0;
+    const auto check = [&](const shape & s, const form f, const int n_threads, const int n_between, const bool expected) {
+        const outcome a = run(s, f, true,  n_threads, n_between);
+        const outcome b = run(s, f, false, n_threads, n_between);
+        const char * bad = nullptr;
+        if (b.taken != outcome::NODES && b.taken != outcome::UNKNOWN) {
+            bad = "the reference took the step";
+        } else if (a.taken == outcome::MIXED) {
+            bad = "some of the columns between are written";
+        } else if (a.taken != outcome::UNKNOWN && (a.taken == outcome::STEP) != (has_step && expected)) {
+            bad = a.taken == outcome::STEP ? "the step was taken" : "the step was not taken";
+        }
+        for (size_t i = 0; i < a.outs.size() && !bad; i++) {
+            if (a.outs[i] != b.outs[i]) {
+                bad = i == 0 ? "another state" : "another output";
+            }
+        }
+        n_run++;
+        n_step += a.taken == outcome::STEP;
+        if (bad) {
+            n_fail++;
+            printf("FAIL: %s, %d channels, %d tokens, %d taps, %d sequences, %d threads, %d nodes between: %s\n", form_names[f],
+                (int) s.n_ch, (int) s.n_t, (int) s.taps, (int) s.n_seq, n_threads, n_between, bad);
+        }
+    };
+
+    static const int threads[] = { 1, 2, 4, 5 };
+    int k = 0;
+    for (int64_t n_ch : { 1, 15, 16, 17, 100, 1023, 1024, 1040, 2100 }) {
+        for (int64_t n_t : { 8, 9, 10, 11, 16, 19, 35, 70 }) {
+            for (int64_t taps : { 2, 3, 4 }) {
+                for (int i = 0; i < N_FORMS; i++, k++) {
+                    const form f = (form) i;
+                    // every form with every number of taps, the other choices in turn
+                    if (n_ch > 1000 && k % 3 != 0) {
+                        continue;
+                    }
+                    const shape s = { n_ch, n_t, taps, 1 + (k/5) % 2 };
+                    // (with one channel these two are like the first form)
+                    const bool usual = n_ch == 1 && (f == DIAGONAL_VIEW || f == STATE_BY_TOKENS);
+                    check(s, f, threads[k % 4], k % 3, f < LATE_READER || usual);
+                }
+            }
+        }
+    }
+    // shapes that take the usual way: too few tokens, more taps, SSM_CONV too far away
+    for (int64_t n_t : { 1, 2, 3, 7 }) {
+        check({ 100, n_t, 4, 1 }, SILU, 2, 0, false);
+        check({ 100, n_t, 2, 2 }, SILU_ON_X, 4, 1, false);
+    }
+    check({ 100, 40, 5, 1 }, SILU, 2, 0, false);
+    check({ 100, 40, 1 + 4, 2 }, SILU_ON_X, 4, 0, false);
+    check({ 100, 40, 4, 1 }, SILU, 2, 100, false);
+
+    printf("%s: %d graphs, %d of them with the convolution in one step%s\n", n_fail ? "FAILED" : "OK", n_run, n_step,
+        has_step ? "" : " (it is not in this build, or switched off)");
+    return n_fail ? 1 : 0;
+}
