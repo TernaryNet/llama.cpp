@@ -653,20 +653,38 @@ struct lines_ahead {
     FORK_INLINE lines_ahead(const read_order & o, const uint8_t * sb, int64_t i, int64_t s) :
         p1(o.after(o.l1, sb, i, s)), p2(L2 ? o.after(o.l2, sb, i, s) : nullptr) {}
 
-    // in step k of n
-    FORK_INLINE void ask(int k, int n) const {
-        constexpr int LINES = (int) ((SB_BYTES + 63)/64);
-        const int parts = LINES > 16 ? n : 1;
-        const int l0 = LINES*std::min(k, parts)/parts, l1 = LINES*std::min(k + 1, parts)/parts;
+    static constexpr int  LINES    = (int) ((SB_BYTES + 63)/64);
+    static constexpr bool IN_PARTS = LINES > 16;
+
+    template <int N>
+    FORK_INLINE void lines(int64_t first) const {
+        // loops of a fixed length: with the bounds of a step in variables, clang's code for them cost the kernel up to a fifth of
+        // its time
         if (p1 != nullptr) {
-            for (int l = l0; l < l1; l++) {
-                _mm_prefetch((const char *) p1 + 64*l, _MM_HINT_T0);
+            FORK_UNROLL
+            for (int l = 0; l < N; l++) {
+                _mm_prefetch((const char *) p1 + 64*(first + l), _MM_HINT_T0);
             }
         }
         if (p2 != nullptr) {
-            for (int l = l0; l < l1; l++) {
-                _mm_prefetch((const char *) p2 + 64*l, _MM_HINT_T1);
+            FORK_UNROLL
+            for (int l = 0; l < N; l++) {
+                _mm_prefetch((const char *) p2 + 64*(first + l), _MM_HINT_T1);
             }
+        }
+    }
+    // before the first step
+    FORK_INLINE void ask() const {
+        if constexpr (!IN_PARTS) {
+            lines<LINES>(0);
+        }
+    }
+    // in step k of N, each as many lines: one may be asked for twice, or be the first behind the sub-block
+    template <int N>
+    FORK_INLINE void ask_part(int k) const {
+        if constexpr (IN_PARTS) {
+            constexpr int EACH = (LINES + N - 1)/N;
+            lines<EACH>((int64_t) k*((LINES - EACH + N - 2)/(N - 1)));
         }
     }
 };
@@ -1037,14 +1055,15 @@ static FORK_NOINLINE void group_dot1(const uint8_t * grp, int64_t nsub, const ac
         __m512 D[2];
         sub_scales<SCALE>(sb, D);
         __m512 fsum[1][1] = { { _mm512_setzero_ps() } };
+        ahead.ask();
         FORK_UNROLL
         for (int k = 0; k < 2; k++) {
             const act_chunk * a = act + 4*s + 2*k;
             __m512i W[1][2][8];
-            ahead.ask(2*k, 4);
+            ahead.template ask_part<4>(2*k);
             decode_pair<NPARTS, SCALE>(sb, k, W[0]);
             chunk_dot<1, 1, 2>(W, &a, 0, fsum);
-            ahead.ask(2*k + 1, 4);
+            ahead.template ask_part<4>(2*k + 1);
             chunk_dot<1, 1, 2>(W, &a, 1, fsum);
             if (k == 1 || SCALE == SC_F16X2) {
                 acc        = _mm512_fmadd_ps(fsum[0][0], D[k], acc);
@@ -1124,9 +1143,10 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                         sub_scales<SCALE>(sb, d);
                         D[0][i] = d[0];
                         D[1][i] = d[1];
-                        ahead.ask(0, 2);
+                        ahead.ask();
+                        ahead.template ask_part<2>(0);
                         decode_pair<NPARTS, SCALE>(sb, 0, W[i]);
-                        ahead.ask(1, 2);
+                        ahead.template ask_part<2>(1);
                         decode_pair<NPARTS, SCALE>(sb, 1, W[i] + 2);
                     }
                     const digit_tile_fn * fn = k_tiles.of(n_g);
@@ -2017,6 +2037,10 @@ template <int SCALE>
 static FORK_INLINE void decode_chunk2_p5(const uint8_t * sb, int c, __m256i Wc[8][2]) {
     const uint8_t * cd = sb + scale_bytes(SCALE) + P5_CHUNK*c;
     const __m256i kfe = _mm256_set1_epi8((char) 0xFE);
+#if defined(__clang__)
+    // else it keeps all code vectors on the stack; GCC unrolls the loop by itself
+    FORK_UNROLL
+#endif
     for (int h = 0; h < 2; h++) {
         const __m256i a = load_half(cd, h);
         const __m256i b = load_half(cd + 64, h);
@@ -2233,9 +2257,10 @@ static FORK_NOINLINE void group_dot1_2(const uint8_t * grp, int64_t nsub, const 
         __m256 D[2][2];
         sub_scales2<SCALE>(grp + s*SB_BYTES, D);
         __m256 fsum[1][2] = { { _mm256_setzero_ps(), _mm256_setzero_ps() } };
+        ahead.ask();
         for (int c = 0; c < 4; c++) {
             __m256i Wc[8][2];
-            ahead.ask(c, 4);
+            ahead.template ask_part<4>(c);
             decode_chunk2<NPARTS, SCALE>(grp + s*SB_BYTES, c, Wc);
             chunk_dot2<1, depth16(NPARTS)>(Wc, &a, c, fsum);
             if (c == 3 || (SCALE == SC_F16X2 && c == 1)) {
@@ -2321,8 +2346,9 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                     }
                     __m256 D[2][2];
                     sub_scales2<SCALE>(sb, D);
+                    ahead.ask();
                     for (int c = 0; c < 4; c++) {
-                        ahead.ask(c, 4);
+                        ahead.template ask_part<4>(c);
                         decode_chunk2<NPARTS, SCALE>(sb, c, W[c]);
                     }
                     for (int j = jb; j < je; ) {
