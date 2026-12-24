@@ -10,6 +10,10 @@
 // fails a case (with the op within its budget, a larger difference is the chain's error: |op - chain| <= |op - ref| +
 // |chain - ref|). On the CPU a token's mix also has the same bits alone and in a batch (the depth_mix cases by token).
 //
+// SITU and GATED_UPDATE use vector forms of tanh and the sigmoid on the CPU, the chain's unary ops libm: there the op is
+// within 1e-6 of max(1, max |ref|) of the chain (test-inkling-cpu-ops checks its bits). On the other backends both sides
+// run the same functions, bit for bit.
+//
 // On the CPU every op also gives the same bits at 1, 3 and 4 threads.
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -696,7 +700,8 @@ static void add_situ_cases(std::vector<fuse_case> & cases) {
                 fuse_case c;
                 c.name = "situ T=" + std::to_string(n_t) + ", beta " + std::to_string((int) beta) + (lb > 0.0f ? ", lb 25" : ", lb 0 (up as is)") + (with_signs ? ", signs" : "");
                 c.op = "SITU";
-                c.tol = 0.0;
+                c.tol = 1e-6;
+                c.tol_other = 0.0;
                 auto st = std::make_shared<std::vector<ggml_tensor *>>();
                 c.build = [=](ggml_context * ctx, bool fused) -> ggml_tensor * {
                     if (!fused) {
@@ -737,7 +742,8 @@ static void add_control_cases(std::vector<fuse_case> & cases) {
                 fuse_case c;
                 c.name = std::string(which ? "gated_update" : "rms_norm_cat") + " T=" + std::to_string(T) + (views ? ", strided views" : ", contiguous");
                 c.op = which ? "GATED_UPDATE" : "RMS_NORM_CAT";
-                c.tol = 0.0;
+                c.tol = which ? 1e-6 : 0.0;
+                c.tol_other = 0.0;
                 auto st = std::make_shared<std::vector<ggml_tensor *>>();
                 c.build = [=](ggml_context * ctx, bool fused) -> ggml_tensor * {
                     if (!fused) {

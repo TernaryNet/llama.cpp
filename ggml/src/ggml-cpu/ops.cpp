@@ -12686,11 +12686,70 @@ void ggml_compute_forward_depth_mix(
     }
 }
 
+// y = tanh(x) and y = 1/(1 + exp(-x)) for the elements of a row, with the vector forms of vec.h where the build has them. A
+// whole vector at a time and the last elements through a padded copy (SVE: under a predicate), so an element's result does
+// not depend on where it is in its row. The unary ops and the logit soft cap of FLASH_ATTN_EXT call libm for every element:
+// their results are a few ulp from these.
+
+template <int N, typename F>
+static inline void ggml_fuse_map(const int n, float * y, const float * x, const F & map) {
+    int i = 0;
+    for (; i + N <= n; i += N) {
+        map(y + i, x + i);
+    }
+    if (i < n) {
+        float tx[N] = { 0.0f };
+        float ty[N];
+        for (int j = 0; i + j < n; ++j) {
+            tx[j] = x[i + j];
+        }
+        map(ty, tx);
+        for (int j = 0; i + j < n; ++j) {
+            y[i + j] = ty[j];
+        }
+    }
+}
+
+static void ggml_fuse_tanh(const int n, float * y, const float * x) {
+#if defined(__ARM_FEATURE_SVE) && defined(__aarch64__)
+    for (int i = 0; i < n; i += (int) svcntw()) {
+        const svbool_t pg = svwhilelt_b32_s32(i, n);
+        svst1_f32(pg, y + i, ggml_v_tanhf(pg, svld1_f32(pg, x + i)));
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    ggml_fuse_map<4>(n, y, x, [](float * r, const float * v) { vst1q_f32(r, ggml_v_tanhf(vld1q_f32(v))); });
+#elif defined(__AVX512F__) && defined(__AVX512DQ__)
+    ggml_fuse_map<16>(n, y, x, [](float * r, const float * v) { _mm512_storeu_ps(r, ggml_v_tanhf(_mm512_loadu_ps(v))); });
+#elif defined(__AVX2__) && defined(__FMA__)
+    ggml_fuse_map<8>(n, y, x, [](float * r, const float * v) { _mm256_storeu_ps(r, ggml_v_tanhf(_mm256_loadu_ps(v))); });
+#else
+    ggml_vec_tanh_f32(n, y, x);
+#endif
+}
+
+static void ggml_fuse_sigmoid(const int n, float * y, const float * x) {
+#if defined(__ARM_FEATURE_SVE) && defined(__aarch64__)
+    for (int i = 0; i < n; i += (int) svcntw()) {
+        const svbool_t pg = svwhilelt_b32_s32(i, n);
+        svst1_f32(pg, y + i, ggml_v_sigmoid(pg, svld1_f32(pg, x + i)));
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    ggml_fuse_map<4>(n, y, x, [](float * r, const float * v) { vst1q_f32(r, ggml_v_sigmoid(vld1q_f32(v))); });
+#elif defined(__AVX512F__) && defined(__AVX512DQ__)
+    ggml_fuse_map<16>(n, y, x, [](float * r, const float * v) { _mm512_storeu_ps(r, ggml_v_sigmoid(_mm512_loadu_ps(v))); });
+#elif defined(__AVX2__) && defined(__FMA__)
+    ggml_fuse_map<8>(n, y, x, [](float * r, const float * v) { _mm256_storeu_ps(r, ggml_v_sigmoid(_mm256_loadu_ps(v))); });
+#elif defined(__SSE2__)
+    ggml_fuse_map<4>(n, y, x, [](float * r, const float * v) { _mm_storeu_ps(r, ggml_v_sigmoid(_mm_loadu_ps(v))); });
+#else
+    ggml_vec_sigmoid_f32(n, y, x);
+#endif
+}
+
 // ggml_compute_forward_situ
 //
-// bit for bit with the CPU chain: each step is the chain's element-wise expression on the same float values (the
-// scales multiply by their op parameter, tanh is libm's tanhf as op_tanh, the sigmoid is op_sigmoid's
-// 1.f/(1.f + expf(-x))); no multiply feeds an add, so contraction cannot change a result
+// the CPU chain's steps: its element-wise expressions on the same float values (the scales multiply by their op
+// parameter), with tanh and the sigmoid from above; no multiply feeds an add, so contraction cannot change a result
 
 void ggml_compute_forward_situ(
         const ggml_compute_params * params,
@@ -12721,27 +12780,46 @@ void ggml_compute_forward_situ(
         const float * u = g + n_ff;
         float       * y = (float *) dst->data + r*n_ff;
 
-        for (int64_t i = 0; i < n_ff; ++i) {
+        // a piece of the row at a time
+        float t[GGML_FUSE_PIECE];
+        float w[GGML_FUSE_PIECE];
+        for (int64_t i0 = 0; i0 < n_ff; i0 += GGML_FUSE_PIECE) {
+            const int n = (int) MIN((int64_t) GGML_FUSE_PIECE, n_ff - i0);
+
             // the gate: ggml_scale(1/beta), ggml_tanh, ggml_scale(beta), times ggml_sigmoid
-            const float a1 = g[i]*inv_beta;
-            const float a2 = tanhf(a1);
-            const float a3 = a2*beta;
-            const float s  = 1.f / (1.f + expf(-g[i]));
-            const float a  = a3*s;
+            for (int i = 0; i < n; ++i) {
+                t[i] = g[i0 + i]*inv_beta;
+            }
+            ggml_fuse_tanh(n, t, t);
+            ggml_fuse_sigmoid(n, w, g + i0);
+            for (int i = 0; i < n; ++i) {
+                const float a = t[i]*beta;
+                w[i] = a*w[i];
+            }
 
             // the up: ggml_scale(1/lb), ggml_tanh, ggml_scale(lb), or as it is
-            float b = u[i];
             if (lb > 0.0f) {
-                const float b1 = b*inv_lb;
-                const float b2 = tanhf(b1);
-                b = b2*lb;
+                for (int i = 0; i < n; ++i) {
+                    t[i] = u[i0 + i]*inv_lb;
+                }
+                ggml_fuse_tanh(n, t, t);
+                for (int i = 0; i < n; ++i) {
+                    const float b = t[i]*lb;
+                    w[i] = w[i]*b;
+                }
+            } else {
+                for (int i = 0; i < n; ++i) {
+                    w[i] = w[i]*u[i0 + i];
+                }
             }
 
-            float v = a*b;
             if (sg) {
-                v = v*sg[i];
+                for (int i = 0; i < n; ++i) {
+                    y[i0 + i] = w[i]*sg[i0 + i];
+                }
+            } else {
+                memcpy(y + i0, w, n*sizeof(float));
             }
-            y[i] = v;
         }
     }
 }
@@ -12783,19 +12861,25 @@ void ggml_compute_forward_rms_norm_cat(
 
 // ggml_compute_forward_gated_update
 //
-// bit for bit with ggml_add(ggml_sub(c, ggml_mul(tanh(f), c)), ggml_mul(tanh(g), m)) on the CPU: libm tanhf as
-// op_tanh, and every product, difference and sum rounded on its own (GGML_FUSE_NO_CONTRACT: no fused multiply-add)
+// ggml_add(ggml_sub(c, ggml_mul(tanh(f), c)), ggml_mul(tanh(g), m)) with the tanh from above, and every product, difference
+// and sum rounded on its own (GGML_FUSE_NO_CONTRACT: no fused multiply-add)
 
 GGML_FUSE_NO_CONTRACT
 static void ggml_gated_update_row(float * y, const float * c, const float * m, const float * f, const float * g,
         const int64_t n) {
-    for (int64_t i = 0; i < n; ++i) {
-        const float tf = tanhf(f[i]);
-        const float tg = tanhf(g[i]);
-        const float p  = tf * c[i];
-        const float s  = c[i] - p;
-        const float q  = tg * m[i];
-        y[i] = s + q;
+    // a piece of the row at a time
+    float tf[GGML_FUSE_PIECE];
+    float tg[GGML_FUSE_PIECE];
+    for (int64_t i0 = 0; i0 < n; i0 += GGML_FUSE_PIECE) {
+        const int k = (int) MIN((int64_t) GGML_FUSE_PIECE, n - i0);
+        ggml_fuse_tanh(k, tf, f + i0);
+        ggml_fuse_tanh(k, tg, g + i0);
+        for (int i = 0; i < k; ++i) {
+            const float p = tf[i] * c[i0 + i];
+            const float s = c[i0 + i] - p;
+            const float q = tg[i] * m[i0 + i];
+            y[i0 + i] = s + q;
+        }
     }
 }
 
