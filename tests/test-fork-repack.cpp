@@ -199,11 +199,11 @@ static std::vector<double> reference(ggml_type type, const std::vector<uint8_t> 
 // products with plain weights in forms that a repacked one does not have, against the reference kernels (use_ref): each output within
 // 1e-10 of its length squared
 enum plain_form {
-    PLAIN_BF16, PLAIN_X_4D, PLAIN_W_4D, PLAIN_EVERY_2ND, PLAIN_PREFIX, PLAIN_ROWS_7, PLAIN_ROWS_17,
+    PLAIN_BF16, PLAIN_X_4D, PLAIN_W_4D, PLAIN_EVERY_2ND, PLAIN_MIDDLE, PLAIN_PREFIX, PLAIN_ROWS_7, PLAIN_ROWS_17,
     PLAIN_ID_BF16, PLAIN_ID_ROWS_40, PLAIN_ID_ONE, PLAIN_ID_VIEW, PLAIN_FORMS,
 };
 static const char * plain_form_names[PLAIN_FORMS] = {
-    "BF16 activations", "4-D activations", "4-D weights", "every second row", "a prefix of the rows' weights", "7 rows", "17 rows",
+    "BF16 activations", "4-D activations", "4-D weights", "every second row", "33 rows from the fifth on", "a prefix of the rows' weights", "7 rows", "17 rows",
     "experts, BF16 activations", "experts of 40 rows", "a stack of one expert, 17 rows", "a view of a stack, experts of 40 rows",
 };
 
@@ -213,11 +213,12 @@ static result plain_form_case(ggml_backend_t backend, ggml_type type, int64_t K,
     ggml_context * ctx = ggml_init(ip);
     ggml_context * ctx_g = ggml_init(ip);
     const bool    id = form >= PLAIN_ID_BF16;
-    const int64_t M  = form == PLAIN_ROWS_7 ? 7 : form == PLAIN_ROWS_17 || form == PLAIN_ID_ONE ? 17 : form == PLAIN_ID_ROWS_40 || form == PLAIN_ID_VIEW ? 40 : 48;
+    const int64_t M  = form == PLAIN_ROWS_7 ? 7 : form == PLAIN_ROWS_17 || form == PLAIN_ID_ONE ? 17 : form == PLAIN_MIDDLE ? 33 :
+                       form == PLAIN_ID_ROWS_40 || form == PLAIN_ID_VIEW ? 40 : 48;
     const int64_t E  = form == PLAIN_ID_ONE ? 1 : 5;
     // the view leaves out the first expert, and the first 8 rows of the others
     ggml_tensor * w = id ? ggml_new_tensor_3d(ctx, type, K, form == PLAIN_ID_VIEW ? M + 8 : M, form == PLAIN_ID_VIEW ? E + 1 : E) :
-                           ggml_new_tensor_4d(ctx, type, K, form == PLAIN_EVERY_2ND ? 2*M : M, form == PLAIN_W_4D ? 2 : 1, form == PLAIN_W_4D ? 2 : 1);
+                           ggml_new_tensor_4d(ctx, type, K, form == PLAIN_EVERY_2ND ? 2*M : form == PLAIN_MIDDLE ? M + 8 : M, form == PLAIN_W_4D ? 2 : 1, form == PLAIN_W_4D ? 2 : 1);
     ggml_tensor * x = ggml_new_tensor_4d(ctx, form == PLAIN_BF16 || form == PLAIN_ID_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, K, id ? 1 : 3,
                                          id ? 4 : form == PLAIN_X_4D || form == PLAIN_W_4D ? 2 : 1, form == PLAIN_X_4D || form == PLAIN_W_4D ? 2 : 1);
     ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 4);
@@ -238,6 +239,7 @@ static result plain_form_case(ggml_backend_t backend, ggml_type type, int64_t K,
         ((int32_t *) ids->data)[i] = i == 3 ? -1 : (int32_t) (rng() % E);
     }
     ggml_tensor * a = form == PLAIN_EVERY_2ND ? ggml_view_2d(ctx_g, w, K, M, 2*w->nb[1], 0) :
+                      form == PLAIN_MIDDLE    ? ggml_view_2d(ctx_g, w, K, M, w->nb[1], 4*w->nb[1]) :
                       form == PLAIN_PREFIX    ? ggml_view_2d(ctx_g, w, ggml_blck_size(type), M, w->nb[1], 0) :
                       form == PLAIN_ID_VIEW   ? ggml_view_3d(ctx_g, w, K, M, E, w->nb[1], w->nb[2], w->nb[2] + 8*w->nb[1]) : w;
     ggml_tensor * b = form == PLAIN_PREFIX    ? ggml_view_2d(ctx_g, x, ggml_blck_size(type), 3, x->nb[1], 0) : x;
@@ -272,7 +274,7 @@ static result plain_form_case(ggml_backend_t backend, ggml_type type, int64_t K,
 
 // whether plain weights of the type take the repack's kernels too, 16 rows at a time, and so give the same bits as repacked ones
 static bool plain_rows(ggml_type type) {
-#if defined(__x86_64__) || defined(_M_X64)
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__)
     return type != GGML_TYPE_U27_2;
 #else
     (void) type;
