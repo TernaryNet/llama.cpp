@@ -1727,6 +1727,8 @@ static void ggml_compute_forward_mul_mat_id_scale(
     const char * sd = (const char *) scale->data;
     const bool per_ch_exp = scale->ne[0] == ne0 && scale->ne[1] == ne02;
     const bool per_expert = ggml_nelements(scale) == ne02;
+    // fork: keep_skipped leaves out the sum with the other stack's row of zeros, which turns -0.0 into +0.0; x + -0.0f is x
+    const float   zero = params->keep_skipped ? 0.0f : -0.0f;
     const int64_t nr = ne1 * ne2;
     for (int64_t ir = ith; ir < nr; ir += nth) {
         const int64_t i1 = ir % ne1;
@@ -1739,12 +1741,12 @@ static void ggml_compute_forward_mul_mat_id_scale(
         if (per_ch_exp) {
             const char * sp = sd + expert*scale->nb[1];
             for (int64_t i0 = 0; i0 < ne0; i0++) {
-                dp[i0] *= *(const float *) (sp + i0*scale->nb[0]);
+                dp[i0] = dp[i0] * *(const float *) (sp + i0*scale->nb[0]) + zero;
             }
         } else {
             const float s = *(const float *) (sd + (per_expert ? expert*scale->nb[0] : 0));
             for (int64_t i0 = 0; i0 < ne0; i0++) {
-                dp[i0] *= s;
+                dp[i0] = dp[i0] * s + zero;
             }
         }
     }
@@ -1861,7 +1863,9 @@ static void ggml_compute_forward_mul_mat_id(
                 assert(i02 < n_as); // skipped slots: every id < 0 skips the slot, as -1 does
 
                 if (i02 < 0) {
-                    memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
+                    if (!params->keep_skipped) {
+                        memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
+                    }
                     continue;
                 }
 
@@ -3289,6 +3293,70 @@ struct ggml_cplan ggml_graph_plan(
 }
 
 
+// fork: MUL_MAT_ID + MUL_MAT_ID + ADD, the experts of a layer split over two stacks (llm_graph_context::build_lora_mm_id):
+// an expert is in one of the stacks, so each slot is computed by one of the products and skipped, a row of zeros, by the
+// other. Both products can then write into the sum's memory, each the rows of its own slots, without the zeros.
+static bool ggml_cpu_can_fuse_expert_stacks(const struct ggml_cgraph * cgraph, const int node_n) {
+    const enum ggml_op fuse_ops[] = { GGML_OP_MUL_MAT_ID, GGML_OP_ADD };
+    if (!ggml_can_fuse(cgraph, node_n + 1, fuse_ops, 2)) {
+        return false;
+    }
+
+    const struct ggml_tensor * lo  = cgraph->nodes[node_n];
+    const struct ggml_tensor * hi  = cgraph->nodes[node_n + 1];
+    const struct ggml_tensor * sum = cgraph->nodes[node_n + 2];
+
+    // the sum lies on the first product, and nothing else reads that product
+    if (sum->src[0] != lo || sum->data != lo->data || !ggml_node_has_n_uses(cgraph, node_n, 1) ||
+        !ggml_is_contiguous(sum) || !ggml_are_same_stride(sum, lo) || !ggml_are_same_shape(lo, hi)) {
+        return false;
+    }
+
+    const struct ggml_tensor * ids_lo = lo->src[2];
+    const struct ggml_tensor * ids_hi = hi->src[2];
+    if (!ggml_is_contiguous(ids_lo) || !ggml_is_contiguous(ids_hi) ||
+        !ggml_cpu_extra_keeps_skipped(lo) || !ggml_cpu_extra_keeps_skipped(hi)) {
+        return false;
+    }
+
+    // a slot with an expert in both stacks is the sum of two rows
+    const int32_t * a = (const int32_t *) ids_lo->data;
+    const int32_t * b = (const int32_t *) ids_hi->data;
+    const int64_t   n = ggml_nelements(ids_lo);
+
+    int32_t both = 0;
+    for (int64_t i = 0; i < n; i++) {
+        both |= ~(a[i] | b[i]);
+    }
+    return both >= 0;
+}
+
+static void ggml_compute_forward_expert_stacks(
+        const struct ggml_compute_params * params,
+              struct ggml_tensor * lo,
+        const struct ggml_tensor * hi) {
+
+    // the slots that both products skip
+    const int32_t * a = (const int32_t *) lo->src[2]->data;
+    const int32_t * b = (const int32_t *) hi->src[2]->data;
+    const int64_t   n = ggml_nelements(lo->src[2]);
+
+    for (int64_t i = params->ith*n/params->nth; i < (params->ith + 1)*n/params->nth; i++) {
+        if (a[i] < 0 && b[i] < 0) {
+            memset((char *) lo->data + i*lo->nb[1], 0, lo->ne[0]*sizeof(float));
+        }
+    }
+
+    struct ggml_compute_params p = *params;
+    p.keep_skipped = true;
+    ggml_compute_forward(&p, lo);
+    ggml_barrier(params->threadpool);
+
+    struct ggml_tensor dst = *hi;
+    dst.data = lo->data;
+    ggml_compute_forward(&p, &dst);
+}
+
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
@@ -3324,6 +3392,14 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
+    if (node->op == GGML_OP_MUL_MAT_ID) {
+        // fork: MUL_MAT_ID + MUL_MAT_ID + ADD fusion
+        if (ggml_cpu_can_fuse_expert_stacks(cgraph, node_n)) {
+            ggml_compute_forward_expert_stacks(params, node, cgraph->nodes[node_n + 1]);
+            return 2;
+        }
+    }
+
     return 0;
 }
 
@@ -3347,6 +3423,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         /*.wdata      =*/ cplan->work_data,
         /*.threadpool =*/ tp,
         /*.use_ref    =*/ cplan->use_ref,
+        /*.keep_skipped =*/ false,
     };
 
 #ifdef GGML_USE_OPENMP
