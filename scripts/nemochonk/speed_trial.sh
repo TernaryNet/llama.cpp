@@ -25,7 +25,7 @@ echo '{}' > "$summary"
 here="$fork/scripts/nemochonk"
 GGML_CUDA=${GGML_CUDA:-ON}
 backend=${TRIAL_BACKEND:-CUDA0}
-PARENT=${PARENT:-6c80e60c242c56ade1563ccc39ea8b1e8c55aaf3}
+PARENT=${PARENT:-c159c08ecfc78f6491be70c690df4a89e149dcd1}
 FORK_REPO=https://github.com/TernaryNet/llama.cpp
 note() { # key value(json)
     python3 - "$summary" "$1" "$2" <<'EOF'
