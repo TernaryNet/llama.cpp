@@ -948,8 +948,10 @@ static void add_attn_stacked_cases(std::vector<fuse_case> & cases) {
     // one token whose Q, K and V inputs differ (loop messages, full-attention layers): the inputs as three columns of
     // one matmul, each weight's rows read at its input's column, against a matmul per weight on its own input. The
     // quantized mat-vec's per-column arithmetic does not depend on the column count up to 3 (CUDA mmvq: the same warps
-    // per row up to 4 columns; the CPU: a dot product per row and column), so bit for bit. (BF16 is not: the CPU takes
-    // another kernel for three columns, 1e-5 apart; the graph keeps BF16 to one column)
+    // per row up to 4 columns; the CPU: a dot product per row and column), so bit for bit. An Arm CPU with the dot
+    // product and without the int8 matrix multiply is an exception: its sgemm takes three columns at once and adds in
+    // another order. (BF16 is not: the CPU takes another kernel for three columns, 1e-5 apart; the graph keeps BF16 to
+    // one column)
     struct col_shape { const char * name; ggml_type type; std::vector<int64_t> rows; std::vector<int> col; };
     const col_shape col_shapes[] = {
         { "Q8_0 [q; gate; k; v], inputs as 3 columns",                  GGML_TYPE_Q8_0, {3072, 3072, 1024, 1024}, {0, 0, 1, 2} },
@@ -958,7 +960,12 @@ static void add_attn_stacked_cases(std::vector<fuse_case> & cases) {
         fuse_case c;
         c.name = std::string(sh.name) + ", T=1";
         c.op = "ATTN_STACKED";
+#if defined(__aarch64__) || defined(_M_ARM64)
+        c.tol = 1e-6;
+        c.tol_other = 0.0;
+#else
         c.tol = 0.0;
+#endif
         int64_t n_rows = 0;
         for (int64_t r : sh.rows) {
             n_rows += r;
