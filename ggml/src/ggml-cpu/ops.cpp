@@ -11905,6 +11905,66 @@ void ggml_compute_forward_top_k_mask(
 }
 
 // ggml_compute_forward_rel_bias_mask
+//
+// A row of the result is taken in pieces. The mask of a piece is converted once for the heads of its token, and its
+// bins are split into runs, because few CPUs have a gather that is faster than a scalar loop: the cells of a sequence,
+// in the order of their positions, have bins that fall by one from cell to cell, and the cells without a distance (empty,
+// of a later position, too far away) all have the bin past the table.
+
+#define GGML_REL_BIAS_PIECE 256
+
+struct ggml_rel_bias_run {
+    int32_t i0;   // the first cell, in the piece
+    int32_t n;    // the cells
+    int32_t bin;  // the bin of the first cell
+    int32_t step; // 1: the bins fall by one from cell to cell, all of them in the table; 0: all the same bin
+};
+
+// splits n cells into runs, checks that every bin is in [0, n_bins], returns the number of runs
+static int ggml_rel_bias_runs(const int32_t * bins, const int32_t n, const int64_t n_bins, ggml_rel_bias_run * runs) {
+    int n_runs = 0;
+    for (int32_t i0 = 0; i0 < n; ) {
+        const int32_t bin  = bins[i0];
+        const int32_t step = bin > 0 && bin < n_bins && i0 + 1 < n && bins[i0 + 1] == bin - 1 ? 1 : 0;
+
+        // sixteen cells at a time, then one at a time
+        int32_t i = i0 + 1;
+        for (; i + 16 <= n; i += 16) {
+            int32_t diff = 0;
+            for (int32_t l = 0; l < 16; ++l) {
+                diff |= bins[i + l] ^ (bin - step*(i + l - i0));
+            }
+            if (diff != 0) {
+                break;
+            }
+        }
+        while (i < n && bins[i] == bin - step*(i - i0)) {
+            i++;
+        }
+
+        GGML_ASSERT(bin <= n_bins && bin - step*(i - 1 - i0) >= 0);
+
+        runs[n_runs++] = { i0, i - i0, bin, step };
+        i0 = i;
+    }
+    return n_runs;
+}
+
+static inline void ggml_rel_bias_row_to_f32(const ggml_fp16_t * x, float * y, const int64_t n) {
+    ggml_cpu_fp16_to_fp32(x, y, n);
+}
+
+static inline void ggml_rel_bias_row_to_f32(const float * x, float * y, const int64_t n) {
+    memcpy(y, x, n*sizeof(float));
+}
+
+static inline void ggml_rel_bias_row_from_f32(const float * x, ggml_fp16_t * y, const int64_t n) {
+    ggml_cpu_fp32_to_fp16(x, y, n);
+}
+
+static inline void ggml_rel_bias_row_from_f32(const float * x, float * y, const int64_t n) {
+    memcpy(y, x, n*sizeof(float));
+}
 
 template <typename mask_t, typename dst_t>
 static void ggml_compute_forward_rel_bias_mask_impl(
@@ -11921,39 +11981,102 @@ static void ggml_compute_forward_rel_bias_mask_impl(
     const int64_t n_bins = table->ne[0];
     const int64_t n_rows = n_tq*dst->ne[3]; // tokens of all streams
 
-    const int ith = params->ith;
-    const int nth = params->nth;
+    const size_t nbt = table->nb[0];
+    const size_t nbi = idx->nb[0];
+    const size_t nbm = mask->nb[0];
 
-    // threaded over the tokens (queries)
-    for (int64_t t = ith; t < n_rows; t += nth) {
-        const int64_t s = t / n_tq;
-        const int64_t j = t - s*n_tq;
+    // the rows of the result, the heads of a token next to each other, split evenly over the threads: a single token is
+    // split over its heads
+    const int64_t nr  = n_rows*n_head;
+    const int64_t dr  = (nr + params->nth - 1)/params->nth;
+    const int64_t ir0 = MIN(dr*params->ith, nr);
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t ir = ir0; ir < ir1; ) {
+        const int64_t t  = ir / n_head;
+        const int64_t s  = t / n_tq;
+        const int64_t j  = t - s*n_tq;
+        const int64_t h0 = ir - t*n_head;
+        const int64_t h1 = MIN(h0 + (ir1 - ir), n_head);
+        ir += h1 - h0;
 
         const char * idx_row  = (const char *) idx->data  + t*idx->nb[1];
         const char * mask_row = (const char *) mask->data + j*mask->nb[1] + s*mask->nb[3];
         const char * tab_tok  = (const char *) table->data + t*table->nb[2];
 
-        for (int64_t h = 0; h < n_head; ++h) {
-            const char * tab = tab_tok + h*table->nb[1];
-            dst_t * dst_row = (dst_t *) ((char *) dst->data + j*dst->nb[1] + h*dst->nb[2] + s*dst->nb[3]);
+        for (int64_t k0 = 0; k0 < n_kv; k0 += GGML_REL_BIAS_PIECE) {
+            const int32_t n = (int32_t) MIN((int64_t) GGML_REL_BIAS_PIECE, n_kv - k0);
 
-            // the sink logit of this head and token, subtracted from every bin (as ggml_sub on the table did it)
-            const float sink = sinks ? *(const float *) ((const char *) sinks->data + h*sinks->nb[0] + t*sinks->nb[1]) : 0.0f;
+            int32_t           bins[GGML_REL_BIAS_PIECE];
+            float             fm  [GGML_REL_BIAS_PIECE];
+            ggml_rel_bias_run runs[GGML_REL_BIAS_PIECE];
 
-            for (int64_t k = 0; k < n_kv; ++k) {
-                const int32_t b = *(const int32_t *) (idx_row + k*idx->nb[0]);
-                GGML_ASSERT(b >= 0 && b <= n_bins);
+            if (nbi == sizeof(int32_t)) {
+                memcpy(bins, idx_row + k0*nbi, n*sizeof(int32_t));
+            } else {
+                for (int32_t i = 0; i < n; ++i) {
+                    bins[i] = *(const int32_t *) (idx_row + (k0 + i)*nbi);
+                }
+            }
+            if (nbm == sizeof(mask_t)) {
+                ggml_rel_bias_row_to_f32((const mask_t *) mask_row + k0, fm, n);
+            } else {
+                for (int32_t i = 0; i < n; ++i) {
+                    ggml_rel_bias_row_to_f32((const mask_t *) (mask_row + (k0 + i)*nbm), fm + i, 1);
+                }
+            }
 
-                // the gathered bias (the bin past the table is an implicit zero), minus the sink: one f32 subtraction
-                float bias = b < n_bins ? *(const float *) (tab + b*table->nb[0]) : 0.0f;
+            const int n_runs = ggml_rel_bias_runs(bins, n, n_bins, runs);
+
+            for (int64_t h = h0; h < h1; ++h) {
+                const char * tab = tab_tok + h*table->nb[1];
+
+                // the gathered bias (the bin past the table is an implicit zero)
+                float v[GGML_REL_BIAS_PIECE];
+                if (n_runs > n/4 && nbt == sizeof(float)) {
+                    // too many short runs
+                    const float * ft = (const float *) tab;
+                    for (int32_t i = 0; i < n; ++i) {
+                        v[i] = bins[i] < n_bins ? ft[bins[i]] : 0.0f;
+                    }
+                } else {
+                    for (int r = 0; r < n_runs; ++r) {
+                        const ggml_rel_bias_run & run = runs[r];
+
+                        float * vr = v + run.i0;
+                        if (run.step == 0) {
+                            const float bias = run.bin < n_bins ? *(const float *) (tab + run.bin*nbt) : 0.0f;
+                            for (int32_t i = 0; i < run.n; ++i) {
+                                vr[i] = bias;
+                            }
+                        } else if (nbt == sizeof(float)) {
+                            const float * ft = (const float *) tab + run.bin;
+                            for (int32_t i = 0; i < run.n; ++i) {
+                                vr[i] = ft[-i];
+                            }
+                        } else {
+                            for (int32_t i = 0; i < run.n; ++i) {
+                                vr[i] = *(const float *) (tab + (run.bin - i)*nbt);
+                            }
+                        }
+                    }
+                }
+
+                // minus the sink logit of this head and token (as ggml_sub on the table did it): one f32 subtraction
                 if (sinks) {
-                    bias = bias - sink;
+                    const float sink = *(const float *) ((const char *) sinks->data + h*sinks->nb[0] + t*sinks->nb[1]);
+                    for (int32_t i = 0; i < n; ++i) {
+                        v[i] = v[i] - sink;
+                    }
                 }
 
                 // the f32 add of the bias and the mask, then one rounding to the type of dst
-                const float v = bias + type_conversion_table<mask_t>::to_f32(*(const mask_t *) (mask_row + k*mask->nb[0]));
+                for (int32_t i = 0; i < n; ++i) {
+                    v[i] = v[i] + fm[i];
+                }
 
-                dst_row[k] = type_conversion_table<dst_t>::from_f32(v);
+                dst_t * dst_row = (dst_t *) ((char *) dst->data + j*dst->nb[1] + h*dst->nb[2] + s*dst->nb[3]);
+                ggml_rel_bias_row_from_f32(v, dst_row + k0, n);
             }
         }
     }
@@ -11988,6 +12111,19 @@ void ggml_compute_forward_rel_bias_mask(
 // squares is ggml_vec_sum_f32's (in double, sequential, one rounding) and the scale_bias is ggml_vec_mad1_f32's. The
 // row is computed in dst itself (dst never aliases a source).
 
+// y = y*c for a row of n values, c a row of nc values that is repeated along it
+static void ggml_clip_rows_mul(const int64_t n, float * y, const int64_t nc, const float * c) {
+    if (nc == 1) {
+        ggml_vec_scale_f32((int) n, y, c[0]);
+        return;
+    }
+    for (int64_t i0 = 0; i0 < n; i0 += nc) {
+        for (int64_t i = 0; i < nc; ++i) {
+            y[i0 + i] = y[i0 + i] * c[i];
+        }
+    }
+}
+
 void ggml_compute_forward_clip_rows(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -12008,7 +12144,11 @@ void ggml_compute_forward_clip_rows(
 
     const int64_t nr = ne01*ne02*ne03;
 
-    for (int64_t ir = ith; ir < nr; ir += nth) {
+    const int64_t dr  = (nr + nth - 1)/nth;
+    const int64_t ir0 = MIN(dr*ith, nr);
+    const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t i03 = ir/(ne02*ne01);
         const int64_t i02 = (ir - i03*ne02*ne01)/ne01;
         const int64_t i01 = ir - i03*ne02*ne01 - i02*ne01;
@@ -12016,25 +12156,16 @@ void ggml_compute_forward_clip_rows(
         const float * x = (const float *) ((const char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
         float       * y = (float *)       ((char *)       dst->data  + i01*nb1  + i02*nb2  + i03*nb3);
 
-        // y = x * scale (ggml_mul), or x
+        // y = x, or x * scale (ggml_mul)
+        memcpy(y, x, ne00*sizeof(float));
         if (scale) {
             const float * c = (const float *) ((const char *) scale->data + (i01 % scale->ne[1])*scale->nb[1] +
                     (i02 % scale->ne[2])*scale->nb[2] + (i03 % scale->ne[3])*scale->nb[3]);
-            const int64_t nc = scale->ne[0];
-            for (int64_t i = 0; i < ne00; ++i) {
-                y[i] = x[i] * c[i % nc];
-            }
-        } else {
-            memcpy(y, x, ne00*sizeof(float));
+            ggml_clip_rows_mul(ne00, y, scale->ne[0], c);
         }
 
         // the squares (ggml_sqr, stored as f32), summed as ggml_vec_sum_f32 does (ggml_sum_rows)
-        ggml_float sum = 0.0;
-        for (int64_t i = 0; i < ne00; ++i) {
-            const float sq = y[i] * y[i];
-            sum += (ggml_float) sq;
-        }
-        const float s = (float) sum;
+        const float s = ggml_vec_sum_sq_div_f32((int) ne00, y, 1.0);
 
         // ggml_sqrt, then ggml_scale_bias(n, 1, eps) with the scale op's own helper
         const float n = sqrtf(s);
@@ -12046,18 +12177,13 @@ void ggml_compute_forward_clip_rows(
         f = MAX(MIN(f, 1.0f), 0.0f);
 
         // ggml_mul(y, f)
-        for (int64_t i = 0; i < ne00; ++i) {
-            y[i] = y[i] * f;
-        }
+        ggml_vec_scale_f32((int) ne00, y, f);
 
         // ggml_mul(o, post)
         if (post) {
             const float * p = (const float *) ((const char *) post->data + (i01 % post->ne[1])*post->nb[1] +
                     (i02 % post->ne[2])*post->nb[2] + (i03 % post->ne[3])*post->nb[3]);
-            const int64_t np = post->ne[0];
-            for (int64_t i = 0; i < ne00; ++i) {
-                y[i] = y[i] * p[i % np];
-            }
+            ggml_clip_rows_mul(ne00, y, post->ne[0], p);
         }
     }
 }
@@ -12393,12 +12519,7 @@ void ggml_compute_forward_rms_norm_cat(
 
         const float * x = (const float *) ((const char *) src->data + i01*src->nb[1]);
 
-        ggml_float sum = 0.0;
-        for (int64_t i00 = 0; i00 < ne00; i00++) {
-            sum += (ggml_float)(x[i00] * x[i00]);
-        }
-
-        const float mean  = sum/ne00;
+        const float mean  = ggml_vec_sum_sq_div_f32((int) ne00, x, ne00);
         const float scale = 1.0f/sqrtf(mean + eps);
 
         float * y = (float *) ((char *) dst->data + i01*dst->nb[1]) + (which ? dst->src[0]->ne[0] : 0);

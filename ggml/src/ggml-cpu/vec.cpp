@@ -625,6 +625,49 @@ void ggml_vec_geglu_quick_f32(const int n, float * y, const float * x, const flo
 }
 #endif
 
+// the float that the loop
+//     ggml_float sum = 0.0;
+//     for (i = 0; i < n; ++i) { sum += (ggml_float) (x[i]*x[i]); }
+//     return sum/div;
+// returns. The loop is one chain of double adds, as slow as the latency of an add. No term is negative, so sums of the
+// same terms in different orders are within 2*(n - 1) roundings of each other: when both ends of a range twice as wide
+// around a sum of independent chains give the same float, it is the loop's; else the loop runs
+float ggml_vec_sum_sq_div_f32(const int n, const float * x, const ggml_float div) {
+    constexpr int n_chain = 16;
+
+    ggml_float sums[n_chain] = { 0.0 };
+
+    int i = 0;
+    for (; i + n_chain <= n; i += n_chain) {
+        for (int l = 0; l < n_chain; ++l) {
+            sums[l] += (ggml_float) (x[i + l]*x[i + l]);
+        }
+    }
+
+    ggml_float sum = 0.0;
+    for (int l = 0; l < n_chain; ++l) {
+        sum += sums[l];
+    }
+    for (; i < n; ++i) {
+        sum += (ggml_float) (x[i]*x[i]);
+    }
+
+    // 4*n times the unit roundoff of a double, 2^-53
+    const ggml_float d  = sum*(n*4.4408920985006262e-16);
+    const float      lo = (sum - d)/div;
+    const float      hi = (sum + d)/div;
+    if (lo == hi) {
+        return lo;
+    }
+
+    // a rounding boundary of the float is in the range (or the sum is not finite)
+    sum = 0.0;
+    for (i = 0; i < n; ++i) {
+        sum += (ggml_float) (x[i]*x[i]);
+    }
+    return sum/div;
+}
+
 ggml_float ggml_vec_cvar_f32(const int n, float * y, const float * x, const float mean) {
     int i = 0;
     ggml_float sum = 0;
