@@ -1079,6 +1079,9 @@ int main(int argc, char ** argv) {
                     record(("MUL_MAT_ID tok=" + std::to_string(ntok) + " M=48" + th).c_str(),
                            run_case(backend, repack_buft, tc.type, tc.K, 48, 6, 4, 1, ntok, false, rng, o));
                 }
+                // two columns a token, read by the slots in turn
+                record(("MUL_MAT_ID tok=9 ne11=2 M=48" + th).c_str(),
+                       run_case(backend, repack_buft, tc.type, tc.K, 48, 6, 4, 2, 9, false, rng, o));
             }
             ggml_backend_cpu_set_n_threads(backend, 4);
         }
