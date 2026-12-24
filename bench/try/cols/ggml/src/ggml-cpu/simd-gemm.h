@@ -464,7 +464,21 @@ static void simd_gemm_rows_join(float * c, const float * x, float a, float b, in
 // chain of multiply-adds in the order of K, whatever the shape of the kernel that has it, so its bits depend on its own row of
 // A alone. The kernels keep 20 to 25 sums in registers (12 with 16 registers): enough chains for four units with a latency of
 // four cycles.
-static constexpr int GEMM_BLOCK_RM = 6; // the most rows of A side by side
+//
+// The most sums of a kernel and the most vectors of a row of B in it. Beside the sums a kernel needs a register for each row of A or
+// for each vector of B, and one for the other side: 6 rows by 4 vectors, 5 by 5 or 4 by 6 with 32 registers, 6 by 2 or 4 by 3 with
+// 16. aarch64 has 32 too, but takes 5 by 4 or 4 by 5: more sums are no faster there, and leave no register to a compiler that
+// moves the loads up.
+#if defined(__AVX512F__)
+    static constexpr int GEMM_BLOCK_SUMS = 25;
+    static constexpr int GEMM_BLOCK_RN   = 6;
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    static constexpr int GEMM_BLOCK_SUMS = 20;
+    static constexpr int GEMM_BLOCK_RN   = 5;
+#else
+    static constexpr int GEMM_BLOCK_SUMS = 12;
+    static constexpr int GEMM_BLOCK_RN   = 3;
+#endif
 
 template <int RM, int RN>
 static inline void simd_gemm_block_ukernel(float * const * C, const float * const * A, const float * B, int64_t stride, bool first, int K, int64_t jv) {
@@ -481,27 +495,9 @@ static inline void simd_gemm_block_ukernel(float * const * C, const float * cons
 
     B += jv * KN;
     int64_t kk = 0;
-#if defined(__ARM_NEON) && defined(__aarch64__)
-#if defined(GEMM_BLOCK_ONE)
-    // the vectors of a row of B first, then one value of each row of A
-    for (; kk < K; kk++) {
-        float32x4_t b[RN];
-        GEMM_UNROLL
-        for (int r = 0; r < RN; r++) {
-            b[r] = vld1q_f32(B + kk * stride + r * 4);
-        }
-        GEMM_UNROLL
-        for (int i = 0; i < RM; i++) {
-            float32x4_t a;
-            __asm__("ldr %s0, %1" : "=w"(a) : "m"(A[i][kk]));
-            GEMM_UNROLL
-            for (int r = 0; r < RN; r++) {
-                acc[i][r] = vfmaq_laneq_f32(acc[i][r], b[r], a, 0);
-            }
-        }
-    }
-#endif
-    // four rows of B with one vector of each row of A: a value that is copied into all lanes costs as much as a multiply-add
+#if defined(__ARM_NEON) && defined(__aarch64__) && defined(__clang__)
+    // Four rows of B with one vector of each row of A. Of the loop below clang makes loads that copy a value into all lanes, and
+    // such a copy costs as much as a multiply-add on many cores (GCC loads the value alone and multiplies by a lane)
     for (; kk + 4 <= K; kk += 4) {
         float32x4_t a[RM];
         GEMM_UNROLL
@@ -539,27 +535,22 @@ static inline void simd_gemm_block_ukernel(float * const * C, const float * cons
     }
 }
 
-// The registers for the kernels below: with RM rows of A and RN vectors of a row of B RM*RN sums, the smaller side's values and one of
-// the other side.
-#if defined(__AVX512F__) || (defined(__ARM_NEON) && defined(__aarch64__))
-    static constexpr int GEMM_BLOCK_REGS = 31;
-#else
-    static constexpr int GEMM_BLOCK_REGS = 16;
-#endif
-
-// the rows of A side by side for rows of C of nv vectors, and how many of the nv vectors that are left the next kernel takes: with 32
-// registers 6 rows by 4 vectors, 5 by 5 (and 4) or 4 by 6, with 16 registers 6 by 2, 4 by 3 (and 2)
+// the rows of A side by side for rows of C of nv vectors, and how many of the vectors that are left the next kernel takes
 static inline int simd_gemm_block_rows(int nv) {
-    if constexpr (GEMM_BLOCK_REGS > 16) {
+    if constexpr (GEMM_BLOCK_RN == 6) {
         return nv < 4 || nv % 4 == 0 ? 6 : nv % 4 <= nv / 4 ? 5 : 4;
+    } else if constexpr (GEMM_BLOCK_RN == 5) {
+        return nv < 4 || nv % 4 == 0 ? 5 : 4;
     } else {
         return nv % 3 == 0 || nv % 2 != 0 ? 4 : 6;
     }
 }
 
 static inline int simd_gemm_block_next(int rm, int left) {
-    if constexpr (GEMM_BLOCK_REGS > 16) {
+    if constexpr (GEMM_BLOCK_RN == 6) {
         return left < 4 ? left : rm == 6 || left % 4 == 0 || left == 7 ? 4 : rm == 5 || left == 5 ? 5 : 6;
+    } else if constexpr (GEMM_BLOCK_RN == 5) {
+        return left < 4 ? left : rm == 5 || left % 4 == 0 || left == 6 || left == 7 ? 4 : 5;
     } else {
         return left < 2 ? left : rm == 6 || (left % 3 != 0 && left % 3 != 1) || left == 4 || left == 2 ? 2 : 3;
     }
@@ -624,15 +615,23 @@ static inline void simd_gemm_transpose(float * C, int64_t stride, const float * 
 
 template <int RM>
 static inline void simd_gemm_block_width(float * const * C, const float * const * A, const float * B, int64_t stride, bool first, int K, int64_t jv, int rn) {
+    #define GEMM_BLOCK_CASE(RN) \
+        case RN: \
+            if constexpr (RN <= GEMM_BLOCK_RN && RM * RN <= GEMM_BLOCK_SUMS) { \
+                simd_gemm_block_ukernel<RM, RN>(C, A, B, stride, first, K, jv); \
+                return; \
+            } \
+            break;
     switch (rn) {
-        case 1: simd_gemm_block_ukernel<RM, 1>(C, A, B, stride, first, K, jv); break;
-        case 2: simd_gemm_block_ukernel<RM, 2>(C, A, B, stride, first, K, jv); break;
-        case 3: if constexpr (RM <= GEMM_BLOCK_REGS / 4) { simd_gemm_block_ukernel<RM, 3>(C, A, B, stride, first, K, jv); } break;
-        case 4: if constexpr (RM <= GEMM_BLOCK_REGS / 5) { simd_gemm_block_ukernel<RM, 4>(C, A, B, stride, first, K, jv); } break;
-        case 5: if constexpr (RM <= GEMM_BLOCK_REGS / 6) { simd_gemm_block_ukernel<RM, 5>(C, A, B, stride, first, K, jv); } break;
-        case 6: if constexpr (RM <= GEMM_BLOCK_REGS / 7) { simd_gemm_block_ukernel<RM, 6>(C, A, B, stride, first, K, jv); } break;
-        default: GGML_ABORT("fatal error");
+        GEMM_BLOCK_CASE(1)
+        GEMM_BLOCK_CASE(2)
+        GEMM_BLOCK_CASE(3)
+        GEMM_BLOCK_CASE(4)
+        GEMM_BLOCK_CASE(5)
+        GEMM_BLOCK_CASE(6)
     }
+    #undef GEMM_BLOCK_CASE
+    GGML_ABORT("fatal error");
 }
 
 // C[M x N] (+)= A[M x K] * B[K x N], N a multiple of GEMM_F32_EPR; first: C starts from 0
@@ -642,7 +641,7 @@ static void simd_gemm_block(float * const * C, const float * const * A, const fl
     for (int i = 0; i < M; i += rm) {
         for (int j = 0, rn; j < nv; j += rn) {
             rn = simd_gemm_block_next(rm, nv - j);
-            switch (MIN(rm, M - i)) {
+            switch (MIN(rm, M - i)) { // (6 at most)
                 case 1: simd_gemm_block_width<1>(C + i, A + i, B, stride, first, K, j, rn); break;
                 case 2: simd_gemm_block_width<2>(C + i, A + i, B, stride, first, K, j, rn); break;
                 case 3: simd_gemm_block_width<3>(C + i, A + i, B, stride, first, K, j, rn); break;

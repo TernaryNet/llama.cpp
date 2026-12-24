@@ -9811,7 +9811,11 @@ static inline GEMM_F32_VEC ggml_fa_exp0(GEMM_F32_VEC x) {
     #define C(c) GEMM_F32_VEC_SET1(c)
     // (a NaN stays one: on x86 the maximum is its second argument then)
     x = GGML_FA_VEC_MAX(C(-87.0f), x);
+#if defined(__AVX512F__)
     const GEMM_F32_VEC r = C(0x1.8p23f);
+#else
+    const GEMM_F32_VEC r = C(0x1.8p23f + 127.0f); // the lowest bits of z: the exponent of 2^n
+#endif
     const GEMM_F32_VEC z = GEMM_F32_VEC_FMA(r, x, C(0x1.715476p+0f));
     const GEMM_F32_VEC n = GGML_FA_VEC_SUB(z, r);
     const GEMM_F32_VEC b = GEMM_F32_VEC_FMA(x, n, C(-0x1.62e430p-1f));
@@ -9821,14 +9825,21 @@ static inline GEMM_F32_VEC ggml_fa_exp0(GEMM_F32_VEC x) {
 #if defined(__AVX512F__)
     return _mm512_scalef_ps(GEMM_F32_VEC_FMA(GEMM_F32_VEC_FMA(C(1.0f), b, C(0x1.ffffecp-1f)), u, p), n);
 #elif defined(__AVX2__)
-    const __m256 k = _mm256_castsi256_ps(_mm256_add_epi32(_mm256_slli_epi32(_mm256_castps_si256(z), 23), _mm256_castps_si256(C(1.0f))));
+    const __m256 k = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_castps_si256(z), 23));
     return GEMM_F32_VEC_FMA(k, k, GEMM_F32_VEC_FMA(GGML_FA_VEC_MUL(b, C(0x1.ffffecp-1f)), u, p));
 #else
-    const float32x4_t k = vreinterpretq_f32_u32(vaddq_u32(vshlq_n_u32(vreinterpretq_u32_f32(z), 23), vreinterpretq_u32_f32(C(1.0f))));
+    const float32x4_t k = vreinterpretq_f32_u32(vshlq_n_u32(vreinterpretq_u32_f32(z), 23));
     return GEMM_F32_VEC_FMA(k, k, GEMM_F32_VEC_FMA(GGML_FA_VEC_MUL(b, C(0x1.ffffecp-1f)), u, p));
 #endif
     #undef C
 }
+
+// GCC for aarch64 moves loads up until it is out of registers and has values on the stack. It moves nothing across this empty statement
+#if defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#define GGML_FA_IN_ORDER() __asm__ volatile("")
+#else
+#define GGML_FA_IN_ORDER()
+#endif
 
 // y[i] = the largest element of vector i
 static inline void ggml_fa_hmax4(GEMM_F32_VEC a, GEMM_F32_VEC b, GEMM_F32_VEC c, GEMM_F32_VEC d, float * y) {
@@ -9900,6 +9911,7 @@ static void ggml_fa_softmax(const int n, float * const * x, float * const * sum,
                     const GEMM_F32_VEC e = ggml_fa_exp0(GGML_FA_VEC_SUB(GEMM_F32_VEC_LOAD(p + j + k*EPR), vm));
                     GEMM_F32_VEC_STORE(p + j + k*EPR, e);
                     s[k] = j == 0 ? e : GGML_FA_VEC_ADD(s[k], e);
+                    GGML_FA_IN_ORDER();
                 }
             }
             v[l] = GGML_FA_VEC_ADD(GGML_FA_VEC_ADD(s[0], s[1]), GGML_FA_VEC_ADD(s[2], s[3]));
@@ -9940,10 +9952,7 @@ struct ggml_fa_grouped {
     static constexpr int64_t GAP      = 16;
     // without a mask: the most rows of q in a chunk, and those that have their scores, the softmax and the sums of V one after the
     // other: a multiple of the kernels' 5 and 6
-#ifndef COLS_WIDE
-#define COLS_WIDE 480
-#endif
-    static constexpr int64_t MAX_WIDE = COLS_WIDE;
+    static constexpr int64_t MAX_WIDE = 480;
     static constexpr int     MAX_STEP = 60;
     // rows of q a cell from which those with different cells run together
 #if defined(__ARM_NEON)
