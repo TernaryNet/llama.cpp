@@ -704,6 +704,11 @@ static void run_ops() {
         { "dsv4_hc_pre 2048x4 tok=512",                   3, 512,    0 },
         { "mul_mat f16 2048x256 tok=512",                 4, 512,    0 },
         { "rms_norm 2048 tok=512",                        5, 512,    0 },
+        // the causal convolution over the tokens, four taps; channels by tokens
+        { "ssm_conv 9216 tok=512",                       18, 512, 9216 },
+        { "ssm_conv 9216 tok=128",                       18, 128, 9216 },
+        { "ssm_conv 9216 tok=1",                         18,   1, 9216 },
+        { "ssm_conv 1408 tok=512",                       18, 512, 1408 },
         // rows of 2048 by one value a row (8 rows a token), and unary ops over a vector or a batch of rows
         { "mul 2048x8 by 1x8 tok=1",                      7,   1,    0 },
         { "mul 2048x8 by 1x8 tok=64",                     7,  64,    0 },
@@ -753,6 +758,11 @@ static void run_ops() {
             } break;
             case 16: {
                 out = build_attention(in, cg, 128, c.heads, c.live, c.a, c.b, c.causal);
+            } break;
+            case 18: {
+                ggml_tensor * x = in.add(GGML_TYPE_F32, 0.0f, 1.0f, 3 + n_tok, c.b);
+                ggml_tensor * w = in.add(GGML_TYPE_F32, 0.0f, 0.5f, 4, c.b);
+                out = ggml_ssm_conv(cg, x, w);
             } break;
             case 17: {
                 out = build_attention(in, cg, 256, c.heads, c.live, c.a, c.b, c.causal);
