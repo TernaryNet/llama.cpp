@@ -5,7 +5,7 @@
 // may compute both products into the memory of the sum, which the allocator puts on the first product.
 // 2. All nodes of a layer's experts (src/llama-graph.cpp, build_moe_ffn), from the products with up and gate to the weighted
 // sum of the experts' outputs, where the weights are in the fork's repack. The backend may compute them in one step and leave
-// out all that the nodes in between would write.
+// out all that the nodes in between would write. (On Arm it does so with GGML_CPU_EXPERT_STEP=1 only, which this test sets.)
 //
 // The reference is the same graph with the products and the sums marked as outputs: they must then exist, and nothing is
 // fused. Before a run every node's memory holds a pattern: where the pattern is still there in the memory of a product (the
@@ -1164,6 +1164,13 @@ static bool repacks(const tester & t, ggml_type type) {
 }
 
 int main() {
+    // on Arm the one step is off otherwise
+#if defined(_WIN32)
+    _putenv_s("GGML_CPU_EXPERT_STEP", "1");
+#else
+    setenv("GGML_CPU_EXPERT_STEP", "1", 1);
+#endif
+
     tester t;
     t.backend = ggml_backend_cpu_init();
     t.repack  = find_repack_buft(ggml_backend_get_device(t.backend));
