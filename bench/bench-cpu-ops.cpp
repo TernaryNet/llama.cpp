@@ -532,7 +532,7 @@ static void run_products() {
 // stacks of experts (the second in a type with more levels; an expert is in one of them, a map says at which place), up
 // and gate, their activation, a small orthogonal transform, down, and the sum of a token's experts with their weights.
 // The outputs of all nodes but the last stay inside. A build with -DBENCH_DEFS=BENCH_NO_FUSION=1 computes the nodes one
-// by one
+// by one, one with BENCH_EXPERT_STEP=1 asks for all of them in one step where the library does not do so by itself
 //
 
 struct expert_layer {
@@ -1444,6 +1444,9 @@ void bench_parts(const char * label);
 int main(int argc, char ** argv) {
 #if defined(BENCH_NO_FUSION) && !defined(_WIN32)
     setenv("GGML_CPU_DISABLE_FUSION", "1", 1);
+#endif
+#if defined(BENCH_EXPERT_STEP) && !defined(_WIN32)
+    setenv("GGML_CPU_EXPERT_STEP", "1", 1);
 #endif
     for (int i = 1; i < argc; i++) {
         const std::string arg = argv[i];
