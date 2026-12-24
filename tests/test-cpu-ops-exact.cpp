@@ -100,6 +100,12 @@
 // wider than the image, dilations, more and fewer channels than places of the kernel. MUL_MAT of BF16 rows of up to 7
 // elements by F32 rows: src1 rounded to BF16, the products added up in order in double precision.
 //
+// Rows with an exponential (SILU, GELU_QUICK, SWIGLU, GEGLU_QUICK, SOFT_MAX) run several vectors at a time where that pays,
+// and one at a time where an argument needs a rare case of the vector exp. Of the first four a value must have the same
+// bits in a row of any length as in a row of one vector, with arguments among the ordinary ones for which exp is 0,
+// infinite or a subnormal number. SOFT_MAX is compared with a double reference, value by value, and gives exactly 0 to a
+// cell that a mask hides, wherever such cells begin and end.
+//
 // Two builds of the CPU backend can be compared with `--hashes` (a line per case with a hash of all its outputs:
 // the cases whose lines differ are the ones that changed; between a build with and one without a fused
 // multiply-add, or with another exp, those of the hyper-connection sums differ by the rule above) or `--dump <file>` (every output of every case).
@@ -2514,6 +2520,114 @@ static void test_mul_mat_few(ggml_type type, int64_t k, int64_t m, int64_t t, in
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// rows with an exponential
+
+// ordinary arguments, and one of `among` (0: none) where exp(x) or exp(-x) leaves the range of the normal numbers or comes
+// close to its ends
+static std::vector<float> exp_arguments(int64_t n, int among) {
+    static const float RARE[] = { 0.0f, 1e-40f, 86.5f, 87.0f, 87.3f, 87.7f, 88.3f, 88.8f, 90.0f, 100.0f, 103.9f, 104.0f, 105.0f, 134.0f, 1e30f };
+    std::vector<float> v = randn(n, 0.0f, 3.0f);
+    for (auto & x : v) {
+        if (among > 0 && rng() % among == 0) {
+            x = RARE[rng() % (sizeof(RARE)/sizeof(RARE[0]))]*(rng() % 2 ? 1.0f : -1.0f);
+        }
+    }
+    return v;
+}
+
+// op 0: SILU, 1: GELU_QUICK, 2: SWIGLU, 3: GEGLU_QUICK, on rows of n0 values
+static std::vector<float> run_exp_rows(int op, const std::vector<float> & x, const std::vector<float> & gx, int64_t n0, int nth) {
+    graph g(16*x.size()*sizeof(float));
+    ggml_tensor * a = g.tensor(x,  n0, (int64_t) x.size()/n0);
+    ggml_tensor * b = g.tensor(gx, n0, (int64_t) x.size()/n0);
+    ggml_tensor * out = op == 0 ? ggml_silu(g.ctx, a) : op == 1 ? ggml_gelu_quick(g.ctx, a) :
+                        op == 2 ? ggml_swiglu_split(g.ctx, a, b) : ggml_geglu_quick_split(g.ctx, a, b);
+    return g.run(out, nth);
+}
+
+static void test_exp_rows(int op) {
+    static const char * const NAMES[] = { "silu", "gelu_quick", "swiglu", "geglu_quick" };
+    // one vector of the build, and no more: 4 values on Arm, 16 with AVX-512 (two vectors with AVX2, four with SSE2)
+#if defined(__aarch64__) || defined(_M_ARM64)
+    const int64_t n_one = 4;
+#else
+    const int64_t n_one = 16;
+#endif
+    for (int among : { 0, 200, 20, 3 }) {
+        const std::vector<float> x = exp_arguments(3*5*7*64, among);
+        const std::vector<float> g = randn((int64_t) x.size());
+        const std::string name = format("%s, one rare argument in %d", NAMES[op], among);
+        case_begin(name);
+        const std::vector<float> one = run_exp_rows(op, x, g, n_one, 1);
+        for (int64_t n0 : { 16, 48, 64, 80, 112, 320, 6720 }) {
+            for (int nth : { 1, 3 }) {
+                check(same_bits(run_exp_rows(op, x, g, n0, nth), one), name + format(", rows of %lld against rows of %lld, threads=%d", (long long) n0, (long long) n_one, nth));
+            }
+        }
+    }
+}
+
+// the scores of an attention: runs of hidden cells (-INFINITY) that begin and end anywhere, and with `rare` cells whose
+// exponential is a subnormal number or just 0
+static void test_soft_max(int64_t n0, bool rare) {
+    const int64_t n1 = 40;
+    const std::string name = format("soft_max n=%lld rare=%d", (long long) n0, rare);
+    case_begin(name);
+    std::vector<float> x = randn(n0*n1, 0.0f, 4.0f);
+    for (int64_t i1 = 0; i1 < n1; i1++) {
+        float * row = x.data() + i1*n0;
+        const float top = *std::max_element(row, row + n0);
+        for (int k = 0; rare && k < 3; k++) {
+            row[rng() % n0] = top - 86.0f - 0.25f*(float) (rng() % 80);
+        }
+        for (int k = (int) (rng() % 4); k > 0; k--) {
+            const int64_t from = (int64_t) (rng() % n0);
+            std::fill(row + from, row + std::min<int64_t>(n0, from + (int64_t) (rng() % 100)), -INFINITY);
+        }
+        row[rng() % n0] = top; // one cell at least is seen
+    }
+    graph g(4*x.size()*sizeof(float));
+    const std::vector<float> out = g.run(ggml_soft_max(g.ctx, g.tensor(x, n0, n1)), 1);
+    bool hidden = true;
+    double worst = 0.0;
+    for (int64_t i1 = 0; i1 < n1; i1++) {
+        const float * row = x.data() + i1*n0;
+        const float top = *std::max_element(row, row + n0);
+        double sum = 0.0;
+        for (int64_t i = 0; i < n0; i++) {
+            sum += exp((double) (float) (row[i] - top));
+        }
+        for (int64_t i = 0; i < n0; i++) {
+            const float  d = row[i] - top;
+            const double e = exp((double) d)/sum;
+            hidden = hidden && (d > -104.0f || out[i1*n0 + i] == 0.0f);
+            // (two steps of the subnormal numbers)
+            worst = std::max(worst, (std::fabs(out[i1*n0 + i] - e) - 2.9e-45)/std::max(e, 1e-45));
+        }
+    }
+    check(hidden, name + ", exactly 0 for a hidden cell");
+    check(worst < 5e-7, name + format(", against the double reference (%.2e)", worst));
+    for (int nth : { 3, 8 }) {
+        graph h(4*x.size()*sizeof(float));
+        check(same_bits(h.run(ggml_soft_max(h.ctx, h.tensor(x, n0, n1)), nth), out), name + format(", bits against one thread, threads=%d", nth));
+    }
+}
+
+// a row's largest value in every place of rows of n values. It is so far above the others that a search that misses it
+// ends in an infinite sum
+static void test_soft_max_top(int64_t n) {
+    const std::string name = format("soft_max n=%lld, the largest value in every place", (long long) n);
+    case_begin(name);
+    std::vector<float> x(n*n, -500.0f), e(n*n, 0.0f);
+    for (int64_t i = 0; i < n; i++) {
+        x[i*n + i] = 500.0f;
+        e[i*n + i] = 1.0f;
+    }
+    graph g(4*x.size()*sizeof(float));
+    check(same_bits(g.run(ggml_soft_max(g.ctx, g.tensor(x, n, n)), 2), e), name);
+}
+
 int main(int argc, char ** argv) {
     ggml_time_init();
     ggml_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
@@ -2862,6 +2976,17 @@ int main(int argc, char ** argv) {
 
     test_swiglu_clamp(10.0f);
     test_swiglu_clamp(0.75f);
+
+    for (int op = 0; op < 4; op++) {
+        test_exp_rows(op);
+    }
+    for (int64_t n0 : { 1, 3, 15, 16, 17, 31, 33, 64, 100, 257, 1024 }) {
+        test_soft_max(n0, false);
+        test_soft_max(n0, true);
+    }
+    for (int64_t n = 1; n <= 130; n++) {
+        test_soft_max_top(n);
+    }
 
     case_end();
 
