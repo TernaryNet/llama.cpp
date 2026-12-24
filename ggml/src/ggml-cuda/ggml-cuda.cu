@@ -38,6 +38,7 @@
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
+#include "ggml-cuda/mm-small-k.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
@@ -2256,6 +2257,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     // MMVQ, MMQ and MMVF (BF16 and FP8 weights) also read a BF16 src1, MMF only an F32 src1
     if (bad_padding_clear || (src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
         ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+        return false;
+    }
+
+    // a tiny inner dimension (Mistral Large 5's residual streams: K = 3 and 1): cuBLAS GEMV / GEMM take K <= 8 badly
+    if (ggml_cuda_should_use_mm_small_k(src0, src1, dst)) {
+        ggml_cuda_mul_mat_small_k(ctx, src0, src1, dst);
         return false;
     }
 
