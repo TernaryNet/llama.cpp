@@ -1280,6 +1280,20 @@ static void test_soft_max(int64_t n0, bool rare) {
     }
 }
 
+// a row's largest value in every place of rows of n values. It is so far above the others that a search that misses it
+// ends in an infinite sum
+static void test_soft_max_top(int64_t n) {
+    const std::string name = format("soft_max n=%lld, the largest value in every place", (long long) n);
+    case_begin(name);
+    std::vector<float> x(n*n, -500.0f), e(n*n, 0.0f);
+    for (int64_t i = 0; i < n; i++) {
+        x[i*n + i] = 500.0f;
+        e[i*n + i] = 1.0f;
+    }
+    graph g(4*x.size()*sizeof(float));
+    check(same_bits(g.run(ggml_soft_max(g.ctx, g.tensor(x, n, n)), 2), e), name);
+}
+
 int main(int argc, char ** argv) {
     ggml_time_init();
     ggml_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
@@ -1407,6 +1421,9 @@ int main(int argc, char ** argv) {
     for (int64_t n0 : { 1, 3, 15, 16, 17, 31, 33, 64, 100, 257, 1024 }) {
         test_soft_max(n0, false);
         test_soft_max(n0, true);
+    }
+    for (int64_t n = 1; n <= 130; n++) {
+        test_soft_max_top(n);
     }
 
     case_end();
