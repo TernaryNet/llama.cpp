@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <atomic>
 #include <array>
+#include <bitset>
 #include <cfloat>
 #include <cinttypes>
 #include <cstdarg>
@@ -5958,7 +5959,7 @@ struct test_qwen4_gdn_out : public test_case {
                 const float        scale = 1.0f / sqrtf((float) n);
                 for (int64_t r = 0; r < n; r++) {
                     for (int64_t i = 0; i < n; i++) {
-                        data[r * n + i] = (__builtin_popcountll(r & i) % 2 == 0) ? scale : -scale;
+                        data[r * n + i] = (std::bitset<64>(r & i).count() % 2 == 0) ? scale : -scale;
                     }
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
@@ -6040,7 +6041,7 @@ struct test_hadamard_input : public test_case {
                 const float        scale = 1.0f / sqrtf((float) m);
                 for (int64_t r = 0; r < m; r++) {
                     for (int64_t i = 0; i < m; i++) {
-                        data[r * m + i] = (__builtin_popcountll(r & i) % 2 == 0) ? scale : -scale;
+                        data[r * m + i] = (std::bitset<64>(r & i).count() % 2 == 0) ? scale : -scale;
                     }
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
