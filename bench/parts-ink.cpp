@@ -2,6 +2,7 @@
 // -DBENCH_PARTS=ink compiles this file into the CPU backend. For trees of that branch only.
 
 #include "ggml.h"
+#include "ggml-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -88,9 +89,7 @@ bool run_case(ggml_backend_t backend, const fuse_case & c, bool chain) {
             c.init(t, gen);
         }
     }
-    auto run = [&](ggml_tensor * out) {
-        ggml_cgraph * gf = ggml_new_graph_custom(ctx, 16384, false);
-        ggml_build_forward_expand(gf, out);
+    auto time_graph = [&](ggml_cgraph * gf) {
         double best = 1e30;
         const int64_t t_end = ggml_time_us() + 12000;
         for (int r = 0; r < 3 || ggml_time_us() < t_end; r++) {
@@ -101,10 +100,29 @@ bool run_case(ggml_backend_t backend, const fuse_case & c, bool chain) {
         }
         return best;
     };
-    const double b = run(out_new), a = chain ? run(out_old) : 0.0;
-    printf("PART %s thr=%d %-60s %.2f\n", g_label, g_nth, c.name.c_str(), b);
+    ggml_cgraph * gf = ggml_new_graph_custom(ctx, 16384, false);
+    ggml_build_forward_expand(gf, chain ? out_old : out_new);
+    printf("PART %s thr=%d %-60s %.2f\n", g_label, g_nth, c.name.c_str(), time_graph(gf));
+    // each node on its own, where there are several
+    const auto computes = [](const ggml_tensor * t) {
+        return t->op != GGML_OP_NONE && t->op != GGML_OP_VIEW && t->op != GGML_OP_RESHAPE && t->op != GGML_OP_PERMUTE && t->op != GGML_OP_TRANSPOSE;
+    };
+    int n_nodes = 0;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+        n_nodes += computes(ggml_graph_node(gf, i));
+    }
+    for (int i = 0; i < ggml_graph_n_nodes(gf) && n_nodes > 1; ++i) {
+        const ggml_tensor * t = ggml_graph_node(gf, i);
+        if (computes(t)) {
+            ggml_cgraph one = *gf;
+            one.nodes  += i;
+            one.n_nodes = 1;
+            one.n_leafs = 0;
+            printf("NODE %s thr=%d %s | %s %dx%dx%d from %d: %.2f\n", g_label, g_nth, c.name.c_str(), ggml_op_name(t->op), (int) t->ne[0], (int) t->ne[1],
+                (int) t->ne[2], (int) (t->src[0] ? t->src[0]->ne[0] : 0), time_graph(&one));
+        }
+    }
     fflush(stdout);
-    (void) a;
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
     return true;
