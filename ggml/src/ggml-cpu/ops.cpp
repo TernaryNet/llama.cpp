@@ -10212,10 +10212,13 @@ struct ggml_fa_grouped {
     static constexpr int64_t KV       = GGML_FA_KV; // also the cells of a word of the mask, the bits of a uint64_t
     static constexpr int64_t EPR      = 16;         // rows are padded to a multiple of this
     static constexpr int64_t KX       = KV + EPR;   // from the scores of a row to those of the next (the kernels write past 64)
-    static constexpr int64_t MAX_ROWS = 264;        // rows of q in a chunk of work
+    static constexpr int64_t MAX_ROWS = 264;        // rows of q in a chunk of work, long ones: 256 KB of them
     static constexpr int64_t MAX_SUMS = 65536;      // sums of single tiles in memory
     static constexpr int64_t MAX_COPY = 128;        // rows of K or V in memory, padded and in F32
-    static constexpr int64_t MAX_PART = 16*1024;    // bytes of K or V that many rows of q read before the next ones
+    static constexpr int64_t MAX_PART = 16*1024;    // bytes of K or V that many rows of q read before the next ones: of K some
+                                                    // whole rows, of V a slice of all rows of a tile
+    // floats between two copied rows: with 64 bytes more than their length, rows of 2 KB don't share a few sets of the first cache
+    static constexpr int64_t GAP      = 16;
     // rows of q a cell from which those with different cells run together
 #if defined(__ARM_NEON)
     static constexpr int64_t MIN_USE  = 12;
@@ -10235,6 +10238,7 @@ struct ggml_fa_grouped {
 
     int64_t DKP; // the padded sizes of a row
     int64_t DVP;
+    int64_t max_rows; // of a chunk
 
     bool v_is_k;   // one tensor for both
     bool in_place; // the kernels read the rows of K and V where they are
@@ -10351,7 +10355,8 @@ struct ggml_fa_grouped {
         const int64_t n_all   = split ? n_row*n_word : n_row;
         const int64_t n_chunk = nth == 1 ? 1 : n_all < 256*nth ? 2*nth : 4*nth;
         const int64_t n       = (n_all + n_chunk - 1)/n_chunk;
-        const int64_t n_max   = MIN(n, split ? MIN(n_group, MAX_ROWS) : MAX_ROWS);
+        max_rows = MIN(MAX_ROWS, MAX(256*1024/(DKP*(int64_t) sizeof(float)), 24)/12*12);
+        const int64_t n_max   = MIN(n, split ? MIN(n_group, max_rows) : max_rows);
         block   = n_max >= n_group ? n_max/n_group*n_group : MIN(MAX(n_max/GEMM_ROWS_RM, 1)*GEMM_ROWS_RM, n_group);
         n_block = (n_row + block - 1)/block;
         range   = split ? MAX(n/block, 1) : n_word;
@@ -10374,7 +10379,7 @@ struct ggml_fa_grouped {
             k->ne[2] == v->ne[2] && k->ne[3] == v->ne[3];
     }
 
-    // The memory of a thread: copies of rows of K and V, the scores and the sums of V of a tile, padded rows of q, the tiles
+    // The memory of a thread: copies of rows of K and V, the scores and the sums of V of a tile, copies of rows of q, the tiles
     // of the rows of the mask
     struct memory {
         float * copy;
@@ -10388,22 +10393,22 @@ struct ggml_fa_grouped {
 
     // in floats
     int64_t buf_size() const {
-        return MAX_COPY*MAX(DKP, DVP) + MAX_ROWS*(KX + n_sum) + (DKP != k->ne[0] ? MAX_ROWS*DKP : 0) + TILES_SIZE;
+        return MAX_COPY*(MAX(DKP, DVP) + GAP) + max_rows*(KX + n_sum + DKP + GAP) + TILES_SIZE;
     }
 
     memory get_memory(float * buf) const {
         memory mem;
         mem.copy  = buf;
-        mem.x     = mem.copy + MAX_COPY*MAX(DKP, DVP);
-        mem.y     = mem.x    + MAX_ROWS*KX;
-        mem.q     = mem.y    + MAX_ROWS*n_sum;
+        mem.x     = mem.copy + MAX_COPY*(MAX(DKP, DVP) + GAP);
+        mem.y     = mem.x    + max_rows*KX;
+        mem.q     = mem.y    + max_rows*n_sum;
         mem.tiles = (tile *) (buf + buf_size() - TILES_SIZE);
         return mem;
     }
 
     // enough for nth threads or fewer
     size_t work_size(const int nth) const {
-        const int64_t n_sums = MAX(split ? n_row*n_word : 0, nth*MAX_ROWS);
+        const int64_t n_sums = MAX(split ? n_row*n_word : 0, nth*max_rows);
         return CACHE_LINE_SIZE*(nth + 2) + sizeof(uint64_t)*n_mask*n_word + sizeof(float)*(nth*buf_size() + n_sums*n_sum);
     }
 
@@ -10608,7 +10613,7 @@ struct ggml_fa_grouped {
         }
     }
 
-    // row r of q, sum: for its sums, buf: for a padded copy
+    // row r of q, sum: for its sums, buf: for a padded copy (null: the row as it is, or it is not read)
     row get_row(const int64_t r, const uint64_t * open, float * sum, float * buf) const {
         const int64_t n_rep = n_group/n_token;
         const int64_t s     = r/n_group/k->ne[2];
@@ -10620,7 +10625,7 @@ struct ggml_fa_grouped {
         x.slope = 1.0f;
         x.sum   = sum;
 
-        if (DKP != k->ne[0]) {
+        if (buf) {
             memcpy(buf, x.q, k->ne[0]*sizeof(float));
             memset(buf + k->ne[0], 0, (DKP - k->ne[0])*sizeof(float));
             x.q = buf;
@@ -10671,17 +10676,25 @@ struct ggml_fa_grouped {
         }
     }
 
-    // adds the products of the softmax and n rows of V, those of the cells from j on, to the sums of the tile
+    // adds the products of the softmax and n rows of V, those of the cells from j on, to the sums of the tile. By slices of the rows
+    // of V (F32) that stay in the first cache: all rows of q read one before the next, and their sums are loaded once for n cells
     void add(const group & g, const int j, const int n, const void * const * pv, const void * const * ahead, const int n_ahead, const bool f16) const {
-        for (int i = 0, nr; i < g.n_rows; i += nr) {
-            nr = simd_gemm_rows_next(g.n_rows - i);
-            float       * py[GEMM_ROWS_RM];
-            const float * px[GEMM_ROWS_RM];
-            for (int l = 0; l < nr; ++l) {
-                py[l] = g.y + (i + l)*n_sum;
-                px[l] = g.x + (i + l)*KX + j;
+        const int64_t slice = f16 ? DVP : MAX(MAX_PART/(n*(int64_t) sizeof(float))/(4*EPR), 1)*(4*EPR);
+        for (int64_t d = 0; d < DVP; d += slice) {
+            const void * ps[KV];
+            for (int l = 0; l < n && d > 0; ++l) {
+                ps[l] = (const float *) pv[l] + d;
             }
-            simd_gemm_rows_add(py, px, pv, ahead, i == 0 ? n_ahead : 0, j == 0, f16, nr, n, (int) DVP);
+            for (int i = 0, nr; i < g.n_rows; i += nr) {
+                nr = simd_gemm_rows_next(g.n_rows - i);
+                float       * py[GEMM_ROWS_RM];
+                const float * px[GEMM_ROWS_RM];
+                for (int l = 0; l < nr; ++l) {
+                    py[l] = g.y + (i + l)*n_sum + d;
+                    px[l] = g.x + (i + l)*KX + j;
+                }
+                simd_gemm_rows_add(py, px, d > 0 ? ps : pv, ahead, i == 0 ? n_ahead : 0, j == 0, f16, nr, n, (int) MIN(slice, DVP - d));
+            }
         }
     }
 
@@ -10694,9 +10707,9 @@ struct ggml_fa_grouped {
     }
 
     // Loads K or V part by part, so that the rows of q find them in a near cache: fn(group, j, n, p), p are the rows of the
-    // group's n cells from j on that are in the part
+    // group's n cells from j on that are in the part. whole: a single group's tile is one part
     template <typename F>
-    void for_parts(group * g, const int n_g, const head & h, float * copy, const F & fn) const {
+    void for_parts(group * g, const int n_g, const head & h, float * copy, const bool whole, const F & fn) const {
         // (the kernels want more pointers than there are rows)
         const auto pad = [](const void ** p, const int n) {
             for (int l = 0; l < GEMM_ROWS_PAD; ++l) {
@@ -10705,14 +10718,14 @@ struct ggml_fa_grouped {
         };
 
         if (n_g == 1) {
-            const int n_part = (int) MAX(MIN(MAX_PART/(h.DP*(int64_t) sizeof(float)), KV)/4*4, 4);
+            const int n_part = whole ? KV : (int) MAX(MIN(MAX_PART/(h.DP*(int64_t) sizeof(float)), KV)/4*4, 4);
 
             const tile & t = **g[0].t;
             for (int j = 0; j < t.n; j += n_part) {
                 const void * p[KV + GEMM_ROWS_PAD];
                 const int n = MIN(n_part, t.n - j);
                 for (int l = 0; l < n; ++l) {
-                    p[l] = load_row(h, t.cells[j + l], copy + l*h.DP);
+                    p[l] = load_row(h, t.cells[j + l], copy + l*(h.DP + GAP));
                 }
                 pad(p, n);
                 fn(g[0], j, n, p);
@@ -10736,7 +10749,7 @@ struct ggml_fa_grouped {
             for (int n = 0; i < i_end && i*KV < ic + RANGE*KV; ) {
                 for (; bits != 0 && n < MAX_COPY; bits &= bits - 1) {
                     const int64_t c = i*KV + lowest(bits);
-                    p[c - ic] = load_row(h, c, copy + n*h.DP);
+                    p[c - ic] = load_row(h, c, copy + n*(h.DP + GAP));
                     n++;
                 }
                 if (bits != 0) {
@@ -10779,13 +10792,13 @@ struct ggml_fa_grouped {
         for (int a = 0; a < n_g; ++a) {
             list_cells(g[a].rows[0].open, **g[a].t);
         }
-        for_parts(g, n_g, hk, mem.copy, [&](const group & x, const int j, const int n, const void * const * p) {
+        for_parts(g, n_g, hk, mem.copy, false, [&](const group & x, const int j, const int n, const void * const * p) {
             dot(x, j, n, p, nullptr, 0, false);
         });
         for (int a = 0; a < n_g; ++a) {
             softmax(g[a], mask_zero);
         }
-        for_parts(g, n_g, hv, mem.copy, [&](const group & x, const int j, const int n, const void * const * p) {
+        for_parts(g, n_g, hv, mem.copy, true, [&](const group & x, const int j, const int n, const void * const * p) {
             add(x, j, n, p, nullptr, 0, false);
         });
         for (int a = 0; a < n_g; ++a) {
@@ -10917,9 +10930,12 @@ struct ggml_fa_grouped {
             float * sums, float * buf) const {
         const memory mem = get_memory(buf);
 
+        // more than a few rows are copied: those of different heads lie where they share a few sets of the first cache
+        const bool copy = DKP != k->ne[0] || r1 - r0 > 2*GEMM_ROWS_RM;
+
         row rows[MAX_ROWS];
         for (int64_t r = r0; r < r1; ++r) {
-            rows[r - r0] = get_row(r, open, sums + (r - r0)*n_sum, mem.q + (r - r0)*DKP);
+            rows[r - r0] = get_row(r, open, sums + (r - r0)*n_sum, copy ? mem.q + (r - r0)*(DKP + GAP) : nullptr);
             if (!split) {
                 clear(rows[r - r0].sum);
             }
@@ -11014,7 +11030,7 @@ static void ggml_compute_forward_flash_attn_ext_grouped(const ggml_compute_param
 
         for (int64_t r = fa.n_row*ith/nth; r < fa.n_row*(ith + 1)/nth; ++r) {
             fa.clear(buf);
-            fa.add_tiles(buf, fa.get_row(r, open, nullptr, buf + fa.n_sum).open, sums + r*fa.n_sum);
+            fa.add_tiles(buf, fa.get_row(r, open, nullptr, nullptr).open, sums + r*fa.n_sum);
             fa.finish(r, buf);
         }
     }
