@@ -46,6 +46,7 @@
 #include "ggml-cpu.h"
 #include "ggml-cpu-impl.h"
 #include "simd-mappings.h"
+#include "ops.h"
 #include "traits.h"
 #include "repack.h"
 #include "repack-fork.h"
@@ -2412,7 +2413,7 @@ static void groups_dot_n(int nc, int64_t ng, const uint8_t * grp, size_t gbytes,
         return;
     }
     GGML_ASSERT(nc <= FEW_COLS);
-    float * o[FEW_COLS];
+    float * o[FEW_COLS] = {};
     for (int64_t g = 0; g < ng; g++) {
         for (int j = 0; j < nc; j++) {
             o[j] = out[j] + g*ROWS;
@@ -2459,6 +2460,7 @@ struct division {
 // To hand out a piece costs an atomic addition, which on x86 waits for the loads and stores before it. Equally fast threads
 // do not pay that: in 2 products of PERIOD all shares are open, to find the slow threads. In the others only theirs are. No
 // thread looks at a share that is closed: its line is in the cache of the thread that has just written it.
+// Where a thread's part takes long enough, all shares are open (all).
 class shares {
   public:
     struct piece {
@@ -2491,6 +2493,7 @@ class shares {
     share * const c;  // [nth], in the work buffer
     const int     ith;
     const int     nth;
+    const bool    all;      // every share is open, whoever needs it
     int           k   = 0;  // shares seen, its own first
     int           own = 0;  // pieces taken of its own first half
 
@@ -2498,9 +2501,16 @@ class shares {
     static size_t size(int n_threads) { return ((size_t) n_threads + 1)*sizeof(share); }
 
     // before a barrier
-    shares(const ggml_compute_params * params, void * mem) :
-        c((share *) GGML_PAD((uintptr_t) mem, alignof(share))), ith(params->ith), nth(params->nth) {
-        if (ith == 0) {
+    shares(const ggml_compute_params * params, void * mem, bool all = false) :
+        c((share *) GGML_PAD((uintptr_t) mem, alignof(share))), ith(params->ith), nth(params->nth), all(all) {
+        renew();
+    }
+
+    // before a barrier, when no thread takes pieces any more: for the next product
+    void renew() {
+        k   = 0;
+        own = 0;
+        if (ith == 0 && !all) {
             // the other threads may see a change one product later
             const uint32_t i = now().products.fetch_add(1, relaxed) % PERIOD;
             if (i == 0) {
@@ -2510,16 +2520,19 @@ class shares {
                 now().open.store(now().slow.load(relaxed), relaxed);
             }
         }
-        const bool open = (now().open.load(relaxed) & bit(ith)) != 0 && nth > 1 && !ggml_is_numa();
+        const bool open = (all || (now().open.load(relaxed) & bit(ith)) != 0) && nth > 1 && !ggml_is_numa();
         new (&c[ith]) share{{0}, open};
     }
+
+    // whether this thread most likely takes the piece behind p next
+    bool goes_on(const piece & p) const { return p.t == ith && p.i + 1 < p.n; }
 
     // after it: this thread's next piece. An open share has m of them, a closed one is a single piece
     piece next(int m) {
         for (; k <= nth; k++) {
             int t = ith;
             if (k > 0) {
-                const uint64_t open = now().open.load(relaxed);
+                const uint64_t open = all ? ~(uint64_t) 0 : now().open.load(relaxed);
                 if (open == 0) {
                     break;
                 }
@@ -2549,7 +2562,7 @@ class shares {
                     return { t, k == 0 ? half + (int) (x & UINT32_MAX) : n - 1 - (int) (x >> 32), n };
                 }
             }
-            if (k == 0 && x > UINT32_MAX && (now().slow.load(relaxed) & bit(ith)) == 0) {
+            if (k == 0 && !all && x > UINT32_MAX && (now().slow.load(relaxed) & bit(ith)) == 0) {
                 now().slow.fetch_or(bit(ith), relaxed);
             }
         }
@@ -2557,8 +2570,22 @@ class shares {
     }
 };
 
+// what the step for the experts of a layer (expert_block) needs of the kernels of a stack
+class expert_traits : public ggml::cpu::repack::tensor_traits_base {
+  public:
+    // K floats converted for a product; kernels of the same kind read the same form
+    virtual int  act_kind() const = 0;
+    virtual void to_act(const float * x, act_chunk * act, int64_t K) const = 0;
+    // groups g0 .. g1 - 1 of expert e against n columns, the outputs from out[j]. then: the groups that the thread goes on with
+    virtual void dot(const ggml_tensor * w, int64_t e, int64_t g0, int64_t g1, int n, const act_chunk * const * act, float * const * out, const uint8_t * then) const = 0;
+    virtual const uint8_t * group_at(const ggml_tensor * w, int64_t e, int64_t g) const = 0;
+
+    size_t fused_size(int n_threads, const struct ggml_cgraph * cgraph, int node_n) override;
+    int    fused_compute(ggml_compute_params * params, const struct ggml_cgraph * cgraph, int node_n, ggml_cpu_forward_t forward) override;
+};
+
 template <int NPARTS, int SCALE>
-class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
+class tensor_traits : public expert_traits {
     const type_desc td;
 
   public:
@@ -2661,6 +2688,15 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
     }
 
     bool keeps_skipped() const override { return true; }
+
+    int  act_kind() const override { return NPARTS; }
+    void to_act(const float * x, act_chunk * act, int64_t K) const override { act_row<NPARTS>(x, act, K); }
+    void dot(const ggml_tensor * w, int64_t e, int64_t g0, int64_t g1, int n, const act_chunk * const * act, float * const * out, const uint8_t * then) const override {
+        groups_dot_n<NPARTS, SCALE>(n, g1 - g0, group_at(w, e, g0), group_bytes(w), w->ne[0]/SUB, act, out, then);
+    }
+    const uint8_t * group_at(const ggml_tensor * w, int64_t e, int64_t g) const override {
+        return (const uint8_t *) w->data + e*matrix_bytes(w) + g*group_bytes(w);
+    }
 
     bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
         switch (op->op) {
@@ -3047,6 +3083,786 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         }
     }
 };
+
+// ----------------------------------------------------------------------------------------------------------------------
+
+// The experts of a layer in one step: the nodes of llm_graph_context::build_moe_ffn from the products with the up (and the
+// gate) weights, through their activation and the product with the down weights, to the weighted sum of the experts'
+// outputs. One by one, these nodes write tens of MB of floats for the tokens of a prompt, which the next node reads once.
+// In one step the floats stay in the caches:
+//   up and gate in rounds of some slots (a slot is an expert of a token) in the order of the experts: the products, then
+//   the activation, whose rows are converted for the product with down
+//   down in rounds of some groups of rows, for all slots: the products, then these rows of the tokens' weighted sums
+// The activation is what the graph has there, computed by the functions of its nodes, some rows at a time. The output has
+// the bits that the nodes give one by one.
+class expert_block {
+    static constexpr int     MAX_INNER = 24;          // outputs of up and gate, and nodes of their activation
+    static constexpr int     MAX_OTHER = 16;          // nodes between them that read none of them
+    static constexpr int     MAX_USED  = 32;          // experts of a token
+    static constexpr int     UNIT      = 4*COL_BLOCK; // slots of a unit, at most
+    static constexpr int     READ_COST = 8;           // to read and decode a group costs as much as so many columns of it
+    static constexpr int64_t ROUND     = 8*1024*1024; // bytes of the outputs of a round
+
+    // the product with a stack of experts, or with two whose outputs are added
+    struct product {
+        const ggml_tensor * op[2];
+        int                 n;
+        const ggml_tensor * out;
+
+        const expert_traits * kern(int s) const {
+            return static_cast<const expert_traits *>(static_cast<const ggml::cpu::tensor_traits *>(op[s]->src[0]->extra));
+        }
+    };
+
+    // the output of up or gate, or a node of the activation
+    struct inner_node {
+        const ggml_tensor * t;
+        int                 node;    // its number in the graph
+        int                 uses;    // times that nodes of the block read it
+        int                 src[2];  // the inner nodes among its first two sources, -1: not one
+        int                 front;   // front product with this output, -1: a node of the activation
+        int                 place;   // of its rows: a buffer, or the output of front product -1 - place
+        bool                alone;   // they have a single reader
+    };
+
+    // slots with the same experts: number first .. first + cnt - 1 of their order. cost: of the units before
+    struct unit {
+        int32_t first, cnt;
+        int64_t cost;
+    };
+
+    product             front[2];
+    product             down;
+    int                 n_front = 0;
+    inner_node          inner[MAX_INNER];
+    int                 n_inner = 0;
+    int                 n_places = 0;       // buffers
+    int                 x_down;             // the inner node that down's product reads
+    const ggml_tensor * other[MAX_OTHER];
+    int                 n_other = 0;
+    int                 seq[MAX_OTHER + 2]; // both in the graph's order: other[i], or front product -1 - i
+    int                 n_seq = 0;
+    const ggml_tensor * weights;            // the router's
+    const ggml_tensor * sum;
+    int                 n_nodes;            // nodes after the first, 0: this is no such block
+    int                 n_before;           // those before down's product
+    int64_t             F, D, U, T, ns;     // floats of a row of up's and of down's output, slots a token, tokens, slots
+
+    static bool overlap(const ggml_tensor * a, const ggml_tensor * b) {
+        const char * pa = (const char *) a->data;
+        const char * pb = (const char *) b->data;
+        return pa < pb + ggml_nbytes(b) && pb < pa + ggml_nbytes(a);
+    }
+
+    int find(const ggml_tensor * t) const {
+        for (int k = 0; k < n_inner; k++) {
+            if (inner[k].t == t) {
+                return k;
+            }
+        }
+        return -1;
+    }
+
+    // a product that the kernels here take
+    static bool takes(const ggml_tensor * op) {
+        const ggml_tensor * w     = op->src[0];
+        const ggml_tensor * scale = op->src[3];
+        const ggml::cpu::tensor_traits * kern = ggml_repack_fork_get_traits(w);
+        return kern != nullptr && w->extra == (const void *) kern && w->ne[1] % ROWS == 0 &&
+               (scale == nullptr || scale->nb[0] == sizeof(float));
+    }
+
+    // the product that begins with node i: the number of its nodes, or 0
+    static int match_product(const ggml_cgraph * cgraph, int i, product & p) {
+        const ggml_tensor * a = cgraph->nodes[i];
+        if (!takes(a)) {
+            return 0;
+        }
+        p = { { a, nullptr }, 1, a };
+        if (i + 2 >= cgraph->n_nodes) {
+            return 1;
+        }
+        const ggml_tensor * b = cgraph->nodes[i + 1];
+        const ggml_tensor * c = cgraph->nodes[i + 2];
+        if (b->op != GGML_OP_MUL_MAT_ID || c->op != GGML_OP_ADD || c->src[0] != a || c->src[1] != b) {
+            return 1;
+        }
+        if (!takes(b) || !ggml_are_same_shape(a, b) || c->view_src != nullptr ||
+            !(b->flags & c->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+            !ggml_node_has_n_uses(cgraph, i, 1) || !ggml_node_has_n_uses(cgraph, i + 1, 1)) {
+            return 0;
+        }
+        p = { { a, b }, 2, c };
+        return 3;
+    }
+
+    // whether each row of a node is a function of the same rows of its inner sources
+    static bool by_rows(const ggml_tensor * t, const int src[2]) {
+        if (t->view_src != nullptr && t->op != GGML_OP_RESHAPE) {
+            return false;
+        }
+        switch (t->op) {
+            case GGML_OP_RESHAPE:
+            case GGML_OP_SCALE:
+            case GGML_OP_SQR:
+            case GGML_OP_UNARY:
+                return true;
+            case GGML_OP_GLU:
+                return src[0] >= 0 && src[1] >= 0;
+            case GGML_OP_MUL:
+                // by another inner node, or each row by the same numbers
+                return src[0] >= 0 && (src[1] >= 0 || ggml_nrows(t->src[1]) == 1);
+            case GGML_OP_MUL_MAT:
+                // a transform of the rows, which does not read the matrix
+                return src[0] < 0 && ggml_get_op_params_i32(t, 1) == GGML_HINT_SRC0_IS_HADAMARD;
+            default:
+                return false;
+        }
+    }
+
+    // The weighted sum that begins with node i, a MUL of the experts' outputs [D, U, T] with a weight each [1, U, T]: a view of
+    // every expert's rows in the products and the sums ((view 0 + view 1) + view 2) + ..., none of them read by anything
+    // else. The number of its nodes after the MUL, or 0
+    static int match_sum(const ggml_cgraph * cgraph, const int i) {
+        const ggml_tensor * mul = cgraph->nodes[i];
+        const ggml_tensor * w   = mul->src[1];
+        const ggml_tensor * view[MAX_USED];
+
+        const int64_t U = mul->ne[1], T = mul->ne[2];
+        const int64_t last = i + 2*U - 1; // U views and U - 1 sums
+        if (U > MAX_USED || last >= cgraph->n_nodes || w->type != GGML_TYPE_F32 ||
+            w->ne[0] != 1 || w->ne[1] != U || w->ne[2] != T || !(mul->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+            !ggml_node_has_n_uses(cgraph, i, (int32_t) U)) {
+            return 0;
+        }
+
+        const ggml_tensor * so_far = nullptr;
+        int n_view = 0, n_sum = 0;
+        for (int k = i + 1; k <= last; k++) {
+            const ggml_tensor * t = cgraph->nodes[k];
+            if (t->op == GGML_OP_VIEW) {
+                // the rows of the next expert
+                if (t->src[0] != mul || t->view_offs != n_view*mul->nb[1] ||
+                    t->ne[0] != mul->ne[0] || t->ne[1] != T || ggml_nrows(t) != T || t->nb[1] != mul->nb[2]) {
+                    return 0;
+                }
+                view[n_view++] = t;
+            } else {
+                // the sum so far and the rows of the next expert
+                if (t->op != GGML_OP_ADD || t->view_src != nullptr || n_sum + 1 >= n_view ||
+                    t->src[0] != (n_sum > 0 ? so_far : view[0]) || t->src[1] != view[n_sum + 1]) {
+                    return 0;
+                }
+                so_far = t;
+                n_sum++;
+            }
+            if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+                (k < last && (ggml_node_get_use_count(cgraph, k) != 1 || (t->flags & GGML_TENSOR_FLAG_OUTPUT)))) {
+                return 0;
+            }
+        }
+        return (int) (last - i);
+    }
+
+    int match(const ggml_cgraph * cgraph, const int node_n) {
+        // up and gate and their activation, to down's product
+        int i = node_n;
+        for (;; i++) {
+            if (i >= cgraph->n_nodes || n_inner == MAX_INNER || n_other == MAX_OTHER || !(cgraph->nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                return 0;
+            }
+            const ggml_tensor * t = cgraph->nodes[i];
+            if (t->op == GGML_OP_MUL_MAT_ID) {
+                product p;
+                const int n = match_product(cgraph, i, p);
+                if (n == 0) {
+                    return 0;
+                }
+                const int x = find(t->src[1]);
+                if (x >= 0) {
+                    if (p.op[p.n - 1]->src[1] != t->src[1]) {
+                        return 0;
+                    }
+                    inner[x].uses += p.n;
+                    x_down   = x;
+                    down     = p;
+                    n_before = i - 1 - node_n;
+                    i += n;
+                    break;
+                }
+                if (n_front == 2) {
+                    return 0;
+                }
+                i += n - 1;
+                seq[n_seq++]     = -1 - n_front;
+                inner[n_inner++] = { p.out, i, 0, { -1, -1 }, n_front, 0, false };
+                front[n_front++] = p;
+                continue;
+            }
+            int  src[2] = { -1, -1 };
+            bool reads  = false;
+            for (int k = 0; k < GGML_MAX_SRC; k++) {
+                const int j = t->src[k] != nullptr ? find(t->src[k]) : -1;
+                if (j >= 0) {
+                    if (k < 2) {
+                        src[k] = j;
+                    }
+                    inner[j].uses++;
+                    reads = true;
+                }
+            }
+            if (reads) {
+                if (!by_rows(t, src)) {
+                    return 0;
+                }
+                inner[n_inner++] = { t, i, 0, { src[0], src[1] }, -1, 0, false };
+            } else if (t->op == GGML_OP_GET_ROWS || t->op == GGML_OP_CPY || t->op == GGML_OP_CONT || t->op == GGML_OP_DUP) {
+                // a lookup of ids
+                seq[n_seq++]     = n_other;
+                other[n_other++] = t;
+            } else if (!ggml_op_is_empty(t->op)) {
+                return 0;
+            }
+        }
+
+        // the weighted sum, the only reader of down's output
+        if (i >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_MUL || cgraph->nodes[i]->src[0] != down.out ||
+            !ggml_node_has_n_uses(cgraph, i - 1, 1)) {
+            return 0;
+        }
+        const int n = match_sum(cgraph, i);
+        if (n == 0) {
+            return 0;
+        }
+        weights = cgraph->nodes[i]->src[1];
+        sum     = cgraph->nodes[i + n];
+
+        F  = front[0].out->ne[0];
+        U  = front[0].out->ne[1];
+        T  = front[0].out->ne[2];
+        D  = down.out->ne[0];
+        ns = U*T;
+        if (ns == 0) {
+            // a batch that asks for no output leaves the last layer without a slot
+            return 0;
+        }
+        for (int k = 0; k < n_inner; k++) {
+            inner_node & in = inner[k];
+            // the same slots, whole rows, and no reader outside of the block
+            if ((in.front >= 0 && !ggml_are_same_shape(in.t, front[0].out)) || F % in.t->ne[0] != 0 ||
+                ggml_node_get_use_count(cgraph, in.node) != in.uses || (in.t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                return 0;
+            }
+            // the rows go where a source's rows are that nothing else reads, if the op can do that
+            int from = in.t->op == GGML_OP_RESHAPE ? in.src[0] : -1;
+            for (int j = 0; j < 2 && from < 0 && in.front < 0 && ggml_op_can_inplace(in.t->op); j++) {
+                from = in.src[j] >= 0 && inner[in.src[j]].alone ? in.src[j] : -1;
+            }
+            in.place = in.front >= 0 ? -1 - in.front : from >= 0 ? inner[from].place : n_places++;
+            in.alone = in.uses == 1 && (in.t->op != GGML_OP_RESHAPE || inner[from].alone);
+        }
+        if (down.out->ne[1] != U || down.out->ne[2] != T) {
+            return 0;
+        }
+
+        // what the block reads later than its nodes would: not in memory that it has written by then
+        auto written = [&](const ggml_tensor * t) {
+            bool w = overlap(t, sum) || (down.n > 1 && overlap(t, inner[x_down].t));
+            for (int k = 0; k < n_other; k++) {
+                w = w || overlap(t, other[k]);
+            }
+            return w;
+        };
+        for (const product * p : { &front[0], &front[n_front - 1], &down }) {
+            for (int s = 0; s < p->n; s++) {
+                if (p->op[s]->src[3] != nullptr && written(p->op[s]->src[3])) {
+                    return 0;
+                }
+            }
+        }
+        for (int k = 0; k < n_inner; k++) {
+            if (inner[k].t->op == GGML_OP_MUL && inner[k].src[1] < 0 && written(inner[k].t->src[1])) {
+                return 0;
+            }
+        }
+#if defined(GGML_FORK_REPACK_SME)
+        // the products take the SME path
+        if (T >= SME_MIN && sme_ok()) {
+            return 0;
+        }
+#endif
+        return i + n - node_n;
+    }
+
+    // the parts of the work buffer
+    struct memory {
+        const ggml_tensor   * x[4];      // the inputs of up and gate, converted once for the kernels that read the same form of them
+        const expert_traits * x_kern[4];
+        act_chunk           * x_act[4];
+        int                   n_x;
+        int                   x_of[2][2]; // of front product p, stack s
+        act_chunk           * act;        // the input of down's product, a row a slot
+        int32_t             * ids[3][2];  // the experts by slot, -1: skipped; up, gate, down
+        int32_t             * order[2];   // the slots by expert: up and gate, down
+        unit                * units[2];   // one more than there are: the cost of all
+        int32_t             * first[2];   // for the sorting
+        int64_t             * n_units;    // [2]
+        int64_t             * n_both;     // slots with an expert in both of down's stacks
+        float               * w;          // the router's weights
+        void                * work;       // the threads' shares
+        float               * own;        // own_size floats a thread
+        float               * out;        // the outputs of a round
+        int64_t               own_size, out_size, rows, slots, groups;  // rows of the activation, slots and groups of a round
+        size_t                size;
+    };
+
+    memory place(int nth, void * base) const {
+        memory m;
+        uintptr_t at = GGML_PAD((uintptr_t) base, 64);
+        auto take = [&](size_t n) {
+            const uintptr_t p = at;
+            at += GGML_PAD(n, 64);
+            return (void *) p;
+        };
+        m.n_x = 0;
+        for (int p = 0; p < n_front; p++) {
+            for (int s = 0; s < front[p].n; s++) {
+                const ggml_tensor   * x    = front[p].op[s]->src[1];
+                const expert_traits * kern = front[p].kern(s);
+                int k = 0;
+                while (k < m.n_x && (m.x[k] != x || m.x_kern[k]->act_kind() != kern->act_kind())) {
+                    k++;
+                }
+                if (k == m.n_x) {
+                    m.x[k]      = x;
+                    m.x_kern[k] = kern;
+                    m.x_act[k]  = (act_chunk *) take(ggml_nrows(x)*act_stride(x->ne[0])*sizeof(act_chunk));
+                    m.n_x++;
+                }
+                m.x_of[p][s] = k;
+            }
+        }
+        m.act = (act_chunk *) take(ns*act_stride(F)*sizeof(act_chunk));
+        for (auto & ids : m.ids) {
+            ids[0] = (int32_t *) take(ns*sizeof(int32_t));
+            ids[1] = (int32_t *) take(ns*sizeof(int32_t));
+        }
+        for (int i = 0; i < 2; i++) {
+            const product & p = i == 0 ? front[0] : down;
+            m.order[i] = (int32_t *) take(ns*sizeof(int32_t));
+            m.units[i] = (unit *)    take((ns + 1)*sizeof(unit));
+            m.first[i] = (int32_t *) take((p.op[0]->src[0]->ne[2] + p.op[p.n - 1]->src[0]->ne[2] + 2)*sizeof(int32_t));
+        }
+        m.n_units  = (int64_t *) take(3*sizeof(int64_t));
+        m.n_both   = m.n_units + 2;
+        m.w        = (float *) take(ns*sizeof(float));
+        m.work     = take(shares::size(nth) + 128);
+        m.rows     = std::max<int64_t>(1, 2048/F);
+        m.own_size = std::max<int64_t>(m.rows*F*n_places, UNIT*ROWS);
+        m.own      = (float *) take(nth*m.own_size*sizeof(float));
+        // a round has a unit at least, and the groups that the kernels take at a time
+        const int64_t row = n_front*F*sizeof(float), col = ns*ROWS*sizeof(float), ng = D/ROWS;
+        m.slots    = std::min<int64_t>(ns, std::max<int64_t>(UNIT, ROUND/row));
+        m.groups   = std::min<int64_t>(ng, std::max<int64_t>(GROUP_BLOCK, ROUND/col/GROUP_BLOCK*GROUP_BLOCK));
+        m.out_size = std::max(m.slots*row, m.groups*col);
+        // the other nodes use it as their work buffer
+        for (int i = 0; i < n_other; i++) {
+            m.out_size = std::max<int64_t>(m.out_size, nth*(other[i]->ne[0] + CACHE_LINE_SIZE_F32)*sizeof(float));
+        }
+        m.out      = (float *) take(m.out_size);
+        m.size     = at - (uintptr_t) base;
+        return m;
+    }
+
+    // this thread's part of the conversion of input k of up and gate
+    static void convert(const memory & m, int k, int ith, int nth) {
+        const ggml_tensor * x = m.x[k];
+        GGML_ASSERT(x->type == GGML_TYPE_F32 && x->nb[0] == sizeof(float));
+        const int64_t nc = x->ne[0]/QK8_0, n = ggml_nrows(x)*nc, c1 = n*(ith + 1)/nth;
+        for (int64_t c = n*ith/nth, l; c < c1; c += l) {
+            const int64_t i = c/nc, c0 = c % nc;
+            l = std::min(nc - c0, c1 - c);
+            const char * row = (const char *) x->data + i % x->ne[1]*x->nb[1] + i/x->ne[1]*x->nb[2];
+            m.x_kern[k]->to_act((const float *) row + c0*QK8_0, m.x_act[k] + i*act_stride(x->ne[0]) + c0, l*QK8_0);
+        }
+    }
+
+    void take_ids(const product & p, int32_t * const ids[2]) const {
+        for (int s = 0; s < p.n; s++) {
+            const ggml_tensor * t = p.op[s]->src[2];
+            for (int64_t i = 0; i < ns; i++) {
+                const int32_t e = *(const int32_t *) ((const char *) t->data + i/U*t->nb[1] + i % U*t->nb[0]);
+                GGML_ASSERT(e < p.op[s]->src[0]->ne[2]);
+                ids[s][i] = std::max(e, -1);
+            }
+        }
+    }
+
+    // the slots by the experts of the first of np products, cut into units with the same experts in all of them
+    int64_t sort(const product * p, int np, int32_t * const (*ids)[2], int32_t * first, int32_t * order, unit * units) const {
+        const int32_t n0 = (int32_t) p->op[0]->src[0]->ne[2], n1 = p->n > 1 ? (int32_t) p->op[1]->src[0]->ne[2] : 0;
+        auto key = [&](int64_t i) {
+            return ids[0][0][i] >= 0 ? 1 + ids[0][0][i] : n1 > 0 && ids[0][1][i] >= 0 ? 1 + n0 + ids[0][1][i] : 0;
+        };
+        // first[k]: the number of slots with a key below k, then the place of the next one with the key k
+        memset(first, 0, (n0 + n1 + 2)*sizeof(int32_t));
+        for (int64_t i = 0; i < ns; i++) {
+            first[key(i) + 1]++;
+        }
+        for (int32_t k = 0; k <= n0 + n1; k++) {
+            first[k + 1] += first[k];
+        }
+        for (int64_t i = 0; i < ns; i++) {
+            order[first[key(i)]++] = (int32_t) i;
+        }
+        auto same = [&](int32_t a, int32_t b) {
+            bool s = true;
+            for (int q = 0; q < np; q++) {
+                for (int j = 0; j < p[q].n; j++) {
+                    s = s && ids[q][j][a] == ids[q][j][b];
+                }
+            }
+            return s;
+        };
+        int64_t n = 0, cost = 0;
+        for (int64_t i = 0, j; i < ns; i = j) {
+            for (j = i + 1; j < ns && j < i + UNIT && same(order[i], order[j]); j++) {}
+            units[n++] = { (int32_t) i, (int32_t) (j - i), cost };
+            cost += j - i + READ_COST;
+        }
+        units[n] = { (int32_t) ns, 0, cost };
+        return n;
+    }
+
+    // rows r0 .. r0 + n - 1 of cnt outputs of expert e: times the scale of the weights, as ggml_compute_forward_mul_mat_id_scale
+    static void scale_rows(const ggml_tensor * op, bool added, int64_t e, int64_t r0, int64_t n, int cnt, float * const * out) {
+        const ggml_tensor * scale = op->src[3];
+        if (scale == nullptr) {
+            return;
+        }
+        const int64_t n_as = op->src[0]->ne[2];
+        const bool    rows = scale->ne[0] == op->ne[0] && scale->ne[1] == n_as;
+        const float * v    = (const float *) scale->data;
+        if (rows) {
+            v = (const float *) ((const char *) v + e*scale->nb[1]) + r0;
+        } else if (ggml_nelements(scale) == n_as) {
+            v += e;
+        }
+        for (int j = 0; j < cnt; j++) {
+            float * GGML_RESTRICT o = out[j];
+            if (rows) {
+                for (int64_t i = 0; i < n; i++) {
+                    o[i] *= v[i];
+                }
+            } else {
+                const float f = *v;
+                for (int64_t i = 0; i < n; i++) {
+                    o[i] *= f;
+                }
+            }
+            if (added) {
+                // the other stack's row of zeros: -0.0 becomes 0.0
+                for (int64_t i = 0; i < n; i++) {
+                    o[i] += 0.0f;
+                }
+            }
+        }
+    }
+
+    // np products for the same units
+    struct side {
+        const product         * p;
+        int                     np;
+        int32_t * const      (* ids)[2];
+        const int32_t         * order;
+        const unit            * units;
+        const act_chunk       * act[2][2];
+        bool                    by_slot;    // the outputs' rows are in the order of the slots, else of the units
+    };
+
+    // Groups g0 .. g1 - 1 of the products for units u0 .. u1 - 1, one product's outputs after the other's in out. All threads
+    // together: the cells (unit, product, group) are one line, of which each has an equal share by their costs
+    void products(const side & a, shares & work, int nth, int64_t u0, int64_t u1, int64_t g0, int64_t g1, float * out, float * own) const {
+        const unit  * u = a.units;
+        const int64_t G = g1 - g0, R = G*ROWS, cells = a.np*G, first = u[u0].first, n_rows = a.by_slot ? ns : u[u1].first - first;
+        const int64_t total = (u[u1].cost - u[u0].cost)*cells;
+        auto start = [&](int64_t k) { return (u[k].cost - u[u0].cost)*cells; };
+        // the cells of unit k that end by c, to the nearest one
+        auto cut = [&](int64_t c, int64_t k) {
+            const int64_t each = u[k].cnt + READ_COST;
+            return std::min(cells, std::max<int64_t>(0, (c - start(k) + each/2)/each));
+        };
+        auto expert = [&](int64_t k, int q, int s) { return a.ids[q][s][a.order[u[k].first]]; };
+        // the weights of cell r of unit k; of the next unit's first cell if unit k ends there
+        auto weights_at = [&](int64_t k, int64_t r) -> const uint8_t * {
+            if (r == cells) {
+                k++;
+                r = 0;
+            }
+            const int q = (int) (r/G);
+            for (int s = 0; k < u1 && s < a.p[q].n; s++) {
+                if (expert(k, q, s) >= 0) {
+                    return a.p[q].kern(s)->group_at(a.p[q].op[s]->src[0], expert(k, q, s), g0 + r % G);
+                }
+            }
+            return nullptr;
+        };
+        const act_chunk * act[UNIT];
+        float           * to[UNIT], * tmp[UNIT];
+        // The pieces of a share: two for each of its units, at least 16. A thread goes from one to the next as if the share were
+        // not cut: it has asked for the weights there
+        const int pieces = (int) std::min<int64_t>(32, std::max<int64_t>(16, 2*(u1 - u0)/nth));
+        for (shares::piece pc; (pc = work.next(pieces)).t >= 0; ) {
+            const int64_t s0 = total*pc.t/nth, s1 = total*(pc.t + 1)/nth;
+            const int64_t c0 = s0 + (s1 - s0)*pc.i/pc.n, c1 = s0 + (s1 - s0)*(pc.i + 1)/pc.n;
+            // the first unit that ends after c0
+            int64_t k = u0;
+            for (int64_t hi = u1; k < hi; ) {
+                const int64_t mid = (k + hi)/2;
+                if (start(mid + 1) > c0) {
+                    hi = mid;
+                } else {
+                    k = mid + 1;
+                }
+            }
+            for (; k < u1 && start(k) < c1; k++) {
+                const int64_t   r0 = cut(c0, k), r1 = cut(c1, k);
+                const int32_t * sl = a.order + u[k].first;
+                const int       n  = u[k].cnt;
+                for (int q = (int) (r0/G); q < a.np && q*G < r1; q++) {
+                    const int64_t b = std::max<int64_t>(0, r0 - q*G), e = std::min(G, r1 - q*G);
+                    const product & p = a.p[q];
+                    for (int j = 0; j < n; j++) {
+                        to[j] = out + (q*n_rows + (a.by_slot ? sl[j] : u[k].first - first + j))*R + b*ROWS;
+                    }
+                    // what it reads next: in this piece, or in the next one of its own share
+                    const int64_t   after = q*G + e;
+                    const bool      more  = after < r1 || (after == cells && k + 1 < u1 && start(k + 1) < c1) || work.goes_on(pc);
+                    const uint8_t * then  = more ? weights_at(k, after) : nullptr;
+                    int stacks = 0;
+                    for (int s = 0; s < p.n; s++) {
+                        const int32_t x = expert(k, q, s);
+                        if (x < 0) {
+                            continue;
+                        }
+                        const ggml_tensor * op = p.op[s];
+                        const int64_t stride = act_stride(op->src[1]->ne[0]), ne11 = op->src[1]->ne[1];
+                        for (int j = 0; j < n; j++) {
+                            act[j] = a.act[q][s] + (sl[j]/U*ne11 + sl[j] % U % ne11)*stride;
+                        }
+                        if (stacks++ == 0) {
+                            p.kern(s)->dot(op->src[0], x, g0 + b, g0 + e, n, act, to, then);
+                            scale_rows(op, p.n > 1, x, (g0 + b)*ROWS, (e - b)*ROWS, n, to);
+                            continue;
+                        }
+                        // an expert in both stacks: the sum of the two
+                        for (int64_t g = b; g < e; g++) {
+                            for (int j = 0; j < n; j++) {
+                                tmp[j] = own + j*ROWS;
+                            }
+                            p.kern(s)->dot(op->src[0], x, g0 + g, g0 + g + 1, n, act, tmp, nullptr);
+                            scale_rows(op, false, x, (g0 + g)*ROWS, ROWS, n, tmp);
+                            for (int j = 0; j < n; j++) {
+                                for (int i = 0; i < ROWS; i++) {
+                                    to[j][(g - b)*ROWS + i] += tmp[j][i];
+                                }
+                            }
+                        }
+                    }
+                    if (stacks == 0) {
+                        // slots that are skipped
+                        for (int j = 0; j < n; j++) {
+                            memset(to[j], 0, (e - b)*ROWS*sizeof(float));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+  public:
+    expert_block(const ggml_cgraph * cgraph, int node_n) { n_nodes = match(cgraph, node_n); }
+
+    size_t work_size(int nth) const { return n_nodes > 0 ? place(nth, nullptr).size + 64 : 0; }
+
+    // the number of nodes after the first that are done
+    int compute(ggml_compute_params * params, ggml_cpu_forward_t forward) const {
+        const int ith = params->ith, nth = params->nth;
+        if (n_nodes == 0) {
+            return 0;
+        }
+        const memory m = place(nth, params->wdata);
+        if (m.size > params->wsize) {
+            return 0;
+        }
+        ggml_compute_params one = *params;
+        one.wdata = m.out;
+        one.wsize = m.out_size;
+
+        // The inputs and the ids of up and gate, and the other nodes, in the graph's order: a node may write where an earlier
+        // one has read
+        bool read  = false; // since the last barrier: inputs or ids
+        int  wrote = 0;     // and nodes computed: 1 by the first thread, 2 by all
+        auto sync = [&]() {
+            ggml_barrier(params->threadpool);
+            read  = false;
+            wrote = 0;
+        };
+        for (int i = 0, n = 0; i < n_seq; i++) {
+            if (seq[i] < 0) {
+                const int p = -1 - seq[i];
+                if (wrote > 0) {
+                    sync();
+                }
+                for (int s = 0; s < front[p].n; s++) {
+                    if (m.x_of[p][s] == n) {
+                        convert(m, n++, ith, nth);
+                    }
+                }
+                if (ith == 0) {
+                    take_ids(front[p], m.ids[p]);
+                }
+                read = true;
+                continue;
+            }
+            ggml_tensor * t = const_cast<ggml_tensor *>(other[seq[i]]);
+            const bool all = ggml_nelements(t) >= 1024;
+            if (read || wrote == 2 || (wrote == 1 && all)) {
+                sync();
+            }
+            one.ith = all ? ith : 0;
+            one.nth = all ? nth : 1;
+            if (all || ith == 0) {
+                forward(&one, t);
+            }
+            wrote = all ? 2 : 1;
+        }
+
+        // The slots by expert, down's by another thread if there are many. What the first thread has computed alone, only that
+        // one reads: down's ids are as many as the slots
+        const int second = ns >= 1024 ? 1 % nth : 0;
+        if (wrote == 2) {
+            sync();
+        }
+        if (ith == 0) {
+            m.n_units[0] = sort(front, n_front, m.ids, m.first[0], m.order[0], m.units[0]);
+            for (int64_t i = 0; i < ns; i++) {
+                m.w[i] = *(const float *) ((const char *) weights->data + i % U*weights->nb[1] + i/U*weights->nb[2]);
+            }
+        }
+        if (ith == second) {
+            take_ids(down, m.ids[2]);
+            m.n_units[1] = sort(&down, 1, m.ids + 2, m.first[1], m.order[1], m.units[1]);
+            int64_t both = 0;
+            for (int64_t i = 0; down.n > 1 && i < ns; i++) {
+                both += m.ids[2][0][i] >= 0 && m.ids[2][1][i] >= 0;
+            }
+            *m.n_both = both;
+        }
+        // a thread's part of a layer is long: every share is open
+        shares work(params, m.work, true);
+        sync();
+
+        float * own = m.own + ith*m.own_size;
+        one.ith   = 0;
+        one.nth   = 1;
+        one.wdata = nullptr;
+        one.wsize = 0;
+
+        // up, gate and the activation
+        {
+            side a = { front, n_front, m.ids, m.order[0], m.units[0], {}, false };
+            for (int p = 0; p < n_front; p++) {
+                for (int s = 0; s < front[p].n; s++) {
+                    a.act[p][s] = m.x_act[m.x_of[p][s]];
+                }
+            }
+            // the inner nodes for some rows
+            ggml_tensor rows[MAX_INNER];
+            for (int k = 0; k < n_inner; k++) {
+                rows[k] = *inner[k].t;
+                for (int s = 0; s < 2; s++) {
+                    if (inner[k].src[s] >= 0) {
+                        rows[k].src[s] = &rows[inner[k].src[s]];
+                    }
+                }
+            }
+            const int64_t n_units = m.n_units[0];
+            for (int64_t u0 = 0, u1; u0 < n_units; u0 = u1) {
+                const int64_t i0 = a.units[u0].first;
+                for (u1 = u0 + 1; u1 < n_units && a.units[u1 + 1].first - i0 <= m.slots; u1++) {}
+                const int64_t n = a.units[u1].first - i0;
+                products(a, work, nth, u0, u1, 0, F/ROWS, m.out, own);
+                ggml_barrier(params->threadpool);
+                for (int64_t i = n*ith/nth, i1 = n*(ith + 1)/nth, l; i < i1; i += l) {
+                    l = std::min(m.rows, i1 - i);
+                    for (int k = 0; k < n_inner; k++) {
+                        const inner_node & in = inner[k];
+                        ggml_tensor & t = rows[k];
+                        t.ne[1] = l*F/t.ne[0];
+                        t.ne[2] = t.ne[3] = 1;
+                        t.nb[2] = t.nb[3] = t.ne[1]*t.nb[1];
+                        t.data  = in.place < 0 ? m.out + ((-1 - in.place)*n + i)*F : own + in.place*m.rows*F;
+                        if (in.front < 0 && t.op != GGML_OP_RESHAPE) {
+                            forward(&one, &t);
+                        }
+                    }
+                    for (int64_t j = 0; j < l; j++) {
+                        const int64_t slot = a.order[i0 + i + j];
+                        const float * y    = (const float *) rows[x_down].data + j*F;
+                        if (*m.n_both > 0) {
+                            memcpy((float *) inner[x_down].t->data + slot*F, y, F*sizeof(float));
+                            continue;
+                        }
+                        for (int s = 0; s < down.n; s++) {
+                            if (m.ids[2][s][slot] >= 0) {
+                                down.kern(s)->to_act(y, m.act + slot*act_stride(F), F);
+                            }
+                        }
+                    }
+                }
+                if (u1 < n_units || *m.n_both == 0) {
+                    work.renew();
+                    ggml_barrier(params->threadpool);
+                }
+            }
+            if (*m.n_both > 0) {
+                // the sum of two experts for a slot: the nodes from down's product on, one by one
+                return n_before;
+            }
+        }
+
+        // down and the weighted sums
+        const side a = { &down, 1, m.ids + 2, m.order[1], m.units[1], { { m.act, m.act } }, true };
+        const int64_t ng = D/ROWS, n_round = (ng + m.groups - 1)/m.groups;
+        for (int64_t r = 0; r < n_round; r++) {
+            const int64_t g0 = ng*r/n_round, g1 = ng*(r + 1)/n_round, R = (g1 - g0)*ROWS;
+            products(a, work, nth, 0, m.n_units[1], g0, g1, m.out, own);
+            ggml_barrier(params->threadpool);
+            // the tokens' rows in pieces that are not divided
+            const int64_t P = 64, np = (R + P - 1)/P;
+            for (int64_t i = T*np*ith/nth, i1 = T*np*(ith + 1)/nth, l; i < i1; i += l) {
+                const int64_t t = i/np, p0 = i % np;
+                l = std::min(np - p0, i1 - i);
+                ggml_vec_expert_sum_f32(std::min(R, (p0 + l)*P) - p0*P, U, (float *) ((char *) sum->data + t*sum->nb[1]) + g0*ROWS + p0*P,
+                                        (const char *) (m.out + t*U*R + p0*P), R*sizeof(float), (const char *) (m.w + t*U), sizeof(float));
+            }
+            if (r + 1 < n_round) {
+                work.renew();
+                ggml_barrier(params->threadpool);
+            }
+        }
+        return n_nodes;
+    }
+};
+
+size_t expert_traits::fused_size(int n_threads, const struct ggml_cgraph * cgraph, int node_n) {
+    return expert_block(cgraph, node_n).work_size(n_threads);
+}
+
+int expert_traits::fused_compute(ggml_compute_params * params, const struct ggml_cgraph * cgraph, int node_n, ggml_cpu_forward_t forward) {
+    return expert_block(cgraph, node_n).compute(params, forward);
+}
 
 // the types this repack takes
 static bool fork_repack_type(ggml_type type) {
