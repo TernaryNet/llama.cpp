@@ -1373,6 +1373,9 @@ class GGUFWriter:
     def add_kda_gate_lower_bound(self, value: float) -> None:
         self.add_float32(Keys.KDA.GATE_LOWER_BOUND.format(arch=self.arch), value)
 
+    def add_kda_l2_norm_eps(self, value: float) -> None:
+        self.add_float32(Keys.KDA.L2_NORM_EPS.format(arch=self.arch), value)
+
     def add_lilicorr_hidden_size(self, value: int) -> None:
         self.add_uint32(Keys.LiliCorr.HIDDEN_SIZE, value)
 

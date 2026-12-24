@@ -356,6 +356,7 @@ class Keys:
         HEAD_DIM         = "{arch}.kda.head_dim"
         SAFE_GATE        = "{arch}.kda.safe_gate"
         GATE_LOWER_BOUND = "{arch}.kda.gate_lower_bound"
+        L2_NORM_EPS      = "{arch}.kda.l2_norm_eps"
 
     class WKV:
         HEAD_SIZE = "{arch}.wkv.head_size"
@@ -7947,6 +7948,7 @@ KEY_SSM_DT_B_C_RMS     = Keys.SSM.DT_B_C_RMS
 KEY_KDA_HEAD_DIM         = Keys.KDA.HEAD_DIM
 KEY_KDA_SAFE_GATE        = Keys.KDA.SAFE_GATE
 KEY_KDA_GATE_LOWER_BOUND = Keys.KDA.GATE_LOWER_BOUND
+KEY_KDA_L2_NORM_EPS      = Keys.KDA.L2_NORM_EPS
 
 # tokenization
 KEY_TOKENIZER_MODEL      = Keys.Tokenizer.MODEL

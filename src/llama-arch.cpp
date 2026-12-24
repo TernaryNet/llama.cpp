@@ -431,6 +431,7 @@ static const std::map<llm_kv, const char *> LLM_KV_NAMES = {
     { LLM_KV_KDA_HEAD_DIM,         "%s.kda.head_dim"         },
     { LLM_KV_KDA_SAFE_GATE,        "%s.kda.safe_gate"        },
     { LLM_KV_KDA_GATE_LOWER_BOUND, "%s.kda.gate_lower_bound" },
+    { LLM_KV_KDA_L2_NORM_EPS,      "%s.kda.l2_norm_eps"      },
 
     { LLM_KV_WKV_HEAD_SIZE, "%s.wkv.head_size" },
 

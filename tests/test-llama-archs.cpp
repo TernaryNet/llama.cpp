@@ -2951,6 +2951,8 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
         llm_arch                 arch;
         bool                     moe;
         std::vector<std::string> kinds;
+        uint32_t                 n_expert = 8;
+        bool                     all_used = false; // every token routed to every expert
     };
     // qwen3moe has no shared expert
     std::vector<std::string> kinds_qwen3moe = { "attn_q", "attn_k", "attn_v", "attn_output" };
@@ -2958,10 +2960,18 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
     std::vector<std::string> kinds_deepseek41 = { "attn_q_a", "attn_q_b", "attn_kv", "attn_output_a", "attn_output_b" };
     kinds_deepseek41.insert(kinds_deepseek41.end(), kinds_exps.begin(), kinds_exps.end());
     kinds_deepseek41.insert(kinds_deepseek41.end(), kinds_shexp.begin(), kinds_shexp.end());
+    // kimi-k31: 4 experts, every token routed to all of them (its fixture routes top-2, and the router's bias can send
+    // every token to the same two of 8, leaving a tier's stack unread); the KDA projections (attn_q / attn_k / attn_v / attn_output), MLA's low-rank q, output gate and output,
+    // the routed stacks (in the latent) and the shared expert, and block 0's dense FFN
+    std::vector<std::string> kinds_kimi_k31 = { "attn_q", "attn_k", "attn_v", "attn_output", "attn_gate", "attn_q_a", "attn_q_b",
+        "ffn_gate", "ffn_up", "ffn_down" };
+    kinds_kimi_k31.insert(kinds_kimi_k31.end(), kinds_exps.begin(), kinds_exps.end());
+    kinds_kimi_k31.insert(kinds_kimi_k31.end(), kinds_shexp.begin(), kinds_shexp.end());
     const std::vector<arch_case> cases = {
         { LLM_ARCH_LLAMA,      false, kinds_dense      },
         { LLM_ARCH_QWEN3MOE,   true,  kinds_qwen3moe   },
         { LLM_ARCH_DEEPSEEK41, true,  kinds_deepseek41 },
+        { LLM_ARCH_KIMI_K31,   true,  kinds_kimi_k31, 4, true },
     };
 
     size_t n_tests  = 0;
@@ -2979,7 +2989,10 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
         std::string line;
         try {
             {
-                gguf_context_ptr gguf_ctx = get_gguf_ctx(c.arch, c.moe, 0, c.moe ? 8 : 0);
+                gguf_context_ptr gguf_ctx = get_gguf_ctx(c.arch, c.moe, 0, c.moe ? c.n_expert : 0);
+                if (c.all_used) {
+                    gguf_set_val_u32(gguf_ctx.get(), (std::string(llama_arch_name(c.arch)) + ".expert_used_count").c_str(), c.n_expert);
+                }
                 llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
                 llama_model_save_to_file(model.get(), path_plain.c_str());
             }

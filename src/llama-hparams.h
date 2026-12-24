@@ -232,6 +232,7 @@ struct llama_hparams {
     uint32_t n_expert_latent      = 0;      // routed_expert_hidden_size (0 = experts run at n_embd)
     uint32_t attn_res_block_size  = 0;      // 0 = no cross-layer attention residuals
     float    kda_gate_lower_bound = -INFINITY;
+    float    kda_l2_norm_eps      = 0.0f; // the q / k L2 norm's eps in KDA; 0: f_norm_rms_eps
     float    situ_beta            = 1.0f;
     float    situ_linear_beta     = 0.0f;   // 0 = no linear-beta transform on the up branch
 

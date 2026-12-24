@@ -2329,6 +2329,12 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             // the routed stacks go through build_lora_mm / build_lora_mm_id (audited); the compressor, indexer, Engram,
             // hyper-connection and router weights are not listed kinds
             case LLM_ARCH_DEEPSEEK41:
+            // kimi-k31, kimi-k3, kimi-linear: every weight matmul of their graphs goes through build_lora_mm /
+            // build_lora_mm_id / build_moe_ffn (audited: no direct ggml_mul_mat in src/models/kimi-k31.cpp, kimi-k3.cpp,
+            // kimi-linear.cpp); MLA's attn_k_b / attn_v_b and the indexer are not listed kinds
+            case LLM_ARCH_KIMI_K31:
+            case LLM_ARCH_KIMI_K3:
+            case LLM_ARCH_KIMI_LINEAR:
                 break;
             default:
                 throw std::runtime_error(format(

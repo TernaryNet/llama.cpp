@@ -21,6 +21,7 @@ void llama_model_kimi_k31::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_SSM_CONV_KERNEL,             hparams.ssm_d_conv);
     ml.get_key(LLM_KV_KDA_HEAD_DIM,                hparams.n_embd_head_kda);
     ml.get_key(LLM_KV_KDA_GATE_LOWER_BOUND,        hparams.kda_gate_lower_bound, false);
+    ml.get_key(LLM_KV_KDA_L2_NORM_EPS,             hparams.kda_l2_norm_eps,      false);
 
     // the MLA cache holds the compressed latent
     // set it here too, as older GGUFs have no value_length key
@@ -475,7 +476,8 @@ ggml_tensor * llama_model_kimi_k31::graph::build_kda_layer(
     ggml_tensor * state = build_rs(inp_rs, ssm_states_all, hparams.n_embd_s(), n_seqs);
     state = ggml_reshape_4d(ctx0, state, head_dim, head_dim, n_head_kda, n_seqs);
 
-    const float eps_norm = hparams.f_norm_rms_eps;
+    // the q / k L2 norm's eps: kda.l2_norm_eps when the file sets it (vLLM's KDA uses 1e-6), else the rms eps
+    const float eps_norm = hparams.kda_l2_norm_eps > 0.0f ? hparams.kda_l2_norm_eps : hparams.f_norm_rms_eps;
     Qcur = build_gdn_l2_norm(ctx0, Qcur, eps_norm);
     Kcur = build_gdn_l2_norm(ctx0, Kcur, eps_norm);
 
