@@ -5,19 +5,23 @@ run-name: "native MSVC builds, before and after the probes"
 
 on:
   workflow_dispatch:
+    inputs:
+      script:
+        description: "the script of bench/ to run"
+        default: avxvnni
 
 permissions:
   contents: read
 
 jobs:
-  upstream:
-    name: upstream's tests ${{ matrix.n }}
+  msvc:
+    name: ${{ inputs.script }} ${{ matrix.n }}
     runs-on: windows-2025
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6]
+        n: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -28,4 +32,4 @@ jobs:
           path: src
       - name: Build and test
         shell: pwsh
-        run: ./kit/bench/upstream.ps1
+        run: ./kit/bench/${{ inputs.script }}.ps1
