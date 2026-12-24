@@ -242,6 +242,7 @@ static void fill_weights(ggml_tensor * w, std::mt19937 & rng) {
     }
     std::vector<size_t> scale_at;
     if (type == GGML_TYPE_U27_1 || type == GGML_TYPE_U81_1) { scale_at = {0}; }
+    if (type == GGML_TYPE_T3_1 || type == GGML_TYPE_U9_1)   { scale_at = {0}; }
     if (type == GGML_TYPE_T3_3)                             { scale_at = {0, 2}; }
     if (type == GGML_TYPE_P5_1)                             { scale_at = {38}; }
     if (type == GGML_TYPE_Q6_K)                             { scale_at = {208}; }
@@ -313,6 +314,9 @@ static std::string product_name(const product & p, int64_t n_tok) {
 }
 
 static void run_product(const product & p, ggml_backend_buffer_type_t repack) {
+    if (p.type == GGML_TYPE_COUNT) {
+        return;  // a type that this tree does not have
+    }
     bool any = false;
     for (int64_t n_tok : p.tokens) {
         any |= wanted(product_name(p, n_tok));
@@ -422,6 +426,14 @@ static void run_products() {
         { GGML_TYPE_T3_2,  2048,  2048,   0, 0, { 4, 3, 2, 1 } },
         { GGML_TYPE_P5_1,  2048,  2048,   0, 0, { 4, 3, 2, 1 } },
         { GGML_TYPE_U9_1,  2048,  2048,   0, 0, { 4, 3, 2, 1 } },
+        // rows 2304 and 1152 wide, a matrix and expert blocks with 8 experts a token at 32, 2 and 1 tokens an expert
+        { GGML_TYPE_T3_1,  2304,  1152,   0, 0, { 512, 64, 8, 4, 3, 2, 1 } },
+        { GGML_TYPE_U9_1,  2304,  1152,   0, 0, { 512, 64, 8, 4, 3, 2, 1 } },
+        { GGML_TYPE_P5_1,  2304,  1152,   0, 0, { 512, 64, 8, 4, 3, 2, 1 } },
+        { GGML_TYPE_T3_1,  2304,  2304,  32, 8, { 128, 8, 1 } },
+        { GGML_TYPE_T3_1,  1152,  2304,  32, 8, { 128, 8, 1 } },
+        { GGML_TYPE_P5_1,  2304,  2304,  32, 8, { 128, 8, 1 } },
+        { GGML_TYPE_P5_1,  1152,  2304,  32, 8, { 128, 8, 1 } },
         // the F16 matrix that scores the experts of a token
         { GGML_TYPE_F16,   2048,   256,   0, 0, { 512, 64, 8, 1 } },
         // BF16 and F32 matrices of the sizes of a model's projections
@@ -588,7 +600,13 @@ static ggml_tensor * build_delta_net(op_inputs & in, ggml_context * cg, int64_t 
     ggml_tensor * g     = in.add(GGML_TYPE_F32, -0.05f, 0.01f, gate_channel ? d_head : 1, n_head_v, n_tok, 1);
     ggml_tensor * beta  = in.add(GGML_TYPE_F32, 0.5f, 0.1f, 1, n_head_v, n_tok, 1);
     ggml_tensor * state = in.add(GGML_TYPE_F32, 0.0f, 0.1f, d_head, d_head, n_head_v, 1);
+#if defined(BENCH_HAS_DELTA_NET)
     return ggml_gated_delta_net_ext(cg, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+#else
+    // a tree without this operation: the case is left out
+    (void) cg; (void) q; (void) k; (void) v; (void) g; (void) beta; (void) state;
+    return nullptr;
+#endif
 }
 
 // the lightning indexer: n_tok tokens with n_head queries of d_head values each score n_kv cached keys; the first
@@ -774,7 +792,11 @@ static void run_ops() {
             } break;
         }
         ggml_backend_buffer_t buf = in.commit();
-        time_output(c.name, cg, out);
+        if (out == nullptr) {
+            printf("SKIP %s %s: this tree does not have the operation\n", g_opt.label.c_str(), std::string(c.name).c_str());
+        } else {
+            time_output(c.name, cg, out);
+        }
         ggml_backend_buffer_free(buf);
         ggml_free(cg);
         ggml_free(in.ci);

@@ -41,6 +41,18 @@ foreach (type IN ITEMS U27_2 T3_4 U9_2)
         target_compile_definitions(bench-cpu-ops PRIVATE BENCH_HAS_${type}=1)
     endif()
 endforeach()
+# the types of the common cases: the cases of one that a tree lacks are left out (run_product)
+foreach (type IN ITEMS P5_1 T3_1 T3_2 T3_3 U9_1 U27_1 U81_1)
+    check_cxx_source_compiles("#include \"ggml.h\"\nint main() { return (int) GGML_TYPE_${type}; }" BENCH_HAS_${type})
+    if (NOT BENCH_HAS_${type})
+        target_compile_definitions(bench-cpu-ops PRIVATE GGML_TYPE_${type}=GGML_TYPE_COUNT)
+    endif()
+endforeach()
+# the same for one operation
+check_cxx_source_compiles("#include \"ggml.h\"\nint main() { decltype(&ggml_gated_delta_net_ext) f = nullptr; return f != nullptr; }" BENCH_HAS_DELTA_NET)
+if (BENCH_HAS_DELTA_NET)
+    target_compile_definitions(bench-cpu-ops PRIVATE BENCH_HAS_DELTA_NET=1)
+endif()
 unset(CMAKE_REQUIRED_INCLUDES)
 
 # The pieces of one kernel file alone (the group "parts"): -DBENCH_PARTS=repack or attn compiles parts-<name>.cpp into
