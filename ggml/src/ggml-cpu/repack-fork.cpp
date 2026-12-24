@@ -2417,8 +2417,8 @@ struct division {
 // the thread alone, of the rest it takes the first piece left, and a thread that is done with its own share the last. The
 // outputs do not depend on who computes them.
 // To hand out a piece costs an atomic addition, which on x86 waits for the loads and stores before it. Equally fast threads
-// do not pay that: in 2 products of PERIOD all shares are open, to find the slow threads. In the others only theirs are, and
-// if there are none nobody looks at another's share.
+// do not pay that: in 2 products of PERIOD all shares are open, to find the slow threads. In the others only theirs are. No
+// thread looks at a share that is closed: its line is in the cache of the thread that has just written it.
 class shares {
   public:
     struct piece {
@@ -2435,29 +2435,22 @@ class shares {
     };
     static constexpr uint32_t PERIOD  = 31;  // a prime: not always the same products of a graph
     static constexpr auto     relaxed = std::memory_order_relaxed;
-    enum { OPEN_NONE, OPEN_SLOW, OPEN_ALL };
     // of all products, those of graphs that are computed at the same time too: which shares are open is a matter of speed only
     struct alignas(128) common {
-        // read in every product, written in few
-        std::atomic<int>      open;    // whose shares
-        std::atomic<uint32_t> period;  // how many times all shares were opened
-        std::atomic<uint32_t> helped;  // the last period in which a thread needed help
+        // read in every product, written in few. A bit for a thread, threads 64 apart have the same
+        std::atomic<uint64_t> open;  // whose shares
+        std::atomic<uint64_t> slow;  // the threads that others have helped since all shares were open last
         alignas(128) std::atomic<uint32_t> products;
     };
     static common & now() {
         static common s;
         return s;
     }
-    // the last period in which others computed a part of this thread's share
-    static uint32_t & slow() {
-        static thread_local uint32_t p = 0;
-        return p;
-    }
+    static uint64_t bit(int t) { return (uint64_t) 1 << (t % 64); }
 
     share * const c;  // [nth], in the work buffer
     const int     ith;
     const int     nth;
-    uint32_t      period;
     int           k   = 0;  // shares seen, its own first
     int           own = 0;  // pieces taken of its own first half
 
@@ -2471,25 +2464,32 @@ class shares {
             // the other threads may see a change one product later
             const uint32_t i = now().products.fetch_add(1, relaxed) % PERIOD;
             if (i == 0) {
-                now().period.fetch_add(1, relaxed);
-                now().open.store(OPEN_ALL, relaxed);
+                now().slow.store(0, relaxed);
+                now().open.store(~(uint64_t) 0, relaxed);
             } else if (i == 2) {
-                now().open.store(now().helped.load(relaxed) == now().period.load(relaxed) ? OPEN_SLOW : OPEN_NONE, relaxed);
+                now().open.store(now().slow.load(relaxed), relaxed);
             }
         }
-        period = now().period.load(relaxed);
-        const int  whose = now().open.load(relaxed);
-        const bool open  = (whose == OPEN_ALL || (whose == OPEN_SLOW && slow() == period)) && nth > 1 && !ggml_is_numa();
+        const bool open = (now().open.load(relaxed) & bit(ith)) != 0 && nth > 1 && !ggml_is_numa();
         new (&c[ith]) share{{0}, open};
     }
 
     // after it: this thread's next piece. An open share has m of them, a closed one is a single piece
     piece next(int m) {
         for (; k <= nth; k++) {
-            if (k > 0 && now().open.load(relaxed) == OPEN_NONE) {
-                break;
+            int t = ith;
+            if (k > 0) {
+                const uint64_t open = now().open.load(relaxed);
+                if (open == 0) {
+                    break;
+                }
+                for (t += nth/2 + k - 1; t >= nth; ) {
+                    t -= nth;
+                }
+                if ((open & bit(t)) == 0) {
+                    continue;
+                }
             }
-            const int t = k == 0 ? ith : (ith + nth/2 + k - 1) % nth;
             share & s = c[t];
             const int n = s.open ? m : 1, half = s.open ? (n + 1)/2 : n;
             if (k == 0 && own < half) {
@@ -2509,11 +2509,8 @@ class shares {
                     return { t, k == 0 ? half + (int) (x & UINT32_MAX) : n - 1 - (int) (x >> 32), n };
                 }
             }
-            if (k == 0 && x > UINT32_MAX) {
-                slow() = period;
-                if (now().helped.load(relaxed) != period) {
-                    now().helped.store(period, relaxed);
-                }
+            if (k == 0 && x > UINT32_MAX && (now().slow.load(relaxed) & bit(ith)) == 0) {
+                now().slow.fetch_or(bit(ith), relaxed);
             }
         }
         return { -1, 0, 0 };
