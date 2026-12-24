@@ -3312,14 +3312,17 @@ static FORK_INLINE void store_words(uint8_t * p, uint8_t * q, row_lanes x) {
 }
 static FORK_INLINE void store_low_words(uint8_t * p, row_lanes x)  { _mm256_storeu_si256((__m256i *) p, _mm512_cvtepi32_epi16(x.v)); }
 static FORK_INLINE void store_high_words(uint8_t * p, row_lanes x) { _mm256_storeu_si256((__m256i *) p, _mm512_cvtepi32_epi16(_mm512_srli_epi32(x.v, 16))); }
-// byte b of the lanes to p + b*step
+// byte b < N of the lanes to p + b*step
+template <int N>
 static FORK_INLINE void store_bytes(uint8_t * p, size_t step, row_lanes x) {
     const __m512i by_lane = _mm512_shuffle_epi8(x.v, _mm512_broadcast_i32x4(_mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15)));
     const __m512i w = _mm512_permutexvar_epi32(_mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15), by_lane);
-    _mm_storeu_si128((__m128i *) p,            _mm512_castsi512_si128(w));
-    _mm_storeu_si128((__m128i *) (p + step),   _mm512_extracti32x4_epi32(w, 1));
-    _mm_storeu_si128((__m128i *) (p + 2*step), _mm512_extracti32x4_epi32(w, 2));
-    _mm_storeu_si128((__m128i *) (p + 3*step), _mm512_extracti32x4_epi32(w, 3));
+    _mm_storeu_si128((__m128i *) p,          _mm512_castsi512_si128(w));
+    _mm_storeu_si128((__m128i *) (p + step), _mm512_extracti32x4_epi32(w, 1));
+    if constexpr (N == 4) {
+        _mm_storeu_si128((__m128i *) (p + 2*step), _mm512_extracti32x4_epi32(w, 2));
+        _mm_storeu_si128((__m128i *) (p + 3*step), _mm512_extracti32x4_epi32(w, 3));
+    }
 }
 
 // The qh bytes of a part (qh[0] | qh[1] << 8, one part in each half of a lane) as the two chunk-major bytes of qh_lut. With
@@ -3397,18 +3400,22 @@ static FORK_INLINE void store_low_words(uint8_t * p, row_lanes x) {
 static FORK_INLINE void store_high_words(uint8_t * p, row_lanes x) {
     _mm256_storeu_si256((__m256i *) p, _mm256_permute4x64_epi64(_mm256_packus_epi32(_mm256_srli_epi32(x.lo, 16), _mm256_srli_epi32(x.hi, 16)), 0xD8));
 }
+template <int N>
 static FORK_INLINE void store_bytes(uint8_t * p, size_t step, row_lanes x) {
     const __m256i ix = _mm256_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
     const __m256i a = _mm256_shuffle_epi8(x.lo, ix), b = _mm256_shuffle_epi8(x.hi, ix);
     // dwords: byte 0 of rows 0-3, byte 1, 2, 3 | the same of rows 4-7
-    const __m256i t0 = _mm256_unpacklo_epi32(a, b), t1 = _mm256_unpackhi_epi32(a, b);  // (byte 0: rows 0-3, 8-11; byte 1: ..) | (4-7, 12-15; ..)
-    const __m256i u0 = _mm256_permute4x64_epi64(t0, 0xD8), u1 = _mm256_permute4x64_epi64(t1, 0xD8);  // byte 0 whole, byte 1 whole
     const __m256i order = _mm256_setr_epi8(0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15, 0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15);
-    const __m256i w0 = _mm256_shuffle_epi8(u0, order), w1 = _mm256_shuffle_epi8(u1, order);
-    _mm_storeu_si128((__m128i *) p,            _mm256_castsi256_si128(w0));
-    _mm_storeu_si128((__m128i *) (p + step),   _mm256_extracti128_si256(w0, 1));
-    _mm_storeu_si128((__m128i *) (p + 2*step), _mm256_castsi256_si128(w1));
-    _mm_storeu_si128((__m128i *) (p + 3*step), _mm256_extracti128_si256(w1, 1));
+    // t: (byte 0: rows 0-3, 8-11; byte 1: ..) | (4-7, 12-15; ..), or of bytes 2 and 3
+    auto two = [&](uint8_t * q, __m256i t) {
+        const __m256i w = _mm256_shuffle_epi8(_mm256_permute4x64_epi64(t, 0xD8), order);
+        _mm_storeu_si128((__m128i *) q,          _mm256_castsi256_si128(w));
+        _mm_storeu_si128((__m128i *) (q + step), _mm256_extracti128_si256(w, 1));
+    };
+    two(p, _mm256_unpacklo_epi32(a, b));
+    if constexpr (N == 4) {
+        two(p + 2*step, _mm256_unpackhi_epi32(a, b));
+    }
 }
 static FORK_INLINE __m256i qh_chunks_half(__m256i h) {
     const prod2 t1 = mul_bytes2(h, 9), t2 = mul_next2(t1, 9);
@@ -3476,7 +3483,7 @@ template <> struct plain_rows<GGML_TYPE_T3_2> {
         row_lanes v[28];
         rows_dwords_n<24>(p, rsz, v);
         rows_dwords(p + BYTES - 16, rsz, v + 24);  // dwords 23 .. 26
-        store_bytes(sb, SB, v[0]);
+        store_bytes<4>(sb, SB, v[0]);
         const row_lanes h01 = qh_chunks(v[1]), h23 = qh_chunks(v[2]);
         store_words(sb + ROWS,        sb + ROWS + SB,   h01);
         store_words(sb + ROWS + 2*SB, sb + ROWS + 3*SB, h23);
@@ -3502,6 +3509,44 @@ template <> struct plain_rows<GGML_TYPE_T3_3> {
         store_low_words(sb + 4*ROWS, qh_chunks(v[1]));
         const row_lanes qs[6] = { shift_in<16>(v[1], v[2]), shift_in<16>(v[2], v[3]), v[4], v[5], v[6], v[7] };
         store_part_qs(sb + 4*ROWS, qs);
+    }
+};
+
+template <> struct plain_rows<GGML_TYPE_T3_4> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 2;
+    static constexpr size_t BYTES = sizeof(block_t3_4);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        constexpr size_t SB = ROWS + PART_BYTES;
+        row_lanes v[4], qs[12];
+        rows_dwords(p, rsz, v);            // k, qh[0] | qh[1], qs[0][0 .. 1]
+        rows_dwords_n<12>(p + 6, rsz, qs);
+        store_bytes<2>(sb, SB, v[0]);
+        store_words(sb + ROWS, sb + ROWS + SB, qh_chunks(shift_in<16>(v[0], v[1])));
+        store_part_qs(sb + ROWS,      qs);
+        store_part_qs(sb + ROWS + SB, qs + 6);
+    }
+};
+
+template <> struct plain_rows<GGML_TYPE_U9_2> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 2;
+    static constexpr size_t BYTES = sizeof(block_u9_2);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        constexpr size_t SB = ROWS + 2*PART_BYTES;
+        row_lanes v[28];
+        rows_dwords_n<24>(p, rsz, v);
+        rows_dwords(p + BYTES - 16, rsz, v + 24);  // bytes 90 .. 105: the last halfword of dword 22 to the first of dword 26
+        uint8_t * pd = sb + ROWS;
+        store_bytes<2>(sb, SB, v[0]);
+        // the first and the last qh of the block in one, the two between them are dword 13
+        store_words(pd,              pd + SB + PART_BYTES, qh_chunks(shift_in<16>(v[0], shift_in<16>(v[27], v[27]))));
+        store_words(pd + PART_BYTES, pd + SB,              qh_chunks(v[13]));
+        store_part_qs(pd,              v + 1);
+        store_part_qs(pd + PART_BYTES, v + 7);
+        store_part_qs(pd + SB,         v + 14);
+        const row_lanes qs[6] = { v[20], v[21], v[22], v[23], shift_in<16>(v[25], v[26]), shift_in<16>(v[26], v[27]) };
+        store_part_qs(pd + SB + PART_BYTES, qs);
     }
 };
 
@@ -3823,6 +3868,7 @@ static bool pack_group(const type_desc & td, const uint8_t * row0, size_t rsz, i
     };
     return pack(std::integral_constant<ggml_type, GGML_TYPE_T3_2>(), 1) || pack(std::integral_constant<ggml_type, GGML_TYPE_T3_3>(), 1) ||
            pack(std::integral_constant<ggml_type, GGML_TYPE_U27_1>(), 3) || pack(std::integral_constant<ggml_type, GGML_TYPE_U81_1>(), 4) ||
+           pack(std::integral_constant<ggml_type, GGML_TYPE_T3_4>(), 1) || pack(std::integral_constant<ggml_type, GGML_TYPE_U9_2>(), 2) ||
            pack(std::integral_constant<ggml_type, GGML_TYPE_P5_1>(), P5);
 }
 
@@ -4469,6 +4515,8 @@ static ggml::cpu::tensor_traits * plain_product(const struct ggml_tensor * op) {
     switch (w->type) {
         FORK_PLAIN(GGML_TYPE_T3_2,  1,  SC_GRID);
         FORK_PLAIN(GGML_TYPE_T3_3,  1,  SC_F16X2);
+        FORK_PLAIN(GGML_TYPE_T3_4,  1,  SC_GRID);
+        FORK_PLAIN(GGML_TYPE_U9_2,  2,  SC_GRID);
         FORK_PLAIN(GGML_TYPE_U27_1, 3,  SC_F16);
         FORK_PLAIN(GGML_TYPE_U81_1, 4,  SC_F16);
         FORK_PLAIN(GGML_TYPE_P5_1,  P5, SC_F16);
