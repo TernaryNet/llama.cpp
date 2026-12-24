@@ -56,6 +56,11 @@ check_cxx_source_compiles("#include \"ggml.h\"\nint main() { decltype(&ggml_gate
 if (BENCH_HAS_DELTA_NET)
     target_compile_definitions(bench-cpu-ops PRIVATE BENCH_HAS_DELTA_NET=1)
 endif()
+check_cxx_source_compiles("#include \"ggml.h\"
+int main() { decltype(&ggml_mul_mat_id_ext) f = nullptr; decltype(&ggml_swiglu_clamp) g = nullptr; return f != nullptr || g != nullptr || (int) GGML_TYPE_P5_1 + (int) GGML_TYPE_T3_3 + (int) GGML_HINT_SRC0_IS_HADAMARD == 0; }" BENCH_HAS_LAYERS)
+if (BENCH_HAS_LAYERS)
+    target_compile_definitions(bench-cpu-ops PRIVATE BENCH_HAS_LAYERS=1)
+endif()
 unset(CMAKE_REQUIRED_INCLUDES)
 
 # The pieces of one kernel file alone (the group "parts"): -DBENCH_PARTS=repack or attn compiles parts-<name>.cpp into

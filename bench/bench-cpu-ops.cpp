@@ -526,6 +526,184 @@ static void run_products() {
     }
 }
 
+#if defined(BENCH_HAS_LAYERS)
+//
+// layers: the experts of one layer as the models' graphs build them, over repacked weights: a product is the sum of two
+// stacks of experts (the second in a type with more levels; an expert is in one of them, a map says at which place), up
+// and gate, their activation, a small orthogonal transform, down, and the sum of a token's experts with their weights.
+// The outputs of all nodes but the last stay inside. A build with -DBENCH_DEFS=BENCH_NO_FUSION=1 computes the nodes one
+// by one
+//
+
+struct expert_layer {
+    const char * name;
+    int64_t      n_embd, n_ff, n_expert, n_used;
+    int64_t      n_high, n_high_down;  // experts of the second stack, of up and gate and of down
+    ggml_type    low, low_down;
+    bool         own_maps;             // gate has a map of its own (else up's)
+    float        clamp;                // of the activation; 0: none
+    int64_t      n_transform;
+    bool         scales;               // a factor for each output row of an expert
+};
+
+static std::string layer_name(const expert_layer & l, int64_t n_tok) {
+    return fmt("experts %s %lldx%lld experts=%lld used=%lld tok=%lld", l.name, (long long) l.n_embd, (long long) l.n_ff,
+               (long long) l.n_expert, (long long) l.n_used, (long long) n_tok);
+}
+
+static void run_layer(const expert_layer & l, ggml_backend_buffer_type_t repack, const std::vector<int64_t> & tokens) {
+    bool any = false;
+    for (int64_t n_tok : tokens) {
+        any |= wanted(layer_name(l, n_tok));
+    }
+    if (!any) {
+        return;
+    }
+    std::mt19937 rng(7);
+
+    // the weights: up, gate, down, two stacks each
+    ggml_context * cw = new_context(6);
+    ggml_tensor * w[3][2];
+    for (int i = 0; i < 3; i++) {
+        const int64_t n_high = i == 2 ? l.n_high_down : l.n_high;
+        const int64_t n_in   = i == 2 ? l.n_ff : l.n_embd, n_out = i == 2 ? l.n_embd : l.n_ff;
+        w[i][0] = ggml_new_tensor_3d(cw, i == 2 ? l.low_down : l.low, n_in, n_out, l.n_expert - n_high);
+        w[i][1] = ggml_new_tensor_3d(cw, GGML_TYPE_P5_1, n_in, n_out, n_high);
+    }
+    ggml_backend_buffer_t bw = ggml_backend_alloc_ctx_tensors_from_buft(cw, repack);
+    for (auto & s : w) {
+        for (ggml_tensor * x : s) {
+            fill_weights(x, rng);
+            if (x->extra == nullptr) {
+                printf("NOTE %s %s: not repacked\n", g_opt.label.c_str(), ggml_type_name(x->type));
+            }
+        }
+    }
+
+    for (int64_t n_tok : tokens) {
+        const std::string name = layer_name(l, n_tok);
+        if (!wanted(name)) {
+            continue;
+        }
+        // the inputs, and what the model file holds beside the weights
+        ggml_context * ci = new_context(20);
+        ggml_tensor * x      = ggml_new_tensor_2d(ci, GGML_TYPE_F32, l.n_embd, n_tok);
+        ggml_tensor * used   = ggml_new_tensor_3d(ci, GGML_TYPE_F32, 1, l.n_used, n_tok);
+        ggml_tensor * rot    = ggml_new_tensor_2d(ci, GGML_TYPE_F32, l.n_transform, l.n_transform);
+        ggml_tensor * routed = ggml_new_tensor_2d(ci, GGML_TYPE_I32, l.n_expert, n_tok);
+        ggml_tensor * map[3][2], * scale[3][2];
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < 2; j++) {
+                map[i][j]   = i == 1 && !l.own_maps ? map[0][j] : ggml_new_tensor_2d(ci, GGML_TYPE_F32, 1, l.n_expert);
+                scale[i][j] = l.scales ? ggml_new_tensor_2d(ci, GGML_TYPE_F32, w[i][j]->ne[1], w[i][j]->ne[2]) : nullptr;
+            }
+        }
+        ggml_backend_buffer_t bi = ggml_backend_alloc_ctx_tensors_from_buft(ci, ggml_backend_cpu_buffer_type());
+        std::normal_distribution<float> normal(0.0f, 1.0f);
+        std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+        const auto fill = [&](ggml_tensor * y, auto && value) {
+            for (int64_t i = 0; i < ggml_nelements(y); i++) {
+                ((float *) y->data)[i] = value();
+            }
+        };
+        fill(x,    [&] { return normal(rng); });
+        fill(rot,  [&] { return normal(rng)/sqrtf((float) l.n_transform); });
+        fill(used, [&] { return 0.02f + 0.2f*uniform(rng); });
+        std::vector<int32_t> order((size_t) l.n_expert);
+        const auto shuffle = [&] {
+            for (size_t i = 0; i < order.size(); i++) {
+                order[i] = (int32_t) i;
+            }
+            std::shuffle(order.begin(), order.end(), rng);
+        };
+        for (int i = 0; i < 3; i++) {
+            for (int j = 0; j < 2 && l.scales; j++) {
+                fill(scale[i][j], [&] { return 0.5f + uniform(rng); });
+            }
+            if (i == 1 && !l.own_maps) {
+                continue;
+            }
+            shuffle();
+            const int64_t n_low = w[i][0]->ne[2];
+            for (int64_t e = 0; e < l.n_expert; e++) {
+                ((float *) map[i][0]->data)[order[(size_t) e]] = e <  n_low ? (float) e : -1.0f;
+                ((float *) map[i][1]->data)[order[(size_t) e]] = e >= n_low ? (float) (e - n_low) : -1.0f;
+            }
+        }
+        for (int64_t t = 0; t < n_tok; t++) {
+            shuffle();
+            memcpy((int32_t *) routed->data + t*l.n_expert, order.data(), order.size()*sizeof(int32_t));
+        }
+
+        ggml_init_params ip = { 256*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+        ggml_context * cg = ggml_init(ip);
+        ggml_cgraph  * gf = ggml_new_graph(cg);
+        // the places of the used experts in a stack
+        ggml_tensor * ids   = ggml_view_2d(cg, routed, l.n_used, n_tok, routed->nb[1], 0);
+        ggml_tensor * flat  = ggml_reshape_1d(cg, ggml_cont(cg, ids), l.n_used*n_tok);
+        ggml_tensor * place[3][2];
+        const auto look = [&](int i, int j) {
+            place[i][j] = i == 1 && !l.own_maps ? place[0][j] :
+                ggml_cast(cg, ggml_reshape_2d(cg, ggml_get_rows(cg, map[i][j], flat), l.n_used, n_tok), GGML_TYPE_I32);
+            ggml_build_forward_expand(gf, place[i][j]);
+        };
+        const auto times = [&](int i, ggml_tensor * y) {
+            ggml_build_forward_expand(gf, y);
+            look(i, 0);
+            look(i, 1);
+            ggml_tensor * s = ggml_add(cg, ggml_mul_mat_id_ext(cg, w[i][0], y, place[i][0], scale[i][0], nullptr),
+                                           ggml_mul_mat_id_ext(cg, w[i][1], y, place[i][1], scale[i][1], nullptr));
+            ggml_build_forward_expand(gf, s);
+            return s;
+        };
+        ggml_tensor * y    = ggml_reshape_3d(cg, x, l.n_embd, 1, n_tok);
+        ggml_tensor * up   = times(0, y);
+        ggml_tensor * gate = times(1, y);
+        ggml_tensor * act  = l.clamp != 0.0f ? ggml_swiglu_clamp(cg, gate, up, l.clamp) : ggml_swiglu_split(cg, gate, up);
+        ggml_tensor * had  = ggml_mul_mat(cg, rot, ggml_reshape_2d(cg, act, l.n_transform, ggml_nelements(act)/l.n_transform));
+        ggml_mul_mat_set_hint(had, GGML_HINT_SRC0_IS_HADAMARD);
+        ggml_tensor * out  = ggml_mul(cg, times(2, ggml_reshape_3d(cg, had, l.n_ff, l.n_used, n_tok)), used);
+        ggml_build_forward_expand(gf, out);
+        std::vector<ggml_tensor *> part;
+        for (int64_t u = 0; u < l.n_used; u++) {
+            part.push_back(ggml_view_2d(cg, out, l.n_embd, n_tok, out->nb[2], (size_t) u*out->nb[1]));
+            ggml_build_forward_expand(gf, part.back());
+        }
+        ggml_tensor * sum = part[0];
+        for (size_t u = 1; u < part.size(); u++) {
+            sum = ggml_add(cg, sum, part[u]);
+            ggml_build_forward_expand(gf, sum);
+        }
+        sum = ggml_rms_norm(cg, sum, 1e-6f);
+        ggml_build_forward_expand(gf, sum);
+        ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
+        ggml_gallocr_alloc_graph(ga, gf);
+        time_graph(name, gf, sum);
+        ggml_gallocr_free(ga);
+        ggml_free(cg);
+        ggml_backend_buffer_free(bi);
+        ggml_free(ci);
+    }
+    ggml_backend_buffer_free(bw);
+    ggml_free(cw);
+}
+
+static void run_layers() {
+    ggml_backend_buffer_type_t repack = repack_buffer_type();
+    if (repack == nullptr) {
+        printf("SKIP %s layers: no repacked weights in this build\n", g_opt.label.c_str());
+        return;
+    }
+    const expert_layer layers[] = {
+        { "a", 2048,  512, 256, 8, 96, 96, GGML_TYPE_T3_2, GGML_TYPE_T3_2, false,  0.0f, 512, false },
+        { "b", 5120, 2304,  64, 6,  4, 10, GGML_TYPE_T3_2, GGML_TYPE_T3_3, true,  10.0f, 256, true  },
+    };
+    for (const expert_layer & l : layers) {
+        run_layer(l, repack, { 1, 8, 64, 512 });
+    }
+}
+#endif
+
 //
 // ops: one graph operation over float inputs
 //
@@ -1264,6 +1442,9 @@ void bench_parts(const char * label);
 #endif
 
 int main(int argc, char ** argv) {
+#if defined(BENCH_NO_FUSION) && !defined(_WIN32)
+    setenv("GGML_CPU_DISABLE_FUSION", "1", 1);
+#endif
     for (int i = 1; i < argc; i++) {
         const std::string arg = argv[i];
         if (i + 1 >= argc) {
@@ -1309,6 +1490,13 @@ int main(int argc, char ** argv) {
     }
     if (has_group("products")) {
         run_products();
+    }
+    if (has_group("layers")) {
+#if defined(BENCH_HAS_LAYERS)
+        run_layers();
+#else
+        printf("SKIP %s layers: a tree without the functions of these graphs\n", g_opt.label.c_str());
+#endif
     }
     if (has_group("ops")) {
         run_ops();

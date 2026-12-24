@@ -20,7 +20,7 @@ on:
         required: true
         default: "old=cpu-kernels-prompt-blocks;new=cpu-kernels-neon-chains"
       groups:
-        description: "Case groups: probe, products, ops"
+        description: "Case groups: probe, products, layers, ops, parts"
         required: true
         default: "probe,products"
       filter:
