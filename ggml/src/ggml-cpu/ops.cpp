@@ -9803,6 +9803,132 @@ static inline float ggml_fa_exp(float * x, const float max) {
 #endif
 }
 
+// exp(x) for x <= 0, relative error about 1e-7. Below -87 it is exp(-87), 1.6e-38: nothing beside the 1 of a row's largest score,
+// and no case of its own is needed for small or infinite arguments
+#if defined(GEMM_F32_VEC) && (defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__)) || (defined(__ARM_NEON) && defined(__aarch64__)))
+#define GGML_FA_VEC_EXP0
+static inline GEMM_F32_VEC ggml_fa_exp0(GEMM_F32_VEC x) {
+    #define C(c) GEMM_F32_VEC_SET1(c)
+    // (a NaN stays one: on x86 the maximum is its second argument then)
+    x = GGML_FA_VEC_MAX(C(-87.0f), x);
+#if defined(__AVX512F__)
+    const GEMM_F32_VEC r = C(0x1.8p23f);
+#else
+    const GEMM_F32_VEC r = C(0x1.8p23f + 127.0f); // the lowest bits of z: the exponent of 2^n
+#endif
+    const GEMM_F32_VEC z = GEMM_F32_VEC_FMA(r, x, C(0x1.715476p+0f));
+    const GEMM_F32_VEC n = GGML_FA_VEC_SUB(z, r);
+    const GEMM_F32_VEC b = GEMM_F32_VEC_FMA(x, n, C(-0x1.62e430p-1f));
+    const GEMM_F32_VEC u = GGML_FA_VEC_MUL(b, b);
+    const GEMM_F32_VEC p = GEMM_F32_VEC_FMA(GEMM_F32_VEC_FMA(C(0x1.fffdb6p-2f), b, C(0x1.555e66p-3f)), u,
+                                            GEMM_F32_VEC_FMA(C(0x1.573e2ep-5f), b, C(0x1.0e4020p-7f)));
+#if defined(__AVX512F__)
+    return _mm512_scalef_ps(GEMM_F32_VEC_FMA(GEMM_F32_VEC_FMA(C(1.0f), b, C(0x1.ffffecp-1f)), u, p), n);
+#elif defined(__AVX2__)
+    const __m256 k = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_castps_si256(z), 23));
+    return GEMM_F32_VEC_FMA(k, k, GEMM_F32_VEC_FMA(GGML_FA_VEC_MUL(b, C(0x1.ffffecp-1f)), u, p));
+#else
+    const float32x4_t k = vreinterpretq_f32_u32(vshlq_n_u32(vreinterpretq_u32_f32(z), 23));
+    return GEMM_F32_VEC_FMA(k, k, GEMM_F32_VEC_FMA(GGML_FA_VEC_MUL(b, C(0x1.ffffecp-1f)), u, p));
+#endif
+    #undef C
+}
+
+// GCC for aarch64 moves loads up until it is out of registers and has values on the stack. It moves nothing across this empty statement
+#if defined(__aarch64__) && defined(__GNUC__) && !defined(__clang__)
+#define GGML_FA_IN_ORDER() __asm__ volatile("")
+#else
+#define GGML_FA_IN_ORDER()
+#endif
+
+// y[i] = the largest element of vector i
+static inline void ggml_fa_hmax4(GEMM_F32_VEC a, GEMM_F32_VEC b, GEMM_F32_VEC c, GEMM_F32_VEC d, float * y) {
+#if defined(__AVX512F__)
+    const __m512 ab = _mm512_max_ps(_mm512_unpacklo_ps(a, b), _mm512_unpackhi_ps(a, b));
+    const __m512 cd = _mm512_max_ps(_mm512_unpacklo_ps(c, d), _mm512_unpackhi_ps(c, d));
+    const __m512 x  = _mm512_max_ps(_mm512_shuffle_ps(ab, cd, 0x44), _mm512_shuffle_ps(ab, cd, 0xee));
+    const __m256 h  = _mm256_max_ps(_mm512_castps512_ps256(x), _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(x), 1)));
+    _mm_storeu_ps(y, _mm_max_ps(_mm256_castps256_ps128(h), _mm256_extractf128_ps(h, 1)));
+#elif defined(__AVX2__)
+    const __m256 ab = _mm256_max_ps(_mm256_unpacklo_ps(a, b), _mm256_unpackhi_ps(a, b));
+    const __m256 cd = _mm256_max_ps(_mm256_unpacklo_ps(c, d), _mm256_unpackhi_ps(c, d));
+    const __m256 x  = _mm256_max_ps(_mm256_shuffle_ps(ab, cd, 0x44), _mm256_shuffle_ps(ab, cd, 0xee));
+    _mm_storeu_ps(y, _mm_max_ps(_mm256_castps256_ps128(x), _mm256_extractf128_ps(x, 1)));
+#else
+    vst1q_f32(y, vpmaxq_f32(vpmaxq_f32(a, b), vpmaxq_f32(c, d)));
+#endif
+}
+#endif
+
+// The next GGML_FA_KV scores x[i] of n rows without a mask join the softmax of the rows: x = exp(x - M), M the largest score of
+// the row so far. sum[i] are the sums of row i relative to M, D of them, then M and the sum of the softmax
+static void ggml_fa_softmax(const int n, float * const * x, float * const * sum, const int D) {
+    const auto add_max = [&](const int i, const float m) {
+        float & M = sum[i][D];
+        if (m > M) {
+            const float a = expf(M - m);
+            ggml_vec_scale_f32(D, sum[i], a);
+            sum[i][D + 1] *= a;
+            M = m;
+        }
+    };
+#if defined(GGML_FA_VEC_EXP0)
+    static constexpr int N   = GGML_FA_KV;
+    static constexpr int EPR = GEMM_F32_EPR;
+
+    // four rows at a time: the maximum and the sum across their vectors are one step for all of them
+    for (int i = 0; i < n; i += 4) {
+        const int m = MIN(4, n - i);
+
+        GEMM_F32_VEC v[4];
+        float        y[4];
+        for (int l = 0; l < m; ++l) {
+            const float * p = x[i + l];
+            GEMM_F32_VEC r[4];
+            for (int k = 0; k < 4; ++k) {
+                r[k] = GEMM_F32_VEC_LOAD(p + k*EPR);
+            }
+            for (int j = 4*EPR; j < N; j += 4*EPR) {
+                for (int k = 0; k < 4; ++k) {
+                    r[k] = GGML_FA_VEC_MAX(r[k], GEMM_F32_VEC_LOAD(p + j + k*EPR));
+                }
+            }
+            v[l] = GGML_FA_VEC_MAX(GGML_FA_VEC_MAX(r[0], r[1]), GGML_FA_VEC_MAX(r[2], r[3]));
+        }
+        for (int l = m; l < 4; ++l) {
+            v[l] = v[0];
+        }
+        ggml_fa_hmax4(v[0], v[1], v[2], v[3], y);
+        for (int l = 0; l < m; ++l) {
+            add_max(i + l, y[l]);
+        }
+        for (int l = 0; l < m; ++l) {
+            float * p = x[i + l];
+            const GEMM_F32_VEC vm = GEMM_F32_VEC_SET1(sum[i + l][D]);
+            GEMM_F32_VEC s[4];
+            for (int j = 0; j < N; j += 4*EPR) {
+                for (int k = 0; k < 4; ++k) {
+                    const GEMM_F32_VEC e = ggml_fa_exp0(GGML_FA_VEC_SUB(GEMM_F32_VEC_LOAD(p + j + k*EPR), vm));
+                    GEMM_F32_VEC_STORE(p + j + k*EPR, e);
+                    s[k] = j == 0 ? e : GGML_FA_VEC_ADD(s[k], e);
+                    GGML_FA_IN_ORDER();
+                }
+            }
+            v[l] = GGML_FA_VEC_ADD(GGML_FA_VEC_ADD(s[0], s[1]), GGML_FA_VEC_ADD(s[2], s[3]));
+        }
+        simd_gemm_hsum4(v[0], v[1], v[2], v[3], y);
+        for (int l = 0; l < m; ++l) {
+            sum[i + l][D + 1] += y[l];
+        }
+    }
+#else
+    for (int i = 0; i < n; ++i) {
+        add_max(i, ggml_fa_scale_max(x[i], GGML_FA_KV, 1.0f));
+        sum[i][D + 1] += ggml_fa_exp(x[i], sum[i][D]);
+    }
+#endif
+}
+
 // fork: attention with the query rows of a K/V head side by side
 //
 // The rows of q (heads and tokens) that read the same K/V head run together over tiles of its cells: a row of K or V is
@@ -9824,6 +9950,10 @@ struct ggml_fa_grouped {
                                                     // whole rows, of V a slice of all rows of a tile
     // floats between two copied rows: with 64 bytes more than their length, rows of 2 KB don't share a few sets of the first cache
     static constexpr int64_t GAP      = 16;
+    // without a mask: the most rows of q in a chunk, and those that have their scores, the softmax and the sums of V one after the
+    // other: a multiple of the kernels' 5 and 6
+    static constexpr int64_t MAX_WIDE = 480;
+    static constexpr int     MAX_STEP = 60;
     // rows of q a cell from which those with different cells run together
 #if defined(__ARM_NEON)
     static constexpr int64_t MIN_USE  = 12;
@@ -9861,6 +9991,7 @@ struct ggml_fa_grouped {
     int64_t block;    // rows of a block
     int64_t n_range;
     int64_t range;    // words of a range
+    int64_t n_part;   // (no mask) parts of the rows of a K/V head, a block each; 0: blocks as above
 
     // floats of the sums of a row: those of V, the maximum of the scores, the sum of the softmax
     int64_t n_sum;
@@ -9939,7 +10070,7 @@ struct ggml_fa_grouped {
         bias_idxs = dst->src[7];
 
         DKP = GGML_PAD(k->ne[0], EPR);
-        DVP = GGML_PAD(v->ne[0], EPR);
+        DVP = GGML_PAD(v->ne[0], mask ? EPR : GEMM_ROWS_EPR);
 
         v_is_k   = k->data == v->data && ggml_are_same_shape(k, v) && ggml_are_same_stride(k, v);
         in_place = DKP == k->ne[0] && DVP == v->ne[0] && (k->type == GGML_TYPE_F32 || GEMM_ROWS_F16);
@@ -9954,16 +10085,28 @@ struct ggml_fa_grouped {
 
         // Few rows for the threads: the cells are shared out too, and the sums of their tiles added up afterwards. That
         // gives the same bits.
-        split = nth > 1 && n_word > 1 && n_row < 32*nth && n_row*n_word <= MAX_SUMS;
+        // (not without a mask, see compute_columns)
+        split = mask && nth > 1 && n_word > 1 && n_row < 32*nth && n_row*n_word <= MAX_SUMS;
 
         // two chunks a thread, or four of them if they are large: whole K/V heads or whole blocks of the kernels
         const int64_t n_all   = split ? n_row*n_word : n_row;
         const int64_t n_chunk = nth == 1 ? 1 : n_all < 256*nth ? 2*nth : 4*nth;
         const int64_t n       = (n_all + n_chunk - 1)/n_chunk;
-        max_rows = MIN(MAX_ROWS, MAX(256*1024/(DKP*(int64_t) sizeof(float)), 24)/12*12);
+        if (mask) {
+            max_rows = MIN(MAX_ROWS, MAX(256*1024/(DKP*(int64_t) sizeof(float)), 24)/12*12);
+        } else {
+            // 512 KB of rows of q and their sums
+            max_rows = MIN(MAX_WIDE, MAX(512*1024/((DKP + GAP + n_sum)*(int64_t) sizeof(float)), 2*GEMM_ROWS_STEP));
+        }
         const int64_t n_max   = MIN(n, split ? MIN(n_group, max_rows) : max_rows);
         block   = n_max >= n_group ? n_max/n_group*n_group : MIN(MAX(n_max/GEMM_ROWS_RM, 1)*GEMM_ROWS_RM, n_group);
-        n_block = (n_row + block - 1)/block;
+        n_part  = 0;
+        if (!mask && n_max < n_group) {
+            // parts of about one size, so that no chunk has the rows of two heads
+            block   = MAX(n_max, 2*GEMM_ROWS_STEP); // (no more than max_rows)
+            n_part  = (n_group + block - GEMM_ROWS_STEP - 1)/(block - GEMM_ROWS_STEP);
+        }
+        n_block = n_part ? n_row/n_group*n_part : (n_row + block - 1)/block;
         range   = split ? MAX(n/block, 1) : n_word;
         n_range = (n_word + range - 1)/range;
 
@@ -9995,6 +10138,19 @@ struct ggml_fa_grouped {
     };
 
     static constexpr int64_t TILES_SIZE = GGML_PAD((MAX_ROWS + 1)*sizeof(tile), CACHE_LINE_SIZE)/sizeof(float);
+
+    // the rows of a block
+    void get_block(const int64_t ib, int64_t & r0, int64_t & r1) const {
+        if (n_part) {
+            const int64_t p = ib%n_part;
+            r0 = ib/n_part*n_group;
+            r1 = r0 + (p + 1 == n_part ? n_group : n_group*(p + 1)/n_part/GEMM_ROWS_STEP*GEMM_ROWS_STEP);
+            r0 = r0 + n_group*p/n_part/GEMM_ROWS_STEP*GEMM_ROWS_STEP;
+        } else {
+            r0 = ib*block;
+            r1 = MIN(r0 + block, n_row);
+        }
+    }
 
     // in floats
     int64_t buf_size() const {
@@ -10551,6 +10707,68 @@ struct ggml_fa_grouped {
         }
     }
 
+    // The rows r0 .. r1 of a node without a mask, from the first cell to the last. All rows of q have the same tiles then, the next 64
+    // cells each, and these are turned into columns of K once for all of them: a score is one sum in the order of a row's elements,
+    // no sum across a vector follows, and rows need no padding. The sums of a row are relative to its largest score so far, and the
+    // next tile adds to them in place. So the output of a row has the same bits whatever other rows run with it.
+    void compute_columns(const int64_t r0, const int64_t r1, float * sums, float * buf) const {
+        const memory  mem  = get_memory(buf);
+        const bool    f16  = k->type == GGML_TYPE_F16;
+        const int     DK   = (int) k->ne[0];
+        const int     DV   = (int) v->ne[0];
+        const int64_t KROW = DKP + GAP;
+        const int64_t VROW = DVP + GAP;
+
+        // (K is read before V)
+        float * rows    = mem.copy;
+        float * columns = mem.copy + KV*(MAX(DKP, DVP) + GAP);
+
+        for (int64_t r = r0; r < r1; ++r) {
+            get_row(r, nullptr, nullptr, mem.q + (r - r0)*KROW);
+            clear(sums + (r - r0)*n_sum);
+        }
+        for (int64_t ra = r0, rb; ra < r1; ra = rb) {
+            rb = MIN((ra/n_group + 1)*n_group, r1);
+            const head hk = get_head(k, ra/n_group, DKP);
+            const head hv = get_head(v, ra/n_group, DVP);
+
+            for (int64_t c = 0; c < n_cell; c += KV) {
+                const int n = (int) MIN(KV, n_cell - c);
+                for (int j = 0; j < n; ++j) {
+                    simd_gemm_copy(rows + j*KROW, hk.row(c + j), f16, DK);
+                }
+                simd_gemm_columns(columns, KV, rows, KROW, n, DK, scale);
+                for (int j = 0; j < n; ++j) {
+                    simd_gemm_copy(rows + j*VROW, hv.row(c + j), f16, DV);
+                }
+                for (int64_t r = ra; r < rb; r += MAX_STEP) {
+                    const int m = (int) MIN(MAX_STEP, rb - r);
+
+                    const float * pq[MAX_STEP];
+                    float       * px[MAX_STEP];
+                    float       * ps[MAX_STEP];
+                    for (int i = 0; i < m; ++i) {
+                        pq[i] = mem.q + (r + i - r0)*KROW;
+                        px[i] = mem.x + i*KV;
+                        ps[i] = sums  + (r + i - r0)*n_sum;
+                    }
+                    simd_gemm_block(px, pq, columns, KV, true, m, DK, KV);
+                    for (int i = 0; i < m && (n < KV || logit_softcap != 0.0f); ++i) {
+                        if (logit_softcap != 0.0f) {
+                            ggml_vec_tanh_f32 (n, px[i], px[i]);
+                            ggml_vec_scale_f32(n, px[i], logit_softcap);
+                        }
+                        for (int j = n; j < KV; ++j) {
+                            px[i][j] = -INFINITY;
+                        }
+                    }
+                    ggml_fa_softmax(m, px, ps, (int) DVP);
+                    simd_gemm_block(ps, px, rows, VROW, false, m, n, (int) DVP);
+                }
+            }
+        }
+    }
+
     // the output of row r from its sums
     void finish(const int64_t r, float * y) const {
         const ggml_tensor * sinks = dst->src[4];
@@ -10614,8 +10832,9 @@ static void ggml_compute_forward_flash_attn_ext_grouped(const ggml_compute_param
     }
 
     for (int64_t ch = ith; ch < n_chunk; ch = dynamic ? ggml_threadpool_chunk_add(params->threadpool, 1) : ch + nth) {
-        const int64_t r0 = ch%fa.n_block*fa.block;
-        const int64_t r1 = MIN(r0 + fa.block, fa.n_row);
+        int64_t r0;
+        int64_t r1;
+        fa.get_block(ch%fa.n_block, r0, r1);
         const int64_t i0 = ch/fa.n_block*fa.range;
         const int64_t i1 = MIN(i0 + fa.range, fa.n_word);
 
@@ -10623,7 +10842,11 @@ static void ggml_compute_forward_flash_attn_ext_grouped(const ggml_compute_param
             fa.compute(r0, r1, i0, i1, open, mask_zero, sums + r0*fa.n_sum, buf);
         } else {
             float * sum = sums + ith*fa.block*fa.n_sum;
-            fa.compute(r0, r1, i0, i1, open, mask_zero, sum, buf);
+            if (fa.mask) {
+                fa.compute(r0, r1, i0, i1, open, mask_zero, sum, buf);
+            } else {
+                fa.compute_columns(r0, r1, sum, buf);
+            }
             for (int64_t r = r0; r < r1; ++r) {
                 fa.finish(r, sum + (r - r0)*fa.n_sum);
             }
