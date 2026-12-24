@@ -944,6 +944,41 @@ static int compute_refused_view(ggml_backend_t backend, ggml_backend_buffer_type
     return 1;
 }
 
+// A batch that asks for no output leaves a model's last layer without a column (MUL_MAT) or a slot (MUL_MAT_ID). The product has
+// nothing to compute; the node behind it has
+static result no_columns_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K, bool experts) {
+    result r;
+    ggml_init_params ip = { 16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx_w = ggml_init(ip);
+    ggml_context * ctx_g = ggml_init(ip);
+    ggml_tensor * w = experts ? ggml_new_tensor_3d(ctx_w, type, K, 32, 3) : ggml_new_tensor_2d(ctx_w, type, K, 32);
+    ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, repack_buft);
+    if (w->extra == nullptr) {
+        r.skipped = true;
+    } else {
+        ggml_tensor * some = ggml_new_tensor_1d(ctx_g, GGML_TYPE_F32, 100);
+        ggml_tensor * op   = experts ? ggml_mul_mat_id(ctx_g, w, ggml_new_tensor_3d(ctx_g, GGML_TYPE_F32, K, 1, 0), ggml_new_tensor_2d(ctx_g, GGML_TYPE_I32, 4, 0))
+                                     : ggml_mul_mat(ctx_g, w, ggml_new_tensor_2d(ctx_g, GGML_TYPE_F32, K, 0));
+        ggml_tensor * behind = ggml_sqr(ctx_g, some);
+        ggml_cgraph * gf = ggml_new_graph(ctx_g);
+        ggml_build_forward_expand(gf, op);
+        ggml_build_forward_expand(gf, behind);
+        ggml_backend_buffer_t buf_g = ggml_backend_alloc_ctx_tensors_from_buft(ctx_g, ggml_backend_cpu_buffer_type());
+        for (int i = 0; i < 100; i++) {
+            ((float *) some->data)[i] = (float) i;
+        }
+        r.ok = ggml_nelements(op) == 0 && ggml_backend_supports_op(backend, op) && ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
+        for (int i = 0; i < 100; i++) {
+            r.ok = r.ok && ((const float *) behind->data)[i] == (float) (i*i);
+        }
+        ggml_backend_buffer_free(buf_g);
+    }
+    ggml_backend_buffer_free(buf_w);
+    ggml_free(ctx_w);
+    ggml_free(ctx_g);
+    return r;
+}
+
 int main(int argc, char ** argv) {
     ggml_backend_t backend = ggml_backend_cpu_init();
     ggml_backend_cpu_set_n_threads(backend, 4);
@@ -1011,6 +1046,8 @@ int main(int argc, char ** argv) {
         for (int64_t n : {1, 2, 3, 4, 5, 7, 8, 9, 16, 33, 40, 70, 84}) {
             record(("MUL_MAT n=" + std::to_string(n)).c_str(), run_case(backend, repack_buft, tc.type, tc.K, 48, 0, 0, 0, n, false, rng));
         }
+        record("MUL_MAT no column", no_columns_case(backend, repack_buft, tc.type, tc.K, false));
+        record("MUL_MAT_ID no slot", no_columns_case(backend, repack_buft, tc.type, tc.K, true));
         // more 16-row groups than threads (SME builds: some on the SME path, the rest in the digit form), and the same
         // bits on reruns
         {
