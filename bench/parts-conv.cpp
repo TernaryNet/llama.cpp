@@ -5,7 +5,9 @@
 //   steps: source (by tokens) -> put together, transposed (by channels) -> convolution -> a use in place (by tokens)
 //
 //   old:    a token at a time, a scalar loop over the channels
-//   now:    blocks of 16 channels by 256 tokens, the sums along the tokens in a scratch, then transposed: a line a token
+//   scalar: blocks of 16 channels by 256 tokens, the sums along the tokens in a scratch by scalar multiply-adds, then
+//           transposed: a line a token. What a build with SVE runs
+//   now:    the same with whole vectors along the tokens. What the other builds run
 //   out R T: the same with R channels (0: all of the thread) by T tokens: R contiguous outputs a token
 //   in T:   the input of T tokens transposed into a scratch, the sums across the channels straight into the output
 //   fused:  from the source by tokens, nothing put together or transposed
@@ -74,6 +76,26 @@ struct job {
     float * dst;             // [N][C]
 };
 
+// ---- the vector along the tokens: NEON on aarch64, with SVE or without (the header's vectors are SVE's there and its
+// constant for their width is that of 32-byte registers)
+#if defined(__ARM_NEON) && defined(__aarch64__)
+typedef float32x4_t vf;
+constexpr int VW = 4;
+inline vf   vzero() { return vdupq_n_f32(0.0f); }
+inline vf   vget(const float * p) { return vld1q_f32(p); }
+inline vf   vall(float x) { return vdupq_n_f32(x); }
+inline void vput(float * p, vf v) { vst1q_f32(p, v); }
+inline vf   vmadd(vf sum, vf a, vf b) { return vfmaq_f32(sum, a, b); }
+#else
+typedef GGML_F32_VEC vf;
+constexpr int VW = GGML_F32_EPR;
+inline vf   vzero() { return GGML_F32_VEC_ZERO; }
+inline vf   vget(const float * p) { return GGML_F32_VEC_LOAD(p); }
+inline vf   vall(float x) { return GGML_F32_VEC_SET1(x); }
+inline void vput(float * p, vf v) { GGML_F32_VEC_STORE(p, v); }
+inline vf   vmadd(vf sum, vf a, vf b) { return GGML_F32_VEC_FMA(sum, a, b); }
+#endif
+
 // ---- four by four
 #if defined(__ARM_NEON)
 typedef float32x4_t v4;
@@ -119,12 +141,12 @@ void turn(const float * x, int64_t xs, int64_t m, int64_t n, float * y, int64_t 
 // n outputs along the tokens of a channel
 inline void along(int64_t n, const float * x, const float * c, float * y) {
     int64_t t = 0;
-    for (; t + GGML_F32_EPR <= n; t += GGML_F32_EPR) {
-        GGML_F32_VEC acc = GGML_F32_VEC_ZERO;
+    for (; t + VW <= n; t += VW) {
+        vf acc = vzero();
         for (int k = 0; k < K; k++) {
-            acc = GGML_F32_VEC_FMA(acc, GGML_F32_VEC_LOAD(x + t + k), GGML_F32_VEC_SET1(c[k]));
+            acc = vmadd(acc, vget(x + t + k), vall(c[k]));
         }
-        GGML_F32_VEC_STORE(y + t, acc);
+        vput(y + t, acc);
     }
     for (; t < n; t++) {
         float s = 0.0f;
@@ -138,12 +160,12 @@ inline void along(int64_t n, const float * x, const float * c, float * y) {
 // one token of n channels: the taps' inputs x[k], the taps' weights c + k*cs
 inline void across(int64_t n, const float * const * x, const float * c, int64_t cs, float * y) {
     int64_t i = 0;
-    for (; i + GGML_F32_EPR <= n; i += GGML_F32_EPR) {
-        GGML_F32_VEC acc = GGML_F32_VEC_ZERO;
+    for (; i + VW <= n; i += VW) {
+        vf acc = vzero();
         for (int k = 0; k < K; k++) {
-            acc = GGML_F32_VEC_FMA(acc, GGML_F32_VEC_LOAD(x[k] + i), GGML_F32_VEC_LOAD(c + k*cs + i));
+            acc = vmadd(acc, vget(x[k] + i), vget(c + k*cs + i));
         }
-        GGML_F32_VEC_STORE(y + i, acc);
+        vput(y + i, acc);
     }
     for (; i < n; i++) {
         float s = 0.0f;
@@ -181,6 +203,24 @@ void conv_old(const job & q, int ith, int nth) {
     }
 }
 
+// the operator's scalar row: the taps are a variable there, in a function of its own
+inline float one(const int nc, const float * x, const float * c) {
+    float sum = 0.0f;
+    for (int k = 0; k < nc; ++k) {
+        sum = fmaf(x[k], c[k], sum);
+    }
+    return sum;
+}
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void along_scalar(const int nc, const int n, const float * x, const float * c, float * y) {
+    for (int t = 0; t < n; ++t) {
+        y[t] = one(nc, x + t, c);
+    }
+}
+
+template <bool SCALAR>
 void conv_now(const job & q, int ith, int nth) {
     int64_t r0, r1;
     share(q.C, 1, ith, nth, r0, r1);
@@ -191,7 +231,11 @@ void conv_now(const job & q, int ith, int nth) {
         for (int64_t t0 = 0; t0 < q.N; t0 += 256) {
             const int64_t nt = std::min<int64_t>(256, q.N - t0);
             for (int64_t r = 0; r < nb; r++) {
-                along(nt, q.cat + (b + r)*S + t0, q.w + (b + r)*K, sums + r*256);
+                if (SCALAR) {
+                    along_scalar(K, (int) nt, q.cat + (b + r)*S + t0, q.w + (b + r)*K, sums + r*256);
+                } else {
+                    along(nt, q.cat + (b + r)*S + t0, q.w + (b + r)*K, sums + r*256);
+                }
             }
             for (int64_t t = 0; t < nt; t++) {
                 float * x = q.dst + (t0 + t)*q.C + b;
@@ -295,7 +339,7 @@ void run(const char * label, int64_t C, int64_t N, int nth) {
 
     struct named { const char * name; form f; bool fused; };
     const std::vector<named> forms = {
-        { "old", conv_old, false }, { "now", conv_now, false },
+        { "old", conv_old, false }, { "scalar", conv_now<true>, false }, { "now", conv_now<false>, false },
         { "out 16 256", conv_out(16, 256), false }, { "out 64 64", conv_out(64, 64), false }, { "out 256 32", conv_out(256, 32), false },
         { "out 0 16", conv_out(0, 16), false }, { "out 0 32", conv_out(0, 32), false }, { "out 0 64", conv_out(0, 64), false },
         { "in 16", conv_in(16), false }, { "in 32", conv_in(32), false }, { "in 64", conv_in(64), false },
