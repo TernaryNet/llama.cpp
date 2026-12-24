@@ -92,6 +92,10 @@ jobs:
 
       - name: Machine and tools
         run: |
+          if [ "$(uname -s)" = Darwin ] && [[ "$CMAKE_ARGS_ALL $VARIANTS" == *+sve* ]]; then
+            echo "a build asks for SVE, which these machines do not have: nothing to time here"
+            exit 1
+          fi
           if [ "$(uname -s)" = Darwin ]; then
             sysctl -n machdep.cpu.brand_string
             sysctl hw.ncpu hw.memsize hw.perflevel0.physicalcpu || true
