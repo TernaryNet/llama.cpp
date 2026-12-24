@@ -147,6 +147,24 @@ struct tester {
 
 enum slots_mode { SLOTS_MIXED, SLOTS_FIRST, SLOTS_SECOND, SLOTS_NEITHER, SLOTS_BOTH };
 
+// A batch that asks for no output leaves the last layer without a single slot. Its nodes have nothing to compute, the one behind
+// them (a square of x) does
+static ggml_tensor * node_behind(ggml_context * ctx, ggml_cgraph * gf, ggml_tensor * x) {
+    ggml_tensor * y = ggml_sqr(ctx, x);
+    ggml_build_forward_expand(gf, y);
+    return y;
+}
+
+static bool is_square(const ggml_tensor * y) {
+    const float * a = (const float *) y->src[0]->data;
+    const float * b = (const float *) y->data;
+    bool ok = ggml_nelements(y) > 0;
+    for (int64_t i = 0; i < ggml_nelements(y); i++) {
+        ok = ok && b[i] == a[i]*a[i];
+    }
+    return ok;
+}
+
 // how the sum is built: as the model does; with the second product reading the first one's output (K == M); second + first
 enum graph_form { FORM_MODEL, FORM_CHAIN, FORM_SWAPPED };
 
@@ -200,6 +218,7 @@ static void test_expert_stacks(tester & t, const stacks_case & c, const std::vec
 
     ggml_context * ctx_i = ggml_init(ip);
     ggml_tensor *  x     = ggml_new_tensor_3d(ctx_i, GGML_TYPE_F32, c.K, c.ne11, c.ntok);
+    ggml_tensor *  some  = ggml_new_tensor_1d(ctx_i, GGML_TYPE_F32, 100);
     ggml_tensor *  ids[2];
     ggml_tensor *  scale[2] = { nullptr, nullptr };
     for (int i = 0; i < 2; i++) {
@@ -213,6 +232,9 @@ static void test_expert_stacks(tester & t, const stacks_case & c, const std::vec
     for (int64_t i = 0; i < ggml_nelements(x); i++) {
         // some inputs of zeros: products of +0.0
         ((float *) x->data)[i] = (i/c.K) % 5 == 3 ? 0.0f : nd(t.rng);
+    }
+    for (int64_t i = 0; i < ggml_nelements(some); i++) {
+        ((float *) some->data)[i] = (float) i;
     }
     for (auto * a : scale) {
         for (int64_t i = 0; a && i < ggml_nelements(a); i++) {
@@ -253,6 +275,16 @@ static void test_expert_stacks(tester & t, const stacks_case & c, const std::vec
         ggml_backend_cpu_set_n_threads(t.backend, nth);
         const std::string name = what + ", " + std::to_string(nth) + " threads";
         ggml_context * ctx_g = ggml_init(ip);
+
+        if (c.ntok == 0) {
+            nodes g = build(ctx_g, false);
+            const ggml_tensor * y = node_behind(ctx_g, g.gf, some);
+            t.compute(g.gf, nullptr);
+            t.record(name, is_square(y) ? "" : "the node behind them is wrong");
+            t.free_scheds();
+            ggml_free(ctx_g);
+            continue;
+        }
 
         nodes ref = build(ctx_g, true);
         t.compute(ref.gf, nullptr);
@@ -328,6 +360,12 @@ int main() {
                     }
                 }
             }
+        }
+    }
+    // no slots at all
+    for (const auto & p : pairs) {
+        for (int where = 0; where < (t.repack ? 4 : 1); where++) {
+            test_expert_stacks(t, { { p.first, p.second }, { (where & 1) != 0, (where & 2) != 0 }, 1024, 48, 1, 0, SLOTS_MIXED }, { 1, 4 });
         }
     }
     // scales of the weights
