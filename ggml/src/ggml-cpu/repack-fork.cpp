@@ -53,7 +53,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -3096,8 +3095,6 @@ class tensor_traits : public expert_traits {
 //   down in rounds of some groups of rows, for all slots: the products, then these rows of the tokens' weighted sums
 // The activation is what the graph has there, computed by the functions of its nodes, some rows at a time. The output has
 // the bits that the nodes give one by one.
-// On Arm this is no faster than the nodes one by one (four cores of a Neoverse N2, a Neoverse V3 or an Apple M1). There it
-// takes GGML_CPU_EXPERT_STEP=1 in the environment.
 class expert_block {
     static constexpr int     MAX_INNER = 24;          // outputs of up and gate, and nodes of their activation
     static constexpr int     MAX_OTHER = 16;          // nodes between them that read none of them
@@ -3267,22 +3264,7 @@ class expert_block {
         return (int) (last - i);
     }
 
-    static bool enabled() {
-#if defined(__aarch64__) || defined(_M_ARM64)
-        static const bool on = [] {
-            const char * env = getenv("GGML_CPU_EXPERT_STEP");
-            return env && atoi(env) == 1;
-        }();
-        return on;
-#else
-        return true;
-#endif
-    }
-
     int match(const ggml_cgraph * cgraph, const int node_n) {
-        if (!enabled()) {
-            return 0;
-        }
         // up and gate and their activation, to down's product
         int i = node_n;
         for (;; i++) {

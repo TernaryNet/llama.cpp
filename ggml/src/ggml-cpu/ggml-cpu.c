@@ -3034,6 +3034,7 @@ void ggml_threadpool_resume(struct ggml_threadpool * threadpool) {
 }
 
 static bool ggml_cpu_disable_fusion; // see ggml_cpu_try_fuse_ops
+static bool ggml_cpu_fuse_experts;   // fork
 
 // fork: with the argument fused
 struct ggml_cplan ggml_graph_plan_ext(
@@ -3282,7 +3283,7 @@ struct ggml_cplan ggml_graph_plan_ext(
         }
 
         // fork: a step that takes this node and nodes after it
-        if (fused && node->op == GGML_OP_MUL_MAT_ID && !ggml_cpu_disable_fusion) {
+        if (fused && node->op == GGML_OP_MUL_MAT_ID && !ggml_cpu_disable_fusion && ggml_cpu_fuse_experts) {
             cur = MAX(cur, ggml_cpu_extra_fused_size(n_threads, cgraph, i));
         }
 
@@ -3376,6 +3377,8 @@ static void ggml_compute_forward_expert_stacks(
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
+// fork: whether the experts of a layer are fused, set there too. On Arm neither fusion is faster (Neoverse N2)
+static bool ggml_cpu_fuse_experts = true;
 
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
@@ -3408,7 +3411,7 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
-    if (node->op == GGML_OP_MUL_MAT_ID) {
+    if (node->op == GGML_OP_MUL_MAT_ID && ggml_cpu_fuse_experts) {
         // fork: the experts of a layer in one step
         const int n_fused = ggml_cpu_extra_fused_compute(params, cgraph, node_n, ggml_compute_forward);
         if (n_fused > 0) {
@@ -4263,6 +4266,12 @@ void ggml_cpu_init(void) {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
         }
+#if defined(__aarch64__) || defined(_M_ARM64)
+        {
+            const char * env = getenv("GGML_CPU_FUSE_EXPERTS"); // fork
+            ggml_cpu_fuse_experts = (env != NULL && atoi(env) == 1);
+        }
+#endif
 
         is_first_call = false;
     }

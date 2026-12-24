@@ -5,7 +5,7 @@
 // may compute both products into the memory of the sum, which the allocator puts on the first product.
 // 2. All nodes of a layer's experts (src/llama-graph.cpp, build_moe_ffn), from the products with up and gate to the weighted
 // sum of the experts' outputs, where the weights are in the fork's repack. The backend may compute them in one step and leave
-// out all that the nodes in between would write. (On Arm it does so with GGML_CPU_EXPERT_STEP=1 only, which this test sets.)
+// out all that the nodes in between would write.
 //
 // The reference is the same graph with the products and the sums marked as outputs: they must then exist, and nothing is
 // fused. Before a run every node's memory holds a pattern: where the pattern is still there in the memory of a product (the
@@ -24,6 +24,7 @@
 // the weights (a row, an expert, a stack), of which a negative one makes -0.0 of a zero, and the sum +0.0 of that. Stacks of
 // a single expert. The graphs run through the scheduler, as a model's does; an eval callback that asks for the nodes must
 // see each of them.
+// On Arm the backend fuses them with GGML_CPU_FUSE_EXPERTS=1 only, which this test sets.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -1164,11 +1165,11 @@ static bool repacks(const tester & t, ggml_type type) {
 }
 
 int main() {
-    // on Arm the one step is off otherwise
+    // on Arm these fusions are off otherwise
 #if defined(_WIN32)
-    _putenv_s("GGML_CPU_EXPERT_STEP", "1");
+    _putenv_s("GGML_CPU_FUSE_EXPERTS", "1");
 #else
-    setenv("GGML_CPU_EXPERT_STEP", "1", 1);
+    setenv("GGML_CPU_FUSE_EXPERTS", "1", 1);
 #endif
 
     tester t;
