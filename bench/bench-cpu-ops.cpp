@@ -478,6 +478,8 @@ static void run_products() {
         // a weight in 8 groups (rows 4096 wide, 1024 rows a group), repacked and in a plain buffer
         { GGML_TYPE_U27_1, 4096,  1024,   0, 0, { 512, 8, 1 }, "", 8 },
         { GGML_TYPE_U27_1, 4096,  1024,   0, 0, { 64, 1 }, "", 8, true },
+        // a matrix a head, 96 heads: rows of 128 values by the columns of a permuted view
+        { GGML_TYPE_F32,    128,   512,   0, 0, { 512, 64, 1 }, "", 96 },
         // an expert stack in the same type (16 experts of 2048 x 512, 4 a token)
         { GGML_TYPE_U27_1, 2048,   512,  16, 4, { 64, 8, 1 } },
         // a head of many rows at one token
