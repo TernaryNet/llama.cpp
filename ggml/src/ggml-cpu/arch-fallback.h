@@ -89,10 +89,6 @@
 #define ggml_gemm_mxfp4_8x8_q8_0_generic ggml_gemm_mxfp4_8x8_q8_0
 #define ggml_gemm_q2_K_8x8_q8_K_generic ggml_gemm_q2_K_8x8_q8_K
 #elif defined(__x86_64__) || defined(__i386__) || defined(_M_IX86) || defined(_M_X64)
-// quants.c (fork: T3_1 / P5_1 / U9_1, NEON only)
-#define ggml_vec_dot_t3_1_q8_0_generic ggml_vec_dot_t3_1_q8_0
-#define ggml_vec_dot_p5_1_q8_0_generic ggml_vec_dot_p5_1_q8_0
-#define ggml_vec_dot_u9_1_q8_0_generic ggml_vec_dot_u9_1_q8_0
 // repack.cpp
 #define ggml_quantize_mat_q8_0_4x4_generic ggml_quantize_mat_q8_0_4x4
 #define ggml_quantize_mat_q8_K_4x4_generic ggml_quantize_mat_q8_K_4x4
