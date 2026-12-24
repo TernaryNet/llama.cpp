@@ -1405,6 +1405,12 @@ void ggml_compute_forward_mul_mat(
         return;
     }
 
+    // fork: weights that are not repacked, 16 rows at a time
+    if (!params->use_ref && ggml_compute_forward_mul_mat_plain_rows(params, dst)) {
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
+
     // If tiled is supported, it will execute the full op here and we return
     if (ggml_compute_forward_mul_mat_tiled(params, dst)) {
         ggml_compute_forward_mul_mat_scale(params, dst);
@@ -1751,6 +1757,12 @@ static void ggml_compute_forward_mul_mat_id(
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
     const struct ggml_tensor * ids = dst->src[2];
+
+    // fork: 16 rows at a time
+    if (!params->use_ref && ggml_compute_forward_mul_mat_plain_rows(params, dst)) {
+        ggml_compute_forward_mul_mat_id_scale(params, dst);
+        return;
+    }
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -3103,6 +3115,8 @@ struct ggml_cplan ggml_graph_plan(
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
+                        // fork: 16 rows at a time
+                        cur = MAX(cur, ggml_mul_mat_plain_rows_size(n_tasks, node));
                     } break;
                 case GGML_OP_MUL_MAT_ID:
                     {
@@ -3125,6 +3139,8 @@ struct ggml_cplan ggml_graph_plan(
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
+                        // fork: 16 rows at a time
+                        cur = MAX(cur, ggml_mul_mat_plain_rows_size(n_tasks, node));
                     } break;
                 case GGML_OP_OUT_PROD:
                     {
