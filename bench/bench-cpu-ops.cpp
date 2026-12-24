@@ -313,6 +313,14 @@ static std::string product_name(const product & p, int64_t n_tok) {
                (long long) p.n_out, (long long) p.n_expert, (long long) p.n_used, (long long) n_tok);
 }
 
+// Bytes by which the columns of a product with float weights are moved in memory, a case each. Both matrices start at the
+// start of a page otherwise, and then all their rows and columns are read at the same place of a page: a few lines of the
+// first level cache hold them all. -DBENCH_DEFS_ALL=BENCH_SHIFTS=0,2368 times both.
+#ifndef BENCH_SHIFTS
+#define BENCH_SHIFTS 0
+#endif
+static const int64_t FLOAT_SHIFTS[] = { BENCH_SHIFTS };
+
 static void run_product(const product & p, ggml_backend_buffer_type_t repack) {
     if (p.type == GGML_TYPE_COUNT) {
         return;  // a type that this tree does not have
@@ -348,14 +356,18 @@ static void run_product(const product & p, ggml_backend_buffer_type_t repack) {
         if (ggml_nbytes(w) >= ((size_t) 256 << 20)) {
             print_huge_pages(product_name(p, p.tokens[0]).c_str());
         }
-        for (int64_t n_tok : p.tokens) {
-            const std::string name = product_name(p, n_tok);
-            if (!wanted(name)) {
+        for (int64_t n_tok : p.tokens) for (const int64_t shift : FLOAT_SHIFTS) {
+            std::string name = product_name(p, n_tok);
+            if (!wanted(name) || (shift != FLOAT_SHIFTS[0] && !is_float_type(p.type))) {
                 continue;
             }
             std::mt19937 rng_in(99 + (uint32_t) n_tok);
             ggml_context * ci = new_context(8);
             ggml_context * cg = new_context(16);
+            if (shift && is_float_type(p.type)) {
+                ggml_new_tensor_1d(ci, GGML_TYPE_I8, shift);
+                name += " shift=" + std::to_string(shift);
+            }
             ggml_tensor * x   = p.n_expert ? ggml_new_tensor_3d(ci, GGML_TYPE_F32, p.n_in, 1, n_tok) :
                                 p.n_group  ? ggml_new_tensor_3d(ci, GGML_TYPE_F32, p.n_in, p.n_group, n_tok) :
                                              ggml_new_tensor_2d(ci, GGML_TYPE_F32, p.n_in, n_tok);
