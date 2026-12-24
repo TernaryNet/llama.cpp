@@ -19,8 +19,8 @@ foreach ($b in 'before', 'after') {
     $o = & $q -v 2>&1; $e = $LASTEXITCODE; if ($e -ne 0) { $bad = 1 }
     Write-Output "test-quantize-fns: exit $e, $($o | Select-Object -Last 1)"
     $q = (Get-ChildItem -Path $b -Recurse -Filter 'test-backend-ops.exe' | Select-Object -First 1).FullName
-    $o = & $q test -b CPU -o 'MUL_MAT,MUL_MAT_ID' -j $n 2>&1; $e = $LASTEXITCODE; if ($e -ne 0) { $bad = 1; $o | Select-String -Pattern 'FAIL' | Select-Object -First 20 | ForEach-Object { $_.Line } }
-    Write-Output "test-backend-ops -b CPU, products: exit $e, $(($o | Select-String -Pattern 'tests passed' | Select-Object -Last 1).Line)"
+    $o = & $q test -b CPU -o 'MUL_MAT,MUL_MAT_ID' -p 'type_a=(q2_K|q4_0|q4_1|q4_K|q5_0|q5_K|q6_K|q8_0|iq4_nl|iq2_xxs|iq3_xxs|iq4_xs|iq1_s),' -j $n 2>&1; $e = $LASTEXITCODE; if ($e -ne 0) { $bad = 1; $o | Select-String -Pattern 'FAIL' | Select-Object -First 20 | ForEach-Object { $_.Line } }
+    Write-Output "test-backend-ops -b CPU, products of upstream's types: exit $e, $(($o | Select-String -Pattern 'tests passed' | Select-Object -Last 1).Line)"
     $o = & "./bench_$b/Release/upstream_repack.exe" 2>$null; $e = $LASTEXITCODE; if ($e -ne 0) { $bad = 1 }
     $o | ForEach-Object { "upstream_repack: $_" }
     Write-Output "upstream_repack: exit $e"
