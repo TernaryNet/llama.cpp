@@ -20,12 +20,16 @@
 //    In a build that sends a column on its own to the dot product of the type (column_alone_by_rows below), the
 //    promise is for two columns and more, and a column on its own must be that dot product, row for row.
 //
+// The same products once more as stacks of matrices, with a matrix of weights for each matrix of columns and with one
+// for all, and with the columns side by side and as a permuted view (the columns of a matrix lie a stack apart, as the
+// heads of an attention layer give them). The same bounds hold there, and the same promises.
+//
 // Usage: test-mul-mat-float [--threads a,b,..]
 //
 // Shapes: row lengths on both sides of the vector steps (4, 8, 32, 64) and not a multiple of 4 (no matrix kernel takes
 // those), row counts that are a multiple of 16, of 8, of 4 and of none (a matrix kernel packs rows in fours and
-// eights, and its jobs in blocks of rows or in a share of the rows a thread), and the shapes of a model's own float
-// matrices.
+// eights, and its jobs in blocks of rows or in a share of the rows a thread), rows longer than the 768 and 1536 values
+// that a job works off at a time, and the shapes of a model's own float matrices.
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -56,10 +60,15 @@ static const shape SHAPES[] = {
     {    4,  16 }, {    8,   4 }, {   12,   7 }, {   28,  32 }, {   32,   8 }, {   36,  12 }, {   60,  48 }, {   64,  64 },
     {   68,   1 }, {  100,  24 }, {  128,   3 }, {  256,  16 }, {   61,  16 }, {   63,  32 }, {   65,   8 }, {  127,   5 },
     {  130,  20 }, {  512, 128 }, { 1024,  40 }, { 2048, 256 }, {   64,  12 }, {   32,  20 }, {   16,  44 }, {   24,  52 },
+    {  772,  72 }, { 1544,  68 }, { 1541,  70 },
 };
 
+// the matrices of a stack and the numbers of columns they are computed with
+static const int64_t STACK        = 3;
+static const int64_t STACK_COLS[] = { 1, 2, 5, 13, 40 };
+
 // the side of the permutation matrices
-static const int64_t PERM_SIDES[] = { 4, 8, 36, 61, 64, 100, 256 };
+static const int64_t PERM_SIDES[] = { 4, 8, 36, 61, 64, 100, 256, 1544 };
 
 enum value_mode { V_TRAINED, V_RANGE };
 static const char * const VALUE_NAMES[] = { "trained", "range" };
@@ -146,23 +155,13 @@ static bool same_bits(float a, float b) {
     return memcmp(&a, &b, sizeof(float)) == 0;
 }
 
-// w [K, M] times the first n columns of xv [K, MAX_COLS], n_threads threads; returns out [M, n]
-static std::vector<float> product(ggml_tensor * w, const std::vector<float> & xv, int64_t col0, int64_t n, int n_threads, bool use_ref) {
-    const int64_t K = w->ne[0];
-    const int64_t M = w->ne[1];
-
-    ggml_init_params ip = { (size_t) (K*n*sizeof(float) + M*n*sizeof(float)) + 4u*1024*1024, nullptr, false };
-    ggml_context * ctx = ggml_init(ip);
-
-    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n);
-    memcpy(x->data, xv.data() + col0*K, (size_t) (K*n)*sizeof(float));
-
-    ggml_tensor * out = ggml_mul_mat(ctx, w, x);
-    ggml_cgraph * gf  = ggml_new_graph(ctx);
+// computes out, whose inputs are filled, and returns its values
+static std::vector<float> compute(ggml_context * ctx, ggml_tensor * out, int n_threads, bool use_ref) {
+    ggml_cgraph * gf = ggml_new_graph(ctx);
     ggml_build_forward_expand(gf, out);
     // the output starts as NaN, so that a row no thread computes shows: its memory is often that of the call before
     // (the same product at another number of threads), with the right values still in it
-    for (int64_t i = 0; i < M*n; i++) {
+    for (int64_t i = 0; i < ggml_nelements(out); i++) {
         ((float *) out->data)[i] = NAN;
     }
 
@@ -174,8 +173,52 @@ static std::vector<float> product(ggml_tensor * w, const std::vector<float> & xv
         GGML_ABORT("the graph did not compute");
     }
 
-    std::vector<float> r((size_t) (M*n));
+    std::vector<float> r((size_t) ggml_nelements(out));
     memcpy(r.data(), out->data, r.size()*sizeof(float));
+    return r;
+}
+
+// w [K, M] times n columns of xv [K, MAX_COLS] from col0 on, n_threads threads; returns out [M, n]
+static std::vector<float> product(ggml_tensor * w, const std::vector<float> & xv, int64_t col0, int64_t n, int n_threads, bool use_ref) {
+    const int64_t K = w->ne[0];
+    const int64_t M = w->ne[1];
+
+    ggml_init_params ip = { (size_t) (K*n*sizeof(float) + M*n*sizeof(float)) + 4u*1024*1024, nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n);
+    memcpy(x->data, xv.data() + col0*K, (size_t) (K*n)*sizeof(float));
+
+    const std::vector<float> r = compute(ctx, ggml_mul_mat(ctx, w, x), n_threads, use_ref);
+    ggml_free(ctx);
+    return r;
+}
+
+// the column of xv that column j of matrix g of a stack is
+static int64_t stack_col(int64_t g, int64_t j) {
+    return (7*g + j) % MAX_COLS;
+}
+
+// w [K, M] for every matrix of the stack, or [K, M, STACK], times STACK matrices of n columns; the columns lie side by
+// side, or (apart) are a permuted view; returns out [M, n, STACK]
+static std::vector<float> stack_product(ggml_tensor * w, const std::vector<float> & xv, int64_t n, bool apart, int n_threads, bool use_ref) {
+    const int64_t K = w->ne[0];
+    const int64_t M = w->ne[1];
+
+    ggml_init_params ip = { (size_t) ((K + M)*n*STACK*sizeof(float)) + 4u*1024*1024, nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+
+    ggml_tensor * x = apart ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, STACK, n) : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, n, STACK);
+    for (int64_t g = 0; g < STACK; g++) {
+        for (int64_t j = 0; j < n; j++) {
+            memcpy((float *) x->data + (apart ? j*STACK + g : g*n + j)*K, xv.data() + stack_col(g, j)*K, (size_t) K*sizeof(float));
+        }
+    }
+    if (apart) {
+        x = ggml_permute(ctx, x, 0, 2, 1, 3);
+    }
+
+    const std::vector<float> r = compute(ctx, ggml_mul_mat(ctx, w, x), n_threads, use_ref);
     ggml_free(ctx);
     return r;
 }
@@ -308,6 +351,74 @@ static void run_shape(ggml_type type, const shape & s, value_mode values) {
             }
         }
     }
+
+    // stacks: the rows of matrix g are those of w from row g on, round and round
+    ggml_init_params is = { (size_t) (K*M*STACK*sizeof(float)) + 1024*1024, nullptr, false };
+    ggml_context * cs = ggml_init(is);
+    ggml_tensor * ws = ggml_new_tensor_3d(cs, type, K, M, STACK);
+    for (int64_t g = 0; g < STACK; g++) {
+        for (int64_t i = 0; i < M; i++) {
+            memcpy((char *) ws->data + (g*M + i)*w->nb[1], (const char *) w->data + (i + g)%M*w->nb[1], w->nb[1]);
+        }
+    }
+    for (int64_t n : STACK_COLS) {
+        for (int layout = 0; layout < 4; layout++) {
+            const bool one_weight = layout & 1;
+            const bool apart      = layout & 2;
+            const std::string what = name + (one_weight ? ", one matrix for a stack of " : ", a stack of ") + std::to_string(STACK) + " by " +
+                                     std::to_string(n) + (apart ? " columns of a permuted view" : " columns");
+            // the output of row i and column j of matrix g among those of all rows and columns
+            const auto at = [&](int64_t g, int64_t j, int64_t i) {
+                return (size_t) (stack_col(g, j)*M + (one_weight ? i : (i + g)%M));
+            };
+            std::vector<float> first;
+            for (int n_threads : { THREADS.front(), THREADS.back() }) {
+                const std::vector<float> r = stack_product(one_weight ? w : ws, xv, n, apart, n_threads, false);
+                n_check++;
+                if (!first.empty()) {
+                    if (memcmp(r.data(), first.data(), r.size()*sizeof(float)) != 0) {
+                        fail(what + ": " + std::to_string(n_threads) + " threads give other bits than " + std::to_string(THREADS.front()));
+                    }
+                    continue;
+                }
+                first = r;
+                int64_t n_off = 0, n_diff = 0;
+                const std::vector<float> & alone = column_alone_by_rows() && n > 1 ? paired : single;
+                for (int64_t g = 0; g < STACK; g++) {
+                    for (int64_t j = 0; j < n; j++) {
+                        for (int64_t i = 0; i < M; i++) {
+                            const float v = r[(g*n + j)*M + i];
+                            n_off  += !(std::fabs((double) v - ref[at(g, j, i)]) <= bound*mag[at(g, j, i)]);
+                            n_diff += !same_bits(v, alone[at(g, j, i)]);
+                        }
+                    }
+                }
+                if (n_off) {
+                    fail(what + ": " + std::to_string(n_off) + " outputs are outside the bound");
+                }
+                if (n_diff && batch_invariant(type)) {
+                    fail(what + ": " + std::to_string(n_diff) + " outputs differ from those of the column computed " + (n > 1 && column_alone_by_rows() ? "as one of two" : "alone"));
+                }
+            }
+            // the reference mode
+            if (n == 5) {
+                const std::vector<float> r = stack_product(one_weight ? w : ws, xv, n, apart, THREADS.back(), true);
+                n_check++;
+                int64_t n_diff = 0;
+                for (int64_t g = 0; g < STACK; g++) {
+                    for (int64_t j = 0; j < n; j++) {
+                        for (int64_t i = 0; i < M; i++) {
+                            n_diff += !same_bits(r[(g*n + j)*M + i], dots[at(g, j, i)]);
+                        }
+                    }
+                }
+                if (n_diff) {
+                    fail(what + ", reference mode: " + std::to_string(n_diff) + " outputs are not the dot product of the type");
+                }
+            }
+        }
+    }
+    ggml_free(cs);
 
     // the reference mode
     for (int64_t n : { (int64_t) 1, (int64_t) 5 }) {
