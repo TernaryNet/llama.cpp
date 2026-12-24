@@ -16,6 +16,10 @@ int main(int argc, char ** argv) {
     const int n_threads = argc > 1 ? atoi(argv[1]) : 4;
     ggml_backend_t be = ggml_backend_cpu_init();
     ggml_backend_cpu_set_n_threads(be, n_threads);
+    // (without a pool of its own the backend makes new threads for each graph)
+    ggml_threadpool_params tp = ggml_threadpool_params_default(n_threads);
+    ggml_threadpool_t pool = ggml_threadpool_new(&tp);
+    ggml_backend_cpu_set_threadpool(be, pool);
     ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(be));
     auto fn = (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts");
     ggml_backend_buffer_type_t repack = nullptr;
@@ -25,7 +29,7 @@ int main(int argc, char ** argv) {
         }
     }
     const int64_t K = 2048, M = 2048;
-    for (ggml_type type : { GGML_TYPE_T3_2, GGML_TYPE_U27_1, GGML_TYPE_P5_1 }) {
+    for (ggml_type type : { GGML_TYPE_T3_2, GGML_TYPE_T3_3, GGML_TYPE_U27_1, GGML_TYPE_U81_1, GGML_TYPE_P5_1 }) {
         ggml_init_params ip = { 16*ggml_tensor_overhead() + 2*ggml_graph_overhead(), nullptr, true };
         ggml_context * cw = ggml_init(ip);
         ggml_tensor * w = ggml_new_tensor_2d(cw, type, K, M);
@@ -69,5 +73,6 @@ int main(int argc, char ** argv) {
         ggml_free(cw);
     }
     ggml_backend_free(be);
+    ggml_threadpool_free(pool);
     return 0;
 }

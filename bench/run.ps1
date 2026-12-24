@@ -29,6 +29,6 @@ foreach ($b in 'before', 'after') {
     cmake -S kit/bench -B "bench_$b" -A x64 "-DSRC=$PWD/src" "-DBUILD=$PWD/$b" > "bench_$b.txt" 2>&1
     cmake --build "bench_$b" --config Release >> "bench_$b.txt" 2>&1
     if ($LASTEXITCODE -ne 0) { Write-Output "!! the timing does not build"; Get-Content "bench_$b.txt" -Tail 10; continue }
-    foreach ($r in 1, 2) { & "./bench_$b/Release/products.exe" $n }
+    foreach ($t in 1, $n) { & "./bench_$b/Release/products.exe" $t 2>$null }
 }
 exit $bad

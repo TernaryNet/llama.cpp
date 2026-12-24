@@ -1,0 +1,62 @@
+diff --git a/ggml/src/ggml-cpu/cmake/FindSIMD.cmake b/ggml/src/ggml-cpu/cmake/FindSIMD.cmake
+index 5533668ec4..8308542789 100644
+--- a/ggml/src/ggml-cpu/cmake/FindSIMD.cmake
++++ b/ggml/src/ggml-cpu/cmake/FindSIMD.cmake
+@@ -52,6 +52,41 @@ set(FMA_CODE "
+     }
+ ")
+ 
++# fork: extensions that MSVC has no flag and defines no macro for. The programs return 0 only if the instruction has given the
++# right result
++set(AVX512_VBMI_CODE "
++    #include <immintrin.h>
++    int main(int argc, char ** argv)
++    {
++        __m512i a = _mm512_set1_epi8((char) argc);
++        __m512i b = _mm512_permutexvar_epi8(a, _mm512_add_epi8(a, a));
++        (void) argv;
++        return _mm512_cmpeq_epi8_mask(b, _mm512_set1_epi8((char) (2*argc))) == 0xFFFFFFFFFFFFFFFFULL ? 0 : 1;
++    }
++")
++
++set(AVX512_VNNI_CODE "
++    #include <immintrin.h>
++    int main(int argc, char ** argv)
++    {
++        __m512i a = _mm512_set1_epi8((char) argc);
++        __m512i s = _mm512_dpbusd_epi32(_mm512_set1_epi32(argc), a, a);
++        (void) argv;
++        return _mm512_cmpeq_epi32_mask(s, _mm512_set1_epi32(argc + 4*argc*argc)) == 0xFFFF ? 0 : 1;
++    }
++")
++
++set(AVX_VNNI_CODE "
++    #include <immintrin.h>
++    int main(int argc, char ** argv)
++    {
++        __m256i a = _mm256_set1_epi8((char) argc);
++        __m256i s = _mm256_dpbusd_avx_epi32(_mm256_set1_epi32(argc), a, a);
++        (void) argv;
++        return _mm256_movemask_epi8(_mm256_cmpeq_epi32(s, _mm256_set1_epi32(argc + 4*argc*argc))) == -1 ? 0 : 1;
++    }
++")
++
+ macro(check_sse type flags)
+     set(__FLAG_I 1)
+     set(CMAKE_REQUIRED_FLAGS_SAVE ${CMAKE_REQUIRED_FLAGS})
+@@ -98,3 +133,15 @@ if (NOT ${AVX512_FOUND})
+ else()
+     set(GGML_AVX512 ON)
+ endif()
++
++# fork
++if (${AVX512_FOUND})
++    check_sse("AVX512_VBMI" "/arch:AVX512")
++    check_sse("AVX512_VNNI" "/arch:AVX512")
++    set(GGML_AVX512_VBMI ${AVX512_VBMI_FOUND})
++    set(GGML_AVX512_VNNI ${AVX512_VNNI_FOUND})
++endif()
++if (${AVX2_FOUND})
++    check_sse("AVX_VNNI" "/arch:AVX2")
++    set(GGML_AVX_VNNI ${AVX_VNNI_FOUND})
++endif()
