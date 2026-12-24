@@ -690,11 +690,25 @@ struct lines_ahead {
 };
 
 // The sums of a block of groups and columns are stored when the block is done, a few lines each to places that are far
-// apart. A tile (n_g groups from g, n columns) asks for its lines when it computes the block's first sub-block
+// apart. A tile (n_g groups from g, n columns) asks for its lines with sub-block outs_at of the block.
+// AVX-512: with the last one, and for writing. Asked for to be read, the lines cost time where several threads write a few
+// lines each of the same rows. (Every CPU with AVX-512 has PREFETCHW, but not every build's flags have it.)
+#if defined(GGML_FORK_REPACK_512)
+static FORK_INLINE int64_t outs_at(int64_t nsub) { return nsub - 1; }
+#else
+static FORK_INLINE int64_t outs_at(int64_t /* nsub */) { return 0; }
+#endif
 static FORK_INLINE void fetch_outs(float * const * out, int64_t g, int n_g, int n) {
     for (int j = 0; j < n; j++) {
         for (int i = 0; i < n_g; i++) {
-            _mm_prefetch((const char *) (out[j] + (g + i)*ROWS), _MM_HINT_T0);
+            const float * line = out[j] + (g + i)*ROWS;
+#if defined(GGML_FORK_REPACK_512) && defined(_MSC_VER) && !defined(__clang__)
+            _m_prefetchw(line);
+#elif defined(GGML_FORK_REPACK_512)
+            __asm__ volatile("prefetchw %0" : : "m" (*line));
+#else
+            _mm_prefetch((const char *) line, _MM_HINT_T0);
+#endif
         }
     }
 }
@@ -1159,7 +1173,7 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                         } else {
                             fn[n - 1](W, act + j, s, 0, 4, D[1], o);
                         }
-                        if (s == 0) {
+                        if (s == outs_at(nsub)) {
                             fetch_outs(out + j, g, n_g, n);
                         }
                         j += n;
@@ -2360,7 +2374,7 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                         } else {
                             fn[n - 1](W, act + j, s, 0, 4, D[1], o);
                         }
-                        if (s == 0) {
+                        if (s == outs_at(nsub)) {
                             fetch_outs(out + j, g, 1, n);
                         }
                         j += n;
