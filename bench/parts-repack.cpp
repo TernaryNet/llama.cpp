@@ -158,9 +158,10 @@ static void parts_stores(const char * label) {
 #undef PARTS_ZIPS
 }
 
-// What the core can do with the operations of the tile by row pair: 96 matrix multiplies into 12 sums, alone and with the
-// loads of their operands (a chunk of three column pairs by four row pairs), as single loads, as loads of register
-// pairs and with the subtraction and the product that a chunk ends with. Cycles a chunk and column pair (32 multiplies).
+// What the core can do with the operations of the tile by row pair (three column pairs by four row pairs, a chunk: 48
+// matrix multiplies into 12 sums): two chunks' multiplies alone, with the loads of their operands as single loads and as
+// loads of register pairs; then a whole chunk, with its starts and with the subtraction and the product that it ends with.
+// Cycles for 32 multiplies, which is a chunk by a column pair for all 16 rows, the unit of the tile's lines.
 static void parts_mmla([[maybe_unused]] const char * label) {
 #if defined(__ARM_FEATURE_MATMUL_INT8)
     alignas(64) static uint8_t mem[8192];
@@ -187,24 +188,23 @@ static void parts_mmla([[maybe_unused]] const char * label) {
 #define PM_END2(f, t) "fmla v" #f ".4s, v" #t ".4s, v25.4s\n\t"
 #define PM_CLOBBER "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", \
     "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "memory"
-#define PM_LINE(what, body) parts_line(label, what, parts_cycles(3*16, [&] { \
+#define PM_LINE(what, chunks, body) parts_line(label, what, parts_cycles(3*8*(chunks), [&] { \
         const uint8_t * p = mem; \
         int n = 16; \
         __asm__ volatile("1:\n\t" body "subs %w[n], %w[n], #1\n\t" "b.ne 1b\n\t" : [n] "+r"(n) : [p] "r"(p) : "cc", PM_CLOBBER); \
     }))
-    PM_LINE("96 matrix multiplies into 12 sums, registers only",
+    PM_LINE("96 matrix multiplies into 12 sums, registers only", 2,
             PM_12(28, 29, 30, 31, 24, 25, 26) PM_12(28, 29, 30, 31, 24, 25, 26) PM_12(28, 29, 30, 31, 24, 25, 26) PM_12(28, 29, 30, 31, 24, 25, 26)
             PM_12(28, 29, 30, 31, 24, 25, 26) PM_12(28, 29, 30, 31, 24, 25, 26) PM_12(28, 29, 30, 31, 24, 25, 26) PM_12(28, 29, 30, 31, 24, 25, 26));
-    PM_LINE("the same with loads, one register each",
-            PM_Y(512) PM_12_LDR(0, 24, 26, 28) PM_12_LDR(64, 25, 27, 29) PM_12_LDR(128, 24, 26, 28) PM_12_LDR(192, 25, 27, 29)
-            PM_Y(608) PM_12_LDR(256, 24, 26, 28) PM_12_LDR(320, 25, 27, 29) PM_12_LDR(384, 24, 26, 28) PM_12_LDR(448, 25, 27, 29));
-    PM_LINE("the same with loads of register pairs",
-            PM_Y(512) PM_12_LDP(0, 24, 26, 28) PM_12_LDP(64, 25, 27, 29) PM_12_LDP(128, 24, 26, 28) PM_12_LDP(192, 25, 27, 29)
-            PM_Y(608) PM_12_LDP(256, 24, 26, 28) PM_12_LDP(320, 25, 27, 29) PM_12_LDP(384, 24, 26, 28) PM_12_LDP(448, 25, 27, 29));
-    PM_LINE("a whole chunk: starts, loads of register pairs, multiplies, end",
+    PM_LINE("the same with loads, one register each for the codes", 2,
+            PM_Y(512) PM_12_LDR(0, 24, 26, 28) PM_12_LDR(64, 25, 27, 29) PM_Y(608) PM_12_LDR(128, 24, 26, 28) PM_12_LDR(192, 25, 27, 29)
+            PM_Y(704) PM_12_LDR(256, 24, 26, 28) PM_12_LDR(320, 25, 27, 29) PM_Y(800) PM_12_LDR(384, 24, 26, 28) PM_12_LDR(448, 25, 27, 29));
+    PM_LINE("the same with loads of register pairs", 2,
+            PM_Y(512) PM_12_LDP(0, 24, 26, 28) PM_12_LDP(64, 25, 27, 29) PM_Y(608) PM_12_LDP(128, 24, 26, 28) PM_12_LDP(192, 25, 27, 29)
+            PM_Y(704) PM_12_LDP(256, 24, 26, 28) PM_12_LDP(320, 25, 27, 29) PM_Y(800) PM_12_LDP(384, 24, 26, 28) PM_12_LDP(448, 25, 27, 29));
+    PM_LINE("a whole chunk: starts, loads of register pairs, 48 multiplies, end", 1,
             PM_START
-            PM_Y(512) PM_12_LDP(0, 24, 26, 28) PM_12_LDP(64, 25, 27, 29) PM_12_LDP(128, 24, 26, 28) PM_12_LDP(192, 25, 27, 29)
-            PM_Y(608) PM_12_LDP(256, 24, 26, 28) PM_12_LDP(320, 25, 27, 29) PM_12_LDP(384, 24, 26, 28) PM_12_LDP(448, 25, 27, 29)
+            PM_Y(512) PM_12_LDP(0, 24, 26, 28) PM_12_LDP(64, 25, 27, 29) PM_Y(608) PM_12_LDP(128, 24, 26, 28) PM_12_LDP(192, 25, 27, 29)
             "movi v24.4s, #0\n\t" "movi v25.4s, #0\n\t"
             PM_END1(0) PM_END1(1) PM_END1(2) PM_END1(3) PM_END1(4) PM_END1(5) PM_END1(6) PM_END1(7) PM_END1(8) PM_END1(9) PM_END1(10) PM_END1(11)
             PM_END2(12, 0) PM_END2(13, 1) PM_END2(14, 2) PM_END2(15, 3) PM_END2(16, 4) PM_END2(17, 5)
