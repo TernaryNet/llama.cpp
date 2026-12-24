@@ -1,3 +1,4 @@
+# (test-backend-ops.cpp has __builtin_popcountll, which MSVC does not know: a stand-in)
 # upstream.ps1: ./src built with MSVC as it is and with ./kit/bench/probes.patch; upstream's tests of the CPU kernels, whose VNNI code the probes switch on too
 $n = [Math]::Min(4, [int] $env:NUMBER_OF_PROCESSORS)
 $bad = 0
@@ -5,7 +6,7 @@ Write-Output "processor: $((Get-CimInstance Win32_Processor).Name), $env:NUMBER_
 foreach ($b in 'before', 'after') {
     Write-Output "== $b"
     if ($b -eq 'after') { git -C src apply "$PWD/kit/bench/probes.patch"; if ($LASTEXITCODE -ne 0) { Write-Output '!! the patch does not apply'; exit 1 } }
-    cmake -S src -B $b -A x64 -DGGML_NATIVE=ON -DBUILD_SHARED_LIBS=OFF -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_APP=OFF > "$b.cfg.txt" 2>&1
+    cmake -S src -B $b -A x64 -DGGML_NATIVE=ON -DBUILD_SHARED_LIBS=OFF -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_APP=OFF "-DCMAKE_CXX_FLAGS=/DWIN32 /D_WINDOWS /EHsc /GR /FIintrin.h /D__builtin_popcountll=__popcnt64" > "$b.cfg.txt" 2>&1
     if ($LASTEXITCODE -ne 0) { Write-Output "!! configure fails"; Get-Content "$b.cfg.txt" -Tail 30; exit 1 }
     Select-String -Path "$b.cfg.txt" -Pattern 'C compiler identification|Adding CPU backend' | ForEach-Object { $_.Line }
     cmake --build $b --config Release -j $n --target test-quantize-fns test-backend-ops > "$b.build.txt" 2>&1
