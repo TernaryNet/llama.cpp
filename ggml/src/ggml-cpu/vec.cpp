@@ -456,8 +456,122 @@ void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_
     *s = sumf;
 }
 
+#if defined(__ARM_NEON) && defined(__aarch64__)
+// fork: rows with an exponential, 16 values at a time in NEON code, also in a build with SVE. One test for the 16 whether an argument
+// needs one of ggml_v_expf's rare cases, which its SVE form computes for every vector. Each value has the bits of ggml_v_expf.
+struct ggml_f32x16 {
+    float32x4_t a, b, c, d;
+};
+
+template <typename F, typename... X>
+static inline ggml_f32x16 ggml_v_each(const F & f, const X &... x) {
+    return { f(x.a...), f(x.b...), f(x.c...), f(x.d...) };
+}
+
+static inline ggml_f32x16 ggml_v_load_x16(const float * x) {
+    return { vld1q_f32(x), vld1q_f32(x + 4), vld1q_f32(x + 8), vld1q_f32(x + 12) };
+}
+
+static inline void ggml_v_store_x16(float * y, const ggml_f32x16 & x) {
+    vst1q_f32(y,      x.a);
+    vst1q_f32(y + 4,  x.b);
+    vst1q_f32(y + 8,  x.c);
+    vst1q_f32(y + 12, x.d);
+}
+
+static inline ggml_f32x16 ggml_v_mul_x16(const ggml_f32x16 & x, const ggml_f32x16 & y) {
+    return ggml_v_each([](float32x4_t v, float32x4_t w) { return vmulq_f32(v, w); }, x, y);
+}
+
+static inline float ggml_v_max_x16(const ggml_f32x16 & x) {
+    return vmaxvq_f32(vmaxq_f32(vmaxq_f32(x.a, x.b), vmaxq_f32(x.c, x.d)));
+}
+
+// x/(1 + e)
+static inline ggml_f32x16 ggml_v_gate_x16(const ggml_f32x16 & x, const ggml_f32x16 & e) {
+    return ggml_v_each([](float32x4_t v, float32x4_t w) { return vdivq_f32(v, vaddq_f32(vdupq_n_f32(1.0f), w)); }, x, e);
+}
+
+// out(k, exp(in(k))), or out(k, exp(-in(k))) with NEG, for k = i, i + 16, ... as long as 16 values are left and none of them needs a
+// rare case; returns the k it stops at. MASKED: arguments of -104 and less, where exp is 0, are no rare case (-INFINITY: the cells that
+// the mask of an attention hides)
+template <bool NEG, bool MASKED, typename IN, typename OUT>
+static inline int ggml_vec_exp_x16(int i, const int n, const IN in, const OUT out) {
+    // ggml_v_expf's constants, but r has the exponent's bias in it: z's low bits are the exponent of 2^n. With NEG the constants have the
+    // other sign where the argument stands, and so has b
+    const float32x4_t r  = vdupq_n_f32(0x1.8p23f + 127.0f);
+    const float32x4_t l  = vdupq_n_f32(NEG ? -0x1.715476p+0f : 0x1.715476p+0f);
+    const float32x4_t hi = vdupq_n_f32(NEG ? -0x1.62e4p-1f : 0x1.62e4p-1f);
+    const float32x4_t lo = vdupq_n_f32(NEG ? -0x1.7f7d1cp-20f : 0x1.7f7d1cp-20f);
+    const float32x4_t c1 = vdupq_n_f32(NEG ? -0x1.ffffecp-1f : 0x1.ffffecp-1f);
+    const float32x4_t c2 = vdupq_n_f32(0x1.fffdb6p-2f);
+    const float32x4_t c3 = vdupq_n_f32(NEG ? -0x1.555e66p-3f : 0x1.555e66p-3f);
+    const float32x4_t c4 = vdupq_n_f32(0x1.573e2ep-5f);
+    const float32x4_t c5 = vdupq_n_f32(NEG ? -0x1.0e4020p-7f : 0x1.0e4020p-7f);
+
+    for (; i + 15 < n; i += 16) {
+        ggml_f32x16 x = in(i);
+
+        // some |x| >= 87, or not a number: the upper halves of the values without their signs; 87.0f is 0x42ae0000
+        const uint16x8_t h0 = vuzp2q_u16(vreinterpretq_u16_f32(x.a), vreinterpretq_u16_f32(x.b));
+        const uint16x8_t h1 = vuzp2q_u16(vreinterpretq_u16_f32(x.c), vreinterpretq_u16_f32(x.d));
+        const bool rare = vmaxvq_u16(vmaxq_u16(vaddq_u16(h0, h0), vaddq_u16(h1, h1))) >= 2*0x42ae;
+        ggml_f32x16 keep = x;
+        if (__builtin_expect(rare, 0)) {
+            const float32x4_t zero = vdupq_n_f32(0.0f);
+            const float32x4_t low  = vdupq_n_f32(-87.0f);
+            if (!MASKED || ggml_v_max_x16(x) >= 87.0f) {
+                break;
+            }
+            if (ggml_v_max_x16(x) <= -104.0f) {
+                out(i, ggml_f32x16{ zero, zero, zero, zero });
+                continue;
+            }
+            // all bits of the values that are masked or in the range, and of those in the range
+            const auto known = ggml_v_each([&](float32x4_t v) {
+                return vreinterpretq_f32_u32(vorrq_u32(vcgtq_f32(v, low), vcleq_f32(v, vdupq_n_f32(-104.0f)))); }, x);
+            const uint32x4_t all = vandq_u32(vandq_u32(vreinterpretq_u32_f32(known.a), vreinterpretq_u32_f32(known.b)),
+                                             vandq_u32(vreinterpretq_u32_f32(known.c), vreinterpretq_u32_f32(known.d)));
+            if (vminvq_u32(all) == 0) {
+                break;
+            }
+            keep = ggml_v_each([&](float32x4_t v) { return vreinterpretq_f32_u32(vcgtq_f32(v, low)); }, x);
+            x    = ggml_v_each([&](float32x4_t v) { return vmaxq_f32(v, low); }, x);
+        }
+
+        const auto z = ggml_v_each([&](float32x4_t v) { return vfmaq_f32(r, v, l); }, x);
+        const auto m = ggml_v_each([&](float32x4_t v) { return vsubq_f32(v, r); }, z);
+        const auto a = ggml_v_each([&](float32x4_t v, float32x4_t w) { return vfmsq_f32(v, w, hi); }, x, m);
+        const auto b = ggml_v_each([&](float32x4_t v, float32x4_t w) { return vfmsq_f32(v, w, lo); }, a, m);
+        const auto k = ggml_v_each([&](float32x4_t v) { return vreinterpretq_f32_u32(vshlq_n_u32(vreinterpretq_u32_f32(v), 23)); }, z);
+        const auto u = ggml_v_each([&](float32x4_t v) { return vmulq_f32(v, v); }, b);
+        const auto p = ggml_v_each([&](float32x4_t v) { return vfmaq_f32(c2, v, c3); }, b);
+        const auto q = ggml_v_each([&](float32x4_t v) { return vfmaq_f32(c4, v, c5); }, b);
+        const auto s = ggml_v_each([&](float32x4_t v, float32x4_t w, float32x4_t o) { return vfmaq_f32(v, w, o); }, p, q, u);
+        const auto j = ggml_v_each([&](float32x4_t v, float32x4_t w, float32x4_t o) { return vfmaq_f32(vmulq_f32(v, c1), w, o); }, b, s, u);
+        ggml_f32x16 e = ggml_v_each([&](float32x4_t v, float32x4_t w) { return vfmaq_f32(v, w, v); }, k, j);
+        if (__builtin_expect(rare, 0)) {
+            e = ggml_v_each([&](float32x4_t v, float32x4_t w) {
+                return vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(v), vreinterpretq_u32_f32(w))); }, e, keep);
+        }
+        out(i, e);
+    }
+    return i;
+}
+#endif
+
 void ggml_vec_silu_f32(const int n, float * y, const float * x) {
     int i = 0;
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    // fork: 16 values at a time; the loops below take a group with a rare case and the last values
+    while ((i = ggml_vec_exp_x16<true, false>(i, n,
+                    [=](int k) { return ggml_v_load_x16(x + k); },
+                    [=](int k, const ggml_f32x16 & e) { ggml_v_store_x16(y + k, ggml_v_gate_x16(ggml_v_load_x16(x + k), e)); })) + 15 < n) {
+        for (const int end = i + 16; i < end; i += 4) {
+            ggml_vec_silu_f32(4, y + i, x + i);
+        }
+    }
+#endif
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
     for (; i + 15 < n; i += 16) {
         _mm512_storeu_ps(y + i, ggml_v_silu(_mm512_loadu_ps(x + i)));
@@ -499,6 +613,16 @@ void ggml_vec_silu_f32(const int n, float * y, const float * x) {
 
 void ggml_vec_swiglu_f32(const int n, float * y, const float * x, const float * g) {
     int i = 0;
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    // fork: 16 values at a time; the loops below take a group with a rare case and the last values
+    while ((i = ggml_vec_exp_x16<true, false>(i, n,
+                    [=](int k) { return ggml_v_load_x16(x + k); },
+                    [=](int k, const ggml_f32x16 & e) { ggml_v_store_x16(y + k, ggml_v_mul_x16(ggml_v_gate_x16(ggml_v_load_x16(x + k), e), ggml_v_load_x16(g + k))); })) + 15 < n) {
+        for (const int end = i + 16; i < end; i += 4) {
+            ggml_vec_swiglu_f32(4, y + i, x + i, g + i);
+        }
+    }
+#endif
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
     for (; i + 15 < n; i += 16) {
         _mm512_storeu_ps(y + i, _mm512_mul_ps(ggml_v_silu(_mm512_loadu_ps(x + i)), _mm512_loadu_ps(g + i)));
@@ -543,6 +667,16 @@ void ggml_vec_swiglu_f32(const int n, float * y, const float * x, const float * 
 // computed in f32 without the fp16 table, which loses precision on f32 input
 void ggml_vec_gelu_quick_f32(const int n, float * y, const float * x) {
     int i = 0;
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    // fork: 16 values at a time; the loops below take a group with a rare case and the last values
+    while ((i = ggml_vec_exp_x16<false, false>(i, n,
+                    [=](int k) { return ggml_v_each([](float32x4_t v) { return vmulq_n_f32(v, GELU_QUICK_COEF); }, ggml_v_load_x16(x + k)); },
+                    [=](int k, const ggml_f32x16 & e) { ggml_v_store_x16(y + k, ggml_v_gate_x16(ggml_v_load_x16(x + k), e)); })) + 15 < n) {
+        for (const int end = i + 16; i < end; i += 4) {
+            ggml_vec_gelu_quick_f32(4, y + i, x + i);
+        }
+    }
+#endif
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
     for (; i + 15 < n; i += 16) {
         _mm512_storeu_ps(y + i, ggml_v_gelu_quick(_mm512_loadu_ps(x + i)));
@@ -584,6 +718,16 @@ void ggml_vec_gelu_quick_f32(const int n, float * y, const float * x) {
 
 void ggml_vec_geglu_quick_f32(const int n, float * y, const float * x, const float * g) {
     int i = 0;
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    // fork: 16 values at a time; the loops below take a group with a rare case and the last values
+    while ((i = ggml_vec_exp_x16<false, false>(i, n,
+                    [=](int k) { return ggml_v_each([](float32x4_t v) { return vmulq_n_f32(v, GELU_QUICK_COEF); }, ggml_v_load_x16(x + k)); },
+                    [=](int k, const ggml_f32x16 & e) { ggml_v_store_x16(y + k, ggml_v_mul_x16(ggml_v_gate_x16(ggml_v_load_x16(x + k), e), ggml_v_load_x16(g + k))); })) + 15 < n) {
+        for (const int end = i + 16; i < end; i += 4) {
+            ggml_vec_geglu_quick_f32(4, y + i, x + i, g + i);
+        }
+    }
+#endif
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
     for (; i + 15 < n; i += 16) {
         _mm512_storeu_ps(y + i, _mm512_mul_ps(ggml_v_gelu_quick(_mm512_loadu_ps(x + i)), _mm512_loadu_ps(g + i)));
@@ -704,6 +848,34 @@ ggml_float ggml_vec_cvar_f32(const int n, float * y, const float * x, const floa
 ggml_float ggml_vec_soft_max_f32(const int n, float * y, const float * x, float max) {
     int i = 0;
     ggml_float sum = 0;
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    // fork: 16 values at a time; the loops below take a group with a rare case and the last values. Not where a vector has more than 4
+    // values: the sum adds the sums of whole vectors
+#if defined(__ARM_FEATURE_SVE)
+    const int n16 = svcntw() == 4 ? n : 0;
+#else
+    const int n16 = n;
+#endif
+    while ((i = ggml_vec_exp_x16<false, true>(i, n16,
+                    [=](int k) {
+                        return ggml_v_each([=](float32x4_t v) { return vsubq_f32(v, vdupq_n_f32(max)); }, ggml_v_load_x16(x + k));
+                    },
+                    [=, &sum](int k, const ggml_f32x16 & e) {
+                        ggml_v_store_x16(y + k, e);
+                        // the sums of the four vectors, one after the other
+                        const float32x4_t s  = vpaddq_f32(vpaddq_f32(e.a, e.b), vpaddq_f32(e.c, e.d));
+                        const float64x2_t s0 = vcvt_f64_f32(vget_low_f32(s));
+                        const float64x2_t s1 = vcvt_high_f64_f32(s);
+                        sum += vgetq_lane_f64(s0, 0);
+                        sum += vgetq_lane_f64(s0, 1);
+                        sum += vgetq_lane_f64(s1, 0);
+                        sum += vgetq_lane_f64(s1, 1);
+                    })) + 15 < n16) {
+        for (const int end = i + 16; i < end; i += 4) {
+            sum += ggml_vec_soft_max_f32(4, y + i, x + i, max);
+        }
+    }
+#endif
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
     for (; i + 15 < n; i += 16) {
         __m512 val = ggml_v_expf(_mm512_sub_ps(_mm512_loadu_ps(x + i),
