@@ -9,6 +9,9 @@ on:
       script:
         description: "the script of bench/ to run"
         default: avxvnni
+      trees:
+        description: "full: the branches to build"
+        default: '["qwen4"]'
 
 permissions:
   contents: read
@@ -37,13 +40,14 @@ jobs:
 
   full:
     if: ${{ inputs.script == 'full' }}
-    name: default build of ${{ matrix.tree }}
+    name: default build of ${{ matrix.tree }} ${{ matrix.n }}
     runs-on: windows-2025
     timeout-minutes: 240
     strategy:
       fail-fast: false
       matrix:
-        tree: [qwen4, inkling, deepseek, nemochonk-upstream-1]
+        tree: ${{ fromJSON(inputs.trees) }}
+        n: [1, 2, 3]
     steps:
       - uses: actions/checkout@v6
         with:
