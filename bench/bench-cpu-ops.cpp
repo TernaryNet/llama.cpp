@@ -603,6 +603,31 @@ static ggml_tensor * build_attention(op_inputs & in, ggml_context * cg, int64_t 
     return ggml_flash_attn_ext(cg, q, k, v, mask, 1.0f/sqrtf((float) d_head), 0.0f, 0.0f);
 }
 
+// the same with one tensor for the keys and the values, every query head on one head of them
+static ggml_tensor * build_attention_shared(op_inputs & in, ggml_context * cg, int64_t d_head, int64_t n_head, int64_t n_q, int64_t n_kv) {
+    ggml_tensor * q    = in.add(GGML_TYPE_F32, 0.0f, 1.0f, d_head, n_q, n_head);
+    ggml_tensor * kv   = in.add(GGML_TYPE_F16, 0.0f, 1.0f, d_head, n_kv, 1);
+    ggml_tensor * mask = in.add(GGML_TYPE_F16, 0.0f, 0.0f, n_kv, n_q);
+    std::vector<float> & m = in.values.back();
+    for (int64_t iq = 0; iq < n_q; iq++) {
+        for (int64_t ik = 0; ik < n_kv; ik++) {
+            m[ik + n_kv*iq] = ik > n_kv - n_q + iq ? -INFINITY : 0.0f;
+        }
+    }
+    return ggml_flash_attn_ext(cg, q, kv, kv, mask, 1.0f/sqrtf((float) d_head), 0.0f, 0.0f);
+}
+
+// a chain of small nodes, each a sum over one vector on the result of the node before: beside the arithmetic of one thread
+// a node costs the meeting of all threads after it. The time is the whole chain's
+static ggml_tensor * build_chain(op_inputs & in, ggml_context * cg, int64_t n_nodes, int64_t n_values) {
+    ggml_tensor * x = in.add(GGML_TYPE_F32, 0.0f, 1.0f, n_values);
+    ggml_tensor * y = in.add(GGML_TYPE_F32, 0.0f, 1.0f, n_values);
+    for (int64_t i = 0; i < n_nodes; i++) {
+        x = i % 2 == 0 ? ggml_add(cg, x, y) : ggml_sub(cg, x, y);
+    }
+    return x;
+}
+
 // the gated delta net over n_tok tokens: n_head_v value heads of size d_head and n_head_k key heads; a gate a head
 // and token, or (gate_channel) a gate for every channel of a head
 static ggml_tensor * build_delta_net(op_inputs & in, ggml_context * cg, int64_t d_head, int64_t n_head_k, int64_t n_head_v, int64_t n_tok,
@@ -689,6 +714,11 @@ static void run_ops() {
         { "flash_attn_ext d=256 heads=16/1 q=64 kv=4096 open=2048",  17, 64,  4096, 16, 1, 2048 },
         { "flash_attn_ext d=256 heads=16/1 q=64 kv=8192 open=2048",  17, 64,  8192, 16, 1, 2048 },
         { "flash_attn_ext d=256 heads=16/1 q=64 kv=16384 open=2048", 17, 64, 16384, 16, 1, 2048 },
+        { "flash_attn_ext d=128 heads=32/8 q=512 kv=1024",           16, 512, 1024, 32, 8, 0 },
+        { "flash_attn_ext d=512 heads=64/1 one q=512 kv=640",        19, 512,  640, 64 },
+        { "flash_attn_ext d=512 heads=64/1 one q=512 kv=1024",       19, 512, 1024, 64 },
+        { "flash_attn_ext d=512 heads=64/1 one q=64 kv=1024",        19,  64, 1024, 64 },
+        { "flash_attn_ext d=512 heads=64/1 one q=1 kv=4096",         19,   1, 4096, 64 },
         { "gated_delta_net d=128 heads=32 tok=512",       1, 512,    0 },
         { "gated_delta_net d=128 heads=32 tok=64",        1,  64,    0 },
         { "gated_delta_net d=128 heads=32 tok=16",        1,  16,    0 },
@@ -704,6 +734,10 @@ static void run_ops() {
         { "dsv4_hc_pre 2048x4 tok=512",                   3, 512,    0 },
         { "mul_mat f16 2048x256 tok=512",                 4, 512,    0 },
         { "rms_norm 2048 tok=512",                        5, 512,    0 },
+        // nodes by the values of each
+        { "chain of 1000 sums of 64",                    20, 1000,   64 },
+        { "chain of 1000 sums of 2048",                  20, 1000, 2048 },
+        { "chain of 1000 sums of 5120",                  20, 1000, 5120 },
         // the causal convolution over the tokens, four taps; channels by tokens
         { "ssm_conv 9216 tok=512",                       18, 512, 9216 },
         { "ssm_conv 9216 tok=128",                       18, 128, 9216 },
@@ -749,7 +783,7 @@ static void run_ops() {
         }
         op_inputs in;
         in.ci = new_context(16);
-        ggml_context * cg = new_context(32);
+        ggml_context * cg = new_context(c.kind == 20 ? 32 + (size_t) c.a : 32);
         ggml_tensor * out = nullptr;
         const int64_t n_tok = c.a;
         switch (c.kind) {
@@ -766,6 +800,12 @@ static void run_ops() {
             } break;
             case 17: {
                 out = build_attention(in, cg, 256, c.heads, c.live, c.a, c.b, c.causal);
+            } break;
+            case 19: {
+                out = build_attention_shared(in, cg, 512, c.heads, c.a, c.b);
+            } break;
+            case 20: {
+                out = build_chain(in, cg, c.a, c.b);
             } break;
             case 1: {
                 out = build_delta_net(in, cg, 128, 16, 32, n_tok, false);

@@ -101,6 +101,11 @@ jobs:
               sudo apt-get update
               sudo apt-get install -y --no-install-recommends "$CC"
             fi
+            # clang's OpenMP runtime, for the builds that ask for it (without it a clang build uses ggml's own threads)
+            if [ "$CC" = clang ] && [[ "$CMAKE_ARGS_ALL $VARIANTS" == *BENCH_LIBOMP* ]]; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends libomp-dev
+            fi
           fi
           "$CC" --version
           cmake --version

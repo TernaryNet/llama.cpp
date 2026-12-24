@@ -27,6 +27,9 @@ if (NOT DEFINED GGML_LLAMAFILE)
     set(GGML_LLAMAFILE_DEFAULT ON)
 endif()
 
+# read by the workflow alone: whether it installs clang's OpenMP runtime
+set(BENCH_LIBOMP OFF CACHE BOOL "clang builds with LLVM's OpenMP")
+
 add_subdirectory("${GGML_DIR}" ggml)
 
 add_executable(bench-cpu-ops bench-cpu-ops.cpp probe-i8mm.cpp)
