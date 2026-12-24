@@ -1296,11 +1296,17 @@ static inline int32x4_t start_get(const start_s32 & s) {
 
 // The weights of a product with few columns come from memory, and the prefetchers of a Neoverse core bring them slower than
 // the kernels take them. So the kernels of the 5-bit types and of the base-3 types of one part ask for them AHEAD bytes
-// before they read them, or one round of a block's groups before, into L2. The requests go out a quarter of a sub-block
-// with each chunk: all its lines at once cost more than they bring. U27_1 out of 0.5 GB on Neoverse N2: 1.45 times as fast
-// with one column, 1.3 with two, 1.2 with four, 1.1 to 1.3 with 8 to 64; on V3 1.0 to 1.08 with one, 1.2 to 1.3 with two,
-// 1.15 to 1.2 with four. 4 to 32 KB ahead are equally good. (The types of several parts read theirs 400 bytes apart, which
-// brings the next lines by itself; Apple's cores read one stream faster on their own.)
+// before they read them, or one round of a block's groups before. The requests go out a quarter of a sub-block with each
+// chunk: all its lines at once cost more than they bring. U27_1 out of 0.5 GB on Neoverse N2: 1.45 times as fast with one
+// column, 1.3 with two, 1.2 with four, 1.1 to 1.3 with 8 to 64; on V3 1.0 to 1.08 with one, 1.2 to 1.3 with two, 1.15 to
+// 1.2 with four. 4 to 32 KB ahead are equally good. (The types of several parts read theirs 400 bytes apart, which brings
+// the next lines by itself; Apple's cores read one stream faster on their own.)
+// A thread that reads one group after the other (one column, or a few of short rows: group_block) asks for them into the
+// third level cache. Into the second they come no faster, and there they push out what the core uses again, such as the
+// small tensors between the products of a token: on the N2 (1 MB), after 2 MB of weights, a line out of 512 KB of other
+// data took 23 to 28 ns with one thread and 27 to 29 with four, against 5 to 6 and 9 to 11 with the requests into the
+// third level or with none. Groups side by side are asked for into the second level: from the third they were 3 to 6 %
+// slower on the N2, and 5 to 8 % where the weights were in that cache already.
 #ifndef FORK_NEON_AHEAD
 #if defined(__APPLE__)
 #define FORK_NEON_AHEAD 0
@@ -1318,27 +1324,36 @@ struct read_order {
     const uint8_t * then;
 };
 
-// The requests that go with one sub-block: K lines with each chunk, the others before the first
-template <int NPARTS, size_t SB_BYTES>
+// The requests that go with one sub-block: K lines with each chunk, the others before the first. COLUMN: from a kernel
+// for one column
+template <int NPARTS, size_t SB_BYTES, bool COLUMN = false>
 struct ask_lines {
     static constexpr bool ON = AHEAD > 0 && (NPARTS == U5 || NPARTS == 1);
     static constexpr int  N  = (SB_BYTES + 63)/64, K = N/4;
     const uint8_t * p;  // where the sub-block is that comes so much later; not known: the one at hand
+    const bool one;     // one group after the other
 
-    FORK_INLINE ask_lines(const read_order & o, const uint8_t * sb, int64_t s) : p(sb) {
+    FORK_INLINE ask_lines(const read_order & o, const uint8_t * sb, int64_t s) : p(sb), one(COLUMN || o.nb == 1) {
         if constexpr (ON) {
             constexpr int64_t n = (AHEAD + SB_BYTES - 1)/SB_BYTES*SB_BYTES;
-            const uint8_t * q = o.nb == 1 ? sb + n : sb + SB_BYTES + (s + 1 < o.nsub ? 0 : (o.nb - 1)*o.gbytes);
+            const uint8_t * q = one ? sb + n : sb + SB_BYTES + (s + 1 < o.nsub ? 0 : (o.nb - 1)*o.gbytes);
             p = q < o.end ? q : o.then != nullptr ? o.then + (q - o.end) : sb;
-            for (int i = 4*K; i < N; i++) {
-                __builtin_prefetch(p + 64*i, 0, 2);
-            }
+            ask(4*K, N);
         }
     }
     FORK_INLINE void operator()(int c) const {
         if constexpr (ON) {
-            for (int i = 0; i < K; i++) {
-                __builtin_prefetch(p + 64*(K*c + i), 0, 2);
+            ask(K*c, K*(c + 1));
+        }
+    }
+    FORK_INLINE void ask(int i, int end) const {
+        if (one) {
+            for (; i < end; i++) {
+                __builtin_prefetch(p + 64*i, 0, 1);  // prfm pldl3keep
+            }
+        } else {
+            for (; i < end; i++) {
+                __builtin_prefetch(p + 64*i, 0, 2);  // prfm pldl2keep
             }
         }
     }
@@ -2262,7 +2277,7 @@ static FORK_NOINLINE void group_dot1_u5_neon(const uint8_t * grp, int64_t nsub, 
     }
     for (int64_t s = 0; s < nsub; s++) {
         const uint8_t * sb = grp + s*SB_BYTES;
-        const ask_lines<U5, SB_BYTES> ask(order, sb, s);
+        const ask_lines<U5, SB_BYTES, true> ask(order, sb, s);
         float32x4_t D[2][4];
         sub_scales_neon<SCALE>(sb, D);
         float32x4_t fsum[4];
@@ -2338,18 +2353,26 @@ FORK_TILE_FN void decode_sub(const uint8_t * sb, CODES & W, const ASK & ask) {
 template <int NPARTS, int SCALE>
 static FORK_NOINLINE void group_dot1_neon(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out, const read_order & order) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
-    column_dot<SCALE> S;
+    // (the sums are values of this function: in the struct GCC kept them in memory between the sub-blocks)
+    float32x4_t acc[4];
     for (int k = 0; k < 4; k++) {
-        S.acc[k]  = zero_f32();
-        S.fsum[k] = zero_f32();
+        acc[k] = zero_f32();
     }
     for (int64_t s = 0; s < nsub; s++) {
+        column_dot<SCALE> S;
         S.sb = grp + s*SB_BYTES;
         S.a  = act + 4*s;
-        decode_sub<NPARTS, SCALE>(S.sb, S, ask_lines<NPARTS, SB_BYTES>(order, S.sb, s));
+        for (int k = 0; k < 4; k++) {
+            S.acc[k]  = acc[k];
+            S.fsum[k] = zero_f32();
+        }
+        decode_sub<NPARTS, SCALE>(S.sb, S, ask_lines<NPARTS, SB_BYTES, true>(order, S.sb, s));
+        for (int k = 0; k < 4; k++) {
+            acc[k] = S.acc[k];
+        }
     }
     for (int k = 0; k < 4; k++) {
-        vst1q_f32(out + 4*k, S.acc[k]);
+        vst1q_f32(out + 4*k, acc[k]);
     }
 }
 
