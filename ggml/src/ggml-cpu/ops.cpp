@@ -12686,6 +12686,49 @@ void ggml_compute_forward_dsv4_hc_post(
     }
 }
 
+// ggml_vec_expert_sum_f32
+
+// a product as it is, rounded: the compiler may join it with the add that follows it in a fused multiply-add
+#if defined(GGML_MADD_VEC) && defined(__GNUC__) && defined(__x86_64__)
+#define GGML_F32_VEC_ROUNDED(v) __asm__("" : "+v"(v))
+#elif defined(GGML_MADD_VEC) && defined(__GNUC__) && defined(__aarch64__)
+#define GGML_F32_VEC_ROUNDED(v) __asm__("" : "+w"(v))
+#endif
+
+// y = x[0]*w[0] + x[1]*w[1] + ...: n_exp rows of n floats, xb bytes apart, with a weight each, wb bytes apart. Each product is
+// rounded, then added in the rows' order.
+void ggml_vec_expert_sum_f32(
+        const int64_t n, const int64_t n_exp, float * GGML_RESTRICT y, const char * x, const size_t xb, const char * w, const size_t wb) {
+    int64_t i = 0;
+#if defined(GGML_F32_VEC_ROUNDED)
+    for (; i + 4*GGML_F32_EPR <= n; i += 4*GGML_F32_EPR) {
+        GGML_F32_VEC sum[4] = { GGML_F32_VEC_ZERO, GGML_F32_VEC_ZERO, GGML_F32_VEC_ZERO, GGML_F32_VEC_ZERO };
+        for (int64_t e = 0; e < n_exp; ++e) {
+            const float *      xe = (const float *) (x + e*xb) + i;
+            const GGML_F32_VEC we = GGML_F32_VEC_SET1(*(const float *) (w + e*wb));
+            for (int k = 0; k < 4; ++k) {
+                GGML_F32_VEC prod = GGML_F32_VEC_MUL(GGML_F32_VEC_LOAD(xe + k*GGML_F32_EPR), we);
+                GGML_F32_VEC_ROUNDED(prod);
+                sum[k] = e == 0 ? prod : GGML_F32_VEC_ADD(sum[k], prod);
+            }
+        }
+        for (int k = 0; k < 4; ++k) {
+            GGML_F32_VEC_STORE(y + i + k*GGML_F32_EPR, sum[k]);
+        }
+    }
+#endif
+    // the rest of the row, or all of it: the products by a function of its own
+    float prod[GGML_DSV4_HC_PIECE];
+    for (; i < n; i += GGML_DSV4_HC_PIECE) {
+        const int64_t m = std::min<int64_t>(GGML_DSV4_HC_PIECE, n - i);
+        ggml_dsv4_hc_mul(m, y + i, (const float *) x + i, *(const float *) w);
+        for (int64_t e = 1; e < n_exp; ++e) {
+            ggml_dsv4_hc_mul(m, prod, (const float *) (x + e*xb) + i, *(const float *) (w + e*wb));
+            ggml_vec_acc_f32(m, y + i, prod);
+        }
+    }
+}
+
 // ggml_compute_forward_top_k_mask
 
 void ggml_compute_forward_top_k_mask(

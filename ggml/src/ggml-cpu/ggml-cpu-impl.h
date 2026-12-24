@@ -3,6 +3,7 @@
 // GGML CPU internal header
 
 #include "ggml.h"
+#include "ggml-cpu.h" // fork: struct ggml_cplan
 #include "ggml-impl.h"
 
 #include <stdlib.h> // load `stdlib.h` before other headers to work around MinGW bug: https://sourceforge.net/p/mingw-w64/bugs/192/
@@ -32,6 +33,9 @@ struct ggml_compute_params {
     bool keep_skipped;
 };
 
+// fork: ggml_graph_plan; without fused, the work buffer is not made larger for the steps that take several nodes
+// (ggml_cpu_extra_fused_size), which are then computed one by one
+struct ggml_cplan ggml_graph_plan_ext(const struct ggml_cgraph * cgraph, int n_threads, struct ggml_threadpool * threadpool, bool fused);
 
 #if defined(_MSC_VER) && !defined(__clang__)
 
