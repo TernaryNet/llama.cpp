@@ -234,6 +234,8 @@ extern "C" {
     typedef void                         (*ggml_backend_set_n_threads_t)(ggml_backend_t backend, int n_threads);
     // Get additional buffer types provided by the device (returns a NULL-terminated array)
     typedef ggml_backend_buffer_type_t * (*ggml_backend_dev_get_extra_bufts_t)(ggml_backend_dev_t device);
+    // Get the buffer type of host memory that the ops of the device read and write in place (NULL if there is none)
+    typedef ggml_backend_buffer_type_t   (*ggml_backend_dev_direct_buffer_type_t)(ggml_backend_dev_t device);
     // Preprocess a graph before scheduling, e.g. to prefetch supports_op results for all nodes so that later calls are cheap
     typedef void                         (*ggml_backend_dev_graph_preprocess_t)(ggml_backend_dev_t device, const struct ggml_cgraph * graph);
     // Set the abort callback for the backend
