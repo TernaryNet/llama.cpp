@@ -333,6 +333,28 @@ void bench_parts(const char * label) {
 #endif
         PARTS_KEEP(g.acc);
     }));
+#if defined(FORK_PAIR_TILE) && FORK_PAIR_TILE
+    // the same tile in assembly, with loads of register pairs: two column pairs, then three (and a last two)
+    memset(g.acc, 0, sizeof(g.acc));
+    parts_line(label, "tile by row pair, assembly, 2 pairs, 32 column pairs", parts_cycles(32*4, [&] {
+        for (int p = 0; p < 32; p += 2) {
+            pair_tile_2x4<false>(g.Wo, 0, g.pairs + 4*p, g.Dp, (float (*)[2*ROWS]) g.acc[2*p]);
+            pair_tile_2x4<false>(g.Wo, 4, g.pairs + 4*p, g.Dp, (float (*)[2*ROWS]) g.acc[2*p]);
+        }
+        PARTS_KEEP(g.acc);
+    }));
+    memset(g.acc, 0, sizeof(g.acc));
+    parts_line(label, "tile by row pair, assembly, 3 pairs, 32 column pairs", parts_cycles(32*4, [&] {
+        int p = 0;
+        for (; p < 30; p += 3) {
+            pair_tile_3x4<false>(g.Wo, 0, g.pairs + 4*p, g.Dp, (float (*)[2*ROWS]) g.acc[2*p]);
+            pair_tile_3x4<false>(g.Wo, 4, g.pairs + 4*p, g.Dp, (float (*)[2*ROWS]) g.acc[2*p]);
+        }
+        pair_tile_2x4<false>(g.Wo, 0, g.pairs + 4*p, g.Dp, (float (*)[2*ROWS]) g.acc[2*p]);
+        pair_tile_2x4<false>(g.Wo, 4, g.pairs + 4*p, g.Dp, (float (*)[2*ROWS]) g.acc[2*p]);
+        PARTS_KEEP(g.acc);
+    }));
+#endif
     parts_line(label, "store a pair's 16 rows, a pair", parts_cycles(32, [&] {
         for (int p = 0; p < 32; p++) {
             pair_store_neon(g.acc[2*p], g.o[2*p], g.o[2*p + 1]);
