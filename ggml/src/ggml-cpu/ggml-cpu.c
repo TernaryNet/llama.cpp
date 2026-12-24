@@ -3054,12 +3054,7 @@ struct ggml_cplan ggml_graph_plan(
                     } break;
                 case GGML_OP_DEPTH_MIX:
                     {
-                        // the normalized states and their transpose, the scores, a softmax row per thread
-                        const int64_t d = node->ne[0];
-                        const int64_t Q = node->ne[1];
-                        const int64_t T = node->ne[2];
-                        const int64_t k = ggml_get_op_params_i32(node, 2);
-                        cur = sizeof(float)*(2*d*k*T + k*Q*T + (k + CACHE_LINE_SIZE_F32)*n_tasks) + 3*CACHE_LINE_SIZE;
+                        cur = ggml_compute_forward_depth_mix_work_size(node, n_tasks);
                     } break;
                 case GGML_OP_SOFT_MAX:
                 case GGML_OP_ROPE:

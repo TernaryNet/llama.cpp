@@ -5,10 +5,12 @@
 // every backend that implements the ops (e.g. -b CUDA0), at T = 1 and T = 512.
 //
 // DEPTH_MIX is gated on a float64 reference instead (FUSE_SPEC.md section 6.3): a case passes when the op is within
-// 2e-6 of max(1, max |ref|) of a float64 mix computed on the host from the same inputs, by the op's formula, and, on the
-// CPU backend only, the op also equals the chain bit for bit. Elsewhere the op-vs-chain difference is printed as
-// information, with the chain's own error against float64 next to it; it never fails a case (with the op within its
-// budget, a larger difference is the chain's error: |op - chain| <= |op - ref| + |chain - ref|).
+// 2e-6 of max(1, max |ref|) of a float64 mix computed on the host from the same inputs, by the op's formula. The
+// op-vs-chain difference is printed as information, with the chain's own error against float64 next to it; it never
+// fails a case (with the op within its budget, a larger difference is the chain's error: |op - chain| <= |op - ref| +
+// |chain - ref|). On the CPU a token's mix also has the same bits alone and in a batch (the depth_mix cases by token).
+//
+// On the CPU every op also gives the same bits at 1, 3 and 4 threads.
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -37,7 +39,7 @@ struct fuse_case {
     double      tol;              // 0: bit for bit, else max |diff| <= tol*max(1, max |ref|)
     double      tol_other = -1.0; // on a backend other than the CPU, if >= 0 (ops that are exact on the CPU only)
     // >= 0: the gate is the op against ref(), max |op - ref| <= ref_tol*max(1, max |ref|), on every backend; the chain
-    // comparison (tol) then gates on the CPU backend only and is information elsewhere
+    // comparison is information then
     double      ref_tol = -1.0;
     std::function<ggml_tensor *(ggml_context *, bool)> build;
     std::function<void(ggml_tensor *, std::mt19937 &)> init; // fills one input tensor
@@ -99,6 +101,21 @@ static bool run_case(ggml_backend_t backend, const fuse_case & c, bool verbose) 
     std::vector<float> a = run(out_old);
     std::vector<float> b = run(out_new);
 
+    bool ok_threads = true;
+    if (is_cpu) {
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        auto set_n_threads = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
+        for (int n_threads : {1, 3}) {
+            set_n_threads(backend, n_threads);
+            const std::vector<float> x = run(out_new);
+            if (memcmp(x.data(), b.data(), b.size()*sizeof(float)) != 0) {
+                printf("  %-60s FAIL  other bits with %d threads than with %d\n", c.name.c_str(), n_threads, GGML_DEFAULT_N_THREADS);
+                ok_threads = false;
+            }
+        }
+        set_n_threads(backend, GGML_DEFAULT_N_THREADS);
+    }
+
     size_t n_diff = 0, n_nan = 0;
     double max_abs = 0.0, max_ref = 0.0;
     for (size_t i = 0; i < a.size(); ++i) {
@@ -137,20 +154,18 @@ static bool run_case(ggml_backend_t backend, const fuse_case & c, bool verbose) 
             r_max   = std::max(r_max, fabs(r[i]));
         }
         const double budget = c.ref_tol*std::max(1.0, r_max);
-        const bool   ok_ref = e_op <= budget;
-        const bool   ok     = ok_ref && (!is_cpu || ok_chain);
+        const bool   ok     = e_op <= budget && ok_threads;
         const char * side   = n_diff == 0 ? "bit for bit" :
                               e_chain > e_op ? "the chain is the less accurate side" : "the op is the less accurate side";
         printf("  %-60s %s  %zu values: op vs float64 max |err| %.3g (gate %.3g = %.0e of max(1, max |ref| %.3g)); "
-               "chain vs float64 %.3g; op vs chain %zu differ, max |diff| %.3g: %s (%s)\n",
-                c.name.c_str(), ok ? "OK  " : "FAIL", a.size(), e_op, budget, c.ref_tol, r_max, e_chain, n_diff, max_abs,
-                side, is_cpu ? "on the CPU: bit for bit required" : "information");
+               "chain vs float64 %.3g; op vs chain %zu differ, max |diff| %.3g: %s (information)\n",
+                c.name.c_str(), ok ? "OK  " : "FAIL", a.size(), e_op, budget, c.ref_tol, r_max, e_chain, n_diff, max_abs, side);
         ggml_backend_buffer_free(buf);
         ggml_free(ctx);
         return ok;
     }
 
-    const bool ok = ok_chain;
+    const bool ok = ok_chain && ok_threads;
     printf("  %-60s %s  %zu values, %zu differ (max |diff| %.3g, max |ref| %.3g)%s\n", c.name.c_str(), ok ? "OK  " : "FAIL",
             a.size(), n_diff, max_abs, max_ref, tol == 0.0 ? ", bit for bit" : "");
 
@@ -323,6 +338,28 @@ static void add_clip_cases(std::vector<fuse_case> & cases) {
             }
         }
     }
+
+    // the chain adds the squares up in order: the first two end halfway between two floats, and each of the others is lost
+    // then. In another order these add up, and the sum rounds to the other float
+    fuse_case c;
+    c.name = "clip_rows a sum halfway between two floats";
+    c.op = "CLIP_ROWS";
+    c.tol = 0.0;
+    c.tol_other = 1e-6;
+    auto x = std::make_shared<ggml_tensor *>();
+    c.build = [=](ggml_context * ctx, bool fused) -> ggml_tensor * {
+        if (!fused) {
+            *x = input(ctx, GGML_TYPE_F32, {4096, 1, 1}, "x");
+        }
+        return fused ? ggml_clip_rows(ctx, *x, nullptr, nullptr, 6.5f, 1e-6f) : clip_chain(ctx, *x, nullptr, 6.5f, nullptr);
+    };
+    c.init = [=](ggml_tensor * t, std::mt19937 &) {
+        std::vector<float> v(ggml_nelements(t), 0x1p-21f);
+        v[0] = 64.02734375f;
+        v[1] = 0x1p-6f;
+        ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+    };
+    cases.push_back(c);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -453,10 +490,10 @@ static void add_short_conv_state_cases(std::vector<fuse_case> & cases) {
 
 // ---------------------------------------------------------------------------------------------------------------------
 // DEPTH_MIX: mix() of src/models/inkling2.cpp, gated on a float64 mix (the rule at the top of this file): the op within
-// 2e-6 of max(1, max |ref|), on the CPU also bit for bit with the chain (the CPU op runs the chain's kernels). The
-// chain is information elsewhere: on CUDA its cuBLAS handles run in TF32 tensor-core math (common.cuh:1653), and the
-// Q = 4 scores matmul at T = 1 takes a TF32 kernel, about 1e-3 relative; the op is fp32 throughout. Calibration on the
-// CPU: the f32 op and chain err by at most 1.4e-6 at max |ref| 1.8 over these cases
+// 2e-6 of max(1, max |ref|). The chain is information: on CUDA its cuBLAS handles run in TF32 tensor-core math
+// (common.cuh:1653), and the Q = 4 scores matmul at T = 1 takes a TF32 kernel, about 1e-3 relative; the op is fp32
+// throughout. On the CPU the chain's matmuls sum in the order of the kernel that fits their shape, the op in one order.
+// Calibration on the CPU: the f32 op and chain err by at most 1.4e-6 at max |ref| 1.8 over these cases
 static ggml_tensor * mix_chain(ggml_context * ctx, const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
     const int64_t n_embd = cur->ne[0], n_tokens = cur->ne[1];
     ggml_tensor * states = ggml_reshape_3d(ctx, cur, n_embd, 1, n_tokens);
@@ -482,11 +519,14 @@ static std::vector<float> get_f32(ggml_tensor * t) {
 
 static void add_depth_mix_cases(std::vector<fuse_case> & cases) {
     const int64_t d = 2304;
-    for (int64_t T : {1, 7, 512}) {
+    // (T = 7 also with scores of hundreds, whose exponentials are finite only relative to the largest one)
+    for (int64_t T_case : {1, 7, -7, 512}) {
         for (int64_t k : {1, 2, 3, 5}) {
             for (int64_t Q : {1, 3, 4}) {
+                const int64_t T     = std::abs(T_case);
+                const float   q_max = T_case < 0 ? 800.0f : 4.0f;
                 fuse_case c;
-                c.name = "depth_mix k=" + std::to_string(k) + ", Q=" + std::to_string(Q) + ", T=" + std::to_string(T);
+                c.name = "depth_mix k=" + std::to_string(k) + ", Q=" + std::to_string(Q) + ", T=" + std::to_string(T) + (T_case < 0 ? ", large scores" : "");
                 c.op = "DEPTH_MIX";
                 c.tol = 0.0;
                 c.ref_tol = 2e-6;
@@ -511,8 +551,8 @@ static void add_depth_mix_cases(std::vector<fuse_case> & cases) {
                 };
                 c.init = [=](ggml_tensor * t, std::mt19937 & gen) {
                     if (strcmp(t->name, "query") == 0) {
-                        // scores of a few units: a softmax that is far from flat
-                        fill_uniform(t, gen, -4.0f, 4.0f);
+                        // scores of a few units (or hundreds): a softmax that is far from flat
+                        fill_uniform(t, gen, -q_max, q_max);
                     } else {
                         // states of different sizes (the rms norm takes it out)
                         const float s = 0.5f + (float) (t->name[5] - '0');
@@ -581,6 +621,50 @@ static void add_depth_mix_cases(std::vector<fuse_case> & cases) {
     }
 }
 
+// the op on T tokens against the op on each of them alone: bit for bit on the CPU
+static void add_depth_mix_token_cases(std::vector<fuse_case> & cases) {
+    const int64_t d = 2304;
+    for (int64_t T : {2, 9, 33}) {
+        for (int64_t k : {2, 5}) {
+            for (int64_t Q : {1, 3, 4}) {
+                fuse_case c;
+                c.name = "depth_mix by token k=" + std::to_string(k) + ", Q=" + std::to_string(Q) + ", T=" + std::to_string(T);
+                c.op = "DEPTH_MIX";
+                c.tol = 0.0;
+                c.tol_other = 4e-6;
+                auto st = std::make_shared<std::vector<ggml_tensor *>>();
+                c.build = [=](ggml_context * ctx, bool fused) -> ggml_tensor * {
+                    if (!fused) {
+                        st->clear();
+                        for (int64_t j = 0; j < k; ++j) {
+                            st->push_back(input(ctx, GGML_TYPE_F32, {d, T}, "state"));
+                        }
+                        st->push_back(input(ctx, GGML_TYPE_F32, {d, Q}, "query"));
+                    }
+                    ggml_tensor * query = (*st)[k];
+                    if (fused) {
+                        return ggml_depth_mix(ctx, st->data(), (int) k, query, 1e-6f, 1.0f/sqrtf(d));
+                    }
+                    ggml_tensor * res = nullptr;
+                    for (int64_t t = 0; t < T; ++t) {
+                        std::vector<ggml_tensor *> states;
+                        for (int64_t j = 0; j < k; ++j) {
+                            states.push_back(ggml_view_2d(ctx, (*st)[j], d, 1, (*st)[j]->nb[1], t*(*st)[j]->nb[1]));
+                        }
+                        ggml_tensor * y = ggml_depth_mix(ctx, states.data(), (int) k, query, 1e-6f, 1.0f/sqrtf(d));
+                        res = res ? ggml_concat(ctx, res, y, 2) : y;
+                    }
+                    return res;
+                };
+                c.init = [=](ggml_tensor * t, std::mt19937 & gen) {
+                    fill_uniform(t, gen, strcmp(t->name, "query") == 0 ? -4.0f : -1.0f, strcmp(t->name, "query") == 0 ? 4.0f : 1.0f);
+                };
+                cases.push_back(c);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // SITU: the LLM_FFN_SITU case of build_moe_ffn (src/llama-graph.cpp) on the merged gate_up output, then build_rot's
 // sign flip (Inkling's down rotation)
@@ -603,19 +687,21 @@ static ggml_tensor * situ_chain(ggml_context * ctx, ggml_tensor * gate_up, float
 
 static void add_situ_cases(std::vector<fuse_case> & cases) {
     const int64_t n_ff = 1152, n_used = 8;
-    const float   beta = 4.0f;
-    for (int64_t T : {1, 7, 512}) {
+    // (T = 7 also with a beta that is not a power of two: the order of the products shows in the last bits)
+    for (int64_t T : {1, 7, -7, 512}) {
         for (float lb : {25.0f, 0.0f}) {
             for (bool with_signs : {true, false}) {
+                const float   beta = T < 0 ? 3.0f : 4.0f;
+                const int64_t n_t  = std::abs(T);
                 fuse_case c;
-                c.name = "situ T=" + std::to_string(T) + (lb > 0.0f ? ", lb 25" : ", lb 0 (up as is)") + (with_signs ? ", signs" : "");
+                c.name = "situ T=" + std::to_string(n_t) + ", beta " + std::to_string((int) beta) + (lb > 0.0f ? ", lb 25" : ", lb 0 (up as is)") + (with_signs ? ", signs" : "");
                 c.op = "SITU";
                 c.tol = 0.0;
                 auto st = std::make_shared<std::vector<ggml_tensor *>>();
                 c.build = [=](ggml_context * ctx, bool fused) -> ggml_tensor * {
                     if (!fused) {
                         st->clear();
-                        st->push_back(input(ctx, GGML_TYPE_F32, {2*n_ff, n_used, T}, "gate_up"));
+                        st->push_back(input(ctx, GGML_TYPE_F32, {2*n_ff, n_used, n_t}, "gate_up"));
                         st->push_back(with_signs ? input(ctx, GGML_TYPE_F32, {n_ff}, "signs") : nullptr);
                     }
                     ggml_tensor * gu = (*st)[0], * signs = (*st)[1];
@@ -1163,6 +1249,7 @@ int main(int argc, char ** argv) {
     add_clip_cases(cases);
     add_short_conv_cases(cases);
     add_depth_mix_cases(cases);
+    add_depth_mix_token_cases(cases);
     add_situ_cases(cases);
     add_control_cases(cases);
     add_rms_norm_cat_shape_cases(cases);
