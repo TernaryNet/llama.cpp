@@ -193,6 +193,85 @@ static std::vector<double> reference(ggml_type type, const std::vector<uint8_t> 
     return out;
 }
 
+// products with plain weights in forms that a repacked one does not have, against the reference kernels (use_ref): each output within
+// 1e-10 of its length squared
+enum plain_form { PLAIN_BF16, PLAIN_ID_BF16, PLAIN_X_4D, PLAIN_W_4D, PLAIN_EVERY_2ND, PLAIN_PREFIX, PLAIN_ROWS_7, PLAIN_ROWS_17, PLAIN_FORMS };
+static const char * plain_form_names[PLAIN_FORMS] = {
+    "BF16 activations", "experts, BF16 activations", "4-D activations", "4-D weights", "every second row", "a prefix of the rows' weights", "7 rows", "17 rows",
+};
+
+static result plain_form_case(ggml_backend_t backend, ggml_type type, int64_t K, plain_form form, std::mt19937 & rng) {
+    result res;
+    ggml_init_params ip = { 16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_context * ctx_g = ggml_init(ip);
+    const int64_t M = form == PLAIN_ROWS_7 ? 7 : form == PLAIN_ROWS_17 ? 17 : 48;
+    const bool id = form == PLAIN_ID_BF16;
+    ggml_tensor * w = ggml_new_tensor_4d(ctx, type, K, form == PLAIN_EVERY_2ND ? 2*M : M, id ? 5 : form == PLAIN_W_4D ? 2 : 1, form == PLAIN_W_4D ? 2 : 1);
+    ggml_tensor * x = ggml_new_tensor_4d(ctx, form == PLAIN_BF16 || id ? GGML_TYPE_BF16 : GGML_TYPE_F32, K, id ? 1 : 3,
+                                         id ? 4 : form == PLAIN_X_4D || form == PLAIN_W_4D ? 2 : 1, form == PLAIN_X_4D || form == PLAIN_W_4D ? 2 : 1);
+    ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 4);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    std::vector<uint8_t> wd(ggml_nbytes(w));
+    fill_weights(wd, type, 0, rng);
+    memcpy(w->data, wd.data(), wd.size());
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (int64_t i = 0; i < ggml_nelements(x); i++) {
+        const float v = nd(rng);
+        if (x->type == GGML_TYPE_BF16) {
+            ((ggml_bf16_t *) x->data)[i] = ggml_fp32_to_bf16(v);
+        } else {
+            ((float *) x->data)[i] = v;
+        }
+    }
+    for (int i = 0; i < 8; i++) {
+        ((int32_t *) ids->data)[i] = i == 3 ? -1 : (int32_t) (rng() % 5);
+    }
+    ggml_tensor * a = form == PLAIN_EVERY_2ND ? ggml_view_2d(ctx_g, w, K, M, 2*w->nb[1], 0) :
+                      form == PLAIN_PREFIX    ? ggml_view_2d(ctx_g, w, ggml_blck_size(type), M, w->nb[1], 0) : w;
+    ggml_tensor * b = form == PLAIN_PREFIX    ? ggml_view_2d(ctx_g, x, ggml_blck_size(type), 3, x->nb[1], 0) : x;
+    ggml_tensor * out = id ? ggml_mul_mat_id(ctx_g, a, b, ids) : ggml_mul_mat(ctx_g, a, b);
+    ggml_cgraph * gf = ggml_new_graph(ctx_g);
+    ggml_build_forward_expand(gf, out);
+    ggml_backend_buffer_t buf_g = ggml_backend_alloc_ctx_tensors(ctx_g, backend);
+    std::vector<float> v[2];
+    for (int ref = 0; ref < 2; ref++) {
+        memset(out->data, 0xFF, ggml_nbytes(out));
+        ggml_backend_cpu_set_use_ref(backend, ref == 1);
+        ggml_backend_graph_compute(backend, gf);
+        v[ref].assign((const float *) out->data, (const float *) out->data + ggml_nelements(out));
+    }
+    ggml_backend_cpu_set_use_ref(backend, false);
+    res.ok = true;
+    for (size_t r = 0; r < v[0].size(); r += (size_t) M) {
+        double num = 0.0, den = 0.0;
+        for (size_t i = r; i < r + (size_t) M; i++) {
+            num += ((double) v[0][i] - v[1][i])*((double) v[0][i] - v[1][i]);
+            den += (double) v[1][i]*v[1][i];
+        }
+        res.nmse = std::max(res.nmse, den > 0 ? num/den : num);
+        res.ok = res.ok && std::isfinite(num) && num <= NMSE_TOL*(den > 0 ? den : 1.0);
+    }
+    ggml_backend_buffer_free(buf_g);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx_g);
+    ggml_free(ctx);
+    return res;
+}
+
+// whether plain weights of the type take the repack's kernels too, 16 rows at a time, and so give the same bits as repacked ones
+static bool plain_rows(ggml_type type) {
+#if defined(__x86_64__) || defined(_M_X64)
+    return type != GGML_TYPE_T3_4 && type != GGML_TYPE_U9_2;
+#elif defined(__aarch64__)
+    (void) type;
+    return true;
+#else
+    (void) type;
+    return false;
+#endif
+}
+
 // one case: a weight tensor [K, M, E] (E = 0: MUL_MAT on [K, M]), the same op on a repacked and a plain copy
 static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K,
                        int64_t M, int64_t E, int64_t n_used, int64_t ne11, int64_t ntok, bool scale, std::mt19937 & rng,
@@ -333,6 +412,10 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
         const std::vector<double> ref = reference(type, w, K, M, E, bv, ne11, ntok*opts.batch, n_used, iv, sv, mag);
         res.nmse = std::max(nmse_of(vr, ref, mag), nmse_of(vp, ref, mag));
         res.ok = accepted && canary_ok && res.nmse <= NMSE_TOL;
+        if (plain_rows(type) && M >= 16 && memcmp(vr.data(), vp.data(), vr.size()*sizeof(float)) != 0) {
+            printf("  the plain weights' output has other bits than the repacked ones'\n");
+            res.ok = false;
+        }
         if (opts.exact) {
             // one wrong weight in one output passes the nmse limit at large K; here every output is exact
             for (size_t i = 0; i < vr.size() && res.ok; i++) {
@@ -616,6 +699,10 @@ static result grouped_case(ggml_backend_t backend, ggml_backend_buffer_type_t re
         }
         res.nmse = std::max(nmse_of(vr, ref, mag), nmse_of(vp, ref, mag));
         res.ok = accepted && canary_ok && res.nmse <= NMSE_TOL;
+        if (plain_rows(type) && M >= 16 && memcmp(vr.data(), vp.data(), vr.size()*sizeof(float)) != 0) {
+            printf("  the plain weights' output has other bits than the repacked ones'\n");
+            res.ok = false;
+        }
         if (opts.exact) {
             for (size_t i = 0; i < vr.size() && res.ok; i++) {
                 if ((double) vr[i] != ref[i] || (double) vp[i] != ref[i]) {
@@ -1081,6 +1168,15 @@ int main(int argc, char ** argv) {
                 // two columns a token, read by the slots in turn
                 record(("MUL_MAT_ID tok=9 ne11=2 M=48" + th).c_str(),
                        run_case(backend, repack_buft, tc.type, tc.K, 48, 6, 4, 2, 9, false, rng, o));
+            }
+            ggml_backend_cpu_set_n_threads(backend, 4);
+        }
+        // plain weights in forms of their own
+        for (int f = 0; f < PLAIN_FORMS; f++) {
+            for (int nth : {1, 4}) {
+                ggml_backend_cpu_set_n_threads(backend, nth);
+                record((std::string("plain weights, ") + plain_form_names[f] + ", " + std::to_string(nth) + " threads").c_str(),
+                       plain_form_case(backend, tc.type, tc.K, (plain_form) f, rng));
             }
             ggml_backend_cpu_set_n_threads(backend, 4);
         }
