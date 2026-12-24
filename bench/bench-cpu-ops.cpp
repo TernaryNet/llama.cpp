@@ -337,8 +337,12 @@ static void run_product(const product & p, ggml_backend_buffer_type_t repack) {
     // the matrices of the weight: an expert each, a group each, or one
     const int64_t n_mat = p.n_expert ? p.n_expert : p.n_group;
     ggml_tensor * w = n_mat ? ggml_new_tensor_3d(cw, p.type, p.n_in, p.n_out, n_mat) : ggml_new_tensor_2d(cw, p.type, p.n_in, p.n_out);
-    // float weights have no repacked form: they stay in a plain buffer
+    // float weights have no repacked form: they stay in a plain buffer. -DBENCH_DEFS=BENCH_PLAIN=1: all weights do
+#ifdef BENCH_PLAIN
+    const bool plain = true;
+#else
     const bool plain = p.plain || is_float_type(p.type);
+#endif
     ggml_backend_buffer_t bw = ggml_backend_alloc_ctx_tensors_from_buft(cw, plain ? ggml_backend_cpu_buffer_type() : repack);
     if (!plain && w->extra == nullptr) {
         // The weights then stay as they are, in a plain buffer (the repack buffer takes only tensors it has a form
@@ -757,6 +761,8 @@ static void run_ops() {
         { "silu 3072x512",                               12, 3072, 512 },
         { "soft_max 6144",                               13, 6144,   1 },
         { "soft_max 2048x512",                           13, 2048, 512 },
+        { "soft_max causal 512x512",                     21, 512,  512 },
+        { "swiglu 3072x512",                             22, 3072, 512 },
         // tokens by cached keys; heads=16/8: 8 of 16 heads have a weight
         { "lightning_indexer d=128 heads=32 tok=64 kv=4096",            14,  64, 4096, 32, 32, 0, 0 },
         { "lightning_indexer d=128 heads=32 tok=1 kv=4096",             14,   1, 4096, 32, 32, 0, 0 },
@@ -849,6 +855,23 @@ static void run_ops() {
             case 13: {
                 ggml_tensor * x = in.add(GGML_TYPE_F32, 0.0f, 2.0f, c.a, c.b);
                 out = c.kind == 10 ? ggml_sigmoid(cg, x) : c.kind == 11 ? ggml_tanh(cg, x) : c.kind == 12 ? ggml_silu(cg, x) : ggml_soft_max(cg, x);
+            } break;
+            case 21: {
+                // the scores of an attention under a causal mask
+                ggml_tensor * x    = in.add(GGML_TYPE_F32, 0.0f, 2.0f, c.a, c.b);
+                ggml_tensor * mask = in.add(GGML_TYPE_F32, 0.0f, 0.0f, c.a, c.b);
+                std::vector<float> & m = in.values.back();
+                for (int64_t i1 = 0; i1 < c.b; i1++) {
+                    for (int64_t i0 = 0; i0 < c.a; i0++) {
+                        m[i1*c.a + i0] = i0 > c.a - c.b + i1 ? -INFINITY : 0.0f;
+                    }
+                }
+                out = ggml_soft_max_ext(cg, x, mask, 1.0f, 0.0f);
+            } break;
+            case 22: {
+                ggml_tensor * x = in.add(GGML_TYPE_F32, 0.0f, 2.0f, c.a, c.b);
+                ggml_tensor * g = in.add(GGML_TYPE_F32, 0.0f, 2.0f, c.a, c.b);
+                out = ggml_swiglu_split(cg, x, g);
             } break;
             default: {
                 ggml_tensor * x = in.add(GGML_TYPE_F32, 0.0f, 1.0f, n_embd, n_tok);

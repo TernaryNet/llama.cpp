@@ -252,6 +252,7 @@ struct form {
     const char * op;
     const char * name;
     row_fn       run;
+    bool         causal = false; // row r of the timed ones sees (r mod n) + 1 values, the others are -INFINITY
 };
 
 int64_t count_other(const float * a, const float * b, int64_t n) {
@@ -306,6 +307,10 @@ void bench_parts(const char * label) {
         { "soft_max", "neon 2", soft_max_n<2> },
         { "soft_max", "neon 4", soft_max_n<4> },
 #endif
+        { "causal",   "lib",    lib_soft_max, true },
+#if defined(HAVE_FORMS)
+        { "causal",   "neon 1", soft_max_1, true },
+#endif
     };
 
     const int n_rows    = 512;
@@ -321,6 +326,13 @@ void bench_parts(const char * label) {
             x[i] = std::min(nd(rng), MAX_ARG);
             g[i] = nd(rng);
         }
+        // the same as an attention with a causal mask has them
+        std::vector<float> xc = x;
+        for (int r = 0; r < n_rows; r++) {
+            for (int i = r % n + 1; i < n; i++) {
+                xc[(size_t) r*n + i] = -std::numeric_limits<float>::infinity();
+            }
+        }
         std::vector<float> want(x.size());
         std::vector<float> got(x.size());
         double want_sum = 0.0;
@@ -328,12 +340,13 @@ void bench_parts(const char * label) {
         double lib_all  = 0.0;
         for (const form & f : forms) {
             const bool is_lib = std::string(f.name) == "lib";
+            const std::vector<float> & xs = f.causal ? xc : x;
             // the values and the sums
             int64_t other = 0;
             double  sums  = 0.0;
             std::vector<float> & out = is_lib ? want : got;
             for (int r = 0; r < n_rows; r++) {
-                sums += f.run(n, out.data() + (size_t) r*n, x.data() + (size_t) r*n, g.data() + (size_t) r*n);
+                sums += f.run(n, out.data() + (size_t) r*n, xs.data() + (size_t) r*n, g.data() + (size_t) r*n);
             }
             if (is_lib) {
                 want_sum = sums;
@@ -342,7 +355,7 @@ void bench_parts(const char * label) {
                 other += memcmp(&sums, &want_sum, sizeof(sums)) != 0;
             }
             // every kind of argument, in rows of this length and one of another
-            for (const int m : { n, std::string(f.op) == "soft_max" ? 60 : 61 }) {
+            for (const int m : { n, std::string(f.op) == "soft_max" || f.causal ? 60 : 61 }) {
                 for (size_t at = 0; at + m <= kinds.size(); at += m) {
                     std::vector<float> a(m);
                     std::vector<float> b(m);
@@ -362,10 +375,11 @@ void bench_parts(const char * label) {
             // one row in the first cache
             double one = 1e30;
             const int reps = std::max(1, 60000/n);
+            const int mid  = std::min(n, n_rows)/2 + 1; // half of a causal row is seen
             for (int round = 0; round < 4*ROUNDS; round++) {
                 const double t0 = now_ns();
                 for (int i = 0; i < reps; i++) {
-                    f.run(n, out.data(), x.data(), g.data());
+                    f.run(n, out.data(), xs.data() + (size_t) mid*n, g.data());
                 }
                 one = std::min(one, (now_ns() - t0)/reps/(n/4.0));
             }
@@ -381,7 +395,7 @@ void bench_parts(const char * label) {
                         for (int pass = 0; pass < 4; pass++) {
                             const double t0 = now_ns();
                             for (int r = r0; r < r1; r++) {
-                                f.run(n, out.data() + (size_t) r*n, x.data() + (size_t) r*n, g.data() + (size_t) r*n);
+                                f.run(n, out.data() + (size_t) r*n, xs.data() + (size_t) r*n, g.data() + (size_t) r*n);
                             }
                             const double t1 = now_ns() - t0;
                             took[t] = pass == 0 ? t1 : std::min(took[t], t1);
