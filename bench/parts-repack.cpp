@@ -4,7 +4,8 @@
 //
 // Two texts of the kernel file have the same pieces under the same names here: BENCH_PARTS_TEXT=1, which decodes a
 // sub-block by row quad and sorts the codes for the int8 matrix multiply afterwards, and 2, which stores each code
-// vector once in the order of its tile (-DBENCH_DEFS=BENCH_PARTS_TEXT=2).
+// vector once in the order of its tile (-DBENCH_DEFS=BENCH_PARTS_TEXT=2). Text 3 is text 2 with the requests for the
+// weights ahead: its decoders take a function that sends them (here one that does nothing).
 
 #ifndef BENCH_PARTS_TEXT
 #define BENCH_PARTS_TEXT 1
@@ -34,6 +35,11 @@ void bench_parts(const char * label) {
 using namespace ggml::cpu::repack_fork_parts;
 
 #define PARTS_KEEP(x) __asm__ volatile("" : : "r"(x) : "memory")
+#if BENCH_PARTS_TEXT >= 3
+#define PARTS_NO_ASK , [](int) {}
+#else
+#define PARTS_NO_ASK
+#endif
 
 static double parts_ns() {
     return (double) std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -152,15 +158,69 @@ static void parts_stores(const char * label) {
 #undef PARTS_ZIPS
 }
 
+// What the core can do with the operations of the tile by row pair: 96 matrix multiplies into 12 sums, alone and with the
+// loads of their operands (a chunk of three column pairs by four row pairs), as single loads, as loads of register
+// pairs and with the subtraction and the product that a chunk ends with. Cycles a chunk and column pair (32 multiplies).
+static void parts_mmla([[maybe_unused]] const char * label) {
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+    alignas(64) static uint8_t mem[8192];
+    memset(mem, 1, sizeof(mem));
+#define PM_M(t, w, y) "smmla v" #t ".4s, v" #w ".16b, v" #y ".16b\n\t"
+#define PM_12(w0, w1, w2, w3, x, y, z) \
+    PM_M(0, w0, x) PM_M(1, w1, x) PM_M(4, w0, y) PM_M(5, w1, y) PM_M(8, w0, z) PM_M(9, w1, z) \
+    PM_M(2, w2, x) PM_M(3, w3, x) PM_M(6, w2, y) PM_M(7, w3, y) PM_M(10, w2, z) PM_M(11, w3, z)
+#define PM_12_LDP(at, x, y, z) \
+    "ldp q30, q31, [%[p], #" #at "]\n\t" \
+    PM_M(0, 30, x) PM_M(1, 31, x) PM_M(4, 30, y) PM_M(5, 31, y) PM_M(8, 30, z) PM_M(9, 31, z) \
+    "ldp q30, q31, [%[p], #" #at "+32]\n\t" \
+    PM_M(2, 30, x) PM_M(3, 31, x) PM_M(6, 30, y) PM_M(7, 31, y) PM_M(10, 30, z) PM_M(11, 31, z)
+#define PM_12_LDR(at, x, y, z) \
+    "ldr q30, [%[p], #" #at "]\n\t" "ldr q31, [%[p], #" #at "+16]\n\t" \
+    PM_M(0, 30, x) PM_M(1, 31, x) PM_M(4, 30, y) PM_M(5, 31, y) PM_M(8, 30, z) PM_M(9, 31, z) \
+    "ldr q30, [%[p], #" #at "+32]\n\t" "ldr q31, [%[p], #" #at "+48]\n\t" \
+    PM_M(2, 30, x) PM_M(3, 31, x) PM_M(6, 30, y) PM_M(7, 31, y) PM_M(10, 30, z) PM_M(11, 31, z)
+#define PM_Y(at) "ldp q24, q25, [%[p], #" #at "]\n\t" "ldp q26, q27, [%[p], #" #at "+32]\n\t" "ldp q28, q29, [%[p], #" #at "+64]\n\t"
+#define PM_START \
+    "ldp q0, q1, [%[p], #0]\n\t" "ldp q2, q3, [%[p], #0]\n\t" "ldp q4, q5, [%[p], #32]\n\t" \
+    "ldp q6, q7, [%[p], #32]\n\t" "ldp q8, q9, [%[p], #64]\n\t" "ldp q10, q11, [%[p], #64]\n\t"
+#define PM_END1(t) "fsub v" #t ".4s, v" #t ".4s, v24.4s\n\t"
+#define PM_END2(f, t) "fmla v" #f ".4s, v" #t ".4s, v25.4s\n\t"
+#define PM_CLOBBER "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", \
+    "v18", "v19", "v20", "v21", "v22", "v23", "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31", "memory"
+#define PM_LINE(what, body) parts_line(label, what, parts_cycles(3*16, [&] { \
+        const uint8_t * p = mem; \
+        int n = 16; \
+        __asm__ volatile("1:\n\t" body "subs %w[n], %w[n], #1\n\t" "b.ne 1b\n\t" : [n] "+r"(n) : [p] "r"(p) : "cc", PM_CLOBBER); \
+    }))
+    PM_LINE("96 matrix multiplies into 12 sums, registers only",
+            PM_12(28, 29, 30, 31, 24, 25, 26) PM_12(28, 29, 30, 31, 24, 25, 26) PM_12(28, 29, 30, 31, 24, 25, 26) PM_12(28, 29, 30, 31, 24, 25, 26)
+            PM_12(28, 29, 30, 31, 24, 25, 26) PM_12(28, 29, 30, 31, 24, 25, 26) PM_12(28, 29, 30, 31, 24, 25, 26) PM_12(28, 29, 30, 31, 24, 25, 26));
+    PM_LINE("the same with loads, one register each",
+            PM_Y(512) PM_12_LDR(0, 24, 26, 28) PM_12_LDR(64, 25, 27, 29) PM_12_LDR(128, 24, 26, 28) PM_12_LDR(192, 25, 27, 29)
+            PM_Y(608) PM_12_LDR(256, 24, 26, 28) PM_12_LDR(320, 25, 27, 29) PM_12_LDR(384, 24, 26, 28) PM_12_LDR(448, 25, 27, 29));
+    PM_LINE("the same with loads of register pairs",
+            PM_Y(512) PM_12_LDP(0, 24, 26, 28) PM_12_LDP(64, 25, 27, 29) PM_12_LDP(128, 24, 26, 28) PM_12_LDP(192, 25, 27, 29)
+            PM_Y(608) PM_12_LDP(256, 24, 26, 28) PM_12_LDP(320, 25, 27, 29) PM_12_LDP(384, 24, 26, 28) PM_12_LDP(448, 25, 27, 29));
+    PM_LINE("a whole chunk: starts, loads of register pairs, multiplies, end",
+            PM_START
+            PM_Y(512) PM_12_LDP(0, 24, 26, 28) PM_12_LDP(64, 25, 27, 29) PM_12_LDP(128, 24, 26, 28) PM_12_LDP(192, 25, 27, 29)
+            PM_Y(608) PM_12_LDP(256, 24, 26, 28) PM_12_LDP(320, 25, 27, 29) PM_12_LDP(384, 24, 26, 28) PM_12_LDP(448, 25, 27, 29)
+            "movi v24.4s, #0\n\t" "movi v25.4s, #0\n\t"
+            PM_END1(0) PM_END1(1) PM_END1(2) PM_END1(3) PM_END1(4) PM_END1(5) PM_END1(6) PM_END1(7) PM_END1(8) PM_END1(9) PM_END1(10) PM_END1(11)
+            PM_END2(12, 0) PM_END2(13, 1) PM_END2(14, 2) PM_END2(15, 3) PM_END2(16, 4) PM_END2(17, 5)
+            PM_END2(18, 6) PM_END2(19, 7) PM_END2(20, 8) PM_END2(21, 9) PM_END2(22, 10) PM_END2(23, 11));
+#endif
+}
+
 // the codes of the sub-block at sb by row quad
 template <int NPARTS, int SCALE>
 static inline void codes_by_quad(const uint8_t * sb) {
     if constexpr (NPARTS == P5) {
         decode_sub_p5_neon<SCALE>(sb, g.W);
     } else if constexpr (NPARTS == U5) {
-        decode_sub_u5s_neon<SCALE>(sb, g.W);
+        decode_sub_u5s_neon<SCALE>(sb, g.W PARTS_NO_ASK);
     } else {
-        decode_sub_neon<NPARTS, SCALE>(sb, g.W);
+        decode_sub_neon<NPARTS, SCALE>(sb, g.W PARTS_NO_ASK);
     }
 }
 
@@ -172,7 +232,7 @@ static inline void codes_by_pair(const uint8_t * sb) {
     codes_by_quad<NPARTS, SCALE>(sb);
     octets_neon(g.W, g.Wo);
 #else
-    decode_sub<NPARTS, SCALE>(sb, g.Wo);
+    decode_sub<NPARTS, SCALE>(sb, g.Wo PARTS_NO_ASK);
 #endif
 }
 
@@ -258,6 +318,7 @@ void bench_parts(const char * label) {
     }
 
     parts_stores(label);
+    parts_mmla(label);
 
     // a sub-block (128 weights of 16 rows): codes and scales
     parts_decode<1, SC_GRID>(label, "T3");
