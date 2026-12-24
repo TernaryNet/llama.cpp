@@ -161,9 +161,12 @@ static ggml_context * new_context(size_t n_tensors) {
     return ggml_init(ip);
 }
 
-// builds the graph of one output over allocated inputs, times it and frees the graph
-static void time_output(const std::string & name, ggml_context * cg, ggml_tensor * out) {
+// builds the graph of one output over allocated inputs, times it and frees the graph. first: a node to compute before
+static void time_output(const std::string & name, ggml_context * cg, ggml_tensor * out, ggml_tensor * first = nullptr) {
     ggml_cgraph * gf = ggml_new_graph(cg);
+    if (first) {
+        ggml_build_forward_expand(gf, first);
+    }
     ggml_build_forward_expand(gf, out);
     ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_cpu_buffer_type());
     ggml_gallocr_alloc_graph(ga, gf);
@@ -876,6 +879,17 @@ static ggml_tensor * build_fwht(op_inputs & in, ggml_context * cg, int64_t block
     return out;
 }
 
+// the causal convolution of a recurrent layer: the state and the input put together by channels, the last columns kept as the
+// next state, the sums over four taps and their SILU. The output has memory of its own: the input stays as it is.
+static ggml_tensor * build_convolution(op_inputs & in, ggml_context * cg, int64_t n_ch, int64_t n_tok, ggml_tensor ** store) {
+    ggml_tensor * x     = in.add(GGML_TYPE_F32, 0.0f, 1.0f, n_ch, n_tok);
+    ggml_tensor * w     = in.add(GGML_TYPE_F32, 0.0f, 0.5f, 4, n_ch);
+    ggml_tensor * state = in.add(GGML_TYPE_F32, 0.0f, 1.0f, 3, n_ch);
+    ggml_tensor * cat   = ggml_concat(cg, state, ggml_transpose(cg, x), 0);
+    *store = ggml_cpy(cg, ggml_view_2d(cg, cat, 3, n_ch, cat->nb[1], n_tok*sizeof(float)), state);
+    return ggml_silu(cg, ggml_ssm_conv(cg, cat, w));
+}
+
 static void run_ops() {
     struct op_case {
         std::string name;
@@ -940,6 +954,15 @@ static void run_ops() {
         { "ssm_conv 9216 tok=128",                       18, 128, 9216 },
         { "ssm_conv 9216 tok=1",                         18,   1, 9216 },
         { "ssm_conv 1408 tok=512",                       18, 512, 1408 },
+        // the four nodes that a recurrent layer has for it
+        { "convolution of a layer 9216 tok=512",         24, 512, 9216 },
+        { "convolution of a layer 9216 tok=64",          24,  64, 9216 },
+        { "convolution of a layer 9216 tok=32",          24,  32, 9216 },
+        { "convolution of a layer 9216 tok=16",          24,  16, 9216 },
+        { "convolution of a layer 9216 tok=8",           24,   8, 9216 },
+        { "convolution of a layer 9216 tok=4",           24,   4, 9216 },
+        { "convolution of a layer 9216 tok=2",           24,   2, 9216 },
+        { "convolution of a layer 9216 tok=1",           24,   1, 9216 },
         // rows of 2048 by one value a row (8 rows a token), and unary ops over a vector or a batch of rows
         { "mul 2048x8 by 1x8 tok=1",                      7,   1,    0 },
         { "mul 2048x8 by 1x8 tok=64",                     7,  64,    0 },
@@ -983,7 +1006,8 @@ static void run_ops() {
         op_inputs in;
         in.ci = new_context(16);
         ggml_context * cg = new_context(c.kind == 20 ? 32 + (size_t) c.a : 32);
-        ggml_tensor * out = nullptr;
+        ggml_tensor * out   = nullptr;
+        ggml_tensor * first = nullptr;
         const int64_t n_tok = c.a;
         switch (c.kind) {
             case 0: {
@@ -996,6 +1020,9 @@ static void run_ops() {
                 ggml_tensor * x = in.add(GGML_TYPE_F32, 0.0f, 1.0f, 3 + n_tok, c.b);
                 ggml_tensor * w = in.add(GGML_TYPE_F32, 0.0f, 0.5f, 4, c.b);
                 out = ggml_ssm_conv(cg, x, w);
+            } break;
+            case 24: {
+                out = build_convolution(in, cg, c.b, n_tok, &first);
             } break;
             case 17: {
                 out = build_attention(in, cg, 256, c.heads, c.live, c.a, c.b, c.causal);
@@ -1078,7 +1105,7 @@ static void run_ops() {
         if (out == nullptr) {
             printf("SKIP %s %s: this tree does not have the operation\n", g_opt.label.c_str(), std::string(c.name).c_str());
         } else {
-            time_output(c.name, cg, out);
+            time_output(c.name, cg, out, first);
         }
         ggml_backend_buffer_free(buf);
         ggml_free(cg);
