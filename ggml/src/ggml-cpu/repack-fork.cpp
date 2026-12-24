@@ -1017,17 +1017,6 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
     }
 }
 
-// whether nc columns take the digit form: always
-template <int NPARTS>
-static constexpr bool digit_form(int /* nc */) {
-    return true;
-}
-
-template <int NPARTS, int SCALE>
-static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chunk * const * act, float * const * out) {
-    groups_dot_digits<NPARTS, SCALE>(nc, 1, grp, 0, nsub, act, out);
-}
-
 #elif defined(GGML_FORK_REPACK_NEON)
 
 // NEON with sdot. The 16 rows of a group are four row quads: a 16-byte vector of a quad region (row r at 4r) holds rows
@@ -2153,15 +2142,6 @@ static FORK_NOINLINE void group_dot1_u5_neon(const uint8_t * grp, int64_t nsub, 
     }
 }
 
-// Every number of columns goes through groups_dot_digits; one column has its own kernels there. A sub-block decoded and
-// multiplied with two columns, against two passes of the one-column kernel (cycles a chunk in L1, Neoverse V3 with GCC
-// 13.3): T3 109 for 131, P5 125 for 167, U9 150 for 212, U81 258 for 395, U27 96 for 119; on Apple M1 46 for 65, 54 for
-// 80, 62 for 109, 111 for 210 and 40 for 50.
-template <int NPARTS>
-static constexpr bool digit_form(int /* nc */) {
-    return true;
-}
-
 // a sub-block's codes for the digit form's tile
 template <int NPARTS, int SCALE, typename CODES, typename ASK>
 FORK_TILE_FN void decode_sub(const uint8_t * sb, CODES & W, const ASK & ask) {
@@ -2195,6 +2175,9 @@ static FORK_NOINLINE void group_dot1_neon(const uint8_t * grp, int64_t nsub, con
 
 // ng groups (gbytes apart) against one column. Its kernels are functions of their own: compiled into groups_dot_digits,
 // where GCC puts them by itself, they get fewer registers (3 to 8 % of a product whose weights are in the cache).
+// Two columns already pay for storing a sub-block's codes: against two passes of these kernels (cycles a chunk in L1,
+// Neoverse V3 with GCC 13.3) T3 109 for 131, P5 125 for 167, U9 150 for 212, U81 258 for 395, U27 96 for 119; on Apple M1
+// 46 for 65, 54 for 80, 62 for 109, 111 for 210 and 40 for 50.
 template <int NPARTS, int SCALE>
 static void groups_dot1_neon(int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * act, float * out, const read_order & order) {
     for (int64_t g = 0; g < ng; g++) {
@@ -2327,11 +2310,6 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
     }
 }
 #endif
-
-template <int NPARTS, int SCALE>
-static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chunk * const * act, float * const * out) {
-    groups_dot_digits<NPARTS, SCALE>(nc, 1, grp, 0, nsub, act, out);
-}
 
 #if defined(GGML_FORK_REPACK_SME)
 
@@ -2901,12 +2879,6 @@ struct digit_tiles2 {
 };
 template <int G> static constexpr digit_tiles2<G> k_tiles2;
 
-// whether nc columns take the digit form: always
-template <int NPARTS>
-static constexpr bool digit_form(int /* nc */) {
-    return true;
-}
-
 // ng groups (gbytes apart) against nc columns; out[j] + g*ROWS are group g's 16 rows of column j (see the AVX-512
 // groups_dot_digits for the block order)
 template <int NPARTS, int SCALE>
@@ -2967,31 +2939,14 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
     }
 }
 
-template <int NPARTS, int SCALE>
-static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chunk * const * act, float * const * out) {
-    groups_dot_digits<NPARTS, SCALE>(nc, 1, grp, 0, nsub, act, out);
-}
-
 #endif  // GGML_FORK_REPACK_512
 
 // ----------------------------------------------------------------------------------------------------------------------
 
-// ng whole groups (gbytes apart) against nc columns: out[j] + g*ROWS are group g's 16 rows of column j
-static constexpr int FEW_COLS = 4;  // more columns than this are always in the digit form
+// one group against nc columns: out[j] are its 16 rows of column j
 template <int NPARTS, int SCALE>
-static void groups_dot_n(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out) {
-    if (digit_form<NPARTS>(nc)) {
-        groups_dot_digits<NPARTS, SCALE>(nc, ng, grp, gbytes, nsub, act, out);
-        return;
-    }
-    GGML_ASSERT(nc <= FEW_COLS);
-    float * o[FEW_COLS];
-    for (int64_t g = 0; g < ng; g++) {
-        for (int j = 0; j < nc; j++) {
-            o[j] = out[j] + g*ROWS;
-        }
-        group_dot_n<NPARTS, SCALE>(nc, grp + g*gbytes, nsub, act, o);
-    }
+static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chunk * const * act, float * const * out) {
+    groups_dot_digits<NPARTS, SCALE>(nc, 1, grp, 0, nsub, act, out);
 }
 
 template <int NPARTS, int SCALE>
@@ -3264,7 +3219,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                 outs[i11]  = (float *) ((char *) dst->data + i11*nb1 + i12*nb2) + g0*ROWS;
             }
             if (g0 < gw) {
-                groups_dot_n<NPARTS, SCALE>((int) ne11, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data());
+                groups_dot_digits<NPARTS, SCALE>((int) ne11, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data());
             }
             if (gw < g1) {
                 const int64_t rem = group_outs(dst, i12, gw, outs, tail);
@@ -3405,7 +3360,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                 outs[k]  = (float *) ((char *) dst->data + id*nb1 + t*nb2) + g0*ROWS;
             }
             if (g0 < gw) {
-                groups_dot_n<NPARTS, SCALE>((int) cnt, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data());
+                groups_dot_digits<NPARTS, SCALE>((int) cnt, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data());
             }
             if (gw < g1) {
                 for (int64_t k = 0; k < cnt; k++) {
