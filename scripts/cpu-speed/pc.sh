@@ -21,7 +21,9 @@
 #   C. T-Qwen4 with --no-repack: a prompt of 128 tokens and 32 generated ones: base, rows
 #   D. T-Qwen4, repacked: rows and all, with 1 thread up to all hardware threads
 #   Q. an ordinary model, Qwen3-4B, in Q8_0 and in Q5_0: base, q8 repacked, q8 with --no-repack
-# Steps that are not among the usual ones: where the time of a generated token goes (STEPS="M P L", about 20 minutes)
+# Steps that are not among the usual ones
+#   U. T-Qwen4, repacked, a prompt of 2048 tokens taken 128, 256, 512 or 1024 at a time (-ub): base, all; about 10 minutes, STEPS="U"
+#   and where the time of a generated token goes (STEPS="M P L", about 20 minutes):
 #   M. memory.cpp: what the threads get out of memory, without a model
 #   P. T-Qwen4, repacked, generated tokens: the time of each operation, one thread a large core and one thread: prof, far
 #   L. T-Qwen4, repacked, generated tokens, one thread a large core: far with other distances of its requests, with huge pages, and bound to the large cores
@@ -102,6 +104,7 @@ has B && want="$want rows share block all"
 has C && want="$want rows"
 has D && want="$want rows all"
 has Q && want="$want rows q8"
+has U && want="$want all"
 has P && want="$want prof far"
 has L && want="$want far"
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
@@ -140,7 +143,7 @@ turn() {
     esac
     # shellcheck disable=SC2086
     LD_LIBRARY_PATH="$W/${x%%_*}/build/bin" timeout 280 env $e "$BENCH" -m "$m" -ngl 0 -t "$th" "$@" -o csv 2> "$OUT/logs/last_$s.err" < /dev/null | python3 -c 'import csv, sys
-for r in csv.DictReader(sys.stdin): print(sys.argv[1], sys.argv[2], r["n_threads"], "prompt" if int(r["n_prompt"]) else "token", r["avg_ts"])' "$x" "$r" >> "$OUT/logs/turns_$s.txt"
+for r in csv.DictReader(sys.stdin): print(sys.argv[1] + ("_ub" + r["n_ubatch"] if sys.argv[3] == "U" else ""), sys.argv[2], r["n_threads"], "prompt" if int(r["n_prompt"]) else "token", r["avg_ts"])' "$x" "$r" "$s" >> "$OUT/logs/turns_$s.txt"
     [ "${PIPESTATUS[0]}" = 0 ] || bad "step $s: $x, round $r: $(tail -n 1 "$OUT/logs/last_$s.err" | cut -c1-200)"
 }
 table() {  # <step> <names>: the middle of the rounds, the ratio to the first name (of the middles, and round by round with its standard error), the rounds
@@ -221,11 +224,20 @@ step_L() {
     # shellcheck disable=SC2086
     table L $names
 }
+step_U() {
+    log ""; log "== U. T-Qwen4, repacked, a prompt of 2048 tokens taken so many at a time: tokens a second"
+    local th=$CORES r x u; [ "$LARGE" -gt 0 ] && th=$LARGE,$CORES
+    for r in $(rounds 4); do
+        u=512,128,256,1024; [ $((r % 2)) = 1 ] && u=1024,256,128,512
+        for x in $(order "$r" base all); do turn U "$r" "$x" "$th" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 2048 -n 0 -b 2048 -ub $u -r 1; done
+    done
+    table U all_ub512 all_ub128 all_ub256 all_ub1024 base_ub512 base_ub128 base_ub256 base_ub1024
+}
 for s in $STEPS; do
     late && break
     : > "$OUT/logs/turns_$s.txt"
     case $s in
-        K|B|C|D|P|L) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        K|B|C|D|P|L|U) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q) step_Q ;;
         M) step_M ;;
         *) bad "no step $s" ;;
