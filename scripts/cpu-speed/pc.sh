@@ -31,9 +31,9 @@
 #   W. T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones, one thread a large core: base and all, each as it is, with GOMP_SPINCOUNT=300000 ("spin": the threads wait awake for each other. GCC's OpenMP library
 #      lets them sleep at once on Intel's processors with two kinds of cores since version 14), bound to the large cores, and both; base without OpenMP, free and bound; about 15 minutes, STEPS="W"
 #   X. the same with two other programs that keep two processors busy: base, base with "spin", noomp, and the barriers of step G, not bound; about 10 minutes, STEPS="X"
-#   Y. T-Qwen4, repacked: today's program with OpenMP's barrier and with a counter ("own": the rule of GCC's library for processors with cores all alike, awake for 300000 pauses, then asleep), one and two threads a core;
-#      then twice as many threads as processors, one thread a core beside two programs that keep two processors busy, and one thread a core where the program may use the time of half the processors only, as in many containers
-#      (with systemd and the right to set that limit); about 20 minutes, STEPS="Y"
+#   Y. T-Qwen4, repacked: today's program with OpenMP's barrier, with a counter ("own": the rule of GCC's library for processors with cores all alike, awake for 300000 pauses, then asleep) and built without OpenMP (its threads
+#      wait awake however long it takes), one and two threads a core; then twice as many threads as processors, the same beside two programs that keep two processors busy, one thread a core where the program may use the time of
+#      half the processors only, as in many containers (with systemd and the right to set that limit), and the processor time after an answer (with the server that draft.sh has built); about 25 minutes, STEPS="Y"
 #   T. how many threads to take where there are two kinds of cores: T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones from one thread a large core to all hardware threads, alone on the machine and beside two
 #      programs that keep two processors busy: base and all, the threads waiting awake for each other (GOMP_SPINCOUNT=300000); about 10 minutes, STEPS="T"
 #   N. the number of threads that base and thr choose by themselves, and T-Qwen4 with it; about 5 minutes, STEPS="N"
@@ -139,7 +139,7 @@ has T && want="$want all"
 has G && want="$want bar own"
 has X && want="$want noomp bar own"
 has N && want="$want thr"
-has Y && want="$want wait"
+has Y && want="$want wait noomp"
 has H && want="$want allp"
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
     tree $n || finish
@@ -296,26 +296,51 @@ step_X() {
     table X $names
 }
 step_Y() {
-    local r x a b
-    log ""; log "== Y. T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones, OpenMP's barrier and the counter: tokens a second"
-    for r in $(rounds 6); do for x in $(order "$r" wait wait_own); do turn Y "$r" "$x" "$TWO" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
-    table Y wait wait_own
+    local r x a b names="wait wait_own noomp" s=${SERVER:-$W/draft/build/bin/llama-server} t0 t1 t2
+    log ""; log "== Y. T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones, OpenMP's barrier, the counter, and a build without OpenMP: tokens a second"
+    # shellcheck disable=SC2086
+    for r in $(rounds 6); do for x in $(order "$r" $names); do turn Y "$r" "$x" "$TWO" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
+    # shellcheck disable=SC2086
+    table Y $names
     log "$((2*NP)) threads on $NP hardware threads, a prompt of 128 tokens and 16 generated ones"
     : > "$OUT/logs/turns_Y2.txt"
-    for r in $(rounds 3); do for x in $(order "$r" wait wait_own); do turn Y2 "$r" "$x" $((2*NP)) "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 128 -n 16 -ub 512 -r 1; done; done
-    table Y2 wait wait_own
-    log "beside two busy programs, $CORES threads, a prompt of 512 tokens and 64 generated ones"
+    # shellcheck disable=SC2086
+    for r in $(rounds 3); do for x in $(order "$r" $names); do turn Y2 "$r" "$x" $((2*NP)) "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 128 -n 16 -ub 512 -r 1; done; done
+    # shellcheck disable=SC2086
+    table Y2 $names
+    log "beside two busy programs, a prompt of 512 tokens and 64 generated ones"
     : > "$OUT/logs/turns_Y3.txt"
     sh -c 'while :; do :; done' & a=$!; sh -c 'while :; do :; done' & b=$!
-    for r in $(rounds 5); do for x in $(order "$r" wait wait_own); do turn Y3 "$r" "$x" "$CORES" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
+    # shellcheck disable=SC2086
+    for r in $(rounds 5); do for x in $(order "$r" $names); do turn Y3 "$r" "$x" "$TWO" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
     kill $a $b; wait $a $b 2> /dev/null
-    table Y3 wait wait_own
+    # shellcheck disable=SC2086
+    table Y3 $names
     LIMIT="systemd-run --scope -q -p CPUQuota=$((CORES*50))%"; [ "$(id -u)" = 0 ] || LIMIT="sudo -n $LIMIT --uid=$(id -u) --gid=$(id -g)"
-    if ! $LIMIT true 2> "$OUT/logs/limit.txt" < /dev/null; then log "no limit on processor time can be set here: $(tail -n 1 "$OUT/logs/limit.txt" | cut -c1-120)"; return; fi
-    log "$CORES threads and a limit of $((CORES*50)) % of one processor's time, a prompt of 128 tokens and 16 generated ones"
-    : > "$OUT/logs/turns_Y4.txt"
-    for r in $(rounds 5); do for x in $(order "$r" wait_limit wait_own_limit); do turn Y4 "$r" "$x" "$CORES" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 128 -n 16 -ub 512 -r 1; done; done
-    table Y4 wait_limit wait_own_limit
+    if $LIMIT true 2> "$OUT/logs/limit.txt" < /dev/null; then
+        log "$CORES threads and a limit of $((CORES*50)) % of one processor's time, a prompt of 128 tokens and 16 generated ones"
+        : > "$OUT/logs/turns_Y4.txt"
+        for r in $(rounds 5); do for x in $(order "$r" wait_limit wait_own_limit noomp_limit); do turn Y4 "$r" "$x" "$CORES" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 128 -n 16 -ub 512 -r 1; done; done
+        table Y4 wait_limit wait_own_limit noomp_limit
+    else
+        log "no limit on processor time can be set here: $(tail -n 1 "$OUT/logs/limit.txt" | cut -c1-120)"
+    fi
+    if [ ! -x "$s" ]; then log "no llama-server here (draft.sh builds one): the time after an answer is left out"; return; fi
+    log "a server with $CORES threads after an answer of 64 tokens: the processor time that it takes in the first second and in the five after it, in hundredths of a second"
+    for x in $names; do
+        late && return
+        GGML_BARRIER=$([ "$x" = wait_own ] && echo 4 || echo 0) LD_LIBRARY_PATH="$W/${x%%_*}/build/bin" "$s" -m "$MODEL" ${PLE:+--ple "$PLE"} -ngl 0 -t "$CORES" -c 4096 -np 1 --host 127.0.0.1 --port 18091 > "$OUT/logs/server_$x.log" 2>&1 < /dev/null & a=$!
+        for _ in $(seq 1 300); do
+            kill -0 $a 2> /dev/null || break
+            curl -sf -o /dev/null --max-time 5 http://127.0.0.1:18091/health && break
+            sleep 1
+        done
+        curl -sf -o "$OUT/logs/answer_$x.json" --max-time 280 -H 'Content-Type: application/json' -d '{"messages": [{"role": "user", "content": "Tell a short story about a lighthouse keeper."}], "temperature": 0, "max_tokens": 64}' http://127.0.0.1:18091/v1/chat/completions ||
+            bad "step Y: the server with $x does not answer: $(grep -i -E 'error|fail|invalid' "$OUT/logs/server_$x.log" | tail -n 1 | cut -c1-200)"
+        t0=$(awk '{ print $14 + $15 }' "/proc/$a/stat" 2> /dev/null); sleep 1; t1=$(awk '{ print $14 + $15 }' "/proc/$a/stat" 2> /dev/null); sleep 5; t2=$(awk '{ print $14 + $15 }' "/proc/$a/stat" 2> /dev/null)
+        log "  $x: $((${t1:-0} - ${t0:-0})) | $((${t2:-0} - ${t1:-0}))"
+        kill $a 2> /dev/null; wait $a 2> /dev/null
+    done
 }
 step_T() {
     local r x a b th
