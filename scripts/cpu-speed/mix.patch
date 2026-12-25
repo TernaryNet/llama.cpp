@@ -1,0 +1,203 @@
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+index 90082d861..5227c26e2 100644
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -618,6 +618,7 @@ static void ggml_gallocr_free_extra_space(ggml_gallocr_t galloc, struct ggml_ten
+     }
+ }
+ 
++__attribute__((visibility("default"))) int ggml_mix_inplace = -1;
+ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor * node, int buffer_id) {
+     GGML_ASSERT(buffer_id >= 0);
+     struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
+@@ -626,14 +627,24 @@ static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor
+         hn->allocated = true;
+         assert(hn->addr.offset == 0);
+ 
++        // trial: DSV4_HC_POST without a mixing matrix takes the place of its residual
++        if (ggml_mix_inplace < 0) {
++            ggml_mix_inplace = getenv("GGML_MIX_INPLACE") != NULL && atoi(getenv("GGML_MIX_INPLACE")) != 0;
++        }
++        const bool hc_post = ggml_mix_inplace && node->op == GGML_OP_DSV4_HC_POST && node->src[3] == NULL && ggml_backend_buft_is_host(galloc->bufts[buffer_id]);
++
+         // try to reuse a parent's buffer (inplace)
+-        if (ggml_op_can_inplace(node->op)) {
++        if (ggml_op_can_inplace(node->op) || hc_post) {
+             for (int i = 0; i < GGML_MAX_SRC; i++) {
+                 struct ggml_tensor * parent = node->src[i];
+                 if (parent == NULL) {
+                     continue;
+                 }
+ 
++                if (hc_post && parent != node->src[1]) {
++                    continue;
++                }
++
+                 // if the node's data is external, then we cannot re-use it
+                 if (!ggml_gallocr_is_own(galloc, parent)) {
+                     AT_PRINTF("not reusing parent %s for %s as %p is external\n", parent->name, node->name, parent->data);
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index c91c6fb67..afac54fcd 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3089,6 +3089,7 @@ void ggml_threadpool_resume(struct ggml_threadpool * threadpool) {
+ }
+ 
+ static bool ggml_cpu_disable_fusion; // see ggml_cpu_try_fuse_ops
++__attribute__((visibility("default"))) int ggml_cpu_mix_step = 0;
+ static bool ggml_cpu_fuse_experts;   // fork
+ 
+ // fork: with the argument fused
+@@ -3470,6 +3471,13 @@ static int ggml_cpu_try_fuse_ops(
+         }
+     }
+ 
++    if (node->op == GGML_OP_MUL_MAT && ggml_cpu_mix_step) {
++        const int n_fused = ggml_cpu_extra_fused_compute(params, cgraph, node_n, ggml_compute_forward);
++        if (n_fused > 0) {
++            return n_fused;
++        }
++    }
++
+     if (node->op == GGML_OP_MUL_MAT_ID && ggml_cpu_fuse_experts) {
+         // fork: the experts of a layer in one step
+         const int n_fused = ggml_cpu_extra_fused_compute(params, cgraph, node_n, ggml_compute_forward);
+@@ -4335,6 +4343,7 @@ void ggml_cpu_init(void) {
+             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
+             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
+         }
++        ggml_cpu_mix_step = getenv("GGML_MIX_STEP") != NULL && atoi(getenv("GGML_MIX_STEP")) != 0; // trial
+ #if defined(__aarch64__) || defined(_M_ARM64)
+         {
+             const char * env = getenv("GGML_CPU_FUSE_EXPERTS"); // fork
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 748f31be0..0708b3cdc 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -14556,8 +14556,14 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
+         } else {
+             const float * rr = ggml_dsv4_hc_row((const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2, nbr0, n, rbuf);
+             ggml_dsv4_hc_mul(n, prod, xr, pv);
+-            for (int64_t i = 0; i < n; ++i) {
+-                d[i] = prod[i] + rr[i];
++            if (d == rr) {
++                for (int64_t i = 0; i < n; ++i) {
++                    d[i] = prod[i] + d[i];
++                }
++            } else {
++                for (int64_t i = 0; i < n; ++i) {
++                    d[i] = prod[i] + rr[i];
++                }
+             }
+         }
+ 
+diff --git a/ggml/src/ggml-cpu/repack-fork.cpp b/ggml/src/ggml-cpu/repack-fork.cpp
+index f009e89f5..4db985bb0 100644
+--- a/ggml/src/ggml-cpu/repack-fork.cpp
++++ b/ggml/src/ggml-cpu/repack-fork.cpp
+@@ -50,6 +50,8 @@
+ #include "traits.h"
+ #include "repack.h"
+ #include "repack-fork.h"
++#include "vec.h"
++#include <cstdlib>
+ 
+ #include <cstddef>
+ #include <cstdint>
+@@ -4524,6 +4526,7 @@ class expert_traits : public ggml::cpu::repack::tensor_traits_base {
+ // Products with repacked weights or, with the TYPE of its rows, with a plain one: there each thread copies the 16 rows of a group
+ // into a scratch, as the repack would have stored them, before it computes with them. A copy costs about a third of one column's
+ // product, and the thread asks for the next rows in the meantime
++static const int g_ahead = getenv("GGML_MIX_AHEAD") ? atoi(getenv("GGML_MIX_AHEAD")) : 4;
+ template <int NPARTS, int SCALE, ggml_type TYPE = GGML_TYPE_COUNT>
+ class tensor_traits : public expert_traits {
+     static constexpr bool   PLAIN    = TYPE != GGML_TYPE_COUNT;
+@@ -4920,6 +4923,88 @@ class tensor_traits : public expert_traits {
+         return act;
+     }
+ 
++    int fused_compute(ggml_compute_params * params, const struct ggml_cgraph * cgraph, int node_n, ggml_cpu_forward_t forward) override {
++        return cgraph->nodes[node_n]->op == GGML_OP_MUL_MAT ? fused_gated(params, cgraph, node_n) : expert_traits::fused_compute(params, cgraph, node_n, forward);
++    }
++
++    // trial: the product that gives the gates of DSV4_HC_PRE, and the gated sum of the streams, block by block
++    int fused_gated(ggml_compute_params * params, const struct ggml_cgraph * cgraph, int node_n) {
++        if (PLAIN || node_n + 2 >= cgraph->n_nodes) {
++            return 0;
++        }
++        const ggml_tensor * gate = cgraph->nodes[node_n], * shape = cgraph->nodes[node_n + 1];
++        ggml_tensor * pre = cgraph->nodes[node_n + 2];
++        if (shape->op != GGML_OP_RESHAPE || shape->src[0] != gate || pre->op != GGML_OP_DSV4_HC_PRE || pre->src[1] != shape || ggml_get_op_params_i32(pre, 1) == 0) {
++            return 0;
++        }
++        const ggml_tensor * w = gate->src[0], * lo = gate->src[1], * x = pre->src[0];
++        static constexpr int64_t EB = GROUP_BLOCK*ROWS;
++        const int64_t E = pre->ne[0], HC = x->ne[1], T = pre->ne[1];
++        if (E % EB != 0 || T < 8 || w->ne[1] != E*HC) {
++            return 0;
++        }
++        const float scale = ggml_get_op_params_f32(pre, 0);
++        act_chunk * act = convert_src1(params, lo, [](int64_t) { return true; });
++        const int64_t K = lo->ne[0], nsub = subs(K);
++        const size_t gbytes = group_bytes(w);
++        shares work(params, act + ggml_nrows(lo)*act_stride(K));
++        ggml_barrier(params->threadpool);
++
++        const division div(E/EB, T, params->nth);
++        const int nrow = (int) ((div.ngroup*div.nc + div.nth - 1)/div.nth), ncol = (int) ((T + div.nc - 1)/div.nc);
++        const int cols = (ncol + COL_BLOCK - 1)/COL_BLOCK;
++        const bool ask = asks_ahead(gbytes/nsub, T);
++        const act_chunk * acols[COL_BLOCK];
++        float * outs[COL_BLOCK];
++        alignas(64) float sum[COL_BLOCK][EB];
++        alignas(64) float g  [COL_BLOCK][EB];
++        for (shares::piece p; (p = work.next(nrow*cols)).t >= 0; ) {
++            const auto part = div.of(p.t);
++            const int nk = p.n > 1 ? cols : 1, nr = p.n/nk, kb = p.i % nk, r = p.i/nk;
++            const int64_t c0 = part.c0 + kb*(part.c1 - part.c0)/nk, c1 = part.c0 + (kb + 1)*(part.c1 - part.c0)/nk;
++            for (int64_t b = part.g0 + r*(part.g1 - part.g0)/nr; b < part.g0 + (r + 1)*(part.g1 - part.g0)/nr; b++) {
++                for (int64_t c = c0, n; c < c1; c += n) {
++                    n = std::min<int64_t>(COL_BLOCK, c1 - c);
++                    for (int64_t j = 0; j < n; j++) {
++                        acols[j] = act + (c + j)*act_stride(K);
++                        outs[j]  = g[j];
++                    }
++                    memset(sum, 0, n*sizeof(sum[0]));
++                    for (int64_t s = 0; s < HC; s++) {
++                        const uint8_t * grp = (const uint8_t *) w->data + ((s*E + b*EB)/ROWS)*gbytes;
++                        groups_dot((int) n, GROUP_BLOCK, grp, gbytes, nsub, acols, outs, s + 1 < HC ? grp + E/ROWS*gbytes : nullptr, ask && c == c0, nullptr, 0);
++                        for (int64_t j = 0; j < n; j++) {
++                            const float * xr = (const float *) ((const char *) x->data + (c + j)*x->nb[2] + s*x->nb[1]) + b*EB;
++                            if (g_ahead > 0 && j + g_ahead < n) {
++                                const char * q = (const char *) xr + g_ahead*x->nb[2];
++                                for (int l = 0; l < (int) (EB*sizeof(float)); l += 64) {
++                                    __builtin_prefetch(q + l, 0, 3);
++                                }
++                            }
++                            ggml_vec_sigmoid_f32((int) EB, g[j], g[j]);
++                            for (int64_t i = 0; i < EB; i++) {
++                                sum[j][i] = __builtin_fmaf(xr[i], g[j][i], sum[j][i]);
++                            }
++                        }
++                    }
++                    for (int64_t j = 0; j < n; j++) {
++                        float * d = (float *) ((char *) pre->data + (c + j)*pre->nb[1]) + b*EB;
++                        if (g_ahead > 0 && j + g_ahead < n) {
++                            const char * q = (const char *) d + g_ahead*pre->nb[1];
++                            for (int l = 0; l < (int) (EB*sizeof(float)); l += 64) {
++                                __builtin_prefetch(q + l, 1, 3);
++                            }
++                        }
++                        for (int64_t i = 0; i < EB; i++) {
++                            d[i] = scale*sum[j][i];
++                        }
++                    }
++                }
++            }
++        }
++        return 2;
++    }
++
+     void forward_mul_mat(ggml_compute_params * params, ggml_tensor * op) {
+         const ggml_tensor * src0 = op->src[0];
+         const ggml_tensor * src1 = op->src[1];

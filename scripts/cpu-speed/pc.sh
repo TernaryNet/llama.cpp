@@ -63,6 +63,7 @@
 #      about 10 minutes, STEPS="R3"
 #   LC. long contexts: T-Qwen4, repacked, a prompt of 512 tokens and 32 generated ones behind 4096 and behind 16384 tokens: base, fa, all; about 15 minutes, STEPS="LC"
 #   OLD2. a processor without AVX2: T-Qwen4, repacked, a prompt of 512 tokens and 32 generated ones with old, and with every pull request of the queue merged; one more build and about 8 minutes, STEPS="OLD2"
+#   MIX. the hyper-connections of T-Qwen4 (mix.cpp, mix.patch on next): two trials for the memory that they move in a prompt, by themselves and in the model; about 8 minutes, STEPS="MIX"
 #   NEXT. T-Qwen4 with qwen4 and with every pull request of its queue merged: a prompt of 512 tokens and 64 generated ones, repacked and with --no-repack, the same behind 4096 tokens, and where the time goes;
 #      about 20 minutes, STEPS="NEXT"
 #   OLD. a processor without AVX2: T-Qwen4, repacked: 16 tokens of a prompt and 4 generated ones with base (minutes: there are no kernels for it) and with old, then old with 512 and 64 and one or two threads a core, and where its time
@@ -86,7 +87,7 @@ SHA_q8=4e575c48ed5049df9506e1c85fa5f25cdb75c727
 SHA_thr=488031763379e4dad7dfa3c8ab41a2c9db2b262b
 SHA_fa=5007593b796c9c282b83099cfc964a338acb2213
 SHA_old=5155b72500eb42e43ff3a5f03577f58719a57ed8
-SHA_next=7a33f5c6126cd6c7b08093cbe5752bb636e0e162
+SHA_next=7f273be62c2fe9d8be74267bfdee90cab0109880
 SHA_d0=e080f41c663ade27c406ffb65e19f8057ef53319
 SHA_dp=0643878b3b879b2c1d1293b270c6aca330d0c20f
 SHA_dc=91d3716c0e039555566e395db5f7cb7fb44a133c
@@ -163,6 +164,7 @@ tree() {  # <name>
         gzp)  v=SHA_base ps="denormals.patch prof.patch" ;;
         oldp) v=SHA_old ps="prof.patch" ;;
         nextp) v=SHA_next ps="prof.patch" ;;
+        mix)  v=SHA_next ps="mix.patch" ;;
         gyp)  v=SHA_base ps="denormals.patch attention.patch prof.patch" ;;
     esac
     # shellcheck disable=SC2086
@@ -202,6 +204,7 @@ has R3 && want="$want gzp gyp"
 has OLD && want="$want old oldp"
 has LC && want="$want fa all"
 has NEXT && want="$want next nextp"
+has MIX && want="$want mix"
 has OLD2 && want="$want old next"
 has G && want="$want bar own"
 has X && want="$want noomp bar own"
@@ -250,6 +253,9 @@ turn() {
     case $x in *_bound) b="taskset -c $CPUS_HERE" ;; *_mask) set -- "$@" -C "$MASK" --cpu-strict 1 ;; esac
     case $x in *_flags*) e="GGML_BARRIER=1" ;; *_rounds*) e="GGML_BARRIER=2" ;; *_spin*) e="GOMP_SPINCOUNT=300000" ;; *_own*) e="GGML_BARRIER=4" ;; esac
     case $x in
+        mix_step) e="GGML_MIX_STEP=1" ;;
+        mix_place) e="GGML_MIX_INPLACE=1" ;;
+        mix_both) e="GGML_MIX_STEP=1 GGML_MIX_INPLACE=1" ;;
         far_off)  e="GGML_AHEAD_L1=0 GGML_AHEAD_L2=0" ;;
         far_both) e="GGML_AHEAD_BOTH=1" ;;
         far_4k)   e="GGML_AHEAD_BOTH=1 GGML_AHEAD_L1=4096 GGML_AHEAD_L2=16384" ;;
@@ -575,6 +581,24 @@ step_OLD2() {
     table OLD2 old next
     LONGEST=280
 }
+step_MIX() {
+    local r x th a c=""
+    log ""; log "== MIX. The hyper-connections of T-Qwen4 (four streams): the product that gives the gates and the gated sum in one step, the streams' sums in the place of the old ones, both"
+    { g++ -std=c++17 -O2 -I"$W/mix/ggml/include" "$HERE/mix.cpp" -o "$W/mix/mix_bench" -L"$W/mix/build/bin" -Wl,-rpath,"$W/mix/build/bin" -lggml -lggml-cpu -lggml-base -pthread; } 2> "$OUT/logs/mix_build.txt" || { bad "step MIX: $(grep -m 1 error "$OUT/logs/mix_build.txt")"; return; }
+    log "the chain by itself"
+    for th in $(echo "$TWO" | tr , ' '); do
+        c=""; [ "$th" -le "$(echo "$CPUS_HERE" | tr , '\n' | wc -l)" ] && c="taskset -c $CPUS_HERE"
+        for a in 4 8; do for x in 512 128; do
+            late && return
+            r=$(GGML_MIX_AHEAD=$a timeout 200 $c "$W/mix/mix_bench" "$th" $x 8 24 2> /dev/null) || bad "step MIX: the chain"
+            case "$r" in *OTHER*) bad "step MIX: other bits" ;; esac
+            log "$a ahead: $r"
+        done; done
+    done
+    [ -n "$MODEL" ] || { log "no MODEL: the rest is left out"; return; }
+    for r in $(rounds 4); do for x in $(order "$r" mix mix_step mix_place mix_both); do turn MIX "$r" "$x" "$TWO" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 32 -ub 512 -r 1; done; done
+    log "T-Qwen4, repacked, a prompt of 512 tokens, 32 generated ones: tokens a second"; table MIX mix mix_step mix_place mix_both
+}
 step_NEXT() {
     local r x
     log ""; log "== NEXT. T-Qwen4 with qwen4 and with every pull request of its queue merged (cpu-queue-rehearsal): tokens a second"
@@ -734,7 +758,7 @@ for s in $STEPS; do
     case $s in
         K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F|Z|R|R2|R3|OLD|OLD2|LC|NEXT) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q|J|O) step_$s ;;
-        M|S|A) step_$s ;;
+        M|S|A|MIX) step_$s ;;
         *) bad "no step $s" ;;
     esac
     log "-- step $s ended $(date -u +%T); $(uptime | sed 's/.*load/load/')"
