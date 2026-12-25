@@ -16,6 +16,14 @@ void compute_outputs(const uint first_row, const uint num_rows) {
     uint a_offset, b_offset, d_offset;
     get_offsets(a_offset, b_offset, d_offset);
 
+#ifdef MUL_MAT_ID
+    if (expert_skip) {
+        // nothing to multiply
+        zero_rows(d_offset, first_row, num_rows, tid);
+        return;
+    }
+#endif
+
     FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
         [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {

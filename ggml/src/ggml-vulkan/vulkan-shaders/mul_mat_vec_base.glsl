@@ -124,6 +124,17 @@ FLOAT_TYPE row_add(const FLOAT_TYPE x) {
 #endif
 
 #ifdef MUL_MAT_ID
+// fork: the rows of a skipped slot
+void zero_rows(const uint d_offset, const uint first_row, const uint num_rows, const uint tid) {
+    if (tid == 0) {
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            data_d[d_offset + first_row + n] = D_TYPE(0);
+        }
+    }
+}
+#endif
+
+#ifdef MUL_MAT_ID
 #define WEIGHT_SCALE_INDEX(row) (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D) != 0) ? (expert_id * p.stride_d + (row)) : (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC) != 0) ? expert_id : 0u))
 #else
 #define WEIGHT_SCALE_INDEX(row) (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC) != 0) ? (row) : 0u)
