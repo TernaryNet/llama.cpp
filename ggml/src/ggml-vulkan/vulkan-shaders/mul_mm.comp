@@ -53,6 +53,12 @@ layout (constant_id = 11) const uint ALIGNED = 0;
 
 #ifdef MULMAT_QUANT
 
+// fork: the types of fork_types.glsl
+bool mm_is_fork_type() {
+    return MmTypeA == GGML_TYPE_P5_1 || MmTypeA == GGML_TYPE_U27_1 || MmTypeA == GGML_TYPE_T3_2 || MmTypeA == GGML_TYPE_U81_1 ||
+           MmTypeA == GGML_TYPE_U27_2;
+}
+
 uint mm_load_vec_a() {
     switch (MmTypeA) {
     case GGML_TYPE_Q1_0:
@@ -66,11 +72,9 @@ uint mm_load_vec_a() {
     case GGML_TYPE_Q2_K:
     case GGML_TYPE_Q4_K:
     case GGML_TYPE_Q5_K:
-    case GGML_TYPE_U27_1:
-    case GGML_TYPE_U27_2:
         return 4u;
     default:
-        return 2u;
+        return mm_is_fork_type() ? 4u : 2u;
     }
 }
 #endif
@@ -109,8 +113,10 @@ layout (binding = 0) readonly buffer BUF_Q5_K     { block_q5_K data[];     } a_q
 layout (binding = 0) readonly buffer BUF_Q6_K     { block_q6_K data[];     } a_q6_k;
 layout (binding = 0) readonly buffer BUF_TQ1_0    { block_tq1_0 data[];    } a_tq1_0;
 layout (binding = 0) readonly buffer BUF_TQ2_0    { block_tq2_0 data[];    } a_tq2_0;
+layout (binding = 0) readonly buffer BUF_P5_1     { block_p5_1 data[];     } a_p5_1;
 layout (binding = 0) readonly buffer BUF_U27_1    { block_u27_1 data[];    } a_u27_1;
-layout (binding = 0) readonly buffer BUF_U27_1_PACKED32 { block_u27_1_packed32 data[]; } a_u27_1_packed32;
+layout (binding = 0) readonly buffer BUF_T3_2     { block_t3_2 data[];     } a_t3_2;
+layout (binding = 0) readonly buffer BUF_U81_1    { block_u81_1 data[];    } a_u81_1;
 layout (binding = 0) readonly buffer BUF_U27_2    { block_u27_2 data[];    } a_u27_2;
 // Packed16 aliases
 layout (binding = 0) readonly buffer BUF_Q4_0_P16   { block_q4_0_packed16 data[];   } a_q4_0_p16;
@@ -404,6 +410,16 @@ void main() {
 #endif
 
     for (uint block = start_k; block < end_k; block += BK) {
+#ifdef MULMAT_QUANT
+        if (mm_is_fork_type()) {
+            // an invocation unpacks whole chunks of 32 weights
+            [[unroll]] for (uint l = 0; l < BM; l += gl_WorkGroupSize.x) {
+                if (l + gl_LocalInvocationID.x < BM) {
+                    load_fork_to_shmem(pos_a, l + gl_LocalInvocationID.x);
+                }
+            }
+        } else
+#endif
         [[unroll]] for (uint l = 0; l < BM; l += loadstride_a) {
             load_a_to_shmem(pos_a, loadr_a, loadc_a + l, ir * BM + loadc_a + l, block, end_k);
         }

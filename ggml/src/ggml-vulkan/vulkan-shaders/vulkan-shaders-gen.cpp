@@ -76,7 +76,10 @@ const std::vector<std::string> type_names = {
     "tq2_0",
     "bf16",
     "f8_e4m3",
+    "p5_1",
     "u27_1",
+    "t3_2",
+    "u81_1",
     "u27_2",
 };
 
@@ -251,7 +254,7 @@ bool is_iq_quant(const std::string& type_name) {
 
 // fork: the block types of fork_types.glsl
 bool is_fork_quant(const std::string& type_name) {
-    return type_name == "u27_1" || type_name == "u27_2";
+    return type_name == "p5_1" || type_name == "u27_1" || type_name == "t3_2" || type_name == "u81_1" || type_name == "u27_2";
 }
 
 bool is_lut_quant(const std::string& type_name) {

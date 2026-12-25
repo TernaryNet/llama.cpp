@@ -7,7 +7,6 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 
 #include "mul_mat_vec_base.glsl"
-#include "fork_unpack.glsl"
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -29,9 +28,9 @@ void compute_outputs(const uint first_row, const uint num_rows) {
         const uint c = (col % QUANT_K) / 32;
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
             const uint ib = a_offset + ((first_row + n) * p.ncols + col) / QUANT_K;
-            const FLOAT_TYPE d = FLOAT_TYPE(FORK_SCALE(ib, c));
+            const FLOAT_TYPE d = FLOAT_TYPE(FORK_SCALE(data_a[ib], 8u * c));
             int32_t q[8];
-            fork_unpack32(ib, c, q);
+            FORK_UNPACK(data_a[ib], c, q)
             vec4 v[8];
             [[unroll]] for (uint i = 0; i < 8; ++i) {
                 v[i] = vec4(unpack8(q[i]));

@@ -104,7 +104,7 @@ shared block_b_cache buf_b[BN * BK_STEP];
 block_a_cache cache_a[WMITER * TM];
 block_b_cache cache_b;
 
-#if defined(DATA_A_Q8_0) || defined(DATA_A_MXFP4) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ3_S) || defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K) || defined(FORK_CODE)
+#if defined(DATA_A_Q8_0) || defined(DATA_A_MXFP4) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ3_S) || defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K) || defined(FORK_CODES)
 // These quants are signed. MMQ_SUDOT gives them a bias and uses the sum of each half of the q8_1 block to remove it.
 #define MMQ_B_SUMS
 shared int32_t buf_b_qsum[MMQ_SUDOT ? BN * BK_STEP * 2 : 1];
@@ -204,6 +204,16 @@ void main() {
     }
 
     for (uint block = start_k; block < end_k; block += BK * BK_STEP) {
+#if defined(FORK_CODES)
+        // fork: an invocation unpacks whole chunks of 32 weights. None is beyond end_k: K is a multiple of 128, BK * BK_STEP
+        // at most 128.
+        [[unroll]] for (uint l = 0; l < BM * BK_STEP; l += BLOCK_SIZE) {
+            const uint buf_ib = l + gl_LocalInvocationID.x;
+            if (buf_ib < BM * BK_STEP) {
+                chunk_a_to_shmem(buf_ib, pos_a_ib + (buf_ib % BM) * p.stride_a / BK + buf_ib / BM);
+            }
+        }
+#else
         [[unroll]] for (uint l = 0; loadc_a + l < BM; l += loadstride_a) {
             const uint buf_ib = loadc_a + l;
             const uint ib = pos_a_ib + buf_ib * p.stride_a / BK;
@@ -213,6 +223,7 @@ void main() {
                 block_a_to_shmem(k_step * BM + buf_ib, ib + k_step, iqs, block + k_step * BK < end_k);
             }
         }
+#endif
         [[unroll]] for (uint l = 0; loadc_b + l < BN; l += loadstride_b) {
             const uint buf_ib = loadc_b + l;
 

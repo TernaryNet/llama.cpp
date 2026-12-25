@@ -1,6 +1,7 @@
 // fork: the weights that every backend reads out of this fork's block types, against the scalar decoder (to_float).
 //
-// Each byte of a block takes all 256 values at every position. GET_ROWS must return the decoder's floats exactly. The
+// Each byte of a block takes all 256 values at every position. GET_ROWS must return the decoder's floats exactly (T3_2: a
+// backend may compute the scale, a power of two, where the decoder has a table). The
 // products with the identity (one column, eight columns, all columns at once) may round: a backend may hold a weight in
 // half precision or quantize the columns to 8 bits. Their bound is far below the step between two codes of any type, so
 // that a wrong digit, lane, byte or scale cannot pass. The weights are in the device's default buffer type and in each of
@@ -21,6 +22,7 @@
 struct fork_type {
     ggml_type           type;
     std::vector<size_t> half_scales; // byte offsets of the half-precision scales in a block (empty: the scale is a code)
+    float               rows_bound = 0.0f; // relative error of GET_ROWS
 };
 
 // one line a type
@@ -30,7 +32,7 @@ static const fork_type fork_types[] = {
     { GGML_TYPE_P5_1,  { 38 }   },
     { GGML_TYPE_U9_1,  { 0 }    },
     { GGML_TYPE_U27_1, { 0 }    },
-    { GGML_TYPE_T3_2,  {}       },
+    { GGML_TYPE_T3_2,  {}, 4e-6f },
     { GGML_TYPE_U81_1, { 0 }    },
     { GGML_TYPE_T3_3,  { 0, 2 } },
     { GGML_TYPE_U27_2, { 80 }   },
@@ -153,7 +155,7 @@ static result run(ggml_backend_t backend, ggml_backend_buffer_type_t weight_buft
         if (n_cols == 0) {
             for (int64_t r = 0; r < N_ROWS; r++) {
                 for (int64_t k = 0; k < n_embd; k++) {
-                    compare(res, got[r*n_embd + k], want[(N_ROWS - 1 - r)*n_embd + k], 0.0f);
+                    compare(res, got[r*n_embd + k], want[(N_ROWS - 1 - r)*n_embd + k], ft.rows_bound);
                 }
             }
         } else {

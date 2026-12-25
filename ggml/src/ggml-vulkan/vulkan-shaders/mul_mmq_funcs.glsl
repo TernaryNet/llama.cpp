@@ -201,28 +201,31 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 }
 #endif
 
-#include "fork_unpack.glsl"
+#if defined(FORK_CODES)
+// fork: chunk ib of 32 weights
+void chunk_a_to_shmem(const uint buf_ib, const uint ib) {
+    const uint c = ib % (QUANT_K / 32);
+    int32_t q[8];
+    FORK_UNPACK(data_a[ib / (QUANT_K / 32)], c, q)
 
-#if defined(DATA_A_Q8_0) || defined(FORK_CODE)
+    [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
+        buf_a[buf_ib].qs[iqs] = mmq_a_store(q[iqs]);
+    }
+    buf_a[buf_ib].dm = FLOAT_TYPE(FORK_SCALE(data_a[ib / (QUANT_K / 32)], 8u * c));
+}
+#endif
+
+#if defined(DATA_A_Q8_0) || defined(FORK_CODES)
+#if defined(DATA_A_Q8_0)
 // 2-byte loads for Q8_0 blocks (34 bytes)
 void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
     if (is_in_bounds) {
-#if defined(FORK_CODE)
-        // ib counts chunks of 32 weights
-        const uint c = ib % (QUANT_K / 32);
-        buf_a[buf_ib].qs[iqs] = mmq_a_store(fork_unpack4(ib / (QUANT_K / 32), c, iqs));
-
-        if (iqs == 0) {
-            buf_a[buf_ib].dm = FLOAT_TYPE(FORK_SCALE(ib / (QUANT_K / 32), c));
-        }
-#else
         buf_a[buf_ib].qs[iqs] = mmq_a_store(pack32(i16vec2(data_a_packed16[ib].qs[iqs * 2],
                                                            data_a_packed16[ib].qs[iqs * 2 + 1])));
 
         if (iqs == 0) {
             buf_a[buf_ib].dm = FLOAT_TYPE(data_a_packed16[ib].d);
         }
-#endif
     } else {
         buf_a[buf_ib].qs[iqs] = 0;
 
@@ -231,6 +234,7 @@ void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bo
         }
     }
 }
+#endif
 
 void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
     cache_a[reg_ib].dm = buf_a[buf_ib].dm;

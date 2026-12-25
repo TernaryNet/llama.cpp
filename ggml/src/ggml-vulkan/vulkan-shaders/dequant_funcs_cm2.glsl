@@ -274,41 +274,26 @@ f16vec4 dequantFuncTQ1_0_v(const in decodeBufTQ1_0 bl, const in uint blockCoords
     return v;
 }
 
-#if defined(MULMAT_QUANT) || defined(DATA_A_U27_1)
-layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufU27_1 {
-   readonly block_u27_1 block;
-};
-
-float16_t dequantFuncU27_1(const in decodeBufU27_1 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
-{
-    return bl.block.d * float16_t(U27_1_CODE(bl.block, coordInBlock[1]));
+// fork: the block types of fork_types.glsl
+#if defined(MULMAT_QUANT)
+#define FORK_DECODE(TYPE, BLOCK) \
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer decodeBuf##TYPE { \
+   readonly BLOCK block; \
+}; \
+f16vec4 dequantFunc##TYPE##_v(const in decodeBuf##TYPE bl, const in uint blockCoords[2], const in uint coordInBlock[2]) \
+{ \
+    const uint j = coordInBlock[1] >> 2u; \
+    return float16_t(TYPE##_SCALE(bl.block, j)) * f16vec4(unpack8(TYPE##_CODES(bl.block, j))); \
+} \
+float16_t dequantFunc##TYPE(const in decodeBuf##TYPE bl, const in uint blockCoords[2], const in uint coordInBlock[2]) \
+{ \
+    return dequantFunc##TYPE##_v(bl, blockCoords, coordInBlock)[coordInBlock[1] & 3u]; \
 }
-
-f16vec4 dequantFuncU27_1_v(const in decodeBufU27_1 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
-{
-    const uint w = coordInBlock[1];
-    return bl.block.d * f16vec4(U27_1_CODE(bl.block, w),      U27_1_CODE(bl.block, w + 1u),
-                                U27_1_CODE(bl.block, w + 2u), U27_1_CODE(bl.block, w + 3u));
-}
-#endif
-
-#if defined(MULMAT_QUANT) || defined(DATA_A_U27_2)
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer decodeBufU27_2 {
-   readonly block_u27_2 block;
-};
-
-float16_t dequantFuncU27_2(const in decodeBufU27_2 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
-{
-    const uint w = coordInBlock[1];
-    return bl.block.d[w >> 7u] * float16_t(unpack8(U27_2_CODES(bl.block, w >> 2u))[w & 3u]);
-}
-
-// w is a multiple of 4
-f16vec4 dequantFuncU27_2_v(const in decodeBufU27_2 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
-{
-    const uint w = coordInBlock[1];
-    return bl.block.d[w >> 7u] * f16vec4(unpack8(U27_2_CODES(bl.block, w >> 2u)));
-}
+FORK_DECODE(P5_1,  block_p5_1)
+FORK_DECODE(U27_1, block_u27_1)
+FORK_DECODE(T3_2,  block_t3_2)
+FORK_DECODE(U81_1, block_u81_1)
+FORK_DECODE(U27_2, block_u27_2)
 #endif
 
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTQ2_0 {

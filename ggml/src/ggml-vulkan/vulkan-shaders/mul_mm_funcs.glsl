@@ -652,37 +652,37 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 
         const uint k_pair = row * mm_load_vec_a() / 2;
         store_a(col, k_pair, FLOAT_TYPEV2(v.xy));
-    } else if (MmTypeA == GGML_TYPE_U27_1) {
-        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
-
-        const uint ib = idx / 32;                          // 4 values per idx
-        const uint c = (idx % 32) / 8;                     // chunk 0..3
-        const uint i = idx % 8;                            // int 0..7
-
-        uint sum = 0;
-        [[unroll]] for (uint part = 0; part < 3; ++part) {
-            const uint hi = t3_hi(U27_1_QS(a_u27_1_packed32.data[ib], part, 4u + c / 2u), c);
-            const uint h = t3_h(U27_1_QH(a_u27_1_packed32.data[ib], part), c);
-            sum = 3u * sum + t3_digits(t3_lanes(U27_1_QS(a_u27_1_packed32.data[ib], part, c), hi, h, c, i));
-        }
-        const vec4 v = float(a_u27_1.data[ib].d) * vec4(unpack8(t3_signed(sum, 13)));
-
-        const uint k_pair = row * mm_load_vec_a() / 2;
-        store_a(col, k_pair,     FLOAT_TYPEV2(v.xy));
-        store_a(col, k_pair + 1, FLOAT_TYPEV2(v.zw));
-    } else if (MmTypeA == GGML_TYPE_U27_2) {
-        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
-
-        const uint ib = idx / 64;                          // 4 values per idx
-        const uint j = idx % 64;                           // int 0..63 of the block
-        const vec4 v = float(a_u27_2.data[ib].d[j / 32]) * vec4(unpack8(U27_2_CODES(a_u27_2.data[ib], j)));
-
-        const uint k_pair = row * mm_load_vec_a() / 2;
-        store_a(col, k_pair,     FLOAT_TYPEV2(v.xy));
-        store_a(col, k_pair + 1, FLOAT_TYPEV2(v.zw));
     }
 #endif
 }
+
+#ifdef MULMAT_QUANT
+// fork: the types of fork_types.glsl, a chunk of 32 weights (BK) of a row. pos_a counts 4 values.
+void load_fork_to_shmem(const uint pos_a, const uint col) {
+    const uint chunk = pos_a / 8 + col * p.stride_a / 32;
+
+    int32_t q[8];
+    float d = 0.0f;
+#define LOAD_FORK_TYPE(TYPE, BUF) \
+    if (MmTypeA == GGML_TYPE_##TYPE) { \
+        const uint ib = chunk / (QUANT_K_##TYPE / 32); \
+        const uint c  = chunk % (QUANT_K_##TYPE / 32); \
+        TYPE##_UNPACK(BUF.data[ib], c, q) \
+        d = TYPE##_SCALE(BUF.data[ib], 8u * c); \
+    }
+    LOAD_FORK_TYPE(P5_1,  a_p5_1)
+    LOAD_FORK_TYPE(U27_1, a_u27_1)
+    LOAD_FORK_TYPE(T3_2,  a_t3_2)
+    LOAD_FORK_TYPE(U81_1, a_u81_1)
+    LOAD_FORK_TYPE(U27_2, a_u27_2)
+
+    [[unroll]] for (uint i = 0; i < 8; ++i) {
+        const vec4 v = d * vec4(unpack8(q[i]));
+        store_a(col, 2u * i,      FLOAT_TYPEV2(v.xy));
+        store_a(col, 2u * i + 1u, FLOAT_TYPEV2(v.zw));
+    }
+}
+#endif
 
 #if !defined(MUL_MAT_ID)
 void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uint idx_n, const uint block, const uint end_k) {

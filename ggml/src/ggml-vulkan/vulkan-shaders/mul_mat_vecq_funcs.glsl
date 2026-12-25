@@ -682,8 +682,7 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 #endif
 
 // fork: the block types of fork_types.glsl
-#include "fork_unpack.glsl"
-#if defined(FORK_CODE)
+#if defined(FORK_CODES)
 struct a_tile {
     int32_t qs[8];
     float d;
@@ -694,8 +693,8 @@ a_tile load_a_tile(const uint ib_a, const uint iqs) {
     const uint c  = ib_a % (QUANT_K / 32);
 
     a_tile t;
-    fork_unpack32(ib, c, t.qs);
-    t.d = FORK_SCALE(ib, c);
+    FORK_UNPACK(data_a[ib], c, t.qs)
+    t.d = FORK_SCALE(data_a[ib], 8u * c);
     return t;
 }
 
