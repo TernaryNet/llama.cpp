@@ -486,7 +486,13 @@ static void ggml_cuda_op_gated_delta_net_impl(
         sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, REP, stream)
 #define GDN_LAUNCH(KDA, KEEP, REPLAY) GDN_LAUNCH_N(KDA, KEEP, REPLAY, n_tokens, rep)
 
-    if (!src_pend) {
+    // GGML_CUDA_NO_GDN_MMA: the step-by-step F32 kernel only (the chunked MMA kernel keeps its operands as split
+    // BF16 pairs), for checks held to F32
+    static const bool no_mma = getenv("GGML_CUDA_NO_GDN_MMA") != nullptr;
+
+    if (no_mma) {
+        // fall through to the step-by-step kernels below
+    } else if (!src_pend) {
         ggml_cuda_gdn_mma_args args = ggml_cuda_gdn_mma_args_from_tensor(dst);
         args.state_out = state_d;
         if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {

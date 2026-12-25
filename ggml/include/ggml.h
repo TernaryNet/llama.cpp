@@ -270,7 +270,12 @@ extern "C" {
         GGML_TYPE_T3_3    = 69, // fork: ternary, 128-weight blocks with a scale per 64 in 30 bytes (1.875 bpw)
         // 70: reserved
         GGML_TYPE_U27_2   = 71, // fork: 27-level, 128-weight blocks in 82 bytes (5.125 bpw): 5-bit codes in weight order
-        GGML_TYPE_COUNT   = 72,
+        GGML_TYPE_T3_4    = 72, // fork: ternary on T3_2's 8-bit scale grid, 256-weight blocks in 54 bytes (1.6875 bpw)
+        GGML_TYPE_U9_2    = 73, // fork: nine-level on T3_2's 8-bit scale grid, 256-weight blocks in 106 bytes (3.3125 bpw)
+        // 74..76: not used here (taken on other branches of the fork)
+        GGML_TYPE_T3_6    = 77, // fork: ternary on T3_2's 8-bit scale grid, 64-weight blocks in 14 bytes (1.75 bpw)
+        GGML_TYPE_U9_3    = 78, // fork: nine-level on T3_2's 8-bit scale grid, 64-weight blocks in 27 bytes (3.375 bpw)
+        GGML_TYPE_COUNT   = 79,
     };
 
     // [TAG_GGML_PREC]
@@ -426,6 +431,7 @@ extern "C" {
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
         GGML_OP_CONCAT_GATHER0,
+        GGML_OP_FP8_ROUND,
 
         GGML_OP_UNARY,
 
@@ -2617,6 +2623,17 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // values rounded as an e4m3 cache with a power-of-two scale per block keeps them (Mistral Large 5's FP8 KV
+    // cache and FP8 indexer): every `group` consecutive values of a row share s = 2^ceil(log2(max(amax, amax_floor)/448)),
+    // computed on the float32 bits, and each value becomes e4m3_rne(clamp(x/s, -448, 448))*s (0 where s is 0)
+    // a:   [ne0, ne1, ne2, ne3] f32, ne0 % group == 0
+    // res: same shape, f32
+    GGML_API struct ggml_tensor * ggml_fp8_round(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            int                   group,
+            float                 amax_floor);
 
     // custom operators
 

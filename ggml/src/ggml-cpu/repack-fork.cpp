@@ -1,4 +1,4 @@
-// fork: CPU_REPACK for the base-3 types T3_2, T3_3, U27_1 and U81_1, the five-level P5_1 and the 5-bit U27_2.
+// fork: CPU_REPACK for the base-3 types T3_2, T3_3, T3_4, U9_2, U27_1 and U81_1, the five-level P5_1 and the 5-bit U27_2.
 //
 // Layout. Rows are taken 16 at a time. A 16-row group holds, for each 128-weight sub-block of its rows in order, the
 // 16 rows' scales (T3_2: the grid codes k, 16 bytes; U27_1, U81_1: the fp16 d, 32 bytes; T3_3: the fp16 d[0] of the 16
@@ -257,6 +257,23 @@ static void get_sub(ggml_type type, const uint8_t * row, int64_t s, sub_src & o)
             o.scale = blk + offsetof(block_t3_2, k) + j;
             o.qh[0] = blk + offsetof(block_t3_2, qh) + 2*j;
             o.qs[0] = blk + offsetof(block_t3_2, qs) + 24*j;
+        } break;
+        case GGML_TYPE_T3_4: {
+            const uint8_t * blk = row + (s/2)*sizeof(block_t3_4);
+            const int j = (int) (s % 2);
+            o.scale = blk + offsetof(block_t3_4, k) + j;
+            o.qh[0] = blk + offsetof(block_t3_4, qh) + 2*j;
+            o.qs[0] = blk + offsetof(block_t3_4, qs) + 24*j;
+        } break;
+        case GGML_TYPE_U9_2: {
+            const uint8_t * blk = row + (s/2)*sizeof(block_u9_2);
+            const int j = (int) (s % 2);
+            const uint8_t * sub = blk + offsetof(block_u9_2, s) + j*sizeof(block_u9_2_sub);
+            o.scale = blk + offsetof(block_u9_2, k) + j;
+            o.qh[0] = sub + offsetof(block_u9_2_sub, qha);
+            o.qs[0] = sub + offsetof(block_u9_2_sub, qsa);
+            o.qh[1] = sub + offsetof(block_u9_2_sub, qhb);
+            o.qs[1] = sub + offsetof(block_u9_2_sub, qsb);
         } break;
         case GGML_TYPE_P5_1: {
             const uint8_t * blk = row + s*sizeof(block_p5_1);
@@ -2638,6 +2655,8 @@ static bool fork_repack_type(ggml_type type) {
     switch (type) {
         case GGML_TYPE_T3_2:
         case GGML_TYPE_T3_3:
+        case GGML_TYPE_T3_4:
+        case GGML_TYPE_U9_2:
         case GGML_TYPE_U27_1:
         case GGML_TYPE_U81_1:
         case GGML_TYPE_U27_2:
@@ -2686,6 +2705,8 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
     static const tensor_traits<3, SC_F16>   u27_1(GGML_TYPE_U27_1);
     static const tensor_traits<4, SC_F16>   u81_1(GGML_TYPE_U81_1);
     static const tensor_traits<U5, SC_F16>  u27_2(GGML_TYPE_U27_2);
+    static const tensor_traits<1, SC_GRID>  t3_4(GGML_TYPE_T3_4);
+    static const tensor_traits<2, SC_GRID>  u9_2(GGML_TYPE_U9_2);
     // a U27_1 in two dimensions or a stack of whole groups, in U27_2's groups: about 3 times faster to decode
     static const tensor_traits<U5, SC_F16>  u27_1_u5(GGML_TYPE_U27_1);
     static const tensor_traits<P5, SC_F16>   p5_1(GGML_TYPE_P5_1);
@@ -2729,6 +2750,8 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
             return &u27_1;
         case GGML_TYPE_U81_1: return &u81_1;
         case GGML_TYPE_U27_2: return &u27_2;
+        case GGML_TYPE_T3_4:  return &t3_4;
+        case GGML_TYPE_U9_2:  return &u9_2;
         case GGML_TYPE_P5_1:  return &p5_1;
         default:              return nullptr;
     }

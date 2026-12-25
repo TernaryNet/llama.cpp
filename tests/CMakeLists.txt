@@ -263,6 +263,24 @@ set_tests_properties(test-generate-models PROPERTIES
     FIXTURES_SETUP generate-models
 )
 
+# every MoE arch of the fixture (moe_implemented, and nemotron_h_moe) with its expert stacks split into plain and rich
+# stacks with maps, against the unsplit model; malformed files, the MoE cache and LoRA deltas on a stack refused; a
+# skipped draft layer; a LoRA adapter on another weight
+llama_test(
+    test-llama-archs
+    NAME test-llama-archs-tiers
+    LABEL "main behavior backend"
+    ARGS --tiers -s 1
+)
+
+# models with Hadamard-folded weights (prism.hadamard), experts tiered with scales, against the unfolded model
+llama_test(
+    test-llama-archs
+    NAME test-llama-archs-hadamard
+    LABEL "main behavior backend"
+    ARGS --hadamard -s 1
+)
+
 # Target model for test-speculative-rejection-sampling
 set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
 file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")
@@ -312,6 +330,18 @@ llama_test_cmd(python3
     WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
     ARGS -m unittest discover -s tests -p test_kv_cache_scales.py -v
 )
+# fork: our stored formats packed by gguf-py's tight.py into the grid block types decode to the stored values exactly
+# (T3_6 / U9_3 at 1,856 and 2,688, T3_4 / U9_2 / T3_2 at 2,304 and 5,120), by gguf-py and by this build's libggml-base;
+# skipped (77) without numpy or a shared libggml-base
+if (NOT WIN32 AND BUILD_SHARED_LIBS)
+    llama_test_cmd(python3
+        NAME test-tight-exact
+        LABEL "main behavior"
+        WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+        ARGS tests/test_tight_exact.py --lib $<TARGET_FILE:ggml-base>
+    )
+    set_tests_properties(test-tight-exact PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 llama_build_and_test(test-json-schema.cpp  LABEL behavior)
 llama_build_and_test(test-chat-auto-parser.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 llama_build_and_test(test-chat-template.cpp  LABEL behavior)

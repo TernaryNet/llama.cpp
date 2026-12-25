@@ -1,4 +1,4 @@
-// Fork block types (T3_2, T3_3, U27_1, U81_1, U27_2, P5_1) in the CPU_REPACK buffer against the same weights in a plain CPU buffer
+// Fork block types (T3_2, T3_3, T3_4, U9_2, U27_1, U81_1, U27_2, P5_1) in the CPU_REPACK buffer against the same weights in a plain CPU buffer
 // (the vec_dot path): MUL_MAT at 1..70 columns (the kernel's 4-column tiles and their remainders) and MUL_MAT_ID with
 // skipped slots (any id < 0), a broadcast or per-slot input, several tokens per expert and a per-channel per-expert
 // weight scale. Both copies are checked against a double reference: the base library's dequantized weights times the
@@ -97,9 +97,9 @@ static void fill_weights(std::vector<uint8_t> & w, ggml_type type, int wmode, st
             const ggml_fp16_t d = ggml_fp32_to_fp16(dv);
             memcpy(&w[off + o], &d, sizeof(d));
         }
-        if (exact && type == GGML_TYPE_T3_2) {
-            // the grid's D[k] = 2^((k - 328) / 32): k = 200, 232 give 2^-4, 2^-3
-            for (int s = 0; s < 4; s++) {
+        if (exact && (type == GGML_TYPE_T3_2 || type == GGML_TYPE_T3_4 || type == GGML_TYPE_U9_2)) {
+            // the grid's D[k] = 2^((k - 328) / 32): k = 200, 232 give 2^-4, 2^-3; the codes are a block's first bytes
+            for (int s = 0; s < (type == GGML_TYPE_T3_2 ? 4 : 2); s++) {
                 w[off + s] = (rng() & 1) ? 200 : 232;
             }
         }
@@ -980,9 +980,13 @@ int main(int argc, char ** argv) {
     std::mt19937 rng(4321);
     struct tcase { ggml_type type; int64_t K; };
     const tcase types[] = {
-        { GGML_TYPE_T3_2, 1024 }, { GGML_TYPE_T3_2, 5120 },
+        { GGML_TYPE_T3_2, 1024 }, { GGML_TYPE_T3_2, 5120 }, { GGML_TYPE_T3_2, 3584 }, { GGML_TYPE_T3_2, 3072 },
+        { GGML_TYPE_T3_2, 1536 }, { GGML_TYPE_T3_2, 7168 }, { GGML_TYPE_T3_2, 4096 },
         { GGML_TYPE_T3_3, 2560 }, { GGML_TYPE_T3_3, 640 }, { GGML_TYPE_T3_3, 128 },
-        { GGML_TYPE_U27_1, 1024 }, { GGML_TYPE_U27_1, 128 },
+        { GGML_TYPE_T3_4, 2304 }, { GGML_TYPE_T3_4, 256 }, { GGML_TYPE_T3_4, 768 },
+        { GGML_TYPE_U9_2, 2304 }, { GGML_TYPE_U9_2, 5120 }, { GGML_TYPE_U9_2, 256 },
+        { GGML_TYPE_U9_2, 1536 }, { GGML_TYPE_U9_2, 7168 }, { GGML_TYPE_U9_2, 768 },
+        { GGML_TYPE_U27_1, 1024 }, { GGML_TYPE_U27_1, 128 }, { GGML_TYPE_U27_1, 7168 }, { GGML_TYPE_U27_1, 5632 },
         { GGML_TYPE_U81_1, 2048 }, { GGML_TYPE_U81_1, 128 },
         { GGML_TYPE_U27_2, 1024 }, { GGML_TYPE_U27_2, 128 },
         { GGML_TYPE_P5_1, 2560 }, { GGML_TYPE_P5_1, 640 }, { GGML_TYPE_P5_1, 128 },

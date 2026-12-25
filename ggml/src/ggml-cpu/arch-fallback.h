@@ -7,11 +7,15 @@
 #if defined(GGML_CPU_GENERIC)
 // quants.c (fork block types)
 #define ggml_vec_dot_t3_1_q8_0_generic ggml_vec_dot_t3_1_q8_0
+#define ggml_vec_dot_t3_6_q8_0_generic ggml_vec_dot_t3_6_q8_0
+#define ggml_vec_dot_u9_3_q8_0_generic ggml_vec_dot_u9_3_q8_0
 #define ggml_vec_dot_u9_1_q8_0_generic ggml_vec_dot_u9_1_q8_0
 #define ggml_vec_dot_u27_1_q8_0_generic ggml_vec_dot_u27_1_q8_0
 #define ggml_vec_dot_u27_2_q8_0_generic ggml_vec_dot_u27_2_q8_0
 #define ggml_vec_dot_u81_1_q8_0_generic ggml_vec_dot_u81_1_q8_0
 #define ggml_vec_dot_t3_2_q8_0_generic ggml_vec_dot_t3_2_q8_0
+#define ggml_vec_dot_t3_4_q8_0_generic ggml_vec_dot_t3_4_q8_0
+#define ggml_vec_dot_u9_2_q8_0_generic ggml_vec_dot_u9_2_q8_0
 #define ggml_vec_dot_p5_1_q8_0_generic ggml_vec_dot_p5_1_q8_0
 #define ggml_vec_dot_t3_3_q8_0_generic ggml_vec_dot_t3_3_q8_0
 // quants.c
@@ -87,6 +91,8 @@
 #elif defined(__aarch64__) || defined(__arm__) || defined(_M_ARM) || defined(_M_ARM64) || defined(_M_ARM64EC)
 // quants.c (fork block types)
 #define ggml_vec_dot_t3_1_q8_0_generic ggml_vec_dot_t3_1_q8_0
+#define ggml_vec_dot_t3_6_q8_0_generic ggml_vec_dot_t3_6_q8_0
+#define ggml_vec_dot_u9_3_q8_0_generic ggml_vec_dot_u9_3_q8_0
 #define ggml_vec_dot_u9_1_q8_0_generic ggml_vec_dot_u9_1_q8_0
 // repack.cpp
 #define ggml_quantize_mat_q8_K_4x4_generic ggml_quantize_mat_q8_K_4x4
@@ -130,11 +136,15 @@
 #elif defined(__POWERPC__) || defined(__powerpc__)
 // quants.c (fork block types)
 #define ggml_vec_dot_t3_1_q8_0_generic ggml_vec_dot_t3_1_q8_0
+#define ggml_vec_dot_t3_6_q8_0_generic ggml_vec_dot_t3_6_q8_0
+#define ggml_vec_dot_u9_3_q8_0_generic ggml_vec_dot_u9_3_q8_0
 #define ggml_vec_dot_u9_1_q8_0_generic ggml_vec_dot_u9_1_q8_0
 #define ggml_vec_dot_u27_1_q8_0_generic ggml_vec_dot_u27_1_q8_0
 #define ggml_vec_dot_u27_2_q8_0_generic ggml_vec_dot_u27_2_q8_0
 #define ggml_vec_dot_u81_1_q8_0_generic ggml_vec_dot_u81_1_q8_0
 #define ggml_vec_dot_t3_2_q8_0_generic ggml_vec_dot_t3_2_q8_0
+#define ggml_vec_dot_t3_4_q8_0_generic ggml_vec_dot_t3_4_q8_0
+#define ggml_vec_dot_u9_2_q8_0_generic ggml_vec_dot_u9_2_q8_0
 #define ggml_vec_dot_p5_1_q8_0_generic ggml_vec_dot_p5_1_q8_0
 #define ggml_vec_dot_t3_3_q8_0_generic ggml_vec_dot_t3_3_q8_0
 // ref: https://github.com/ggml-org/llama.cpp/pull/14146#issuecomment-2972561679
@@ -190,11 +200,15 @@
 #elif defined(__loongarch64)
 // quants.c (fork block types)
 #define ggml_vec_dot_t3_1_q8_0_generic ggml_vec_dot_t3_1_q8_0
+#define ggml_vec_dot_t3_6_q8_0_generic ggml_vec_dot_t3_6_q8_0
+#define ggml_vec_dot_u9_3_q8_0_generic ggml_vec_dot_u9_3_q8_0
 #define ggml_vec_dot_u9_1_q8_0_generic ggml_vec_dot_u9_1_q8_0
 #define ggml_vec_dot_u27_1_q8_0_generic ggml_vec_dot_u27_1_q8_0
 #define ggml_vec_dot_u27_2_q8_0_generic ggml_vec_dot_u27_2_q8_0
 #define ggml_vec_dot_u81_1_q8_0_generic ggml_vec_dot_u81_1_q8_0
 #define ggml_vec_dot_t3_2_q8_0_generic ggml_vec_dot_t3_2_q8_0
+#define ggml_vec_dot_t3_4_q8_0_generic ggml_vec_dot_t3_4_q8_0
+#define ggml_vec_dot_u9_2_q8_0_generic ggml_vec_dot_u9_2_q8_0
 #define ggml_vec_dot_p5_1_q8_0_generic ggml_vec_dot_p5_1_q8_0
 #define ggml_vec_dot_t3_3_q8_0_generic ggml_vec_dot_t3_3_q8_0
 // quants.c
@@ -250,11 +264,15 @@
 #elif defined(__riscv)
 // quants.c (fork block types)
 #define ggml_vec_dot_t3_1_q8_0_generic ggml_vec_dot_t3_1_q8_0
+#define ggml_vec_dot_t3_6_q8_0_generic ggml_vec_dot_t3_6_q8_0
+#define ggml_vec_dot_u9_3_q8_0_generic ggml_vec_dot_u9_3_q8_0
 #define ggml_vec_dot_u9_1_q8_0_generic ggml_vec_dot_u9_1_q8_0
 #define ggml_vec_dot_u27_1_q8_0_generic ggml_vec_dot_u27_1_q8_0
 #define ggml_vec_dot_u27_2_q8_0_generic ggml_vec_dot_u27_2_q8_0
 #define ggml_vec_dot_u81_1_q8_0_generic ggml_vec_dot_u81_1_q8_0
 #define ggml_vec_dot_t3_2_q8_0_generic ggml_vec_dot_t3_2_q8_0
+#define ggml_vec_dot_t3_4_q8_0_generic ggml_vec_dot_t3_4_q8_0
+#define ggml_vec_dot_u9_2_q8_0_generic ggml_vec_dot_u9_2_q8_0
 #define ggml_vec_dot_p5_1_q8_0_generic ggml_vec_dot_p5_1_q8_0
 #define ggml_vec_dot_t3_3_q8_0_generic ggml_vec_dot_t3_3_q8_0
 // quants.c
@@ -303,11 +321,15 @@
 #elif defined(__s390x__)
 // quants.c (fork block types)
 #define ggml_vec_dot_t3_1_q8_0_generic ggml_vec_dot_t3_1_q8_0
+#define ggml_vec_dot_t3_6_q8_0_generic ggml_vec_dot_t3_6_q8_0
+#define ggml_vec_dot_u9_3_q8_0_generic ggml_vec_dot_u9_3_q8_0
 #define ggml_vec_dot_u9_1_q8_0_generic ggml_vec_dot_u9_1_q8_0
 #define ggml_vec_dot_u27_1_q8_0_generic ggml_vec_dot_u27_1_q8_0
 #define ggml_vec_dot_u27_2_q8_0_generic ggml_vec_dot_u27_2_q8_0
 #define ggml_vec_dot_u81_1_q8_0_generic ggml_vec_dot_u81_1_q8_0
 #define ggml_vec_dot_t3_2_q8_0_generic ggml_vec_dot_t3_2_q8_0
+#define ggml_vec_dot_t3_4_q8_0_generic ggml_vec_dot_t3_4_q8_0
+#define ggml_vec_dot_u9_2_q8_0_generic ggml_vec_dot_u9_2_q8_0
 #define ggml_vec_dot_p5_1_q8_0_generic ggml_vec_dot_p5_1_q8_0
 #define ggml_vec_dot_t3_3_q8_0_generic ggml_vec_dot_t3_3_q8_0
 // quants.c
@@ -365,11 +387,15 @@
 #elif defined(__wasm__)
 // quants.c (fork block types)
 #define ggml_vec_dot_t3_1_q8_0_generic ggml_vec_dot_t3_1_q8_0
+#define ggml_vec_dot_t3_6_q8_0_generic ggml_vec_dot_t3_6_q8_0
+#define ggml_vec_dot_u9_3_q8_0_generic ggml_vec_dot_u9_3_q8_0
 #define ggml_vec_dot_u9_1_q8_0_generic ggml_vec_dot_u9_1_q8_0
 #define ggml_vec_dot_u27_1_q8_0_generic ggml_vec_dot_u27_1_q8_0
 #define ggml_vec_dot_u27_2_q8_0_generic ggml_vec_dot_u27_2_q8_0
 #define ggml_vec_dot_u81_1_q8_0_generic ggml_vec_dot_u81_1_q8_0
 #define ggml_vec_dot_t3_2_q8_0_generic ggml_vec_dot_t3_2_q8_0
+#define ggml_vec_dot_t3_4_q8_0_generic ggml_vec_dot_t3_4_q8_0
+#define ggml_vec_dot_u9_2_q8_0_generic ggml_vec_dot_u9_2_q8_0
 #define ggml_vec_dot_p5_1_q8_0_generic ggml_vec_dot_p5_1_q8_0
 #define ggml_vec_dot_t3_3_q8_0_generic ggml_vec_dot_t3_3_q8_0
 // quants.c

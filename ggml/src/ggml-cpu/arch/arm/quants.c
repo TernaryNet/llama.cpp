@@ -4550,7 +4550,7 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
 #endif
 }
 
-// Fork block types (T3_2, T3_3, P5_1, U27_1, U81_1) x Q8_0, NEON dotprod.
+// Fork block types (T3_2, T3_3, T3_4, U9_2, P5_1, U27_1, U81_1, U27_2) x Q8_0, NEON dotprod.
 //
 // Trits: T3_3 and U27_1 are built from 128-weight parts of 24 five-trit bytes qs and 2 four-trit bytes qh (see
 // ggml-common.h): weight 32c + 4i + l of chunk c is qs[4c+l] digit i (i <= 4), qs[16+2c] / qs[17+2c] digit l (weights
@@ -4927,5 +4927,58 @@ void ggml_vec_dot_t3_2_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     *s = vaddvq_f32(acc);
 #else
     ggml_vec_dot_t3_2_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_t3_4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_T3_4 == 0);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    const block_t3_4 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_T3_4;
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (int i = 0; i < nb; i++) {
+        // two 128-weight sub-blocks, each a T3_1 part with its grid scale
+        for (int j = 0; j < 2; j++) {
+            const uint8x16x2_t t = fork_part_tbl(x[i].qs[j], x[i].qh[j]);
+            const block_q8_0 * GGML_RESTRICT yj = y + 8*i + 4*j;
+            acc = fork_sub_acc(acc, fork_sub_sumi(&t, 1, yj), yj, vdupq_n_f32(ggml_cpu_t3_2_grid[x[i].k[j]] * (1.0f/256.0f)));
+        }
+    }
+    *s = vaddvq_f32(acc);
+#else
+    ggml_vec_dot_t3_4_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_u9_2_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_U9_2 == 0);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    const block_u9_2 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_U9_2;
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (int i = 0; i < nb; i++) {
+        // two 128-weight sub-blocks, each the two parts of a U9_1 block with its grid scale
+        for (int j = 0; j < 2; j++) {
+            const block_u9_2_sub * GGML_RESTRICT xs = &x[i].s[j];
+            const uint8x16x2_t t[2] = { fork_part_tbl(xs->qsa, xs->qha), fork_part_tbl(xs->qsb, xs->qhb) };
+            const block_q8_0 * GGML_RESTRICT yj = y + 8*i + 4*j;
+            acc = fork_sub_acc(acc, fork_sub_sumi(t, 2, yj), yj, vdupq_n_f32(ggml_cpu_t3_2_grid[x[i].k[j]] * (1.0f/256.0f)));
+        }
+    }
+    *s = vaddvq_f32(acc);
+#else
+    ggml_vec_dot_u9_2_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif
 }

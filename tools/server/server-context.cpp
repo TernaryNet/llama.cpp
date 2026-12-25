@@ -5343,8 +5343,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             // This is the case used by OAI compatible chat path with MTMD. TODO It can be moved to the path below.
             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
         } else {
-            // Everything else, including multimodal completions.
-            inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
+            // Everything else, including multimodal completions. A chat whose template decides its BOS
+            // (LLAMA_CHAT_BOS=template) says add_special false.
+            inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt,
+                                            json_value(data, "add_special", true), true, ctx_server.init_opt);
         }
 
         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
@@ -7275,7 +7277,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
         }
         n_tokens = process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt, true).size();
     } else {
-        n_tokens = tokenize_mixed(ctx_server.vocab, prompt, true, true).size();
+        n_tokens = tokenize_mixed(ctx_server.vocab, prompt, json_value(body_parsed, "add_special", true), true).size();
     }
 
     json response = {{"input_tokens", static_cast<int64_t>(n_tokens)}};

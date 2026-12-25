@@ -38,6 +38,7 @@
 #include "ggml-cuda/mmq-few.cuh"
 #include "ggml-cuda/mmvf.cuh"
 #include "ggml-cuda/mmvq.cuh"
+#include "ggml-cuda/mm-small-k.cuh"
 #include "ggml-cuda/norm.cuh"
 #include "ggml-cuda/opt-step-adamw.cuh"
 #include "ggml-cuda/opt-step-sgd.cuh"
@@ -73,6 +74,7 @@
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
+#include "ggml-cuda/fp8-round.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -450,6 +452,17 @@ static ggml_cuda_device_info ggml_cuda_init() {
         GGML_LOG_INFO("  Device %d: %s, compute capability %d.%d, VMM: %s, VRAM: %zu MiB\n",
                       id, prop.name, prop.major, prop.minor, device_vmm ? "yes" : "no",
                       device_vram_mib);
+        {
+            // the arithmetic of the products that go through cuBLAS, so that a record can say what a number ran on
+            const char * ct = getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
+            GGML_LOG_INFO("  Device %d: cuBLAS: quantized weights as %s, compute type %s, TF32 %s\n", id,
+                          info.devices[id].prefer_fp32_acc ? "BF16 (F32 sums)" : "F16 (F16 sums)",
+                          ct ? ct : "by weight type", getenv("GGML_CUDA_NO_TF32") ? "off" : "on");
+            // MMQ's activations for the FP4 weight types (GGML_CUDA_MMQ_PREC overrides)
+            GGML_LOG_INFO("  Device %d: MMQ: MXFP4 activations %s\n", id,
+                          ggml_cuda_mmq_get_prec_src1(GGML_TYPE_MXFP4, GGML_PREC_UNDEFINED, info.devices[id].cc) == GGML_PREC_Q4 ?
+                              "FP4 (native W4A4)" : "Q8_1");
+        }
         std::string device_name(prop.name);
         if (device_name == "NVIDIA GeForce MX450") {
             turing_devices_without_mma.push_back({ id, device_name });
@@ -2247,6 +2260,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
 
+    // a tiny inner dimension (Mistral Large 5's residual streams: K = 3 and 1): cuBLAS GEMV / GEMM take K <= 8 badly
+    if (ggml_cuda_should_use_mm_small_k(src0, src1, dst)) {
+        ggml_cuda_mul_mat_small_k(ctx, src0, src1, dst);
+        return false;
+    }
+
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
 
@@ -2966,6 +2985,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_TOP_K_MASK:
             ggml_cuda_op_top_k_mask(ctx, dst);
+            break;
+        case GGML_OP_FP8_ROUND:
+            ggml_cuda_op_fp8_round(ctx, dst);
             break;
         case GGML_OP_CUSTOM:
             if (!ggml_cuda_op_internal(ctx, dst)) {
@@ -4486,6 +4508,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_U9_1:
                     case GGML_TYPE_T3_1:
                     case GGML_TYPE_T3_3:
+                    case GGML_TYPE_T3_4:
+                    case GGML_TYPE_U9_2:
                     case GGML_TYPE_Q2_0:
                     case GGML_TYPE_P5_0:
                     case GGML_TYPE_P5_1:
@@ -4535,6 +4559,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                     case GGML_TYPE_U9_1:
                     case GGML_TYPE_T3_1:
                     case GGML_TYPE_T3_3:
+                    case GGML_TYPE_T3_4:
+                    case GGML_TYPE_U9_2:
                     case GGML_TYPE_Q2_0:
                     case GGML_TYPE_P5_0:
                     case GGML_TYPE_P5_1:
@@ -4911,6 +4937,8 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
         case GGML_OP_TOP_K_MASK:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+        case GGML_OP_FP8_ROUND:
+            return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(op->src[0]);
         case GGML_OP_CUSTOM:
             return ggml_cuda_internal_op_supported(op);
         case GGML_OP_SLEEP:

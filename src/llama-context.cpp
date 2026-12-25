@@ -356,13 +356,20 @@ llama_context::llama_context(
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
+    // the MoE cache selects whole expert stacks by slot; a tiered projection spreads its experts over two stacks
+    if (cparams.moe_cache_size > 0 && !model.tiers.map.empty()) {
+        throw std::runtime_error("the MoE cache does not support tiered expert stacks (set moe_cache_size to 0)");
+    }
+
     // resolved after flash attention, see resolve_fused_ops()
     {
         cparams.fused_kv_rows = false;
 
         const char * LLAMA_KV_ROWS_DISABLE = getenv("LLAMA_KV_ROWS_DISABLE");
         if (!LLAMA_KV_ROWS_DISABLE) {
-            cparams.auto_fkvr = cparams.kv_unified;
+            // mistral-large5: the indexer scores every cell of the cache, so the attention keeps the whole cache too
+            cparams.auto_fkvr = cparams.kv_unified && model.arch != LLM_ARCH_MISTRAL_LARGE5 &&
+                                model.arch != LLM_ARCH_NEMOCHONK;
         } else {
             LLAMA_LOG_INFO("%s: LLAMA_KV_ROWS_DISABLE set, disabling kv_rows\n", __func__);
             cparams.auto_fkvr = false;

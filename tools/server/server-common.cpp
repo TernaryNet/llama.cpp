@@ -1679,6 +1679,10 @@ json oaicompat_chat_params_parse(
     out_session = common_chat_session(opt.tmpls.get(), vocab, inputs, session_params);
 
     llama_params["prompt"] = out_session.prompt().str();
+    if (common_chat_bos_from_template()) {
+        // the template wrote what the chat begins with: nothing is added to it (common_chat_bos_from_template)
+        llama_params["add_special"] = false;
+    }
 
     // Reasoning budget: pass parameters through to sampling layer
     {

@@ -397,6 +397,9 @@ static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params
             return new llama_model_kimi_k3(params);
         case LLM_ARCH_KIMI_K31:
             return new llama_model_kimi_k31(params);
+        case LLM_ARCH_MISTRAL_LARGE5:
+        case LLM_ARCH_NEMOCHONK: // upstream's files of the same models: the same graph (load_arch_hparams)
+            return new llama_model_mistral_large5(params);
         case LLM_ARCH_RAON1_MINI:
             return new llama_model_raon1_mini(params);
         case LLM_ARCH_GLM5_NEXT:
@@ -569,7 +572,9 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
     };
 
     auto get_tensor_config = [&]() -> tensor_config {
-        if (ud->model->arch == LLM_ARCH_HRM_TEXT || ud->model->arch == LLM_ARCH_METIS16) {
+        // mistral-large5: no tensor split yet (its gated DeltaProduct's and wide residual's tensors have no split rule)
+        if (ud->model->arch == LLM_ARCH_HRM_TEXT || ud->model->arch == LLM_ARCH_METIS16 || ud->model->arch == LLM_ARCH_MISTRAL_LARGE5 ||
+            ud->model->arch == LLM_ARCH_NEMOCHONK) {
             // aliased cache slots cannot satisfy the meta-split invariants, so replicate all tensors
             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
         }
@@ -2199,6 +2204,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+    validate_tier_maps();
 
     return true;
 }
@@ -2324,6 +2330,25 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             // qwen4exp: every weight matmul goes through build_lora_mm / build_lora_mm_id (audited, the PLE conv weight
             // excepted: it must not be listed)
             case LLM_ARCH_QWEN4EXP:
+            // deepseek41: the attention projections (q_a, q_b, kv, output_a per group, output_b), the shared expert and
+            // the routed stacks go through build_lora_mm / build_lora_mm_id (audited); the compressor, indexer, Engram,
+            // hyper-connection and router weights are not listed kinds
+            case LLM_ARCH_DEEPSEEK41:
+            // mistral-large5 (src/models/mistral-large5.cpp; audited): the gated DeltaProduct's attn_q, attn_k, attn_v,
+            // attn_gate (the output gate z), ssm_alpha (decay) and ssm_beta through build_lora_mm on the block's read of
+            // the wide residual streams (an RMS norm of their mix), and its attn_output (wo) on the gated, head-normed
+            // output; the sparse MQA's attn_q, attn_k, attn_v on that read and its attn_output on the attention's output;
+            // a dense layer's ffn_up and ffn_down; the latent MoE's ffn_routed_down (into the latent, on the shortcut
+            // read), the routed experts (ffn_up_exps, ffn_down_exps with their _hi tiers; squared ReLU with a tanh clamp,
+            // no gate) through build_moe_ffn's build_lora_mm_id on the latent, ffn_routed_up on the latent's RMS norm,
+            // the shared expert's ffn_up_shexp and ffn_down_shexp; the head. Every folded matrix reads a normed input or
+            // an activation of the graph, never a mix of the streams themselves. The router, the indexer (its q, k and
+            // weights projections, whose scores the FP8 rounding and the top-k read), the wide-residual logits, the
+            // convolution and the norms are not listed kinds. K and V are rounded to FP8 after their products, so the
+            // transform of their input does not change what the cache keeps. The token table is restored by
+            // build_inp_embd before the streams are made from it
+            case LLM_ARCH_MISTRAL_LARGE5:
+            case LLM_ARCH_NEMOCHONK:
                 break;
             default:
                 throw std::runtime_error(format(
@@ -2349,6 +2374,12 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
                 "attn_qkv_gate", "indexer.q_proj", "indexer.k_proj",
                 "ssm_beta_alpha", "ssm_beta", "ssm_alpha",
                 "hc_attn_up", "hc_ffn_up",
+                // deepseek41: the low-rank attention projections; attn_output_a is one matrix a group, all groups read
+                // the same transform of their own input slice
+                "attn_q_a", "attn_q_b", "attn_kv", "attn_output_a", "attn_output_b",
+                // the projections into and out of a latent MoE's latent: every graph that has them reads them through
+                // build_lora_mm (mistral-large5.cpp, kimi-k31.cpp, hy-v4-flash.cpp)
+                "ffn_routed_down", "ffn_routed_up",
             };
             if (name == "output.weight") {
                 return true; // the output head is built through build_lora_mm in every arch
@@ -2588,7 +2619,147 @@ void llama_model_base::load_tensors_hadamard() {
             __func__, hdmd.rot.size() + hdmd.inv.size(), hdmd.inv.size(), rotations.size(), sign_tensors.size());
 }
 
+// tiered expert stacks (any arch): the rich stack of a plain expert stack
+static bool llama_tier_hi_of(llm_tensor t, llm_tensor & hi) {
+    switch (t) {
+        case LLM_TENSOR_FFN_GATE_EXPS: hi = LLM_TENSOR_FFN_GATE_EXPS_HI; return true;
+        case LLM_TENSOR_FFN_UP_EXPS:   hi = LLM_TENSOR_FFN_UP_EXPS_HI;   return true;
+        case LLM_TENSOR_FFN_DOWN_EXPS: hi = LLM_TENSOR_FFN_DOWN_EXPS_HI; return true;
+        default:                       return false;
+    }
+}
+
 ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
+    // a plain expert stack whose file also holds its _hi stack is split over the two stacks; the arch asks for n_expert
+    // experts and gets the file's n_lo here, with the rich stack and the maps made and registered beside it
+    llm_tensor t_hi;
+    if (ne.size() == 3 && tn.bid >= 0 && tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 &&
+            llama_tier_hi_of(tn.tensor, t_hi)) {
+        const LLM_TN_IMPL tn_hi(tn.arch, t_hi, "weight", tn.bid, tn.xid);
+        if (ml.get_tensor_meta(tn_hi.str().c_str()) != nullptr) {
+            const int64_t * e = ne.begin();
+            return create_tensor_tiered(ml, tn, e[0], e[1], e[2], flags);
+        }
+    }
+    return create_tensor_one(ml, tn, ne, flags);
+}
+
+ggml_tensor * llama_model_base::create_tensor_tiered(llama_model_loader & ml, const LLM_TN_IMPL & tn, int64_t ne0, int64_t ne1, int64_t n_expert_, int flags) {
+    llm_tensor t_hi;
+    GGML_ASSERT(llama_tier_hi_of(tn.tensor, t_hi));
+    const LLM_TN_IMPL tn_hi(tn.arch, t_hi, "weight", tn.bid, tn.xid);
+    const std::string name_lo = tn.str();
+    const std::string name_hi = tn_hi.str();
+    const ggml_tensor * meta_lo = ml.get_tensor_meta(name_lo.c_str());
+    const ggml_tensor * meta_hi = ml.get_tensor_meta(name_hi.c_str());
+    if (meta_lo == nullptr) {
+        throw std::runtime_error(format("the file holds %s but not %s", name_hi.c_str(), name_lo.c_str()));
+    }
+    const int64_t n_lo = meta_lo->ne[2];
+    const int64_t n_hi = meta_hi->ne[2];
+    // each stack holds at least one expert: with every expert in one tier, the file holds the plain stack alone
+    if (n_hi <= 0 || n_lo <= 0 || n_lo + n_hi != n_expert_) {
+        throw std::runtime_error(format("%s / %s hold %lld + %lld experts, the layer has %lld (each stack needs one)", name_lo.c_str(),
+            name_hi.c_str(), (long long) n_lo, (long long) n_hi, (long long) n_expert_));
+    }
+    if ((size_t) tn.bid >= layers.size()) {
+        throw std::runtime_error(format("%s: tiered expert stacks outside the model's layers are not supported", name_hi.c_str()));
+    }
+    ggml_tensor * lo = create_tensor_one(ml, tn,    {ne0, ne1, n_lo}, flags);
+    ggml_tensor * hi = create_tensor_one(ml, tn_hi, {ne0, ne1, n_hi}, flags);
+    // the two products take a weight scale per stack, not an input scale: refuse one here rather than at graph build
+    for (const ggml_tensor * t : {lo, hi}) {
+        if (t != nullptr && w_scales.input_scale.count(t)) {
+            throw std::runtime_error(format("%s: an input scale on a tiered expert stack is not supported", t->name));
+        }
+    }
+
+    // the maps: down has its pair; gate and up each have their own pair, or share the gu pair
+    llama_layer & layer = layers[tn.bid];
+    ggml_tensor ** map_lo = nullptr;
+    ggml_tensor ** map_hi = nullptr;
+    llm_tensor t_map_lo = LLM_TENSOR_FFN_DOWN_MAP_LO;
+    llm_tensor t_map_hi = LLM_TENSOR_FFN_DOWN_MAP_HI;
+    if (tn.tensor == LLM_TENSOR_FFN_DOWN_EXPS) {
+        layer.ffn_down_exps_hi = hi;
+        map_lo = &layer.ffn_down_map_lo;  t_map_lo = LLM_TENSOR_FFN_DOWN_MAP_LO;
+        map_hi = &layer.ffn_down_map_hi;  t_map_hi = LLM_TENSOR_FFN_DOWN_MAP_HI;
+    } else {
+        const bool gate = tn.tensor == LLM_TENSOR_FFN_GATE_EXPS;
+        (gate ? layer.ffn_gate_exps_hi : layer.ffn_up_exps_hi) = hi;
+        const llm_tensor own_lo = gate ? LLM_TENSOR_FFN_GATE_MAP_LO : LLM_TENSOR_FFN_UP_MAP_LO;
+        const llm_tensor own_hi = gate ? LLM_TENSOR_FFN_GATE_MAP_HI : LLM_TENSOR_FFN_UP_MAP_HI;
+        if (ml.get_tensor_meta(LLM_TN_IMPL(tn.arch, own_lo, "weight", tn.bid, tn.xid).str().c_str()) != nullptr) {
+            map_lo = gate ? &layer.ffn_gate_map_lo : &layer.ffn_up_map_lo;  t_map_lo = own_lo;
+            map_hi = gate ? &layer.ffn_gate_map_hi : &layer.ffn_up_map_hi;  t_map_hi = own_hi;
+        } else {
+            map_lo = &layer.ffn_gu_map_lo;  t_map_lo = LLM_TENSOR_FFN_GU_MAP_LO;
+            map_hi = &layer.ffn_gu_map_hi;  t_map_hi = LLM_TENSOR_FFN_GU_MAP_HI;
+        }
+    }
+    // a shared pair is made once, by the first of gate / up: by its name, not by its pointer, which stays a nullptr in a
+    // skipped layer although the loader has counted the map
+    // the maps follow the stack in being skipped, nothing else: they are required, whole and read at load
+    const int map_flags = (flags & (TENSOR_SKIP | TENSOR_SKIP_IF_VIRTUAL)) | TENSOR_NO_SCALE;
+    for (const auto & [map, t_map] : { std::make_pair(map_lo, t_map_lo), std::make_pair(map_hi, t_map_hi) }) {
+        const LLM_TN_IMPL tn_map(tn.arch, t_map, "weight", tn.bid, tn.xid);
+        if (tiers.maps_made.insert(tn_map.str()).second) {
+            *map = create_tensor_one(ml, tn_map, {1, n_expert_}, map_flags);
+        }
+    }
+    for (const ggml_tensor * m : {*map_lo, *map_hi}) {
+        if (m != nullptr && m->type != GGML_TYPE_F32) {
+            throw std::runtime_error(format("tier map %s must be F32", m->name));
+        }
+    }
+    if (lo != nullptr && hi != nullptr && *map_lo != nullptr && *map_hi != nullptr) {
+        tiers.map[lo] = { hi, *map_lo, *map_hi };
+    }
+    return lo;
+}
+
+// every expert is in exactly one of its two stacks, and no row of a stack is named twice; with n_lo + n_hi == n_expert
+// (checked at creation) each map is then a bijection onto its stack's rows. A wrong map would read past a stack (MUL_MAT_ID
+// checks its ids only in debug builds) or quietly use another expert's weights.
+void llama_model_base::validate_tier_maps() const {
+    for (const auto & [lo, tier] : tiers.map) {
+        const ggml_tensor * maps[2]   = { tier.map_lo, tier.map_hi };
+        const int64_t       n_rows[2] = { lo->ne[2], tier.hi->ne[2] };
+        const int64_t       n_exp     = tier.map_lo->ne[1];
+        std::vector<float> m[2];
+        std::vector<bool>  used[2];
+        for (int s = 0; s < 2; s++) {
+            m[s].resize(n_exp);
+            ggml_backend_tensor_get(maps[s], m[s].data(), 0, n_exp*sizeof(float));
+            used[s].assign(n_rows[s], false);
+        }
+        for (int64_t e = 0; e < n_exp; e++) {
+            int n_in = 0;
+            for (int s = 0; s < 2; s++) {
+                const float v = m[s][e];
+                if (v == -1.0f) {
+                    continue;
+                }
+                if (!(v >= 0.0f && v < (float) n_rows[s] && v == std::floor(v))) {
+                    throw std::runtime_error(format("tier map %s: expert %lld has row %g, but %s has %lld rows",
+                        maps[s]->name, (long long) e, (double) v, s ? tier.hi->name : lo->name, (long long) n_rows[s]));
+                }
+                if (used[s][(int64_t) v]) {
+                    throw std::runtime_error(format("tier map %s: row %lld of %s is named twice",
+                        maps[s]->name, (long long) v, s ? tier.hi->name : lo->name));
+                }
+                used[s][(int64_t) v] = true;
+                n_in++;
+            }
+            if (n_in != 1) {
+                throw std::runtime_error(format("tier maps %s / %s: expert %lld is in %d of the stacks %s / %s, it must be in one",
+                    tier.map_lo->name, tier.map_hi->name, (long long) e, n_in, lo->name, tier.hi->name));
+            }
+        }
+    }
+}
+
+ggml_tensor * llama_model_base::create_tensor_one(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {
     const buft_list_t * buft_list_layer = nullptr;
     if (tn.bid != -1) {
         // blocks that are not model layers (e.g. the blocks of a head) go with the output
@@ -3498,8 +3669,23 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                     // only the sparse-attention architectures use llama_memory_hybrid_idx
                     // a null filter_idx means the GGUF has no indexer tensors
                     llama_memory_hybrid::layer_filter_cb filter_idx  = nullptr;
-                    const bool needs_mem_idx = (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_KIMI_K31);
-                    if (arch == LLM_ARCH_KIMI_K31) {
+                    const bool needs_mem_idx = (arch == LLM_ARCH_QWEN4EXP || arch == LLM_ARCH_KIMI_K31 || arch == LLM_ARCH_MISTRAL_LARGE5 ||
+                                                 arch == LLM_ARCH_NEMOCHONK);
+                    if (arch == LLM_ARCH_MISTRAL_LARGE5 || arch == LLM_ARCH_NEMOCHONK) {
+                        // sparse MQA blocks keep K and V plus a per-token indexer key, the gated DeltaProduct blocks
+                        // stay recurrent
+                        filter_attn = [&](uint32_t il) {
+                            return il < hparams.n_layer() && !hparams.is_recr(il);
+                        };
+                        filter_recr = [&](uint32_t il) {
+                            return il < hparams.n_layer() && hparams.is_recr(il);
+                        };
+                        if (hparams.indexer_top_k > 0) {
+                            filter_idx = [&](uint32_t il) {
+                                return il < hparams.n_layer() && !hparams.is_recr(il) && hparams.is_indexer_full(il);
+                            };
+                        }
+                    } else if (arch == LLM_ARCH_KIMI_K31) {
                         // DSA layers keep a K-only MLA cache plus a per-token indexer key cache,
                         // the KDA layers stay recurrent
                         filter_attn = [&](uint32_t il) {
@@ -3886,6 +4072,8 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_KIMI_LINEAR:
         case LLM_ARCH_KIMI_K3:
         case LLM_ARCH_KIMI_K31:
+        case LLM_ARCH_MISTRAL_LARGE5:
+        case LLM_ARCH_NEMOCHONK:
         case LLM_ARCH_RAON1_MINI:
         case LLM_ARCH_GLM5_NEXT:
         case LLM_ARCH_STARCODER:
