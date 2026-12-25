@@ -155,6 +155,12 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
         if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1)) {
             return false;
         }
+        // fork: not a stack of matrices. The loader asks with a contiguous src1, but the graphs that have such a weight
+        // (attn_k_b and attn_v_b of multi-head latent attention) multiply it by a permuted one: it was refused then, and no
+        // backend could take the node with a weight in this buffer.
+        if (src0->ne[2] != 1 || src0->ne[3] != 1) {
+            return false;
+        }
         if (!src0->buffer || src0->buffer->buft != ggml_backend_amx_buffer_type()) {
             return false;
         }
