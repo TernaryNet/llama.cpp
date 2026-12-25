@@ -69,6 +69,12 @@
 #define GGML_FORK_REPACK 1
 #define GGML_FORK_REPACK_AVX2 1
 #include <immintrin.h>
+#elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__SSE4_1__) || defined(__AVX__))
+// the AVX2 section with two vectors of 128 bits in place of each of 256
+#define GGML_FORK_REPACK 1
+#define GGML_FORK_REPACK_AVX2 1
+#define GGML_FORK_REPACK_SSE 1
+#include "repack-fork-sse.h"
 #elif defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
 // NEON with sdot
 #define GGML_FORK_REPACK 1
@@ -606,7 +612,9 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
 
 // the compiler must have v in a register here: it neither loads it again at each use nor reorders a chain of additions
 // that passes through it
-#if defined(__GNUC__)
+#if defined(GGML_FORK_REPACK_SSE)
+#define FORK_IN_REG(v) fork256_in_reg(v)
+#elif defined(__GNUC__)
 #define FORK_IN_REG(v) __asm__("" : "+v"(v))
 #else
 #define FORK_IN_REG(v) (void) 0
