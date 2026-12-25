@@ -1,0 +1,49 @@
+--- a/ggml/src/ggml-cpu/mul-mat-float.cpp
++++ b/ggml/src/ggml-cpu/mul-mat-float.cpp
+@@ -21,6 +21,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <type_traits>
+ #include <vector>
+@@ -561,8 +562,11 @@
+ 
+ #define EACH_ROW(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+ 
++static const int COLUMN_ROWS  = getenv("COLUMN_ROWS")  ? atoi(getenv("COLUMN_ROWS"))  : 8;
++static const int COLUMN_AHEAD = getenv("COLUMN_AHEAD") ? atoi(getenv("COLUMN_AHEAD")) : 0;
++
+ // RM rows of k weights (`a`, `as` bytes apart) by the column b, the outputs to d
+-template <class T, typename ROW, int RM>
++template <class T, typename ROW, int RM, bool AHEAD = false>
+ inline void rows_by_column(const char * a, size_t as, const typename T::X * b, int64_t k, float * d) {
+     typedef typename T::X X;
+     typedef typename T::V V;
+@@ -575,7 +579,7 @@
+     int64_t l = 0;
+     for (; l + T::STEP <= k; l += T::STEP) {
+         const V v = T::load(b + l);
+-#define STEP_OF(i) if constexpr (RM > i) { c##i = T::madd(T::load(a##i + l), v, c##i); }
++#define STEP_OF(i) if constexpr (RM > i) { c##i = T::madd(T::load(a##i + l), v, c##i); if constexpr (AHEAD) { _mm_prefetch((const char *) (a##i + l) + COLUMN_AHEAD, _MM_HINT_T0); } }
+         EACH_ROW(STEP_OF)
+ #undef STEP_OF
+     }
+@@ -603,12 +607,11 @@
+ template <class T, typename ROW>
+ void some_rows(const char * a, size_t as, const typename T::X * b, int64_t k, int64_t m, float * d) {
+     int64_t r = 0;
+-    for (; r + 8 <= m; r += 8) {
+-        rows_by_column<T, ROW, 8>(a + r*as, as, b, k, d + r);
++    for (; COLUMN_ROWS == 8 && r + 8 <= m; r += 8) {
++        COLUMN_AHEAD ? rows_by_column<T, ROW, 8, true>(a + r*as, as, b, k, d + r) : rows_by_column<T, ROW, 8>(a + r*as, as, b, k, d + r);
+     }
+-    if (r + 4 <= m) {
+-        rows_by_column<T, ROW, 4>(a + r*as, as, b, k, d + r);
+-        r += 4;
++    for (; r + 4 <= m; r += 4) {
++        COLUMN_AHEAD ? rows_by_column<T, ROW, 4, true>(a + r*as, as, b, k, d + r) : rows_by_column<T, ROW, 4>(a + r*as, as, b, k, d + r);
+     }
+     switch (m - r) {
+         case 3: rows_by_column<T, ROW, 3>(a + r*as, as, b, k, d + r); break;

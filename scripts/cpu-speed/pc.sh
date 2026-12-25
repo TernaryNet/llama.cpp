@@ -20,6 +20,9 @@
 #   wait   base with barrier.patch
 #   d0     qwen4 with the two branches that change GATED_DELTA_NET already (e080f41c6); dp: cpu-delta-net-parts 0643878b3, the threads share out the rows of a head; dc: cpu-delta-net-cells 91d3716c0, dp, and the new states
 #          go straight into the memory cells
+#   f0     cpu-mul-mat-float b0ab9687d: products with float weights as one pool of jobs a node; f1: cpu-float-column-x86 5b11d3e4e, f0, and one column (a generated token) takes a path of its own there; fx: f1 with column.patch
+#          (its rows at a time and its requests ahead of time from the environment)
+#   n0     cpu-kernels-nemochonk-all c7f781846, for T-NemoChonk-Nano; nc: cpu-delta-net-cells-nemochonk d5d42db67, n0 with what dc has more than d0
 #   thr    qwen4-default-threads 488031763: the number of threads that the programs choose by themselves
 # Steps:
 #   K. T-Qwen4, repacked: 48 generated tokens with 1 thread up to all hardware threads: rows, ask
@@ -41,6 +44,10 @@
 #   E. T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones: d0, dp, dc; about 10 minutes, STEPS="E"
 #   I. the same bits: d0 and dc with T-Qwen4, the logits of a text in batches of 512 and of 1, talks with a server that drafts, throws drafts away, saves its state and reads it back (session.py), and tokens that are decoded
 #      and removed again (rollback.cpp); about 10 minutes and 1 GB of disk, STEPS="I"
+#   F. one column of float weights: the time of a matrix (column.cpp) with f0, f1 and fx; T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones with f0, f1 and fx; and whether tokens one at a time give the bits of two
+#      at a time (rollback.cpp) with f0 and f1; about 15 minutes, STEPS="F"
+#   J. T-NemoChonk-Nano (MODEL_N, 21 GB), repacked, a prompt of 512 tokens and 64 generated ones: n0, nc; about 10 minutes, STEPS="J"
+#   O. a model without GATED_DELTA_NET, Qwen3-4B in Q8_0, 64 generated tokens: d0, dc; about 5 minutes, STEPS="O"
 #   T. how many threads to take where there are two kinds of cores: T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones from one thread a large core to all hardware threads, alone on the machine and beside two
 #      programs that keep two processors busy: base and all, the threads waiting awake for each other (GOMP_SPINCOUNT=300000); about 10 minutes, STEPS="T"
 #   N. the number of threads that base and thr choose by themselves, and T-Qwen4 with it; about 5 minutes, STEPS="N"
@@ -61,9 +68,13 @@ SHA_thr=488031763379e4dad7dfa3c8ab41a2c9db2b262b
 SHA_d0=e080f41c663ade27c406ffb65e19f8057ef53319
 SHA_dp=0643878b3b879b2c1d1293b270c6aca330d0c20f
 SHA_dc=91d3716c0e039555566e395db5f7cb7fb44a133c
+SHA_f0=b0ab9687d39350d3a028841c2ac177418ad6c363
+SHA_f1=5b11d3e4e0b28846e216bd2501ee9aa77f9d429a
+SHA_n0=c7f781846c97b8ccbaf4153c5e4ebba8ce757433
+SHA_nc=d5d42db6777ba63c348893b48f17643a8e8502f2
 HERE=$(cd "$(dirname "$0")" && pwd)
 if [ -z "${STEPS:-}" ]; then STEPS="K B C Q D"; ! grep -q GenuineIntel /proc/cpuinfo || STEPS="B C D Q"; fi
-MODEL=${MODEL:-} PLE=${PLE:-} MODEL_8=${MODEL_8:-} MODEL_5=${MODEL_5:-} QUICK=${QUICK:-0} FAKE_BENCH=${FAKE_BENCH:-}
+MODEL=${MODEL:-} PLE=${PLE:-} MODEL_8=${MODEL_8:-} MODEL_5=${MODEL_5:-} MODEL_N=${MODEL_N:-} QUICK=${QUICK:-0} FAKE_BENCH=${FAKE_BENCH:-}
 OUT=$PWD T=$PWD/cpu_speed_pc.txt
 mkdir -p "$OUT/logs"
 : > "$T"
@@ -75,7 +86,7 @@ late() { [ $SECONDS -lt 3300 ] && return 1; [ $LATE = 1 ] || bad "55 minutes are
 has() { case " $STEPS " in *" $1 "*) return 0 ;; esac; return 1; }
 finish() { log "cpu_speed_pc: done $(date -u +%FT%TZ), $((SECONDS/60)) minutes, $N_BAD failed checks"; [ $N_BAD = 0 ] && exit 0; exit 1; }
 W=${WORK:?a directory for the trees}; mkdir -p "$W"; W=$(cd "$W" && pwd)
-for f in "$MODEL" "$PLE" "$MODEL_8" "$MODEL_5"; do [ -z "$f" ] || [ -r "$f" ] || { bad "$f is not readable"; finish; }; done
+for f in "$MODEL" "$PLE" "$MODEL_8" "$MODEL_5" "$MODEL_N"; do [ -z "$f" ] || [ -r "$f" ] || { bad "$f is not readable"; finish; }; done
 for c in git cmake g++ python3 curl; do command -v $c > /dev/null || { bad "no $c"; finish; }; done
 NP=${NP:-$(nproc)}
 # the cores that this process may use, and how many of them are large ones where a processor has two kinds (0: all are alike)
@@ -121,6 +132,7 @@ tree() {  # <name>
         allp) v=SHA_all ps="prof.patch" ;;
         noomp) v=SHA_base ;;
         wait) v=SHA_base ps="barrier.patch" ;;
+        fx)   v=SHA_f1 ps="column.patch" ;;
     esac
     local sha=${!v}
     [ -e "$W/$1/CMakeLists.txt" ] && return 0
@@ -149,6 +161,9 @@ has T && want="$want all"
 has V && want="$want noomp"
 has E && want="$want d0 dp dc"
 has I && want="$want d0 dc"
+has F && want="$want f0 f1 fx"
+has J && want="$want n0 nc"
+has O && want="$want d0 dc"
 has G && want="$want bar own"
 has X && want="$want noomp bar own"
 has N && want="$want thr"
@@ -156,16 +171,17 @@ has Y && want="$want wait noomp"
 has H && want="$want allp"
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
     tree $n || finish
-    if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench || finish; elif [ $n = base ]; then build base ggml || finish; elif [ $n = thr ]; then build thr llama-bench || finish; elif [ $n = dc ] && has I; then build dc ggml test-fork-repack test-cpu-delta-net-cells llama-server llama-results || finish; else build $n ggml test-fork-repack || finish; fi
+    if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench || finish; elif [ $n = base ]; then build base ggml || finish; elif [ $n = thr ]; then build thr llama-bench || finish; elif [ $n = dc ] && has I; then build dc ggml test-fork-repack test-cpu-delta-net-cells llama-server llama-results || finish; elif [ $n = f1 ]; then build f1 ggml test-fork-repack test-mul-mat-float llama-results || finish; elif [ $n = n0 ] && [ -z "$FAKE_BENCH" ]; then build n0 ggml test-fork-repack llama-bench || finish; else build $n ggml test-fork-repack || finish; fi
 done
-BENCH=${FAKE_BENCH:-$W/base/build/bin/llama-bench}
+BENCH=${FAKE_BENCH:-$W/base/build/bin/llama-bench} BENCH_N=${FAKE_BENCH:-$W/n0/build/bin/llama-bench}
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
     case $n in base|thr) continue ;; esac
     r=$(timeout 300 "$W/$n/build/bin/test-fork-repack" 2> /dev/null | tail -n 1); case "$r" in OK*) ;; *) bad "$n: test-fork-repack: $r" ;; esac
     log "$n: test-fork-repack: $r"
-    [ -n "$FAKE_BENCH" ] || case "$(LD_LIBRARY_PATH="$W/$n/build/bin" ldd "$BENCH" 2>&1)" in *"$W/$n/build/bin/libggml-cpu.so"*) ;; *) bad "llama-bench does not load the library of $n" ;; esac
+    b=$BENCH; case $n in n0|nc) b=$BENCH_N ;; esac
+    [ -n "$FAKE_BENCH" ] || case "$(LD_LIBRARY_PATH="$W/$n/build/bin" ldd "$b" 2>&1)" in *"$W/$n/build/bin/libggml-cpu.so"*) ;; *) bad "llama-bench does not load the library of $n" ;; esac
 done
-if has Q && [ -z "$MODEL_8" ]; then
+if { has Q || has O; } && [ -z "$MODEL_8" ]; then
     for q in Q8_0 Q5_0; do [ -s "$W/Qwen3-4B-$q.gguf" ] || timeout 900 curl -sfL -o "$W/Qwen3-4B-$q.gguf" "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/bc640142c66e1fdd12af0bd68f40445458f3869b/Qwen3-4B-$q.gguf" || { bad "no Qwen3-4B-$q.gguf"; rm -f "$W/Qwen3-4B-$q.gguf"; }; done
     MODEL_8=$W/Qwen3-4B-Q8_0.gguf MODEL_5=$W/Qwen3-4B-Q5_0.gguf
 fi
@@ -179,7 +195,8 @@ print(*(n if r % 2 == 0 else n[::-1]))' "$@"; }
 turn() {
     local s=$1 r=$2 x=$3 th=$4 m=$5; shift 5
     late && return 0
-    local e="GGML_AHEAD_NONE=0" b=""
+    local e="GGML_AHEAD_NONE=0" b="" t=$BENCH
+    case $x in n0|nc) t=$BENCH_N ;; fx_r4) e="COLUMN_ROWS=4" ;; fx_a512) e="COLUMN_AHEAD=512" ;; fx_a1k) e="COLUMN_AHEAD=1024" ;; fx_r4a512) e="COLUMN_ROWS=4 COLUMN_AHEAD=512" ;; esac
     case $x in *_bound) b="taskset -c $CPUS_HERE" ;; *_mask) set -- "$@" -C "$MASK" --cpu-strict 1 ;; esac
     case $x in *_flags*) e="GGML_BARRIER=1" ;; *_rounds*) e="GGML_BARRIER=2" ;; *_spin*) e="GOMP_SPINCOUNT=300000" ;; *_own*) e="GGML_BARRIER=4" ;; esac
     case $x in
@@ -191,7 +208,7 @@ turn() {
         *_limit)  b="$LIMIT env LD_LIBRARY_PATH=$W/${x%%_*}/build/bin $e" ;;
     esac
     # shellcheck disable=SC2086
-    LD_LIBRARY_PATH="$W/${x%%_*}/build/bin" timeout "$LONGEST" env $e $b "$BENCH" -m "$m" -ngl 0 -t "$th" "$@" -o csv 2> "$OUT/logs/last_$s.err" < /dev/null | python3 -c 'import csv, sys
+    LD_LIBRARY_PATH="$W/${x%%_*}/build/bin" timeout "$LONGEST" env $e $b "$t" -m "$m" -ngl 0 -t "$th" "$@" -o csv 2> "$OUT/logs/last_$s.err" < /dev/null | python3 -c 'import csv, sys
 for r in csv.DictReader(sys.stdin): print(sys.argv[1] + ("_ub" + r["n_ubatch"] if sys.argv[3] == "U" else ""), sys.argv[2], r["n_threads"], "prompt" if int(r["n_prompt"]) else "token", r["avg_ts"])' "$x" "$r" "$s" >> "$OUT/logs/turns_$s.txt"
     local st=${PIPESTATUS[0]}
     if [ "$st" = 124 ] && [ "$LONGEST" = 100 ]; then log "$x, round $r, $th threads: stopped after $LONGEST seconds"; elif [ "$st" != 0 ]; then bad "step $s: $x, round $r: $(tail -n 1 "$OUT/logs/last_$s.err" | cut -c1-200)"; fi
@@ -418,6 +435,57 @@ step_I() {
         [ "${PIPESTATUS[0]}" = 0 ] || bad "removed tokens leave a trace with $k, or: $(tail -n 1 "$OUT/logs/rollback_$k.log" | cut -c1-200)"
     done
 }
+step_F() {
+    local r x e k names="f0 f1 fx_r4 fx_a512 fx_a1k fx_r4a512" b=$W/f1/build/bin
+    log ""; log "== F. one column of float weights"
+    log "test-mul-mat-float: $(timeout 600 "$b/test-mul-mat-float" 2> /dev/null | tail -n 1)"
+    g++ -std=c++17 -O2 -I"$W/f1/ggml/include" "$HERE/column.cpp" -o "$W/column" -L"$b" -lggml -lggml-cpu -lggml-base 2> "$OUT/logs/column.log" || { bad "column.cpp: $(grep -m 1 error "$OUT/logs/column.log" | cut -c1-200)"; return; }
+    : > "$OUT/logs/column.txt"
+    # shellcheck disable=SC2086
+    for r in $(rounds 5); do for x in $(order "$r" $names); do
+        late && continue
+        case $x in fx_r4) e="COLUMN_ROWS=4" ;; fx_a512) e="COLUMN_AHEAD=512" ;; fx_a1k) e="COLUMN_AHEAD=1024" ;; fx_r4a512) e="COLUMN_ROWS=4 COLUMN_AHEAD=512" ;; *) e="COLUMN_AHEAD=0" ;; esac
+        env $e LD_LIBRARY_PATH="$W/${x%%_*}/build/bin" timeout 280 "$W/column" "$(echo "1,$TWO" | tr ',' '\n' | sort -un | paste -sd,)" 2>> "$OUT/logs/column.log" | sed "s/^/$x /" >> "$OUT/logs/column.txt"
+    done; done
+    python3 - "$OUT/logs/column.txt" <<'PY' | tee -a "$T"
+import collections, sys
+v = collections.defaultdict(lambda: collections.defaultdict(list)); order = []
+for l in open(sys.argv[1]):
+    n, ty, sh, x, th, t, s = l.split()
+    if n not in order: order.append(n)
+    v[ty, sh, x, int(th)][n].append(float(t))
+print('%-30s %10s  ' % ('microseconds a matrix (least)', order[0]) + ' '.join('%9s' % n for n in order[1:]) + '   (times as fast)')
+for k, d in v.items(): print('%-5s %-10s %-6s %3d thr %9.2f  ' % (*k, min(d[order[0]])) + ' '.join('%9.3f' % (min(d[order[0]])/min(d[n])) if d[n] else '        -' for n in order[1:]))
+PY
+    log ""; log "T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones: tokens a second"
+    names="f0 f1 fx_a512"
+    # shellcheck disable=SC2086
+    for r in $(rounds 8); do for x in $(order "$r" $names); do turn F "$r" "$x" "$TWO" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
+    # shellcheck disable=SC2086
+    table F $names
+    [ -z "$FAKE_BENCH" ] || return 0
+    g++ -std=c++17 -O2 -Wno-deprecated-declarations -I"$W/f1/include" -I"$W/f1/ggml/include" -I"$W/f1/common" -I"$W/f1/vendor" "$HERE/rollback.cpp" -o "$W/rollback_f" -L"$b" -Wl,-rpath,"$b" -lllama-common -lllama -lggml -lggml-base 2> "$OUT/logs/rollback_build.log" ||
+        { bad "rollback.cpp: $(grep -m 1 error "$OUT/logs/rollback_build.log" | cut -c1-200)"; return; }
+    for k in f0 f1; do
+        late && continue
+        log "tokens one at a time and several, $k"
+        LD_LIBRARY_PATH="$W/$k/build/bin" timeout 900 "$W/rollback_f" -m "$MODEL" ${PLE:+--ple "$PLE"} -ngl 0 -t "$ONE" -tb "$ONE" -f "$HERE/text.txt" -o none 2> "$OUT/logs/rollback_$k.log" < /dev/null | tee -a "$T"
+        [ "${PIPESTATUS[0]}" = 0 ] || bad "removed tokens leave a trace with $k, or: $(tail -n 1 "$OUT/logs/rollback_$k.log" | cut -c1-200)"
+    done
+}
+step_J() {
+    local r x
+    [ -n "$MODEL_N" ] || { log "no MODEL_N: step J left out"; return; }
+    log ""; log "== J. T-NemoChonk-Nano, repacked, a prompt of 512 tokens and 64 generated ones, GATED_DELTA_NET: tokens a second"
+    for r in $(rounds 6); do for x in $(order "$r" n0 nc); do turn J "$r" "$x" "$TWO" "$MODEL_N" --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
+    table J n0 nc
+}
+step_O() {
+    local r x
+    log ""; log "== O. Qwen3-4B in Q8_0, a model without GATED_DELTA_NET, 64 generated tokens: tokens a second"
+    for r in $(rounds 8); do for x in $(order "$r" d0 dc); do turn O "$r" "$x" "$TWO" "$MODEL_8" --repack 0 -p 0 -n 64 -r 1; done; done
+    table O d0 dc
+}
 step_T() {
     local r x a b th
     th=$( { echo "$ONE"; seq $((ONE + 4)) 4 "$CORES"; echo "$CORES"; echo "$NP"; } | awk -v n="$NP" '$1 <= n' | sort -un | paste -sd,)
@@ -469,8 +537,8 @@ for s in $STEPS; do
     late && break
     : > "$OUT/logs/turns_$s.txt"
     case $s in
-        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
-        Q) step_Q ;;
+        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        Q|J|O) step_$s ;;
         M) step_M ;;
         *) bad "no step $s" ;;
     esac
