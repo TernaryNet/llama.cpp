@@ -22,7 +22,7 @@ from serve_test import ASK  # noqa: E402  (the file beside this one)
 PORT = "18082"
 # the page names a release's branch; these are the folders in which home_pc.sh built it
 SAME = {"qwen4": ["qwen4", "q4-kv-in-ram"], "inkling": ["inkling", "inkling-v1.2-c653d2e"]}
-FOLDER = {"qwen4": "qwen4", "inkling": "inkling", "nano": "nano", "qwen38": "qwen38", "flash": "flash"}
+FOLDER = {"qwen4": "qwen4", "inkling": "inkling", "nano": "nano", "qwen38": "qwen38", "flash": "flash", "deepseek": "deepseek"}
 
 
 def card_mib():
