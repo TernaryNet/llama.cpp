@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """The fork's reading of the tiny GLM-5.4 model against the reference's (ref_forward.py), position by position.
 
-    check_tiny.py REF_DIR (--dump FORK_DUMP_DIR | --readback FORK_READBACK) [--kl-tol 1e-6] [--expect-fail]
+    check_tiny.py REF_DIR (--dump FORK_DUMP_DIR | --readback FORK_READBACK) [--kl-tol 1e-6] [--min-same-top 1]
+                  [--expect-fail]
 
 --dump: the fork's whole logits (llama-readback --dump with result_output, the sequence in one ubatch) against the
 reference's whole logits: the divergence KL(reference || fork) over the full vocabulary at every position, the
@@ -12,8 +13,9 @@ whole logits: the divergence over the tokens the fork names and the rest of the 
 bound of the full divergence, close to it when the named tokens hold most of the mass), the same top token, and the
 largest difference of a named token's log-probability.
 
-Prints one JSON line and ends with 0 when the mean divergence is under --kl-tol and every position has the same
-likeliest token (with --expect-fail: when it is not, the negative control).
+Prints one JSON line and ends with 0 when the mean divergence is under --kl-tol and the share of positions with
+the same likeliest token is at least --min-same-top (default every position; with --expect-fail: when it is not, the
+negative control).
 """
 
 import argparse
@@ -44,6 +46,7 @@ def main() -> int:
     ap.add_argument("--dump", type=pathlib.Path)
     ap.add_argument("--readback", type=pathlib.Path)
     ap.add_argument("--kl-tol", type=float, default=1e-6)
+    ap.add_argument("--min-same-top", type=float, default=1.0)
     ap.add_argument("--expect-fail", action="store_true")
     a = ap.parse_args()
     if (a.dump is None) == (a.readback is None):
@@ -98,7 +101,7 @@ def main() -> int:
             n_pos += len(kl_p)
             per_prompt[p["id"]] = {"positions": len(kl_p), "kl_max": max(kl_p), "same_top": same_p}
     kl_mean = sum(kls) / len(kls)
-    ok = kl_mean < a.kl_tol and same == n_pos
+    ok = kl_mean < a.kl_tol and same >= a.min_same_top * n_pos
     print(json.dumps({
         "mode": "dump" if a.dump is not None else "readback",
         "positions": n_pos,

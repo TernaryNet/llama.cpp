@@ -4,6 +4,8 @@
 # file read back against Transformers' forward. Usage:
 #   run_types.sh WORK_DIR TOKENIZER_DIR BUILD_BIN_DIR [types...]
 # Needs the same python as run_tiny.sh, as PYTHON. T3_2 takes rows of 512 and the wide model's experts are 256 wide.
+# RB_ARGS: more llama-readback arguments, after this script's own (-ngl 999 to read on a card). Each check's JSON
+# line is kept as WORK_DIR/types/check_<type>.json and check_dense_<type>.json.
 #
 # The exact types (T3_1, T3_3, U9_1, U27_1) hold these experts without loss and T3_4 and U9_2 on their fixed scale
 # grid; the CPU kernels quantise the activations to 8 bits, so the experts' output differs from the F32 file's by about
@@ -38,13 +40,17 @@ for ty in "${types[@]}"; do
         --tensor-type "attn|ffn_(gate|up|down)(_shexp)?\.|ffn_gate_inp|indexer=f32" \
         --output-tensor-type f32 --token-embedding-type f32 "$d/f32.gguf" "$d/$ty.gguf" Q8_0 8 > "$d/quantize_$ty.log" 2>&1
 done
-common=(-t 8 -c 1024 -b 512 -ub 512 -ctk f32 -ctv f32 -fa off)
+# shellcheck disable=SC2206
+common=(-t 8 -c 1024 -b 512 -ub 512 -ctk f32 -ctv f32 -fa off ${RB_ARGS:-})
 for g in f32 "${types[@]}"; do
     "$bin/llama-readback" -m "$d/$g.gguf" --readback "$d/ids.json" -o "$d/fork_$g.json" "${common[@]}" \
         --dump "$d/fork_$g" --dump-names result_output > "$d/fork_$g.log" 2>&1
     "$bin/llama-readback" -m "$d/$g.gguf" --readback "$d/ids.json" -o "$d/fork_dense_$g.json" "${common[@]}" \
         --override-kv glm-loop.attention.indexer.top_k=int:1024 \
         --dump "$d/fork_dense_$g" --dump-names result_output > "$d/fork_dense_$g.log" 2>&1
-    echo "$g: $("$py" "$here/check_tiny.py" "$d/ref" --dump "$d/fork_$g" | cut -c1-160 || true)"
-    echo "$g, no top-k: $("$py" "$here/check_tiny.py" "$d/ref_dense" --dump "$d/fork_dense_$g" | cut -c1-160 || true)"
+    "$py" "$here/check_tiny.py" "$d/ref" --dump "$d/fork_$g" > "$d/check_$g.json" || true
+    "$py" "$here/check_tiny.py" "$d/ref_dense" --dump "$d/fork_dense_$g" > "$d/check_dense_$g.json" || true
+    rm -rf "${d:?}/fork_$g" "${d:?}/fork_dense_$g"
+    echo "$g: $(cut -c1-160 "$d/check_$g.json")"
+    echo "$g, no top-k: $(cut -c1-160 "$d/check_dense_$g.json")"
 done

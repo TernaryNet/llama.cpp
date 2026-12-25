@@ -6,6 +6,7 @@ one expert a tensor, indexer weights on the full layers only, the draft layer pa
 vision tower, the last two of which the converter must leave out.
 
     make_tiny.py OUT_DIR --tokenizer-dir DIR [--seed N] [--topk K] [--window W] [--fp8] [--wide] [--ternary-experts]
+                 [--card-shapes]
 
 The structure follows the published config: a prelude, a shared loop region run twice, a coda; full and shared
 indexer layers (a full layer opens the loop, the coda opens with a shared layer, so it resumes the first cycle's
@@ -21,6 +22,10 @@ With --fp8 the projections the published checkpoint stores in FP8 are E4M3 with 
 For the fork's ternary types: --wide makes the hidden size and the experts' width 256 (rows of whole 128- and
 256-weight blocks), and --ternary-experts makes every routed expert's weight a scale a block of 128 times -1, 0 or 1
 (a scale exact in BF16 and F16), which the ternary types hold without loss; the shared expert stays as it is.
+
+--card-shapes gives the attention and the indexer the published widths the CUDA kernels are written for: a latent of
+512 with a RoPE part of 64 (flash attention's 576 / 512 case, the published M-RoPE sections), 16 heads, and an
+indexer of 16 heads of 128 (the CUDA lightning indexer takes 128-wide heads, 4 to 64 of them).
 """
 
 import argparse
@@ -151,13 +156,18 @@ def vision_shapes(vc: dict) -> dict[str, tuple[int, ...]]:
 
 
 def make(out: pathlib.Path, tok_dir: pathlib.Path, seed: int, topk: int, window: int, fp8: bool, wide: bool = False,
-         ternary_experts: bool = False) -> None:
+         ternary_experts: bool = False, card_shapes: bool = False) -> None:
     g = torch.Generator().manual_seed(seed)
     cfg = config(topk, window)
     tc = cfg["text_config"]
     if wide:
         tc.update({"hidden_size": 256, "moe_intermediate_size": 256, "intermediate_size": 512})
         cfg["vision_config"]["out_hidden_size"] = 256
+    if card_shapes:
+        tc.update({"kv_lora_rank": 512, "qk_rope_head_dim": 64, "qk_nope_head_dim": 32, "qk_head_dim": 96,
+                   "v_head_dim": 32, "num_attention_heads": 16, "num_key_value_heads": 16, "index_head_dim": 128,
+                   "index_n_heads": 16})
+        tc["rope_parameters"]["mrope_section"] = [8, 12, 12]
     d = tc["hidden_size"]
     nh, nope, rope, vd = tc["num_attention_heads"], tc["qk_nope_head_dim"], tc["qk_rope_head_dim"], tc["v_head_dim"]
     ql, kvl = tc["q_lora_rank"], tc["kv_lora_rank"]
@@ -304,10 +314,11 @@ def main() -> None:
     ap.add_argument("--fp8", action="store_true")
     ap.add_argument("--wide", action="store_true")
     ap.add_argument("--ternary-experts", action="store_true")
+    ap.add_argument("--card-shapes", action="store_true")
     a = ap.parse_args()
     if a.ternary_experts and not a.wide:
         ap.error("--ternary-experts needs --wide (blocks of 128)")
-    make(a.out, a.tokenizer_dir, a.seed, a.topk, a.window, a.fp8, a.wide, a.ternary_experts)
+    make(a.out, a.tokenizer_dir, a.seed, a.topk, a.window, a.fp8, a.wide, a.ternary_experts, a.card_shapes)
 
 
 if __name__ == "__main__":
