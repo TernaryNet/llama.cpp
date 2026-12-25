@@ -34,6 +34,8 @@
 #   Y. T-Qwen4, repacked: today's program with OpenMP's barrier and with a counter ("own": the rule of GCC's library for processors with cores all alike, awake for 300000 pauses, then asleep), one and two threads a core;
 #      then twice as many threads as processors, one thread a core beside two programs that keep two processors busy, and one thread a core where the program may use the time of half the processors only, as in many containers
 #      (with systemd and the right to set that limit); about 20 minutes, STEPS="Y"
+#   T. how many threads to take where there are two kinds of cores: T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones from one thread a large core to all hardware threads, alone on the machine and beside two
+#      programs that keep two processors busy: base and all, the threads waiting awake for each other (GOMP_SPINCOUNT=300000); about 10 minutes, STEPS="T"
 #   N. the number of threads that base and thr choose by themselves, and T-Qwen4 with it; about 5 minutes, STEPS="N"
 #   H. T-Qwen4, repacked, a prompt of 512 tokens: the time of each operation with the large cores and with all of them: allp
 #   and where the time of a generated token goes (STEPS="M P L", about 20 minutes):
@@ -133,6 +135,7 @@ has U && want="$want all"
 has P && want="$want prof far"
 has L && want="$want far"
 has W && want="$want all noomp"
+has T && want="$want all"
 has G && want="$want bar own"
 has X && want="$want noomp bar own"
 has N && want="$want thr"
@@ -314,6 +317,19 @@ step_Y() {
     for r in $(rounds 5); do for x in $(order "$r" wait_limit wait_own_limit); do turn Y4 "$r" "$x" "$CORES" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 128 -n 16 -ub 512 -r 1; done; done
     table Y4 wait_limit wait_own_limit
 }
+step_T() {
+    local r x a b th
+    th=$( { echo "$ONE"; seq $((ONE + 4)) 4 "$CORES"; echo "$CORES"; echo "$NP"; } | awk -v n="$NP" '$1 <= n' | sort -un | paste -sd,)
+    log ""; log "== T. T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones, $th threads that wait awake: tokens a second"
+    for r in $(rounds 3); do for x in $(order "$r" base_spin all_spin); do turn T "$r" "$x" "$th" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
+    table T base_spin all_spin
+    log "beside two busy programs"
+    : > "$OUT/logs/turns_T2.txt"
+    sh -c 'while :; do :; done' & a=$!; sh -c 'while :; do :; done' & b=$!
+    for r in $(rounds 3); do for x in $(order "$r" base_spin all_spin); do turn T2 "$r" "$x" "$th" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
+    kill $a $b; wait $a $b 2> /dev/null
+    table T2 base_spin all_spin
+}
 step_N() {
     local x r b n
     log ""; log "== N. the number of threads that llama-bench chooses by itself, and T-Qwen4, repacked, with it (a prompt of 512 tokens, 64 generated ones)"
@@ -352,7 +368,7 @@ for s in $STEPS; do
     late && break
     : > "$OUT/logs/turns_$s.txt"
     case $s in
-        K|B|C|D|P|L|U|G|H|W|X|N|Y) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        K|B|C|D|P|L|U|G|H|W|X|T|N|Y) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q) step_Q ;;
         M) step_M ;;
         *) bad "no step $s" ;;
