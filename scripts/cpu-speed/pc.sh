@@ -4,7 +4,7 @@
 #   Run:   MODEL=<T-Qwen4 ...-00001-of-00002.gguf> PLE=<...-00002-of-00002.gguf> WORK=<a directory for the trees> bash scripts/cpu-speed/pc.sh     about 40 minutes, alone on the machine; after
 #          55 minutes it starts nothing new, and it ends within 60
 #   Keeps: cpu_speed_pc.txt (the report; its last line starts with "cpu_speed_pc: done") and logs/ in the directory where it is started; the trees stay in WORK
-#   env: STEPS ("B C D Q"; "K B C Q D" where the processor is not Intel's), LARGE, CORES, NP (found by themselves), MODEL_8 and MODEL_5 (Qwen3-4B in Q8_0 and Q5_0; fetched from the Hub into WORK, 7 GB, if they are not given), QUICK=1 (a few minutes, to see that everything runs),
+#   env: STEPS ("B C D Q"; "K B C Q D" where the processor is not Intel's), LARGE, CORES, NP (found by themselves), TH (the numbers of threads of the steps B C Q Y, as "6,15"), ROUNDS (of every step), MODEL_8 and MODEL_5 (Qwen3-4B in Q8_0 and Q5_0; fetched from the Hub into WORK, 7 GB, if they are not given), QUICK=1 (a few minutes, to see that everything runs),
 #        FAKE_BENCH=<program> (a rehearsal without a model), CMAKE_MORE, REPO
 # Libraries (Release, for this processor; the tools are base's):
 #   base   qwen4 05390988c
@@ -89,7 +89,7 @@ print(n or 1, m if m < n else 0, ",".join(map(str, sorted(first.values()))) or 0
 CORES=${CORES:-$CORES_HERE}; [ "$CORES" -gt "$NP" ] && CORES=$NP
 LARGE=${LARGE:-$LARGE_HERE}; [ "$LARGE" -ge "$CORES" ] && LARGE=0
 # the numbers of threads: the large cores if there are two kinds, all cores, all hardware threads
-TWO=$( { [ "$LARGE" -gt 0 ] && echo "$LARGE"; echo "$CORES"; echo "$NP"; } | sort -un | paste -sd,)
+TWO=${TH:-$( { [ "$LARGE" -gt 0 ] && echo "$LARGE"; echo "$CORES"; echo "$NP"; } | sort -un | paste -sd,)}
 ONE=${TWO%%,*}
 MASK=$(python3 -c 'import sys; print(hex(sum(1 << int(c) for c in sys.argv[1].split(","))))' "$CPUS_HERE")
 log "== cpu_speed_pc $(date -u +%FT%TZ): $NP hardware threads on $CORES cores$([ "$LARGE" -gt 0 ] && echo ", $LARGE of them large"); steps $STEPS; model ${MODEL##*/}"
@@ -200,7 +200,7 @@ sys.exit(0 if v else 1)
 PY
     [ "${PIPESTATUS[0]}" = 0 ] || bad "step $1: no turns"
 }
-rounds() { if [ "$QUICK" = 1 ]; then echo 0; else seq 0 $(($1 - 1)); fi; }
+rounds() { if [ "$QUICK" = 1 ]; then echo 0; else seq 0 $((${ROUNDS:-$1} - 1)); fi; }
 step_K() {
     log ""; log "== K. T-Qwen4, repacked, 48 generated tokens: tokens a second"
     local th; th=$( { echo 1; echo 2; echo 4; echo "$CORES"; echo "$NP"; } | awk -v n="$NP" '$1 <= n' | sort -un | paste -sd,)
