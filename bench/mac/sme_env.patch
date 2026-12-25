@@ -1,0 +1,35 @@
+--- a/ggml/src/ggml-cpu/repack-fork.cpp
++++ b/ggml/src/ggml-cpu/repack-fork.cpp
+@@ -2693,13 +2693,18 @@
+ // weight by weight: a load brings the 16 rows of four weights (panel_sme), or a pass's columns for one weight, two or four
+ // (pack_sme). The unit is shared by a cluster's cores and one thread keeps it busy, so only the first thread uses it
+ // (sme_tasks says for how many groups); the other threads, and the first when it is done, compute the rest in the digit form.
+-static constexpr int SME_MIN = 32;
++// for timings: the constants from the environment
++static double sme_env(const char * name, double value) {
++    const char * s = getenv(name);
++    return s != nullptr ? atof(s) : value;
++}
++static const int SME_MIN = (int) sme_env("FORK_SME_MIN", 32);
+ // so many columns are packed and in use at a time: 4 MB of floats at K = 2048
+-static constexpr int64_t SME_COLS = 512;
++static const int64_t SME_COLS = (int64_t) sme_env("FORK_SME_COLS", 512);
+ // to decode a group for SME costs as much as SME_DECODE of its columns, and a column takes 1/SME_SPEED of a thread's time in the
+ // digit form
+-static constexpr double SME_DECODE = 48;
+-static constexpr double SME_SPEED  = 7;
++static const double SME_DECODE = sme_env("FORK_SME_DECODE", 48);
++static const double SME_SPEED  = sme_env("FORK_SME_SPEED", 7);
+ 
+ // this code takes a 512-bit streaming vector (16 floats: the 16-row tiles, the 16-column blocks); the architecture allows 128 ..
+ // 2048 bits. sme_ok() reads the length once, on the first thread that asks, and any other length takes the NEON paths. On Linux
+@@ -2708,7 +2713,8 @@
+     return svcntsw();
+ }
+ static bool sme_ok() {
+-    static const bool ok = sme_vector_words() == 16;
++    // FORK_SME=0: without the SME unit
++    static const bool ok = sme_env("FORK_SME", 1) != 0 && sme_vector_words() == 16;
+     return ok;
+ }
+ 
