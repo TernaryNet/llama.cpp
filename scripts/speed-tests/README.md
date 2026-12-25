@@ -30,6 +30,7 @@ cd .. && bash tests/scripts/speed-tests/mac_host.sh work                        
 | `experts_tier.patch` | the other experiment: packed experts are read around Linux's file cache when they are needed and kept in slots of large memory pages (`GGML_EXPERTS_TIER_MIB=N`); `test_experts_tier.cpp` compares its products bit for bit with all experts in RAM |
 | `experts_trace.patch` | writes down which experts the model chooses, token by token (`GGML_EXPERTS_TRACE=FILE`): the hits of any cache can be counted from it without the model |
 | `cache_test.c` | how fast random pieces of the model's files arrive through the file cache and around it |
+| `drive_test.c` | the same question for Linux, macOS and Windows, by the number of readers: `drive_test FILE...` with files that are larger than the RAM together. It only reads |
 | `fork_tests_mac.sh` | builds the branches one after the other and runs their own tests: CPU kernels, operators, model graphs |
 | `mac_host.sh` | builds each release with Metal, downloads its model and runs the list below; then a short chat with and without the draft model |
 | `corners_mac.json` | the list: prompts, answers, long contexts, cache types, several users, the CPU alone |

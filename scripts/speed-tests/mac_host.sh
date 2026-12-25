@@ -52,5 +52,12 @@ for m in ${MODELS:-qwen4 inkling qwen4-98 nano qwen38}; do
       python3 "$HERE/serve_test.py" out/chat.jsonl "$m-draft" -- "$@" -md "$D/inkling2mini_dspark_q8_0.gguf" -ngld 999 --spec-type draft-dspark --spec-draft-n-max 4 --spec-draft-n-ubatch 64 || bad "$m chat with the draft model" ;;
   esac
 done
+# how fast this Mac's drive hands over random pieces of experts, through the mapped file and around the file cache
+if cc -O2 -pthread "$HERE/drive_test.c" -o drive_test 2> out/logs/drive_test.txt; then
+  find models -name '*.gguf*' -size +1000000k -exec ./drive_test -t "${DRIVE_S:-8}" -r 1,2,4,8,16 -m macdq {} + > out/drive_test.txt 2>&1 || bad "drive test"
+  tail -n +2 out/drive_test.txt | while read -r line; do say "$line"; done
+else
+  bad "drive_test.c does not build"
+fi
 tar -czf results_mac.tar.gz out && say "MAC_DONE, $(grep -c '' out/measured.jsonl 2> /dev/null || echo 0) figures, $BAD problems: copy results_mac.tar.gz"
 exit $((BAD > 0))
