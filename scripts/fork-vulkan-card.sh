@@ -124,26 +124,66 @@ declare -A MODES=(
 
 if [ -n "$SHORT" ]; then
     second=${FORK_MODEL/00001-of-00002/00002-of-00002}
-    types='type_a=(u27_1|u27_2|u81_1|t3_2|p5_1|t3_1|t3_3|u9_1|p5_0),'
+    types='type_a=(u27_1|u27_2|u81_1|t3_2|p5_1),'
+    # several short rows in a subgroup, beside the ways without them and with other sizes of a workgroup
+    declare -A ROWS=(
+        [none]="GGML_VK_SHORT_ROWS=0"
+        [short]=""
+        [short-large4096]="GGML_VK_FORK_LARGE_K=4096"
+        [short-nolarge]="GGML_VK_FORK_LARGE_K=1000000"
+        [idle]="GGML_VK_SHORT_ROWS=2"
+        [idle-nolarge]="GGML_VK_SHORT_ROWS=2 GGML_VK_FORK_LARGE_K=1000000"
+    )
+    # the tiles of the products with many columns
+    declare -A TILES=(
+        [large]=""
+        [experts-medium]="GGML_VK_ID_TILE=1"
+        [experts-small]="GGML_VK_ID_TILE=0"
+        [few-medium]="GGML_VK_TILES_M=20"
+        [few-small]="GGML_VK_TILES_S=20"
+    )
+    prompt=(-p 512 -n 0 -r 5)
+    answer=(-p 0 -n 128 -r 5)
+    timers=(-p 512 -n 4 -r 1 --no-warmup)
+    if [ -n "$QUICK" ]; then
+        prompt=(-p 64 -n 0 -r 1)
+        answer=(-p 0 -n 2 -r 1)
+        timers=(-p 64 -n 1 -r 1 --no-warmup)
+        export FORK_ANSWER=8 FORK_GPU_SPEED_QUICK=1
+    fi
     step decode.default 300 "$BIN/test-fork-decode"
-    step repack-gpu.default 300 "$BIN/test-fork-repack-gpu"
-    step repack-model.default 300 env GGML_VK_VISIBLE_DEVICES=0 "$BIN/test-fork-repack-model"
-    step speed.default 300 "$BIN/fork-gpu-speed"
-    for repack in 0 1; do
-        step "t-qwen4.compare.repack$repack" 600 env FORK_REPACK=$repack "$BIN/fork-model-check" compare "$SHORT" "$FORK_MODEL" "$second"
+    for round in 1 2; do
+        for way in none short short-large4096 short-nolarge idle idle-nolarge; do
+            step "rows.$way.$round" 120 env ${ROWS[$way]} GGML_VK_PERF_LOGGER=1 "$BIN/fork-gpu-speed" rows
+        done
     done
     run=("$BIN/llama-bench" -m "$FORK_MODEL" --ple "$second" -ot per_layer_token_embd=CPU -ngl 99 -fa on)
-    # the two take turns three times
-    step t-qwen4.bench.default 600 "${run[@]}" -p 512 -n 128 -r 5 --repack 0,1,0,1,0,1
-    # the rest of the graph without NVIDIA's own matrices
-    step t-qwen4.bench.no-coopmat2 300 env ${MODES[no-coopmat2]} "${run[@]}" -p 512 -n 128 -r 5 --repack 0,1
-    step t-qwen4.bench.depth 300 "${run[@]}" -p 512 -n 64 -d 4096 -r 3 --repack 0
-    for repack in 0 1; do
-        step "t-qwen4.ops_time.repack$repack" 300 env GGML_VK_PERF_LOGGER=1 "${run[@]}" -p 512 -n 4 -r 1 --no-warmup --repack $repack
+    for way in none short short-large4096 short-nolarge idle-nolarge; do
+        step "t-qwen4.ops_time.$way" 300 env ${ROWS[$way]} GGML_VK_PERF_LOGGER=1 "${run[@]}" "${timers[@]}" --repack 0
     done
-    step ops.MUL_MAT 420 "$BIN/test-backend-ops" test -b Vulkan0 -o MUL_MAT -p "$types"
-    step ops.MUL_MAT_ID 420 "$BIN/test-backend-ops" test -b Vulkan0 -o MUL_MAT_ID -p "$types"
-    cat "$OUT"/speed.default.txt "$OUT"/*.bench.*.txt
+    step t-qwen4.ops_time.none.repack1 300 env ${ROWS[none]} GGML_VK_PERF_LOGGER=1 "${run[@]}" "${timers[@]}" --repack 1
+    step t-qwen4.ops_time.short.repack1 300 env GGML_VK_PERF_LOGGER=1 "${run[@]}" "${timers[@]}" --repack 1
+    for way in experts-medium experts-small few-medium few-small; do
+        step "t-qwen4.ops_time.$way" 300 env ${TILES[$way]} GGML_VK_PERF_LOGGER=1 "${run[@]}" "${timers[@]}" --repack 0
+    done
+    for round in 1 2; do
+        for way in none short short-large4096 short-nolarge; do
+            step "t-qwen4.bench.$way.$round" 300 env ${ROWS[$way]} "${run[@]}" "${answer[@]}" --repack 0
+        done
+        for way in large experts-medium experts-small few-medium few-small; do
+            step "t-qwen4.bench.$way.$round" 300 env ${TILES[$way]} "${run[@]}" "${prompt[@]}" --repack 0
+        done
+    done
+    step t-qwen4.bench.none.repack1 300 env ${ROWS[none]} "${run[@]}" "${answer[@]}" --repack 1
+    step t-qwen4.bench.short.repack1 300 "${run[@]}" "${answer[@]}" --repack 1
+    step t-qwen4.compare.repack0 600 env FORK_REPACK=0 "$BIN/fork-model-check" compare "$SHORT" "$FORK_MODEL" "$second"
+    step t-qwen4.compare.small 600 env GGML_VK_ID_TILE=0 GGML_VK_TILES_S=20 FORK_REPACK=0 "$BIN/fork-model-check" compare "$SHORT" "$FORK_MODEL" "$second"
+    # one column goes the new way
+    step ops.MUL_MAT.one 300 "$BIN/test-backend-ops" test -b Vulkan0 -o MUL_MAT -p "$types.*[,(]n=1,"
+    step ops.MUL_MAT_ID.one 300 "$BIN/test-backend-ops" test -b Vulkan0 -o MUL_MAT_ID -p "$types.*[,(]n=1,"
+    step ops.MUL_MAT.one.float 300 env GGML_VK_DISABLE_MMVQ=1 "$BIN/test-backend-ops" test -b Vulkan0 -o MUL_MAT -p "$types.*[,(]n=1,"
+    step ops.MUL_MAT_ID.one.float 300 env GGML_VK_DISABLE_MMVQ=1 "$BIN/test-backend-ops" test -b Vulkan0 -o MUL_MAT_ID -p "$types.*[,(]n=1,"
+    cat "$OUT"/*.bench.*.txt | grep -a "|"
     finish
 fi
 

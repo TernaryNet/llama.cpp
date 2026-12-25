@@ -3,6 +3,8 @@
 //   fork-gpu-speed                       chains of MUL_MAT at the shapes of a feed-forward layer, with the weights in the
 //                                        device's default buffer type and in its extra ones (repack), beside upstream's types;
 //                                        then chains of MUL_MAT_ID at the shapes of T-Qwen4's experts
+//   GGML_VK_PERF_LOGGER=1 fork-gpu-speed rows
+//                                        one column times rows of many lengths; the backend's timers print each shape
 //   fork-gpu-speed write <type> <file>   writes a llama model of random weights of that type (llama-bench reads it)
 //   fork-gpu-speed load <file>           the time to load that model, with and without the repack
 //
@@ -205,6 +207,45 @@ static void compare(ggml_backend_t backend, const std::vector<ggml_backend_buffe
     fflush(stdout);
 }
 
+static void measure_rows(ggml_backend_t backend, bool quick) {
+    const int n_products = quick ? 1 : 8;
+    const std::vector<int64_t> lengths = { 128, 256, 384, 512, 768, 1024, 1280, 1536, 2048, 2560, 3072, 3584, 4096, 5120, 8192 };
+    for (ggml_type type : { GGML_TYPE_U27_1, GGML_TYPE_U81_1, GGML_TYPE_P5_1, GGML_TYPE_T3_2 }) {
+        ggml_init_params params = { 1024*ggml_tensor_overhead() + ggml_graph_overhead_custom(1024, false), nullptr, true };
+        ggml_context_ptr ctx(ggml_init(params));
+        ggml_context_ptr ctx_graph(ggml_init(params));
+        std::vector<std::pair<ggml_tensor *, ggml_tensor *>> products;
+        for (int64_t n_k : lengths) {
+            if (n_k % ggml_blck_size(type) != 0) {
+                continue;
+            }
+            for (int64_t n_m : { 512, 2048, 8192 }) {
+                products.push_back({ ggml_new_tensor_2d(ctx.get(), type, n_k, n_m), ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n_k) });
+            }
+        }
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+        GGML_ASSERT(buf);
+        // a shape comes back after all the others: its weights have left the caches by then, as in a model
+        ggml_cgraph * gf = ggml_new_graph_custom(ctx_graph.get(), 1024, false);
+        for (int i = 0; i < n_products; i++) {
+            for (const auto & p : products) {
+                ggml_build_forward_expand(gf, ggml_mul_mat(ctx_graph.get(), p.first, p.second));
+            }
+        }
+        ggml_backend_buffer_ptr buf_graph(ggml_backend_alloc_ctx_tensors(ctx_graph.get(), backend));
+        GGML_ASSERT(buf_graph);
+        for (const auto & p : products) {
+            const std::vector<uint8_t> data = weights(p.first);
+            ggml_backend_tensor_set(p.first, data.data(), 0, data.size());
+            const std::vector<float> x(p.second->ne[0], 1.0f);
+            ggml_backend_tensor_set(p.second, x.data(), 0, ggml_nbytes(p.second));
+        }
+        for (int round = 0; round < (quick ? 1 : 12); round++) {
+            GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+        }
+    }
+}
+
 static void write_model(ggml_type type, const std::string & path) {
     const int64_t n_vocab = 32000;
     const int     n_layer = 28;
@@ -297,13 +338,17 @@ int main(int argc, char ** argv) {
     }
     ggml_backend_dev_t dev = ggml_backend_get_device(backend.get());
     printf("%s: %s\n", ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
+    const bool quick = getenv("FORK_GPU_SPEED_QUICK") != nullptr;
+    if (argc == 2 && strcmp(argv[1], "rows") == 0) {
+        measure_rows(backend.get(), quick);
+        return 0;
+    }
     std::vector<ggml_backend_buffer_type_t> extra;
     auto get_extra_bufts = (ggml_backend_dev_get_extra_bufts_t)
         ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_get_extra_bufts");
     for (ggml_backend_buffer_type_t * buft = get_extra_bufts ? get_extra_bufts(dev) : nullptr; buft && *buft; buft++) {
         extra.push_back(*buft);
     }
-    const bool quick = getenv("FORK_GPU_SPEED_QUICK") != nullptr;
     compare(backend.get(), extra, quick ? 2 : 32, 1,   quick ? 3 : 60, false);
     compare(backend.get(), extra, quick ? 1 : 8,  8,   quick ? 3 : 40, false);
     compare(backend.get(), extra, quick ? 1 : 8,  512, quick ? 2 : 20, false);

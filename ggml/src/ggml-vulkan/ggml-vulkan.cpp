@@ -1916,6 +1916,25 @@ static bool ggml_vk_fork_type_uses_cm1(const vk_device & device, ggml_type type)
 #endif
 }
 
+// fork, for measurements: a number from the environment
+static uint32_t ggml_vk_env_number(const char * name, uint32_t def) {
+    const char * value = getenv(name);
+    return value != nullptr ? (uint32_t) std::stoul(value) : def;
+}
+
+// fork: the subgroup size of the shaders with several short rows, the same as of the other shaders for one column
+static uint32_t ggml_vk_short_rows_subgroup_size(const vk_device & device, bool q8_1) {
+    if (device->vendor_id == VK_VENDOR_ID_INTEL && device->subgroup_size_control) {
+        if (q8_1) {
+            return device->subgroup_min_size;
+        }
+        if (device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16) {
+            return 16;
+        }
+    }
+    return device->subgroup_size;
+}
+
 static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type) {
 
     // FLOAT_TYPE in the shader is float16_t with fp16 support, otherwise float.
@@ -3814,6 +3833,36 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
 #undef OCP_DMMV_DATA
 #undef OCP_DMMV_LEN
+
+    if (use_subgroups && device->subgroup_clustered && device->subgroup_require_full_support) {
+        const auto create_short_rows = [&](bool mul_mat_id, bool q8_1, ggml_type type, const char * name, size_t spv_size, const void * spv_data) {
+            const uint32_t lanes = ggml_vk_short_rows_subgroup_size(device, q8_1);
+            for (uint32_t i = 0; i < 3; ++i) {
+                const uint32_t rows = 2u << i;
+                if (lanes / rows < 2 || lanes / rows > 32) {
+                    continue;
+                }
+                ggml_vk_create_pipeline(device, device->pipeline_mul_mat_vec_short_rows[mul_mat_id][q8_1][i][type], name, spv_size, spv_data, "main",
+                                        mul_mat_id ? mul_mat_vec_id_num_bindings : mul_mat_vec_num_bindings,
+                                        mul_mat_id ? sizeof(vk_mat_vec_id_push_constants) : sizeof(vk_mat_vec_push_constants),
+                                        {rows, 1, 1}, {lanes, 1, 1, lanes / rows}, 1, true, true, lanes);
+            }
+        };
+#define X_FORK(TYPE, name) \
+        create_short_rows(false, false, TYPE, "mul_mat_vec_" #name "_f32_f32_short_rows", mul_mat_vec_##name##_f32_f32_short_rows_len, mul_mat_vec_##name##_f32_f32_short_rows_data); \
+        create_short_rows(true, false, TYPE, "mul_mat_vec_id_" #name "_f32_short_rows", mul_mat_vec_id_##name##_f32_f32_short_rows_len, mul_mat_vec_id_##name##_f32_f32_short_rows_data);
+        FOR_EACH_FORK_TYPE(X_FORK)
+#undef X_FORK
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+        if (device->integer_dot_product) {
+#define X_FORK(TYPE, name) \
+            create_short_rows(false, true, TYPE, "mul_mat_vec_" #name "_q8_1_f32_short_rows", mul_mat_vec_##name##_q8_1_f32_short_rows_len, mul_mat_vec_##name##_q8_1_f32_short_rows_data); \
+            create_short_rows(true, true, TYPE, "mul_mat_vec_id_" #name "_q8_1_f32_short_rows", mul_mat_vec_id_##name##_q8_1_f32_short_rows_len, mul_mat_vec_id_##name##_q8_1_f32_short_rows_data);
+            FOR_EACH_FORK_TYPE(X_FORK)
+#undef X_FORK
+        }
+#endif
+    }
 
 #if !defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
     GGML_UNUSED(rm_stdq_int);
@@ -6703,6 +6752,31 @@ vk_pipeline ggml_vk_get_to_fp16(ggml_backend_vk_context * ctx, ggml_type type) {
     return ctx->device->pipeline_dequant[type];
 }
 
+// fork: one column times rows that have fewer chunks of 32 weights than a subgroup has invocations. An invocation takes one chunk, so
+// several rows share the subgroup.
+static vk_pipeline ggml_vk_get_short_rows(const vk_device & device, ggml_type a_type, ggml_type b_type, uint32_t k, bool mul_mat_id) {
+    if (!ggml_vk_is_fork_type(a_type) || (b_type != GGML_TYPE_F32 && b_type != GGML_TYPE_Q8_1)) {
+        return nullptr;
+    }
+    const bool     q8_1   = b_type == GGML_TYPE_Q8_1;
+    const uint32_t lanes  = ggml_vk_short_rows_subgroup_size(device, q8_1);
+    const uint32_t chunks = k / 32;
+    // GGML_VK_SHORT_ROWS: 0 none, 1 rows shorter than a subgroup, 2 also longer ones that would leave invocations idle
+    static const uint32_t mode = ggml_vk_env_number("GGML_VK_SHORT_ROWS", 1);
+    if (mode == 0 || (mode == 1 ? chunks >= lanes : chunks % lanes == 0)) {
+        return nullptr;
+    }
+    // no invocation is idle if a row has a power of two of them that divides its chunks
+    const uint32_t row_lanes = chunks & (~chunks + 1);
+    for (uint32_t i = 3; i-- > 0;) {
+        const vk_pipeline & pipeline = device->pipeline_mul_mat_vec_short_rows[mul_mat_id][q8_1][i][a_type];
+        if (pipeline != nullptr && (row_lanes << (i + 1)) <= lanes) {
+            return pipeline;
+        }
+    }
+    return nullptr;
+}
+
 static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * ctx, ggml_type a_type, ggml_type b_type, uint32_t num_cols, uint32_t m, uint32_t k) {
     VK_LOG_DEBUG("ggml_vk_get_dequantize_mul_mat_vec()");
     GGML_ASSERT(b_type == GGML_TYPE_F32 || b_type == GGML_TYPE_F16 || b_type == GGML_TYPE_Q8_1);
@@ -6768,6 +6842,13 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
             return nullptr;
     }
 
+    if (num_cols == 1) {
+        vk_pipeline short_rows = ggml_vk_get_short_rows(ctx->device, a_type, b_type, k, false);
+        if (short_rows != nullptr) {
+            return short_rows;
+        }
+    }
+
     // heuristic to choose workgroup size
     uint32_t dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
     if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
@@ -6779,7 +6860,9 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
                 dmmv_wg = DMMV_WG_SIZE_LARGE;
             }
         } else {
-            if (m <= 8192 && k >= 1024) {
+            // GGML_VK_FORK_LARGE_K: the shortest rows of the fork's types that take the large workgroup
+            static const uint32_t fork_large_k = ggml_vk_env_number("GGML_VK_FORK_LARGE_K", 1024);
+            if (m <= 8192 && k >= (ggml_vk_is_fork_type(a_type) ? fork_large_k : 1024)) {
                 dmmv_wg = DMMV_WG_SIZE_LARGE;
             }
         }
@@ -6859,6 +6942,11 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
             return nullptr;
     }
 
+    vk_pipeline short_rows = ggml_vk_get_short_rows(ctx->device, a_type, b_type, k, true);
+    if (short_rows != nullptr) {
+        return short_rows;
+    }
+
     // heuristic to choose workgroup size
     uint32_t dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
     if ((ctx->device->vendor_id == VK_VENDOR_ID_NVIDIA && ctx->device->architecture != vk_device_architecture::NVIDIA_PRE_TURING) || ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
@@ -6870,7 +6958,9 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
                 dmmv_wg = DMMV_WG_SIZE_LARGE;
             }
         } else {
-            if (m <= 8192 && k >= 1024) {
+            // GGML_VK_FORK_LARGE_K: the shortest rows of the fork's types that take the large workgroup
+            static const uint32_t fork_large_k = ggml_vk_env_number("GGML_VK_FORK_LARGE_K", 1024);
+            if (m <= 8192 && k >= (ggml_vk_is_fork_type(a_type) ? fork_large_k : 1024)) {
                 dmmv_wg = DMMV_WG_SIZE_LARGE;
             }
         }
@@ -7339,22 +7429,37 @@ static const std::vector<vk_matmul_pipeline_pair> * ggml_vk_get_mul_mat_mat_pipe
     return &it->second;
 }
 
-static vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * ctx,
-        const std::vector<vk_matmul_pipeline_pair>& configs,
-        uint32_t m, uint32_t n, bool aligned, bool mul_mat_id) {
+// fork, for measurements: instead of the large tile (2) GGML_VK_ID_TILE is the tile of the products of experts, and products of fewer than
+// GGML_VK_TILES_M (GGML_VK_TILES_S) large tiles take the medium (small) one
+static uint32_t ggml_vk_select_tile(ggml_backend_vk_context * ctx, const std::vector<vk_matmul_pipeline_pair>& configs, uint32_t m, uint32_t n, bool mul_mat_id) {
     auto& selector = mul_mat_id ? ctx->device->matmul_id_tile_selector : ctx->device->matmul_tile_selector;
     uint32_t idx = selector(m, n, 0, ctx->device->shader_core_count, configs);
     if (idx >= configs.size()) idx = (uint32_t)configs.size() - 1;
+    static const uint32_t id_tile = ggml_vk_env_number("GGML_VK_ID_TILE", 2);
+    static const uint32_t tiles_m = ggml_vk_env_number("GGML_VK_TILES_M", 0);
+    static const uint32_t tiles_s = ggml_vk_env_number("GGML_VK_TILES_S", 0);
+    if (idx == 2 && configs[0].narrow_n_max == 0 && configs[1].narrow_n_max == 0 && configs[2].narrow_n_max == 0) {
+        if (mul_mat_id) {
+            return std::min(idx, id_tile);
+        }
+        const uint32_t tiles = CEIL_DIV(m, configs[2].unaligned->wg_denoms[0]) * CEIL_DIV(n, configs[2].unaligned->wg_denoms[1]);
+        if (tiles < tiles_s) return 0;
+        if (tiles < tiles_m) return 1;
+    }
+    return idx;
+}
+
+static vk_pipeline ggml_vk_guess_matmul_pipeline_map(ggml_backend_vk_context * ctx,
+        const std::vector<vk_matmul_pipeline_pair>& configs,
+        uint32_t m, uint32_t n, bool aligned, bool mul_mat_id) {
+    const uint32_t idx = ggml_vk_select_tile(ctx, configs, m, n, mul_mat_id);
     return (aligned && configs[idx].aligned) ? configs[idx].aligned : configs[idx].unaligned;
 }
 
 static uint32_t ggml_vk_guess_matmul_pipeline_align_map(ggml_backend_vk_context * ctx,
         const std::vector<vk_matmul_pipeline_pair>& configs,
         uint32_t m, uint32_t n, bool mul_mat_id) {
-    auto& selector = mul_mat_id ? ctx->device->matmul_id_tile_selector : ctx->device->matmul_tile_selector;
-    uint32_t idx = selector(m, n, 0, ctx->device->shader_core_count, configs);
-    if (idx >= configs.size()) idx = (uint32_t)configs.size() - 1;
-    return configs[idx].align;
+    return configs[ggml_vk_select_tile(ctx, configs, m, n, mul_mat_id)].align;
 }
 
 static uint64_t ggml_vk_mul_mat_id_max_tiles(uint64_t n_experts, uint64_t n_rows, uint32_t bn) {
