@@ -2,6 +2,7 @@
 //   Build: g++ -std=c++17 -O2 -I<tree>/ggml/include delta.cpp -o delta -L<build>/bin -Wl,-rpath,<build>/bin -lggml -lggml-cpu -lggml-base
 //   Run:   ./delta <threads, as 1,8>       GLIBC_TUNABLES=glibc.malloc.hugetlb=1 ./delta ... : with huge pages, where the system gives them
 // "near": 32 tokens at a time, one node again and again, all of it in the caches of the core or close to them; "far": 512 tokens, four nodes one after the other with inputs of their own, from memory as in a model
+//   Run:   ./delta <threads> fresh: 512 tokens, the inputs written just before by all threads, token by token (as the operations before it do in a model); the time of the node is what the profile of prof.patch prints (GGML_FORK_PROF=1)
 #include "ggml.h"
 #include "ggml-cpu.h"
 
@@ -9,6 +10,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <vector>
 
@@ -28,9 +30,40 @@ static double clock_ghz() {
     return best;
 }
 
+static void fresh(int n_threads) {
+    const int64_t S = 128, H = 32, T = 512;
+    const int N = 6;
+    ggml_init_params ip = { (size_t) N*(size_t) ((3*S*H*T + S*H*T + 2*S*S*H)*4 + (1 << 20)) + (size_t) (3*S*H*T + 2*H*T)*4 + (1 << 24), nullptr, false };
+    ggml_context * ctx = ggml_init(ip);
+    std::mt19937 rng(1);
+    std::uniform_real_distribution<float> u(0.0f, 1.0f);
+    const auto fill = [&](int64_t a, int64_t b, int64_t c, float lo, float hi) {
+        ggml_tensor * t = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, a, b, c);
+        for (int64_t i = 0; i < ggml_nelements(t); i++) { ((float *) t->data)[i] = lo + (hi - lo)*u(rng); }
+        return t;
+    };
+    // a row a token, as the products before it give them
+    ggml_tensor * q0 = fill(S*H, T, 1, -.1f, .1f), * k0 = fill(S*H, T, 1, -.1f, .1f), * v0 = fill(S*H, T, 1, -1, 1), * g = fill(1, H, T, -.2f, -.01f), * b = fill(1, H, T, 0, 1);
+    ggml_cgraph * gf = ggml_new_graph(ctx);
+    for (int i = 0; i < N; i++) {
+        ggml_tensor * in[3] = { ggml_sqr(ctx, q0), ggml_sqr(ctx, k0), ggml_sqr(ctx, v0) };
+        for (ggml_tensor * & t : in) { t = ggml_reshape_3d(ctx, t, S, H, T); ggml_build_forward_expand(gf, t); }
+        ggml_build_forward_expand(gf, ggml_gated_delta_net_ext(ctx, in[0], in[1], in[2], g, b, fill(S, S, H, -.1f, .1f), nullptr, nullptr, nullptr, nullptr, false));
+    }
+    ggml_threadpool_params tp = ggml_threadpool_params_default(n_threads);
+    ggml_threadpool * pool = ggml_threadpool_new(&tp);
+    ggml_cplan plan = ggml_graph_plan(gf, n_threads, pool);
+    std::vector<uint8_t> work(plan.work_size + 64);
+    plan.work_data = work.data();
+    for (int r = 0; r < 12; r++) { ggml_graph_compute(gf, &plan); }
+    ggml_threadpool_free(pool);
+    ggml_free(ctx);
+}
+
 int main(int argc, char ** argv) {
-    if (argc != 2) { fprintf(stderr, "usage: %s <threads, as 1,8>\n", argv[0]); return 2; }
+    if (argc != 2 && !(argc == 3 && strcmp(argv[2], "fresh") == 0)) { fprintf(stderr, "usage: %s <threads, as 1,8> [fresh]\n", argv[0]); return 2; }
     ggml_cpu_init();
+    if (argc == 3) { fresh(atoi(argv[1])); return 0; }
     const double ghz = clock_ghz();
     printf("one core alone: %.2f GHz\n", ghz);
     const int64_t S = 128, H = 32;

@@ -51,8 +51,8 @@
 #   S. GATED_DELTA_NET by itself (delta.cpp) with dc: clock cycles for a row of the state and a token, near and far from the memory, with one thread and one a large core, bound to them, also with huge pages; and with a thread on
 #      every core; 1 minute, no model, STEPS="S"
 #   A. the table of single matrices of step F alone, with more forms: requests for the beginnings of the next rows (fx_n256), 512 bytes ahead in the row (fx_a512), both (fx_a512n), one row at a time (fx_r1); 5 minutes, no model
-#   Z. T-Qwen4, repacked, a prompt of 512 tokens: the time of GATED_DELTA_NET in the model as it is (0), with requests for the inputs of the next tokens (1), and with denormal numbers taken as zero in this operation (2), and how
-#      many such numbers its inputs and states have (dz: dc with prof.patch and delta_ahead.patch); 5 minutes, STEPS="Z"
+#   Z. T-Qwen4, repacked, a prompt of 512 tokens: where the time of GATED_DELTA_NET goes in the model, thread by thread, and by itself with inputs that all threads have written just before (dz: dc with prof.patch and
+#      delta_ahead.patch, which has the clocks); 2 minutes, STEPS="Z"
 #   T. how many threads to take where there are two kinds of cores: T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones from one thread a large core to all hardware threads, alone on the machine and beside two
 #      programs that keep two processors busy: base and all, the threads waiting awake for each other (GOMP_SPINCOUNT=300000); about 10 minutes, STEPS="T"
 #   N. the number of threads that base and thr choose by themselves, and T-Qwen4 with it; about 5 minutes, STEPS="N"
@@ -476,24 +476,19 @@ step_A() {
     column_table f0 f1 fx_n256 fx_a512 fx_a512n fx_r1
 }
 step_Z() {
-    local r a th
-    log ""; log "== Z. T-Qwen4, repacked, a prompt of 512 tokens: GATED_DELTA_NET in the model, as it is (0), with requests for the next tokens' inputs (1), with denormal numbers as zero (2): microseconds a node, tokens a second"
-    for th in $(echo "$TWO" | tr ',' ' '); do for r in $(rounds 3); do for a in $(order "$r" 0 1 2); do
+    local a th l=$W/dz/build/bin
+    log ""; log "== Z. T-Qwen4, repacked, a prompt of 512 tokens: where the time of GATED_DELTA_NET goes in the model, a line a thread"
+    for th in $(echo "$TWO" | tr ',' ' '); do
         late && continue
-        GGML_FORK_PROF=1 GDN_AHEAD=$([ "$a" = 1 ] && echo 1 || echo 0) GDN_FTZ=$([ "$a" = 2 ] && echo 1 || echo 0) GOMP_SPINCOUNT=300000 LD_LIBRARY_PATH="$W/dz/build/bin" timeout 280 "$BENCH" -m "$MODEL" -ngl 0 -t "$th" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 0 -ub 512 -r 2 -o csv > "$OUT/logs/z.csv" 2> "$OUT/logs/prof_z.$th.$a.$r.txt" < /dev/null || bad "step Z, $th threads"
-        log "$th threads, form $a: $(grep "op GATED_DELTA_NET" "$OUT/logs/prof_z.$th.$a.$r.txt" | tr -s ' ' | cut -d' ' -f3-) | $(python3 -c 'import csv, sys; print(*["%.1f" % float(r["avg_ts"]) for r in csv.DictReader(open(sys.argv[1]))])' "$OUT/logs/z.csv") tokens a second"
-    done; done; done
-    GDN_COUNT=1 GDN_AHEAD=0 LD_LIBRARY_PATH="$W/dz/build/bin" timeout 280 "$BENCH" -m "$MODEL" -ngl 0 -t "$ONE" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 8 -ub 512 -r 1 -o csv 2>&1 > /dev/null < /dev/null | grep GDN_COUNT > "$OUT/logs/denormal.txt"
-    python3 - "$OUT/logs/denormal.txt" <<'PY' | tee -a "$T"
-import collections, re, sys
-v = collections.defaultdict(list)
-for l in open(sys.argv[1]):
-    m = re.match(r'GDN_COUNT (\S+), input (\d): (\d+) values, (\d+) denormal, (\d+) below', l)
-    if m: v[m.group(2)].append(tuple(map(int, m.groups()[2:])))
-for k, name in (('0', 'queries'), ('1', 'keys'), ('2', 'values'), ('5', 'old states')):
-    a = v.get(k)
-    if a: print('%-10s in %2d nodes: denormal %.5f %% (most in one node %.4f %%), below 1e-20 %.4f %%' % (name, len(a), 100*sum(x[1] for x in a)/sum(x[0] for x in a), max(100*x[1]/x[0] for x in a), 100*sum(x[2] for x in a)/sum(x[0] for x in a)))
-PY
+        GGML_FORK_PROF=1 GDN_TIME=1 GDN_AHEAD=0 GOMP_SPINCOUNT=300000 LD_LIBRARY_PATH=$l timeout 280 "$BENCH" -m "$MODEL" -ngl 0 -t "$th" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 0 -ub 512 -r 4 -o csv 2> "$OUT/logs/time_z.$th.txt" > /dev/null < /dev/null || bad "step Z, $th threads"
+        log "$th threads: $(grep "op GATED_DELTA_NET" "$OUT/logs/time_z.$th.txt" | tr -s ' ' | cut -d' ' -f3-)"; grep "^GDN_TIME" "$OUT/logs/time_z.$th.txt" | cut -c1-240 | tee -a "$T"
+    done
+    log "the operation by itself, its inputs written just before by all threads (delta.cpp fresh), $ONE threads, bound"
+    g++ -std=c++17 -O2 -I"$W/dz/ggml/include" "$HERE/delta.cpp" -o "$W/delta_z" -L"$l" -lggml -lggml-cpu -lggml-base 2> "$OUT/logs/delta.log" || { bad "delta.cpp: $(grep -m 1 error "$OUT/logs/delta.log" | cut -c1-200)"; return; }
+    for a in 0 1; do
+        GGML_FORK_PROF=1 GDN_TIME=1 GDN_AHEAD=$a GOMP_SPINCOUNT=300000 LD_LIBRARY_PATH=$l timeout 200 taskset -c "$CPUS_HERE" "$W/delta_z" "$ONE" fresh 2> "$OUT/logs/time_fresh.$a.txt"
+        log "requests $a: $(grep "op GATED_DELTA_NET" "$OUT/logs/time_fresh.$a.txt" | tr -s ' ' | cut -d' ' -f3-)"; grep "^GDN_TIME" "$OUT/logs/time_fresh.$a.txt" | head -n 2 | cut -c1-240 | tee -a "$T"
+    done
 }
 step_F() {
     local r x k names b=$W/f1/build/bin
