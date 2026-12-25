@@ -9730,7 +9730,7 @@ static void ggml_flash_attn_ext_reduce_partials(
     #endif
 #endif
 
-#if defined(GGML_FA_VEC_MAX) && defined(__SSE2__)
+#if defined(GGML_FA_VEC_MAX) && (defined(__SSE2__) || defined(__AVX__)) // (MSVC has no name for SSE2)
 static inline float ggml_fa_reduce_max(__m128 x) {
     x = _mm_max_ps(x, _mm_movehl_ps(x, x));
     x = _mm_max_ss(x, _mm_shuffle_ps(x, x, 1));
