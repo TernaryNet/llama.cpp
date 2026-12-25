@@ -656,8 +656,17 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
 // FORM: how the copies that the x86 kernels read differ from that (pack<FORM>). A P5 type keeps the last eight weights of its
 // chunks behind each sub-block instead of the three masks, which take long to make and to read: PAIR_FIELDS, 64 bytes a chunk, the
 // fields' upper three bits, a byte a pair; LAST_DIGITS, 128 bytes a chunk, the digits themselves
-enum copy_form { AS_REPACKED = 0, PAIR_FIELDS = 1, LAST_DIGITS = 2 };
-static constexpr size_t form_bytes(int form) { return form*4*64; }
+// NEON's copies: AS_ROWS, a row's qh bytes or its pair field in the place of the group's, as its block has them; LAST_DIGITS as
+// on x86; PAIR_NUMBERS, in the place of a base-3 type's qh bytes the numbers 0 .. 8 of weights 30 and 31 of each chunk, a byte a
+// row for chunks 0 and 1 and one for chunks 2 and 3, the second chunk's in the high half
+enum copy_form { AS_REPACKED = 0, PAIR_FIELDS = 1, AS_ROWS = 1, LAST_DIGITS = 2, PAIR_NUMBERS = 3 };
+static constexpr size_t form_bytes(int form) {
+#if defined(__aarch64__)
+    return form == LAST_DIGITS ? 4*128 : 0;
+#else
+    return form*4*64;
+#endif
+}
 template <ggml_type TYPE> struct plain_rows { static constexpr bool HAS = false; static constexpr int SUBS = 0, FORM = AS_REPACKED; };
 
 // Where the groups are copies of plain rows (plain_product), the rows that the thread copies next: it asks for them, instead of
@@ -1493,10 +1502,11 @@ struct read_order {
 };
 
 // The requests that go with one sub-block: K lines with each chunk, the others before the first. COLUMN: from a kernel
-// for one column. PLAIN: the groups are copies of plain rows, and the requests are for the rows that are copied next
-template <int NPARTS, size_t SB_BYTES, bool COLUMN = false, bool PLAIN = false>
+// for one column. FORM (copy_form): the groups are copies of plain rows, and the requests are for the rows that are copied next
+template <int NPARTS, size_t SB_BYTES, bool COLUMN = false, int FORM = AS_REPACKED>
 struct ask_lines {
-    static constexpr bool PLAIN_ROWS = PLAIN;
+    static constexpr int  ROWS_FORM = FORM;
+    static constexpr bool PLAIN = FORM != AS_REPACKED;
     static constexpr bool ON = PLAIN ? FORK_NEON_ASK_ROWS != 0 : AHEAD > 0 && (NPARTS == U5 || NPARTS == 1);
     static constexpr int  N  = (SB_BYTES + 63)/64, K = N/4;
     const uint8_t * p;  // where the sub-block is that comes so much later; not known: the one at hand
@@ -1535,7 +1545,7 @@ struct ask_lines {
 };
 // a decoder's place for them where there are none
 struct ask_nothing {
-    static constexpr bool PLAIN_ROWS = false;
+    static constexpr int ROWS_FORM = AS_REPACKED;
     FORK_INLINE void operator()(int) const {}
 };
 
@@ -1845,7 +1855,15 @@ FORK_TILE_FN void decode_sub_neon(const uint8_t * sb, CODES & W, const ASK & ask
     const small_tables<NPARTS> small;
     // Q[c][h]: digit c of the qh bytes of rows 8h .. 8h+7, two a row
     uint8x16_t Q[4][2];
-    for (int h = 0; h < 2; h++) {
+    for (int c = 0; ASK::ROWS_FORM == PAIR_NUMBERS && c < 4; c += 2) {
+        const uint8x16_t x = vld1q_u8(pd + 8*c), n[2] = { vandq_u8(x, byte_mask(MASK_LOW)), vshrq_n_u8(x, 4) };
+        for (int i = 0; i < 2; i++) {
+            const uint8x16_t d0 = vqtbl1q_u8(small.digit(0), n[i]), d1 = vqtbl1q_u8(small.digit(1), n[i]);
+            Q[c + i][0] = vzip1q_u8(d0, d1);
+            Q[c + i][1] = vzip2q_u8(d0, d1);
+        }
+    }
+    for (int h = 0; ASK::ROWS_FORM != PAIR_NUMBERS && h < 2; h++) {
         uint8x16_t a[NPARTS], b[NPARTS];
         for (int p = 0; p < NPARTS; p++) {
             const uint8x16_t x = vld1q_u8(pd + p*PART_BYTES + 16*h);
@@ -1854,7 +1872,7 @@ FORK_TILE_FN void decode_sub_neon(const uint8_t * sb, CODES & W, const ASK & ask
         }
         two_digits<NPARTS, false>(a, small, m9, Q[0][h], Q[1][h]);
         two_digits<NPARTS, false>(b, small, m9, Q[2][h], Q[3][h]);
-        if constexpr (ASK::PLAIN_ROWS) {
+        if constexpr (ASK::ROWS_FORM == AS_ROWS) {
             // a copy has a row's two bytes as its block has them: digits 0 and 1 of the first are chunk 0's, 2 and 3 chunk 1's,
             // those of the second chunk 2's and 3's
             const uint8x16_t d0 = Q[0][h], d1 = Q[1][h], d2 = Q[2][h], d3 = Q[3][h];
@@ -2256,12 +2274,13 @@ static inline void telescope_level_neon(uint8x16_t x[4], uint8x16_t m, int8x16_t
     }
 }
 
-// one column of a P5 group, telescoped
-template <int SCALE, bool PLAIN>
+// one column of a P5 group, telescoped. LAST_DIGITS: but for the last eight weights of a chunk, whose digits the copy has
+template <int SCALE, int FORM>
 static FORK_NOINLINE void group_dot1_p5_neon(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out, const read_order & order) {
     constexpr size_t SCALE_BYTES = scale_bytes(SCALE);
     constexpr size_t SB_BYTES    = SCALE_BYTES + P5_PART_BYTES;
     constexpr int offset = TELE_UNSIGNED ? code_offset(P5) : 0;
+    constexpr bool DIGITS = FORM == LAST_DIGITS;
     const uint8x16_t kfe    = byte_mask(MASK_FE);
     const uint8x16_t five   = mul_u8<MUL_5>();
     const int32x4_t  five32 = vld1q_s32(own_load(k_five_s32));
@@ -2270,8 +2289,8 @@ static FORK_NOINLINE void group_dot1_p5_neon(const uint8_t * grp, int64_t nsub, 
         acc[k] = zero_f32();
     }
     for (int64_t s = 0; s < nsub; s++) {
-        const uint8_t * sb = grp + s*SB_BYTES;
-        const ask_lines<P5, SB_BYTES, true, PLAIN> ask(order, sb, s);
+        const uint8_t * sb = grp + s*(SB_BYTES + form_bytes(FORM));
+        const ask_lines<P5, SB_BYTES, true, FORM> ask(order, sb, s);
         float32x4_t D[2][4];
         sub_scales_neon<SCALE>(sb, D);
         float32x4_t fsum[4];
@@ -2286,17 +2305,21 @@ static FORK_NOINLINE void group_dot1_p5_neon(const uint8_t * grp, int64_t nsub, 
             const uint8_t * cd = sb + SCALE_BYTES + P5_CHUNK*c;
             // B's start: the float's bits (tele_f32) with the offset
             start_s32 start;
-            start_set(start, TELE_BIAS_BITS + 256*offset*ac.ysum);
+            // (the chains of biased bytes give codes, the digits are codes plus 2)
+            const int digits_sum = DIGITS && !TELE_UNSIGNED ? vaddlv_s8(vget_high_s8(y1)) : 0;
+            start_set(start, TELE_BIAS_BITS + 256*(offset*ac.ysum + 2*digits_sum));
             const p5_masks pm(cd);
             // x_n, n = 0..3 (A, B bytes) and 0..2 (pairs), as tele_bytes; the 4 row quads level by level
             uint8x16_t xa[4], xb[4], xp[4];
-            int32x4_t  A[4], B[4];
+            int32x4_t  A[4], B[4], E[4];
             for (int k = 0; k < 4; k++) {
                 const uint8x16_t a = vld1q_u8(cd + 16*k);
                 const uint8x16_t b = vld1q_u8(cd + 64 + 16*k);
                 xa[k] = tele_bytes(vandq_u8(a, kfe));
                 xb[k] = tele_bytes(vandq_u8(b, kfe));
-                xp[k] = tele_bytes(PLAIN ? p5_pairs_plain(sb + SCALE_BYTES, a, b, c, k) : p5_pairs_neon(pm, a, b, k));
+                if constexpr (!DIGITS) {
+                    xp[k] = tele_bytes(FORM == AS_ROWS ? p5_pairs_plain(sb + SCALE_BYTES, a, b, c, k) : p5_pairs_neon(pm, a, b, k));
+                }
                 A[k]  = zero_s32();
                 B[k]  = start_get(start);
             }
@@ -2306,8 +2329,19 @@ static FORK_NOINLINE void group_dot1_p5_neon(const uint8_t * grp, int64_t nsub, 
             telescope_level_neon<3>(xb, five, y0, A, B);
             telescope_level_neon<0>(xb, five, y1, A, B);
             telescope_level_neon<1>(xb, five, y1, A, B);
-            telescope_level_neon<2>(xp, five, y1, A, B);
-            telescope_level_neon<3>(xp, five, y1, A, B);
+            if constexpr (DIGITS) {
+                const uint8_t * last = sb + SB_BYTES + 128*c;
+                for (int k = 0; k < 4; k++) {
+                    E[k] = vdotq_laneq_s32(zero_s32(), s8(vld1q_u8(last + 16*k)), y1, 2);
+                }
+                for (int k = 0; k < 4; k++) {
+                    E[k] = vdotq_laneq_s32(E[k], s8(vld1q_u8(last + 64 + 16*k)), y1, 3);
+                    B[k] = vsubq_s32(B[k], vshlq_n_s32(E[k], 8));
+                }
+            } else {
+                telescope_level_neon<2>(xp, five, y1, A, B);
+                telescope_level_neon<3>(xp, five, y1, A, B);
+            }
             for (int k = 0; k < 4; k++) {
                 // B - 5 A = -256 S, S the codes' sum, exact
                 fsum[k] = vfmaq_n_f32(fsum[k], tele_f32(vmlsq_s32(B[k], A[k], five32)), ac.d);
@@ -2366,11 +2400,16 @@ FORK_TILE_FN void decode_sub_p5_neon(const uint8_t * sb, CODES & W, const ASK & 
                 d[3*i + 1] = vqtbl2q_u8(table2(k_pents.d[1]), n2);
                 d[3*i + 2] = MUL_HIGH ? mul_high(f, m5) : vshrq_n_u8(vhaddq_u8(f, vshrq_n_u8(f, 2)), 5);
             }
-            const uint8x16_t n2 = mul_high(ASK::PLAIN_ROWS ? p5_pairs_plain(sb + scale_bytes(SCALE), a, b, c, k) : p5_pairs_neon(pm, a, b, k), m25);
             put_levels<0>(W, c, k, d[0], d[1]);
             put_levels<1>(W, c, k, d[2], d[3]);
             put_levels<2>(W, c, k, d[4], d[5]);
-            put_levels<3>(W, c, k, vqtbl2q_u8(table2(k_pents.d[0]), n2), vqtbl2q_u8(table2(k_pents.d[1]), n2));
+            if constexpr (ASK::ROWS_FORM == LAST_DIGITS) {
+                const uint8_t * last = sb + scale_bytes(SCALE) + P5_PART_BYTES + 128*c + 16*k;
+                put_levels<3>(W, c, k, vld1q_u8(last), vld1q_u8(last + 64));
+            } else {
+                const uint8x16_t n2 = mul_high(ASK::ROWS_FORM == AS_ROWS ? p5_pairs_plain(sb + scale_bytes(SCALE), a, b, c, k) : p5_pairs_neon(pm, a, b, k), m25);
+                put_levels<3>(W, c, k, vqtbl2q_u8(table2(k_pents.d[0]), n2), vqtbl2q_u8(table2(k_pents.d[1]), n2));
+            }
             quads_end<k, 1>(W, c);
         });
         chunk_end(W, c);
@@ -2560,7 +2599,7 @@ FORK_TILE_FN void decode_sub(const uint8_t * sb, CODES & W, const ASK & ask) {
 }
 
 // one column of a group, the codes from the decoder into the sums: out[0..15] = the 16 rows' dot products
-template <int NPARTS, int SCALE, bool PLAIN>
+template <int NPARTS, int SCALE, int FORM>
 static FORK_NOINLINE void group_dot1_neon(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out, const read_order & order) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     // (the sums are values of this function: in the struct GCC kept them in memory between the sub-blocks)
@@ -2570,13 +2609,13 @@ static FORK_NOINLINE void group_dot1_neon(const uint8_t * grp, int64_t nsub, con
     }
     for (int64_t s = 0; s < nsub; s++) {
         column_dot<SCALE> S;
-        S.sb = grp + s*SB_BYTES;
+        S.sb = grp + s*(SB_BYTES + form_bytes(FORM));
         S.a  = act + 4*s;
         for (int k = 0; k < 4; k++) {
             S.acc[k]  = acc[k];
             S.fsum[k] = zero_f32();
         }
-        decode_sub<NPARTS, SCALE>(S.sb, S, ask_lines<NPARTS, SB_BYTES, true, PLAIN>(order, S.sb, s));
+        decode_sub<NPARTS, SCALE>(S.sb, S, ask_lines<NPARTS, SB_BYTES, true, FORM>(order, S.sb, s));
         for (int k = 0; k < 4; k++) {
             acc[k] = S.acc[k];
         }
@@ -2591,31 +2630,31 @@ static FORK_NOINLINE void group_dot1_neon(const uint8_t * grp, int64_t nsub, con
 // Two columns already pay for storing a sub-block's codes: against two passes of these kernels (cycles a chunk in L1,
 // Neoverse V3 with GCC 13.3) T3 109 for 131, P5 125 for 167, U9 150 for 212, U81 258 for 395, U27 96 for 119; on Apple M1
 // 46 for 65, 54 for 80, 62 for 109, 111 for 210 and 40 for 50.
-template <int NPARTS, int SCALE, bool PLAIN>
+template <int NPARTS, int SCALE, int FORM>
 static void groups_dot1_neon(int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * act, float * out, const read_order & order) {
     for (int64_t g = 0; g < ng; g++) {
         if constexpr (NPARTS == P5 && !MUL_HIGH) {
-            group_dot1_p5_neon<SCALE, PLAIN>(grp + g*gbytes, nsub, act, out + g*ROWS, order);
+            group_dot1_p5_neon<SCALE, FORM>(grp + g*gbytes, nsub, act, out + g*ROWS, order);
         } else if constexpr (NPARTS == U5) {
             group_dot1_u5_neon<SCALE>(grp + g*gbytes, nsub, act, out + g*ROWS, order);
         } else {
-            group_dot1_neon<NPARTS, SCALE, PLAIN>(grp + g*gbytes, nsub, act, out + g*ROWS, order);
+            group_dot1_neon<NPARTS, SCALE, FORM>(grp + g*gbytes, nsub, act, out + g*ROWS, order);
         }
     }
 }
 
 // ng groups (gbytes apart) against nc columns; out[j] + g*ROWS are group g's 16 rows of column j. The blocks: see
 // COL_BLOCK. Each (group, column) sum is formed in the same order whatever the block sizes.
-// PLAIN: the groups are copies of plain rows (pack_rows), GROUP_BLOCK at the most
+// FORM (copy_form): the groups are copies of plain rows (pack_rows), GROUP_BLOCK at the most
 #if defined(GGML_FORK_REPACK_MMLA)
-template <int NPARTS, int SCALE, bool PLAIN = false>
+template <int NPARTS, int SCALE, int FORM = AS_REPACKED>
 static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out,
                               const uint8_t * then = nullptr, bool ask = true, const next_rows & next = {}) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     const int64_t GB = nc == 1 ? 1 : group_block(std::min(nc, COL_BLOCK), nsub);
-    const read_order order = { (int64_t) gbytes, PLAIN && GB > 1 ? ng : GB, nsub, ask ? grp + (ng - 1)*gbytes + nsub*SB_BYTES : grp, ask ? then : nullptr, next };
+    const read_order order = { (int64_t) gbytes, FORM != AS_REPACKED && GB > 1 ? ng : GB, nsub, ask ? grp + (ng - 1)*gbytes + nsub*SB_BYTES : grp, ask ? then : nullptr, next };
     if (nc == 1) {
-        groups_dot1_neon<NPARTS, SCALE, PLAIN>(ng, grp, gbytes, nsub, act[0], out[0], order);
+        groups_dot1_neon<NPARTS, SCALE, FORM>(ng, grp, gbytes, nsub, act[0], out[0], order);
         return;
     }
     pair_codes  W;
@@ -2646,9 +2685,9 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                     act_pairs_neon(act + jb, n, s, pairs);
                 }
                 for (int64_t g = gb; g < ge; g++) {
-                    const uint8_t * sb = grp + g*gbytes + s*SB_BYTES;
+                    const uint8_t * sb = grp + g*gbytes + s*(SB_BYTES + form_bytes(FORM));
                     pair_scales_neon<SCALE>(sb, Dp);
-                    decode_sub<NPARTS, SCALE>(sb, W, ask_lines<NPARTS, SB_BYTES, false, PLAIN>(order, sb, s, g));
+                    decode_sub<NPARTS, SCALE>(sb, W, ask_lines<NPARTS, SB_BYTES, false, FORM>(order, sb, s, g));
                     constexpr bool HALVES = SCALE == SC_F16X2;
                     int p = 0;
                     for (; p + 2 <= np; p += 2) {
@@ -2678,14 +2717,14 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
 #define FORK_NEON_TILE 2
 #endif
 static constexpr int DIGIT_TILE_NEON  = FORK_NEON_TILE;
-template <int NPARTS, int SCALE, bool PLAIN = false>
+template <int NPARTS, int SCALE, int FORM = AS_REPACKED>
 static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out,
                               const uint8_t * then = nullptr, bool ask = true, const next_rows & next = {}) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     const int64_t GB = nc == 1 ? 1 : group_block(std::min(nc, COL_BLOCK), nsub);
-    const read_order order = { (int64_t) gbytes, PLAIN && GB > 1 ? ng : GB, nsub, ask ? grp + (ng - 1)*gbytes + nsub*SB_BYTES : grp, ask ? then : nullptr, next };
+    const read_order order = { (int64_t) gbytes, FORM != AS_REPACKED && GB > 1 ? ng : GB, nsub, ask ? grp + (ng - 1)*gbytes + nsub*SB_BYTES : grp, ask ? then : nullptr, next };
     if (nc == 1) {
-        groups_dot1_neon<NPARTS, SCALE, PLAIN>(ng, grp, gbytes, nsub, act[0], out[0], order);
+        groups_dot1_neon<NPARTS, SCALE, FORM>(ng, grp, gbytes, nsub, act[0], out[0], order);
         return;
     }
     quad_codes W;
@@ -2699,10 +2738,10 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
             }
             for (int64_t s = 0; s < nsub; s++) {
                 for (int64_t g = gb; g < ge; g++) {
-                    const uint8_t * sb = grp + g*gbytes + s*SB_BYTES;
+                    const uint8_t * sb = grp + g*gbytes + s*(SB_BYTES + form_bytes(FORM));
                     float32x4_t D[2][4];
                     sub_scales_neon<SCALE>(sb, D);
-                    decode_sub<NPARTS, SCALE>(sb, W, ask_lines<NPARTS, SB_BYTES, false, PLAIN>(order, sb, s, g));
+                    decode_sub<NPARTS, SCALE>(sb, W, ask_lines<NPARTS, SB_BYTES, false, FORM>(order, sb, s, g));
                     int j0 = jb;
                     for (; j0 + DIGIT_TILE_NEON <= je; j0 += DIGIT_TILE_NEON) {
                         digit_tile_neon<DIGIT_TILE_NEON, SCALE == SC_F16X2>(W, act + j0, s, D, acc[g - gb][j0 - jb]);
@@ -3405,10 +3444,11 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
 // ----------------------------------------------------------------------------------------------------------------------
 // 16 plain rows into a group, by vectors
 
-// the copies' form for the kernels: NEON's know one for all types (their PLAIN)
+// the copies' form for the kernels, and the one that pack is asked for: on NEON it has AS_ROWS as its only one, but for the types
+// of 640 weights, whose groups the repack makes by itself
 #if defined(GGML_FORK_REPACK_NEON)
-template <ggml_type TYPE> static constexpr int FORM_OF   = 1;
-template <ggml_type TYPE> static constexpr int PACK_FORM = AS_REPACKED;
+template <ggml_type TYPE> static constexpr int FORM_OF   = TYPE == GGML_TYPE_P5_4 ? LAST_DIGITS : TYPE == GGML_TYPE_T3_7 ? PAIR_NUMBERS : AS_ROWS;
+template <ggml_type TYPE> static constexpr int PACK_FORM = FORM_OF<TYPE> == AS_ROWS ? AS_REPACKED : FORM_OF<TYPE>;
 #else
 template <ggml_type TYPE> static constexpr int FORM_OF   = plain_rows<TYPE>::FORM;
 template <ggml_type TYPE> static constexpr int PACK_FORM = plain_rows<TYPE>::FORM;
@@ -3919,8 +3959,9 @@ FORK_TILE_FN void rows_dwords(const uint8_t * p, size_t rsz, uint8x16_t v[4]) {
     v[2] = zip1_u32(b, d);
     v[3] = zip2_u32(b, d);
 }
-// The 24 qs bytes at qs of 16 rows into the base-3 part at pd. Eight rows at a time: their code vectors go out in pairs
-FORK_TILE_FN void pack_qs(const uint8_t * qs, size_t rsz, uint8_t * pd) {
+// The 24 qs bytes of 16 rows, 16 at qs and 8 at qp, into the base-3 part at pd. Eight rows at a time: their code vectors go out in
+// pairs
+FORK_TILE_FN void pack_qs(const uint8_t * qs, const uint8_t * qp, size_t rsz, uint8_t * pd) {
     unrolled<2>([&](auto half) FORK_INLINE {
         constexpr int h = decltype(half)::value;
         const uint8_t * p = qs + 8*h*rsz;
@@ -3931,10 +3972,29 @@ FORK_TILE_FN void pack_qs(const uint8_t * qs, size_t rsz, uint8_t * pd) {
             constexpr int c = decltype(chunk)::value;
             store_two((uint8x16_t *) (pd + 32 + 96*c + 32*h), a[c], b[c]);
         });
-        rows_halves(p + 16, rsz, w);
+        rows_halves(qp + 8*h*rsz, rsz, w);
         unrolled<4>([&](auto chunk) FORK_INLINE {
             constexpr int c = decltype(chunk)::value;
             vst1q_u8(pd + 32 + 96*c + 64 + 16*h, w[c]);
+        });
+    });
+}
+FORK_TILE_FN void pack_qs(const uint8_t * qs, size_t rsz, uint8_t * pd) {
+    pack_qs(qs, qs + 16, rsz, pd);
+}
+// the ten scales at p of 16 rows into five sub-blocks of STEP bytes
+template <size_t STEP>
+FORK_TILE_FN void pack_scales10(const uint8_t * p, size_t rsz, uint8_t * sb) {
+    unrolled<2>([&](auto half) FORK_INLINE {
+        constexpr int h = decltype(half)::value;
+        uint8x16_t v[12];
+        rows_halves(p + 8*h*rsz,      rsz, v);
+        rows_halves(p + 8*h*rsz + 8,  rsz, v + 4);
+        rows_halves(p + 8*h*rsz + 16, rsz, v + 8);  // (two more halfwords of the block)
+        unrolled<5>([&](auto sub) FORK_INLINE {
+            constexpr int j = decltype(sub)::value;
+            vst1q_u8(sb + j*STEP + 16*h,          v[2*j]);
+            vst1q_u8(sb + j*STEP + 16*h + 2*ROWS, v[2*j + 1]);
         });
     });
 }
@@ -4065,6 +4125,124 @@ template <> struct plain_rows<GGML_TYPE_P5_1> {
 };
 static_assert(offsetof(block_p5_1, d) == 38, "the pair field's 6 bytes and the scale end a block");
 
+template <> struct plain_rows<GGML_TYPE_T3_7> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 5;
+    static constexpr size_t BYTES = sizeof(block_t3_7);
+    template <int F>
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        static_assert(F == PAIR_NUMBERS, "NEON's copies of T3_7 rows");
+        constexpr size_t SB = 4*ROWS + PART_BYTES;
+        pack_scales10<SB>(p, rsz, sb);
+        unrolled<5>([&](auto sub) FORK_INLINE {
+            constexpr int j = decltype(sub)::value;
+            pack_qs(p + offsetof(block_t3_7, qq) + 16*j, p + offsetof(block_t3_7, qp) + 8*j, rsz, sb + j*SB + 4*ROWS);
+        });
+        // qx: byte i of the 16 rows in b[i]
+        uint8x16_t v[2][4], b[8];
+        rows_halves(p + offsetof(block_t3_7, qx),         rsz, v[0]);
+        rows_halves(p + offsetof(block_t3_7, qx) + 8*rsz, rsz, v[1]);
+        for (int i = 0; i < 4; i++) {
+            b[2*i]     = vuzp1q_u8(v[0][i], v[1][i]);
+            b[2*i + 1] = vuzp2q_u8(v[0][i], v[1][i]);
+        }
+        // Weights 30 and 31 of the block's chunk n are trits 2n and 2n + 1 of qx, 5 a byte: two bytes hold the trits of five
+        // chunks, and the third one's are the first byte's last and the second byte's first
+        const uint8x16_t m9 = mul_u8<MUL_9>(), three = mul_u8<MUL_3>();
+        // a byte's first digit, (3 x) >> 8
+        const auto first = [&](uint8x16_t x) FORK_INLINE { return MUL_HIGH ? mul_high(x, three) : vshrq_n_u8(vhaddq_u8(x, vshrq_n_u8(x, 1)), 6); };
+        uint8x16_t n[20];
+        unrolled<4>([&](auto pair) FORK_INLINE {
+            constexpr int i = decltype(pair)::value;
+            const uint8x16_t x = b[2*i], y = b[2*i + 1], x2 = vmulq_u8(x, m9), y1 = vmulq_u8(y, three);
+            n[5*i]     = trits2_neon(x, m9);
+            n[5*i + 1] = trits2_neon(x2, m9);
+            n[5*i + 2] = vmlaq_u8(first(y), first(vmulq_u8(x2, m9)), three);
+            n[5*i + 3] = trits2_neon(y1, m9);
+            n[5*i + 4] = trits2_neon(vmulq_u8(y1, m9), m9);
+        });
+        unrolled<5>([&](auto sub) FORK_INLINE {
+            constexpr int j = decltype(sub)::value;
+            store_two((uint8x16_t *) (sb + j*SB + 4*ROWS), vsliq_n_u8(n[4*j], n[4*j + 1], 4), vsliq_n_u8(n[4*j + 2], n[4*j + 3], 4));
+        });
+    }
+};
+
+// (5 x) >> 16 for the halfwords of x
+static inline uint16x8_t fifth16(uint16x8_t x) {
+    return vshrq_n_u16(vhaddq_u16(x, vshrq_n_u16(x, 2)), 13);
+}
+template <> struct plain_rows<GGML_TYPE_P5_4> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 5;
+    static constexpr size_t BYTES = sizeof(block_p5_4);
+    template <int F>
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        static_assert(F == LAST_DIGITS, "NEON's copies of P5_4 rows");
+        constexpr size_t SB = 4*ROWS + P5_PART_BYTES + form_bytes(LAST_DIGITS);
+        pack_scales10<SB>(p, rsz, sb);
+        // two row quads at a time: their vectors go out in pairs
+        unrolled<2>([&](auto half) FORK_INLINE {
+            constexpr int h = decltype(half)::value;
+            const uint8_t * q = p + 8*h*rsz;
+            // dwords 0 .. 3 of qx, then 3 .. 6
+            uint8x16_t x[2][8];
+            for (int i = 0; i < 2; i++) {
+                rows_dwords(q + 4*i*rsz + offsetof(block_p5_4, qx), rsz, x[i]);
+                rows_dwords(q + 4*i*rsz + BYTES - 16,               rsz, x[i] + 4);
+            }
+            unrolled<10>([&](auto two) FORK_INLINE {
+                constexpr int t = decltype(two)::value;
+                // the A and B words of chunks 2t and 2t + 1
+                uint8x16_t w[2][4];
+                rows_dwords(q + offsetof(block_p5_4, qs) + 16*t,         rsz, w[0]);
+                rows_dwords(q + offsetof(block_p5_4, qs) + 16*t + 4*rsz, rsz, w[1]);
+                unrolled<2>([&](auto one) FORK_INLINE {
+                    constexpr int cc = 2*t + decltype(one)::value, bit = 11*cc, d = bit/32, sh = bit % 32;
+                    uint8_t * pd = sb + cc/4*SB + 4*ROWS;
+                    uint8x16_t D[2][2];
+                    for (int i = 0; i < 2; i++) {
+                        const uint8x16_t A = w[i][2*(cc % 2)], B = w[i][2*(cc % 2) + 1];
+                        D[0][i] = last_digits<d, sh>(A, B, x[i], D[1][i]);
+                    }
+                    store_two((uint8x16_t *) (pd + P5_CHUNK*(cc % 4) + 32*h),      w[0][2*(cc % 2)],     w[1][2*(cc % 2)]);
+                    store_two((uint8x16_t *) (pd + P5_CHUNK*(cc % 4) + 64 + 32*h), w[0][2*(cc % 2) + 1], w[1][2*(cc % 2) + 1]);
+                    store_two((uint8x16_t *) (pd + P5_PART_BYTES + 128*(cc % 4) + 32*h),      D[0][0], D[0][1]);
+                    store_two((uint8x16_t *) (pd + P5_PART_BYTES + 128*(cc % 4) + 64 + 32*h), D[1][0], D[1][1]);
+                });
+            });
+        });
+    }
+    // The digits of weights 24 .. 27 of a chunk of 4 rows, and those of 28 .. 31 in second. a, b: the rows' code words; x: qx, from
+    // whose bit SH of dword DW on the chunk's 11 bits are
+    template <int DW, int SH>
+    static FORK_INLINE uint8x16_t last_digits(uint8x16_t a, uint8x16_t b, const uint8x16_t * x, uint8x16_t & second) {
+        const auto dword = [&](int i) FORK_INLINE { return vreinterpretq_u32_u8(x[i < 3 ? i : i + 1]); };
+        // X (see block_p5_4): bit 0 of the 8 code bytes, then the 11 bits
+        uint32x4_t high;
+        if constexpr (SH < 8) {
+            high = vshlq_n_u32(dword(DW), 8 - SH);
+        } else if constexpr (SH == 8) {
+            high = dword(DW);
+        } else {
+            high = vshrq_n_u32(dword(DW), SH - 8);
+        }
+        if constexpr (SH > 21) {
+            high = vsliq_n_u32(high, dword(DW + 1), 40 - SH);
+        }
+        high = vandq_u32(high, vdupq_n_u32(0x7FF00));
+        const uint8x16_t bits = vandq_u8(vsliq_n_u8(a, b, 4), vdupq_n_u8(0x11));
+        const uint32x4_t X = vdotq_u32(high, bits, vreinterpretq_u8_u32(vdupq_n_u32(0x08040201)));
+        // Fractions of 16 bits: S, X's first 14 bits, times 4, and P, the other five, times 2^11. Digit n of one: (5 (5^n f mod
+        // 2^16)) >> 16. The multipliers of a dword's two halves:
+        const auto digits = [](uint16x8_t f, uint32_t low, uint32_t up) FORK_INLINE { return fifth16(vmulq_u16(f, vreinterpretq_u16_u32(vdupq_n_u32(low | up << 16)))); };
+        const uint32x4_t s  = vshlq_n_u32(X, 2);
+        const uint16x8_t sp = vreinterpretq_u16_u32(s), ss = vreinterpretq_u16_u32(vsliq_n_u32(s, s, 16));
+        second = vreinterpretq_u8_u16(vsliq_n_u16(digits(sp, 625, 1 << 11), digits(sp, 3125, 5 << 11), 8));
+        return vreinterpretq_u8_u16(vsliq_n_u16(digits(ss, 1, 25), digits(ss, 5, 125), 8));
+    }
+};
+
 // Two qh bytes of each of 8 rows as the two chunk-major bytes of qh_lut
 static inline uint8x16_t qh_chunks(uint8x16_t x) {
     // the numbers of a byte's digits 0, 1 and of its digits 2, 3
@@ -4137,7 +4315,12 @@ static bool pack_group(const type_desc & td, const uint8_t * row0, size_t rsz, i
     const size_t sb_bytes = scale_bytes(td.scale) + part_bytes(td.nparts) + pad_bytes(td.nparts);
     auto pack = [&](auto type, int nparts) {
         constexpr ggml_type TYPE = decltype(type)::value;
-        if constexpr (plain_rows<TYPE>::HAS) {
+#if defined(GGML_FORK_REPACK_NEON)
+        constexpr bool HAS = plain_rows<TYPE>::HAS && PACK_FORM<TYPE> == AS_REPACKED;
+#else
+        constexpr bool HAS = plain_rows<TYPE>::HAS;
+#endif
+        if constexpr (HAS) {
             // a U27_1 that is repacked into U27_2's groups is no copy of its rows
             if (td.type == TYPE && td.nparts == nparts) {
                 pack_rows<TYPE>(row0, rsz, nsub, sb_bytes, grp);
