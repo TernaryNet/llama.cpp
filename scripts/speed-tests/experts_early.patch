@@ -1,13 +1,13 @@
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -1750,6 +1750,85 @@
+@@ -1750,6 +1750,94 @@
      }
  }
  
 +// An experiment, not a feature: before a layer's products start, ask Linux for all chosen experts at once. Without it a thread
 +// asks for a missing part only when it gets there, and the drive waits between the requests. Only useful with a mapped model
 +// file that does not fit in RAM. GGML_EXPERTS_EARLY=1: the experts of this product; 2: also those of the next products whose
-+// choice is known already.
++// choice is known already. GGML_EXPERTS_EARLY_THREADS: how many threads ask (they queue for a lock in Linux).
 +#if defined(__linux__)
 +#include <sys/mman.h>
 +
@@ -15,6 +15,15 @@
 +#define GGML_EARLY_PIECE ((uintptr_t) 128*1024)
 +
 +static void ggml_experts_ask(const struct ggml_tensor * dst, int ith, int nth) {
++    static int most = 0;
++    if (most == 0) {
++        const char * e = getenv("GGML_EXPERTS_EARLY_THREADS");
++        most = e ? MAX(1, atoi(e)) : 4;
++    }
++    nth = MIN(nth, most);
++    if (ith >= nth) {
++        return;
++    }
 +    const struct ggml_tensor * as  = dst->src[0];
 +    const struct ggml_tensor * ids = dst->src[2];
 +
@@ -86,7 +95,7 @@
  static void ggml_compute_forward_mul_mat_id(
          const struct ggml_compute_params * params,
                struct ggml_tensor * dst) {
-@@ -1879,6 +1958,10 @@
+@@ -1879,6 +1967,10 @@
  
      ggml_barrier(params->threadpool);
  

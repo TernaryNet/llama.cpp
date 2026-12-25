@@ -1,0 +1,507 @@
+diff -ruN a/ggml/src/ggml-cpu/experts-tier.h b/ggml/src/ggml-cpu/experts-tier.h
+--- a/ggml/src/ggml-cpu/experts-tier.h
++++ b/ggml/src/ggml-cpu/experts-tier.h
+@@ -0,0 +1,429 @@
++#pragma once
++
++// An experiment, not a feature: packed experts of a model file that is larger than the RAM, computed on the processor.
++// With GGML_EXPERTS_TIER_MIB=N the packed expert tensors are not loaded. When a product needs an expert that is not there, it
++// is read from the model file around Linux's file cache (O_DIRECT, several reads at a time), packed, and kept in one of the
++// slots of N MiB of large memory pages; the expert that was not used for the longest time gives its slot away.
++// Linux only. Included by repack-fork.cpp.
++
++#include "ggml.h"
++#include "ggml-impl.h"
++#include "ggml-cpu-impl.h"
++
++#include <algorithm>
++#include <atomic>
++#include <chrono>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <functional>
++#include <memory>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++extern "C" const struct ggml_cgraph * ggml_threadpool_graph(const struct ggml_threadpool * tp);
++
++namespace ggml::cpu::experts_tier {
++
++using pack_fn = std::function<void(const uint8_t * src, uint8_t * dst, int64_t nrows)>;
++
++struct slot_info {
++    int32_t  tensor = -1;
++    int32_t  expert = -1;
++    int32_t  prev   = -1;
++    int32_t  next   = -1;
++    uint64_t round  = 0; // the last round of requests that needs it
++    bool     fresh  = false; // read ahead of its product, which has not asked yet
++};
++
++// the slots for experts of one size, in order of their last use
++struct pool {
++    size_t                 size  = 0; // one expert
++    uint64_t               total = 0; // all experts of this size
++    uint8_t *              base  = nullptr;
++    std::vector<slot_info> slots;
++    int32_t                head  = -1; // used last
++    int32_t                tail  = -1;
++    int32_t                n     = 0;  // slots in use
++    int32_t                scan  = -1; // where the search for a slot goes on in this round
++    uint64_t               scan_round = 0;
++
++    void unlink(int32_t s) {
++        slot_info & i = slots[s];
++        (i.prev >= 0 ? slots[i.prev].next : head) = i.next;
++        (i.next >= 0 ? slots[i.next].prev : tail) = i.prev;
++    }
++    void to_front(int32_t s) {
++        slots[s].prev = -1;
++        slots[s].next = head;
++        (head >= 0 ? slots[head].prev : tail) = s;
++        head = s;
++    }
++    void to_back(int32_t s) {
++        slots[s].next = -1;
++        slots[s].prev = tail;
++        (tail >= 0 ? slots[tail].next : head) = s;
++        tail = s;
++    }
++};
++
++struct tensor_info {
++    int                  fd   = -1;
++    uint64_t             offs = 0; // of the tensor's data in the model file
++    size_t               size = 0; // one expert
++    size_t               row  = 0;
++    int64_t              rows = 0;
++    pack_fn              pack;
++    int                  ipool = -1;
++    std::vector<int32_t> slot;
++};
++
++struct read_job { int fd; uint64_t offs; size_t size; uint8_t * dst; };
++struct pack_job { const tensor_info * t; const uint8_t * src; uint8_t * dst; int64_t rows; };
++
++struct tier {
++    std::unordered_map<const void *, int32_t> index; // by the tensor's (never touched) place in its buffer
++    std::vector<std::unique_ptr<tensor_info>> tensors;
++    std::unordered_map<std::string, int>      files;
++    std::vector<pool>                         pools;
++    bool                                      ready = false;
++
++    // one round of requests, prepared by the first thread
++    std::vector<std::pair<int32_t, int32_t>> todo; // tensor, expert
++    size_t                                   pos   = 0;
++    size_t                                   n_own = 0; // the first ones are for the product that starts now
++    std::vector<read_job>                    reads;
++    std::vector<pack_job>                    packs;
++    std::atomic<int>                         next_read { 0 };
++    std::atomic<int>                         next_pack { 0 };
++    uint8_t *                                staging      = nullptr;
++    size_t                                   staging_size = 0;
++    uint64_t                                 round        = 0;
++
++    int64_t mib        = 0;
++    int     io_threads = 8;
++    size_t  chunk      = 256*1024;
++    bool    ahead      = true;
++
++    // statistics
++    uint64_t hits = 0, misses = 0, bytes = 0, waves = 0;
++    double   wait_s = 0, read_s = 0, pack_s = 0, last_s = 0;
++};
++
++inline tier & get() {
++    static tier t;
++    return t;
++}
++
++inline double now() {
++    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
++inline int64_t env(const char * name, int64_t def) {
++    const char * e = getenv(name);
++    return e ? atoll(e) : def;
++}
++
++// where in which file is this mapped address?
++inline bool file_of(const void * data, std::string & path, uint64_t & offs) {
++    FILE * f = fopen("/proc/self/maps", "r");
++    if (!f) {
++        return false;
++    }
++    char line[4600];
++    bool found = false;
++    while (!found && fgets(line, sizeof(line), f)) {
++        unsigned long long beg, end, off, inode;
++        int at = 0;
++        if (sscanf(line, "%llx-%llx %*s %llx %*s %llu %n", &beg, &end, &off, &inode, &at) == 4 && inode != 0 &&
++                (uintptr_t) data >= beg && (uintptr_t) data < end) {
++            path = line + at;
++            path.erase(path.find_last_not_of("\n") + 1);
++            offs  = off + ((uintptr_t) data - beg);
++            found = true;
++        }
++    }
++    fclose(f);
++    return found;
++}
++
++// the tensor is about to be packed from `data`: true if its experts are read later instead
++inline bool add(const ggml_tensor * t, const void * data, pack_fn pack) {
++    tier & T = get();
++    T.mib = env("GGML_EXPERTS_TIER_MIB", 0);
++    if (T.mib <= 0 || t->ne[2] <= 1 || t->ne[3] != 1) {
++        return false;
++    }
++    std::string path;
++    uint64_t    offs = 0;
++    if (!file_of(data, path, offs)) {
++        return false;
++    }
++    if (!T.files.count(path)) {
++        int fd = open(path.c_str(), O_RDONLY | O_DIRECT);
++        if (fd < 0) {
++            GGML_LOG_WARN("%s: no direct reads from %s\n", __func__, path.c_str());
++            fd = open(path.c_str(), O_RDONLY);
++        }
++        if (fd < 0) {
++            return false;
++        }
++        T.files[path] = fd;
++    }
++    auto info = std::make_unique<tensor_info>();
++    info->fd   = T.files[path];
++    info->offs = offs;
++    info->size = t->nb[2];
++    info->row  = t->nb[1];
++    info->rows = t->ne[1];
++    info->pack = std::move(pack);
++    info->slot.assign(t->ne[2], -1);
++    for (size_t i = 0; i < T.pools.size(); i++) {
++        if (T.pools[i].size == info->size) {
++            info->ipool = (int) i;
++        }
++    }
++    if (info->ipool < 0) {
++        info->ipool = (int) T.pools.size();
++        T.pools.emplace_back();
++        T.pools.back().size = info->size;
++    }
++    T.pools[info->ipool].total += t->ne[2]*info->size;
++    T.index[t->data] = (int32_t) T.tensors.size();
++    T.tensors.push_back(std::move(info));
++    return true;
++}
++
++inline const tensor_info * find(const ggml_tensor * t) {
++    tier & T = get();
++    if (T.index.empty()) {
++        return nullptr;
++    }
++    auto it = T.index.find(t->data);
++    return it == T.index.end() ? nullptr : T.tensors[it->second].get();
++}
++
++inline const uint8_t * where(const tensor_info * t, int64_t e) {
++    const pool & p = get().pools[t->ipool];
++    return p.base + t->slot[e]*p.size;
++}
++
++inline uint8_t * map_large(size_t size) {
++    const size_t large = 2u << 20;
++    uint8_t * m = (uint8_t *) mmap(nullptr, size + large, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++    GGML_ASSERT(m != MAP_FAILED);
++    m = (uint8_t *) GGML_PAD((uintptr_t) m, large);
++    madvise(m, size, MADV_HUGEPAGE);
++    return m;
++}
++
++static constexpr int    WAVE  = 32;   // experts read and packed in one go
++static constexpr size_t BLOCK = 4096; // direct reads start and end at multiples of this
++
++inline void start() {
++    tier & T = get();
++    uint64_t total = 0;
++    size_t   most  = 0;
++    for (const pool & p : T.pools) {
++        total += p.total;
++        most = std::max(most, p.size);
++    }
++    for (pool & p : T.pools) {
++        const uint64_t part = std::min<uint64_t>(p.total, (uint64_t) ((double) T.mib*1024*1024*p.total/total));
++        p.slots.resize(part/p.size);
++        p.base = map_large(p.slots.size()*p.size);
++        fprintf(stderr, "experts tier: %zu slots of %.2f MiB for %.1f GiB of experts\n", p.slots.size(), p.size/1048576.0, p.total/1073741824.0);
++    }
++    T.staging_size = GGML_PAD(most, BLOCK) + 2*BLOCK;
++    T.staging      = map_large(WAVE*T.staging_size);
++    T.io_threads   = (int) env("GGML_EXPERTS_TIER_IO", 8);
++    T.chunk        = GGML_PAD(env("GGML_EXPERTS_TIER_CHUNK_KIB", 256)*1024, BLOCK);
++    T.ahead        = env("GGML_EXPERTS_TIER_AHEAD", 1) != 0;
++    T.last_s = now();
++    T.ready = true;
++}
++
++// all experts that `op` chooses: there, or to be read. own: for the product that starts now, else for a later one
++inline void request(const ggml_tensor * op, bool batch, bool own) {
++    tier & T = get();
++    auto it = T.index.find(op->src[0]->data);
++    if (it == T.index.end()) {
++        return;
++    }
++    tensor_info & t = *T.tensors[it->second];
++    pool & p = T.pools[t.ipool];
++    const ggml_tensor * ids = op->src[2];
++    std::vector<bool> seen(t.slot.size());
++    for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
++        for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
++            const int32_t e = *(const int32_t *) ((const char *) ids->data + i1*ids->nb[1] + i0*ids->nb[0]);
++            if (e < 0 || seen[e]) {
++                continue;
++            }
++            seen[e] = true;
++            const int32_t s = t.slot[e];
++            if (s < 0) {
++                T.misses++;
++                T.todo.emplace_back(it->second, e);
++                continue;
++            }
++            if (own) {
++                T.hits += !p.slots[s].fresh;
++                p.slots[s].fresh = false;
++            }
++            p.slots[s].round = T.round;
++            if (!batch) {
++                p.unlink(s);
++                p.to_front(s);
++            }
++        }
++    }
++}
++
++// a slot for an expert; those of this round stay
++inline int32_t take(int32_t it, int32_t e, bool batch) {
++    tier & T = get();
++    tensor_info & t = *T.tensors[it];
++    pool & p = T.pools[t.ipool];
++    int32_t s;
++    bool back = batch;
++    if (p.n < (int32_t) p.slots.size()) {
++        s = p.n++;
++        back = false;
++    } else {
++        s = p.scan_round == T.round ? p.scan : p.tail;
++        while (s >= 0 && p.slots[s].round == T.round) {
++            s = p.slots[s].prev;
++        }
++        GGML_ASSERT(s >= 0 && "experts tier: too small for one product");
++        p.scan       = p.slots[s].prev;
++        p.scan_round = T.round;
++        T.tensors[p.slots[s].tensor]->slot[p.slots[s].expert] = -1;
++        p.unlink(s);
++    }
++    p.slots[s].tensor = it;
++    p.slots[s].expert = e;
++    p.slots[s].round  = T.round;
++    p.slots[s].fresh  = T.pos >= T.n_own;
++    // a long prompt needs nearly all experts of every layer: what it reads goes first, the ones that answers use stay
++    if (back) { p.to_back(s); } else { p.to_front(s); }
++    t.slot[e] = s;
++    return s;
++}
++
++inline int node_index(const ggml_cgraph * g, const ggml_tensor * t) {
++    for (int i = 0; i < g->n_nodes; i++) {
++        if (g->nodes[i] == t) {
++            return i;
++        }
++    }
++    return -1; // computed before this graph
++}
++
++// called by all threads before the product `op`: afterwards its experts are in their slots
++inline void prepare(const ggml_compute_params * params, const ggml_tensor * op) {
++    tier & T = get();
++    const bool first = params->ith == 0;
++    const bool batch = op->src[2]->ne[1] > 16;
++    double t0 = 0;
++    if (first) {
++        if (!T.ready) {
++            start();
++        }
++        t0 = now();
++        T.round++;
++        T.todo.clear();
++        T.pos = 0;
++        request(op, batch, true);
++        T.n_own = T.todo.size();
++        if (T.ahead) {
++            // also the experts of the next products whose choice is known by now
++            const ggml_cgraph * g = ggml_threadpool_graph(params->threadpool);
++            const int i = node_index(g, op);
++            for (int j = i + 1; j < g->n_nodes && j <= i + 64; j++) {
++                const ggml_tensor * n = g->nodes[j];
++                if (n->op == GGML_OP_MUL_MAT_ID && node_index(g, n->src[2]) < i) {
++                    request(n, batch, false);
++                }
++            }
++        }
++    }
++    for (;;) {
++        if (first) {
++            T.reads.clear();
++            T.packs.clear();
++            for (int w = 0; w < WAVE && T.pos < T.todo.size(); w++, T.pos++) {
++                const auto [it, e] = T.todo[T.pos];
++                const tensor_info & t = *T.tensors[it];
++                uint8_t * dst = T.pools[t.ipool].base + take(it, e, batch)*t.size;
++                const uint64_t beg  = t.offs + e*t.size;
++                const uint64_t from = beg & ~(uint64_t) (BLOCK - 1);
++                const uint64_t to   = GGML_PAD(beg + t.size, BLOCK);
++                uint8_t * stage = T.staging + w*T.staging_size;
++                for (uint64_t o = from; o < to; o += T.chunk) {
++                    T.reads.push_back({ t.fd, o, (size_t) std::min<uint64_t>(T.chunk, to - o), stage + (o - from) });
++                }
++                const int64_t step = 256;
++                for (int64_t r = 0; r < t.rows; r += step) {
++                    T.packs.push_back({ &t, stage + (beg - from) + r*t.row, dst + r*t.row, std::min(step, t.rows - r) });
++                }
++                T.bytes += to - from;
++            }
++            T.waves += !T.reads.empty();
++            T.next_read = 0;
++            T.next_pack = 0;
++        }
++        ggml_barrier(params->threadpool);
++        if (T.reads.empty()) {
++            break;
++        }
++        const double r0 = first ? now() : 0;
++        if (params->ith < T.io_threads) {
++            for (int j; (j = T.next_read.fetch_add(1)) < (int) T.reads.size();) {
++                const read_job & r = T.reads[j];
++                size_t done = 0;
++                while (done < r.size) {
++                    const ssize_t n = pread(r.fd, r.dst + done, r.size - done, r.offs + done);
++                    if (n <= 0) {
++                        break; // the end of the file
++                    }
++                    done += n;
++                }
++                GGML_ASSERT(done + BLOCK > r.size && "experts tier: read error");
++            }
++        }
++        ggml_barrier(params->threadpool);
++        const double r1 = first ? now() : 0;
++        for (int j; (j = T.next_pack.fetch_add(1)) < (int) T.packs.size();) {
++            const pack_job & k = T.packs[j];
++            k.t->pack(k.src, k.dst, k.rows);
++        }
++        ggml_barrier(params->threadpool);
++        if (first) {
++            T.read_s += r1 - r0;
++            T.pack_s += now() - r1;
++        }
++    }
++    if (first) {
++        const double t1 = now();
++        T.wait_s += t1 - t0;
++        if (t1 - T.last_s > 10) {
++            const double all = t1 - T.last_s;
++            fprintf(stderr, "experts tier: of %.1f s reading %.1f %%, packing %.1f %%, everything here %.1f %%; %.1f %% of the experts were there; "
++                    "%.1f GB in %llu waits, %.2f GB/s while reading\n",
++                    all, 100*T.read_s/all, 100*T.pack_s/all, 100*T.wait_s/all, 100.0*T.hits/std::max<uint64_t>(1, T.hits + T.misses),
++                    T.bytes/1e9, (unsigned long long) T.waves, T.bytes/1e9/std::max(1e-9, T.read_s));
++            T.last_s = t1;
++            T.wait_s = T.read_s = T.pack_s = 0;
++            T.hits = T.misses = T.bytes = T.waves = 0;
++        }
++    }
++}
++
++} // namespace ggml::cpu::experts_tier
+diff -ruN a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -573,6 +573,12 @@
+     enum ggml_status ec;
+ };
+ 
++// for experts-tier.h
++const struct ggml_cgraph * ggml_threadpool_graph(const struct ggml_threadpool * tp);
++const struct ggml_cgraph * ggml_threadpool_graph(const struct ggml_threadpool * tp) {
++    return tp->cgraph;
++}
++
+ // Per-thread state
+ struct ggml_compute_state {
+ #ifndef GGML_USE_OPENMP
+diff -ruN a/ggml/src/ggml-cpu/repack-fork.cpp b/ggml/src/ggml-cpu/repack-fork.cpp
+--- a/ggml/src/ggml-cpu/repack-fork.cpp
++++ b/ggml/src/ggml-cpu/repack-fork.cpp
+@@ -35,6 +35,9 @@
+ #include "traits.h"
+ #include "repack.h"
+ #include "repack-fork.h"
++#if defined(__linux__)
++#include "experts-tier.h"
++#endif
+ 
+ #include <cstddef>
+ #include <cstdint>
+@@ -830,6 +833,18 @@
+ 
+     int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
+         GGML_LOG_DEBUG("%s: repack tensor %s with %s_16rows\n", __func__, t->name, ggml_type_name(t->type));
++#if defined(__linux__)
++        const ggml_tensor like = *t;
++        if (ggml::cpu::experts_tier::add(t, data, [this, like](const uint8_t * src, uint8_t * dst, int64_t nrows) {
++                    ggml_tensor part = like;
++                    part.ne[1] = nrows;
++                    part.ne[2] = 1;
++                    part.data  = dst;
++                    repack_tensor(td, &part, src, ggml_nbytes(&part));
++                })) {
++            return 0;
++        }
++#endif
+         return repack_tensor(td, t, data, data_size);
+     }
+ 
+@@ -925,6 +940,13 @@
+         }
+         ggml_barrier(params->threadpool);
+ 
++#if defined(__linux__)
++        const auto * tier = ggml::cpu::experts_tier::find(src0);
++        if (tier) {
++            ggml::cpu::experts_tier::prepare(params, op);
++        }
++#endif
++
+         const int64_t g0 = (params->ith*ngroup)/params->nth;
+         const int64_t g1 = ((params->ith + 1)*ngroup)/params->nth;
+         std::vector<const act_chunk *> acols;
+@@ -936,7 +958,11 @@
+             }
+             acols.resize(cnt);
+             outs.resize(cnt);
++#if defined(__linux__)
++            const uint8_t * w = tier ? ggml::cpu::experts_tier::where(tier, e) : (const uint8_t *) src0->data + e*nb02;
++#else
+             const uint8_t * w = (const uint8_t *) src0->data + e*nb02;
++#endif
+             for (int64_t g = g0; g < g1; g++) {
+                 for (int64_t k = 0; k < cnt; k++) {
+                     const int32_t * sl = slots + 2*(e*cap + k);

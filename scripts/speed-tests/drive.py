@@ -2,12 +2,14 @@
 """drive.py WORK MODEL RUN --ram GB[,GB...] [--early N[,N...]] [--answers N] -- answers with a part of the experts on the drive.
 
 A PC with much memory plays one with less: a second process holds the rest. RUN is a llama-server command as the calculator
-shows it, with --no-repack (the experts stay in the mapped model file); it is started in WORK/page/MODEL, where
-page_commands.py has put the links. For each answer: the speed, what came from the drive, the processor's time and the
-counters of Linux's memory system; at the end a prompt of about 4,000 tokens. --early sets GGML_EXPERTS_EARLY, the switch that
-experts_early.patch adds to ggml-cpu.c; without the patch it does nothing. One line of JSON for each answer.
+shows it: with --no-repack the experts stay in the mapped model file, with GGML_EXPERTS_TIER_MIB=N in front (experts_tier.patch)
+packed experts are read when they are needed. It is started in WORK/page/MODEL, where page_commands.py has put the links. For
+each answer: the speed, a checksum of the text, what came from the drive, the processor's time and the counters of Linux's
+memory system; at the end a prompt of about 4,000 tokens and the server's memory. --early sets GGML_EXPERTS_EARLY, the switch
+of experts_early.patch; without the patch it does nothing. One line of JSON for each answer.
 Python's standard library only."""
 
+import hashlib
 import json
 import mmap
 import os
@@ -77,10 +79,17 @@ def counters():
         return {k: int(v) for k, v in (line.split() for line in f) if k in COUNTERS}
 
 
+def chat(text, tokens):
+    body = {"messages": [{"role": "user", "content": text}], "max_tokens": tokens, "temperature": 0, "cache_prompt": False}
+    r = page_commands.ask("/v1/chat/completions", body)
+    m = r["choices"][0]["message"]
+    return {**r["timings"], "text": hashlib.md5(((m.get("reasoning_content") or "") + (m.get("content") or "")).encode()).hexdigest()[:8]}
+
+
 def measure(server, text, tokens):
     r0, u0, s0 = usage(server.pid)
     c0 = counters()
-    t = page_commands.chat(text, tokens)
+    t = chat(text, tokens)
     r1, u1, s1 = usage(server.pid)
     c1 = counters()
     return t, {"read_gb": round(r1 - r0, 1), "programs_s": round(u1 - u0, 1), "linux_s": round(s1 - s0, 1), **{k: c1[k] - c0[k] for k in c1}}
@@ -112,11 +121,11 @@ def one(work, model, run, early, answers, log_path):
             print(f"  ready after {time.time() - t0:.0f} s", flush=True)
             for i, q in enumerate(QUESTIONS[:answers]):
                 t, more = measure(server, q, 192)
-                rows.append({"answer": i + 1, "tokens": t["predicted_n"], "tps": round(t["predicted_per_second"], 2), **more})
+                rows.append({"answer": i + 1, "tokens": t["predicted_n"], "tps": round(t["predicted_per_second"], 2), "text": t["text"], **more})
                 print(json.dumps(rows[-1]), flush=True)
             repo = os.path.dirname(os.path.dirname(HERE))
             t, more = measure(server, page_commands.prose(repo, 16000, 0), 16)
-            rows.append({"prompt": t["prompt_n"], "tps": round(t["prompt_per_second"], 1), **more})
+            rows.append({"prompt": t["prompt_n"], "tps": round(t["prompt_per_second"], 1), **more, "ram_mib": page_commands.ram_mib(server.pid)})
             print(json.dumps(rows[-1]), flush=True)
             return rows
         finally:
