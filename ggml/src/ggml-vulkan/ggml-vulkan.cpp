@@ -4477,6 +4477,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     } else {
         ggml_vk_create_pipeline(device, device->pipeline_count_experts, "count_experts", count_experts_len, count_experts_data, "main", 3, sizeof(vk_op_count_experts_push_constants), {1, 1, 1}, {}, 1, true);
     }
+    ggml_vk_create_pipeline(device, device->pipeline_zero_skipped_slots, "zero_skipped_slots", zero_skipped_slots_len, zero_skipped_slots_data, "main", 2, sizeof(vk_op_zero_skipped_slots_push_constants), {1, 1, 1}, {}, 1, true);
 
     // comb holds a token's 4x4 matrix in one 16-lane slice of a subgroup, so it
     // needs at least 16 lanes, pinned to a known size.
@@ -9113,6 +9114,8 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
         to_q8_1 = ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1);
     }
     vk_pipeline count_experts = ctx->device->pipeline_count_experts;
+    // fork: two stacks of experts of different types share the slots, each skips those of the other one: many rows to zero
+    const bool zero_in_parallel = ggml_vk_is_fork_type(src0->type);
 
     const size_t expert_data_size = sizeof(uint32_t) * row_map_words;
 
@@ -9147,6 +9150,9 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
             ggml_pipeline_request_descriptor_sets(ctx, to_q8_1, 1);
         }
         ggml_pipeline_request_descriptor_sets(ctx, count_experts, 1);
+        if (zero_in_parallel) {
+            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_zero_skipped_slots, 1);
+        }
     }
 
     vk_buffer d_D = dst_buf_ctx->dev_buffer;
@@ -9199,7 +9205,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
         ggml_vk_sync_buffers(ctx, subctx);
     }
     {
-        // this also zeroes the dst rows of the skipped slots (negative ids)
+        // this also zeroes the dst rows of the skipped slots (negative ids), unless zero_in_parallel
         vk_op_count_experts_push_constants pc = { (uint32_t)nei0,
                                            (uint32_t)nei1,
                                            (uint32_t)(nbi0 / ggml_type_size(ids->type)),
@@ -9207,13 +9213,22 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                                            (uint32_t)(get_misalign_bytes(ctx, ids) / ggml_type_size(ids->type)),
                                            (uint32_t)n_as,
                                            0, 0, bn, (uint32_t)row_ids_offset,
-                                           (uint32_t)ne01,
+                                           zero_in_parallel ? 0 : (uint32_t)ne01,
                                            (uint32_t)(dst->nb[1] / sizeof(float)),
                                            (uint32_t)(dst->nb[2] / sizeof(float)) };
         init_pushconst_fastdiv(pc);
         ggml_vk_dispatch_pipeline(ctx, subctx, count_experts,
             { d_ids, expert_count_buf, vk_subbuffer{ d_D, d_buf_offset, d_sz } }, pc,
             { 1, 1, 1 });
+        if (zero_in_parallel) {
+            // enough workgroups for a large GPU
+            const uint32_t groups = std::min<uint64_t>(nei0 * nei1, 256);
+            const vk_op_zero_skipped_slots_push_constants pc_zero = {
+                pc.ne00, pc.ne01, pc.nb00, pc.nb01, pc.a_offset, (uint32_t)CEIL_DIV(nei0 * nei1, groups),
+                (uint32_t)ne01, pc.stride_dst, pc.batch_stride_dst };
+            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_zero_skipped_slots,
+                { d_ids, vk_subbuffer{ d_D, d_buf_offset, d_sz } }, pc_zero, { groups, 1, 1 });
+        }
     }
 
     if (x_non_contig) {
