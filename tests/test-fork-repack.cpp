@@ -30,8 +30,8 @@
 // in an output of its own.
 // Q5_0 and Q8_0 are upstream's types that the fork's repack takes too. Their blocks are 32 weights, so a row may end inside
 // its last sub-block, which is then filled up with zeros (K = 320); rows that would grow by more than a quarter are refused. Plain
-// weights of these types take the repack's kernels only from a few columns on: in every build from 8 on, and from 64 tokens on for
-// experts. A build with AMX leaves the Q8_0 weights that the repack takes to it.
+// weights of these types take the repack's kernels only from a few columns on: in every build from 8 on, experts from PLAIN_TOKENS
+// tokens on. A build with AMX leaves the Q8_0 weights that the repack takes to it.
 // Builds without the fork repack (neither AVX-512 VNNI, AVX2 + FMA + F16C nor aarch64 with dotprod) report SKIP.
 
 #include "ggml.h"
@@ -64,6 +64,14 @@ static const int64_t SUB_K = 128;
 static bool upstream_type(ggml_type type) {
     return type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q8_0;
 }
+
+// from how many tokens on plain experts of these types take the repack's kernels in every build: from 8 on on x86; on aarch64 from 8 and
+// 16 on (Q5_0 and Q8_0) with the matrix multiply instruction, from 16 and 64 on without it
+#if defined(__aarch64__)
+static const int64_t PLAIN_TOKENS = 64;
+#else
+static const int64_t PLAIN_TOKENS = 8;
+#endif
 
 static ggml_backend_buffer_type_t find_repack_buft(ggml_backend_dev_t dev) {
     auto * reg = ggml_backend_dev_backend_reg(dev);
@@ -463,7 +471,7 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
         const std::vector<double> ref = reference(type, w, K, M, E, bv, ne11, ntok*opts.batch, n_used, iv, sv, mag);
         res.nmse = std::max(nmse_of(vr, ref, mag), nmse_of(vp, ref, mag));
         res.ok = (accepted || opts.direct) && canary_ok && res.nmse <= NMSE_TOL;
-        if ((same_bits(type, M, E ? ntok*n_used : ntok) || (upstream_type(type) && ntok >= (E ? 64 : 8) && M >= 16)) && memcmp(vr.data(), vp.data(), vr.size()*sizeof(float)) != 0) {
+        if ((same_bits(type, M, E ? ntok*n_used : ntok) || (upstream_type(type) && ntok >= (E ? PLAIN_TOKENS : 8) && M >= 16)) && memcmp(vr.data(), vp.data(), vr.size()*sizeof(float)) != 0) {
             printf("  the plain weights' output has other bits than the repacked ones'\n");
             res.ok = false;
         }
