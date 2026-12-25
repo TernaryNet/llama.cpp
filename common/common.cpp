@@ -215,6 +215,33 @@ static int cpu_count_math_cpus(int n_cpu) {
 
 #endif // __x86_64__ && __linux__
 
+#if defined(_WIN32) && (_WIN32_WINNT >= 0x0601) && !defined(__MINGW64__)
+// fork: the number of large cores, 0 where all cores are alike (Windows then gives them all the same class) or it is not known
+static int32_t win_count_large_cores() {
+    DWORD size = 0;
+    if (GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &size) || GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+        return 0;
+    }
+    std::vector<char> buffer(size);
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data()), &size)) {
+        return 0;
+    }
+    int32_t n_cores[256] = {};
+    int     first = 255;
+    int     last  = 0;
+    for (DWORD at = 0; at < size; ) {
+        const auto * info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer.data() + at);
+        const int    c    = info->Processor.EfficiencyClass;
+        n_cores[c]++;
+        first = std::min(first, c);
+        last  = std::max(last, c);
+        at += info->Size;
+    }
+    // (the higher the class, the faster the core)
+    return first < last ? n_cores[last] : 0;
+}
+#endif
+
 /**
  * Returns number of CPUs on system that are useful for math.
  */
@@ -259,6 +286,12 @@ int32_t common_cpu_get_num_math() {
         smt_factor = logical_cpus / phy_cpus;
     }
     return phy_cpus * std::min(smt_factor, 2);
+#elif defined(_WIN32) && (_WIN32_WINNT >= 0x0601) && !defined(__MINGW64__)
+    // fork: a thread on a small core makes the others wait for it
+    const int32_t n_large = win_count_large_cores();
+    if (n_large > 0) {
+        return n_large;
+    }
 #endif
     return common_cpu_get_num_physical_cores();
 }
