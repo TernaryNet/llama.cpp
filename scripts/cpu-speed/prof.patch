@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index 88e298f5e..2711de163 100644
+index a60e531..691bae0 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -3326,6 +3326,102 @@ static int ggml_cpu_try_fuse_ops(
+@@ -3315,6 +3315,119 @@ static int ggml_cpu_try_fuse_ops(
      return 0;
  }
  
@@ -17,6 +17,15 @@ index 88e298f5e..2711de163 100644
 +static double   fork_prof_graph_t;
 +static int64_t  fork_prof_graph_n;
 +static struct { char key[96]; double t; int64_t n; int64_t bytes; } fork_prof_names[FORK_PROF_NAMES];
++// denormal numbers (below 1.2e-38), slow on many cores: the nodes in which thread 0 has had one as an operand [0] or a result [1] (x86: the processor keeps two flags)
++static int64_t  fork_prof_tiny[GGML_OP_COUNT][GGML_TYPE_COUNT][2];
++#if defined(__SSE2__)
++#define FORK_PROF_FLAGS_CLEAR() _mm_setcsr(_mm_getcsr() & ~0x3fu)
++#define FORK_PROF_FLAGS()       (_mm_getcsr() & 0x3fu)
++#else
++#define FORK_PROF_FLAGS_CLEAR()
++#define FORK_PROF_FLAGS()       0u
++#endif
 +static double fork_prof_now(void) {
 +    struct timespec ts;
 +    clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -67,6 +76,14 @@ index 88e298f5e..2711de163 100644
 +        }
 +    }
 +    fprintf(stderr, "FORK_PROF %lld graphs, %.3f s in graphs, %.3f s in nodes\n", (long long) fork_prof_graph_n, fork_prof_graph_t, total);
++    for (int o = 0; o < GGML_OP_COUNT; o++) {
++        for (int t = 0; t < GGML_TYPE_COUNT; t++) {
++            if (fork_prof_tiny[o][t][0] || fork_prof_tiny[o][t][1]) {
++                fprintf(stderr, "FORK_PROF denormal numbers in thread 0: %-16s %-8s as operands in %lld nodes, as results in %lld, of %lld\n", ggml_op_name((enum ggml_op) o), ggml_type_name((enum ggml_type) t),
++                        (long long) fork_prof_tiny[o][t][0], (long long) fork_prof_tiny[o][t][1], (long long) fork_prof_n[o][t]);
++            }
++        }
++    }
 +    for (int row = 0; row < 60; row++) {
 +        int bo = -1, bt = -1;
 +        for (int o = 0; o < GGML_OP_COUNT; o++) {
@@ -105,7 +122,7 @@ index 88e298f5e..2711de163 100644
  static thread_ret_t ggml_graph_compute_thread(void * data) {
      struct ggml_compute_state * state = (struct ggml_compute_state *) data;
      struct ggml_threadpool    * tp    = state->threadpool;
-@@ -3354,6 +3450,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3343,6 +3456,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
      GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
  #endif
  
@@ -120,15 +137,18 @@ index 88e298f5e..2711de163 100644
      for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
          struct ggml_tensor * node = cgraph->nodes[node_n];
  
-@@ -3365,6 +3469,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3354,6 +3475,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
          if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
              continue;
          }
 +        const double fork_prof_t0 = fork_prof ? fork_prof_now() : 0;
++        if (fork_prof) {
++            FORK_PROF_FLAGS_CLEAR();
++        }
  
          // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
          // Try fused ops, fall back to normal compute
-@@ -3384,6 +3489,17 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+@@ -3373,6 +3498,20 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
          if (node_n + 1 < cgraph->n_nodes) {
              ggml_barrier(state->threadpool);
          }
@@ -138,6 +158,9 @@ index 88e298f5e..2711de163 100644
 +            fork_prof_t[node->op][pt] += dt;
 +            fork_prof_n[node->op][pt]++;
 +            fork_prof_name(node, dt);
++            const unsigned flags = FORK_PROF_FLAGS();
++            fork_prof_tiny[node->op][pt][0] += (flags >> 1) & 1;
++            fork_prof_tiny[node->op][pt][1] += (flags >> 4) & 1;
 +        }
 +    }
 +    if (fork_prof) {

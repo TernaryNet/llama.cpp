@@ -24,6 +24,7 @@
 #          (its rows at a time and its requests ahead of time from the environment)
 #   n0     cpu-kernels-nemochonk-all c7f781846, for T-NemoChonk-Nano; nc: cpu-delta-net-cells-nemochonk d5d42db67, n0 with what dc has more than d0
 #   thr    qwen4-default-threads 488031763: the number of threads that the programs choose by themselves
+#   gz     base, and denormal numbers count as zero in GATED_DELTA_NET (denormals.patch); allz: all with the same
 # Steps:
 #   K. T-Qwen4, repacked: 48 generated tokens with 1 thread up to all hardware threads: rows, ask
 #   B. T-Qwen4, repacked: a prompt of 512 tokens and 64 generated ones; one thread a core and all hardware threads, and one for each large core where there are two kinds
@@ -53,6 +54,8 @@
 #   A. the table of single matrices of step F alone, with more forms: requests for the beginnings of the next rows (fx_n256), 512 bytes ahead in the row (fx_a512), both (fx_a512n), one row at a time (fx_r1); 5 minutes, no model
 #   Z. T-Qwen4, repacked, a prompt of 512 tokens: where the time of GATED_DELTA_NET goes in the model (dz: dc with prof.patch and delta_ahead.patch, which has the clocks): with denormal numbers as they are and taken as zero, how
 #      many of its inputs are denormal, and the time of every piece of every node, computed twice, one time straight after the other; 3 minutes, STEPS="Z"
+#   R. T-Qwen4, repacked: base, gz, all, allz with a prompt of 512 tokens and 64 generated ones, and with prompts of ordinary text (prompt.cpp); and which operations meet denormal numbers at all, in a prompt and in generated
+#      tokens (allp); about 15 minutes, STEPS="R"
 #   T. how many threads to take where there are two kinds of cores: T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones from one thread a large core to all hardware threads, alone on the machine and beside two
 #      programs that keep two processors busy: base and all, the threads waiting awake for each other (GOMP_SPINCOUNT=300000); about 10 minutes, STEPS="T"
 #   N. the number of threads that base and thr choose by themselves, and T-Qwen4 with it; about 5 minutes, STEPS="N"
@@ -140,6 +143,8 @@ tree() {  # <name>
         wait) v=SHA_base ps="barrier.patch" ;;
         fx)   v=SHA_f1 ps="column.patch" ;;
         dz)   v=SHA_dc ps="delta_ahead.patch prof.patch" ;;
+        gz)   v=SHA_base ps="denormals.patch" ;;
+        allz) v=SHA_all ps="denormals.patch" ;;
     esac
     # shellcheck disable=SC2086
     make_tree "$1" "$REPO" "${!v}" $ps
@@ -172,6 +177,7 @@ has O && want="$want d0 dc"
 has S && want="$want dc"
 has A && want="$want f0 f1 fx"
 has Z && want="$want dz"
+has R && want="$want gz all allz allp"
 has G && want="$want bar own"
 has X && want="$want noomp bar own"
 has N && want="$want thr"
@@ -179,7 +185,7 @@ has Y && want="$want wait noomp"
 has H && want="$want allp"
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
     tree $n || finish
-    if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench || finish; elif [ $n = base ]; then build base ggml || finish; elif [ $n = thr ]; then build thr llama-bench || finish; elif [ $n = dc ] && has I; then build dc ggml test-fork-repack test-cpu-delta-net-cells llama-server llama-results || finish; elif [ $n = f1 ]; then build f1 ggml test-fork-repack test-mul-mat-float llama-results || finish; elif [ $n = n0 ] && [ -z "$FAKE_BENCH" ]; then build n0 ggml test-fork-repack llama-bench || finish; else build $n ggml test-fork-repack || finish; fi
+    if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench $(has R && echo llama-results) || finish; elif [ $n = base ]; then build base ggml || finish; elif [ $n = thr ]; then build thr llama-bench || finish; elif [ $n = dc ] && has I; then build dc ggml test-fork-repack test-cpu-delta-net-cells llama-server llama-results || finish; elif [ $n = f1 ]; then build f1 ggml test-fork-repack test-mul-mat-float llama-results || finish; elif [ $n = n0 ] && [ -z "$FAKE_BENCH" ]; then build n0 ggml test-fork-repack llama-bench || finish; else build $n ggml test-fork-repack || finish; fi
 done
 BENCH=${FAKE_BENCH:-$W/base/build/bin/llama-bench} BENCH_N=${FAKE_BENCH:-$W/n0/build/bin/llama-bench}
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
@@ -474,6 +480,35 @@ step_A() {
     log ""; log "== A. one column of float weights, single matrices, more forms"
     column_table f0 f1 fx_n256 fx_a512 fx_a512n fx_r1
 }
+step_R() {
+    local r x th
+    log ""; log "== R. T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones, denormal numbers in GATED_DELTA_NET as they are and as zero: tokens a second"
+    for r in $(rounds 6); do for x in $(order "$r" base gz all allz); do turn R "$r" "$x" "$TWO" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
+    table R base gz
+    table R all allz
+    if [ -z "$FAKE_BENCH" ]; then
+        # llama-bench's tokens are random ones: the same with four pieces of ordinary text
+        cat "$W/base/README.md" "$W/base/CONTRIBUTING.md" "$W/base/docs/build.md" | head -c 16000 > "$OUT/logs/text.txt"
+        g++ -std=c++17 -O2 -Wno-deprecated-declarations -I"$W/base/include" -I"$W/base/ggml/include" -I"$W/base/common" -I"$W/base/vendor" "$HERE/prompt.cpp" -o "$W/prompt" -L"$W/base/build/bin" -Wl,-rpath,"$W/base/build/bin" -lllama-common -lllama -lggml -lggml-base 2> "$OUT/logs/prompt_build.log" ||
+            { bad "prompt.cpp: $(grep -m 1 error "$OUT/logs/prompt_build.log" | cut -c1-200)"; return; }
+        log "four pieces of 512 tokens of ordinary text, each from an empty memory: tokens a second"
+        for r in $(rounds 3); do for x in $(order "$r" base gz all allz); do for th in $(echo "$TWO" | tr ',' ' '); do
+            late && continue
+            LD_LIBRARY_PATH="$W/$x/build/bin" timeout 280 "$W/prompt" -m "$MODEL" ${PLE:+--ple "$PLE"} -ngl 0 -t "$th" -tb "$th" -f "$OUT/logs/text.txt" -o none 2> "$OUT/logs/prompt_$x.$th.$r.txt" < /dev/null | sed -n "s/^prompt \([0-9.]*\) \(.*\)/$x $r $th prompt \1 \2/p" >> "$OUT/logs/text_R.txt"
+            [ "${PIPESTATUS[0]}" = 0 ] || bad "step R: prompt.cpp with $x: $(tail -n 1 "$OUT/logs/prompt_$x.$th.$r.txt" | cut -c1-200)"
+        done; done; done
+        cut -d' ' -f1-5 "$OUT/logs/text_R.txt" > "$OUT/logs/turns_Rt.txt"
+        table Rt base gz
+        table Rt all allz
+        log "hashes of the logits: $(awk '{print $1, $6}' "$OUT/logs/text_R.txt" | sort -u | tr '\n' ' ')"
+    fi
+    late && return
+    for x in "-p 512 -n 0" "-p 0 -n 48"; do
+        # shellcheck disable=SC2086
+        GGML_FORK_PROF=1 LD_LIBRARY_PATH="$W/allp/build/bin" timeout 280 "$BENCH" -m "$MODEL" -ngl 0 -t "$ONE" ${PLE:+--ple "$PLE"} --repack 1 $x -ub 512 -r 2 -o csv 2> "$OUT/logs/tiny_${x// /_}.txt" > /dev/null < /dev/null || bad "step R, profile with $x"
+        log "denormal numbers with $x:"; grep "denormal numbers" "$OUT/logs/tiny_${x// /_}.txt" | cut -d' ' -f2- | tee -a "$T"
+    done
+}
 step_Z() {
     local th r f l=$W/dz/build/bin
     log ""; log "== Z. T-Qwen4, repacked, a prompt of 512 tokens: where the time of GATED_DELTA_NET goes in the model"
@@ -589,7 +624,7 @@ for s in $STEPS; do
     late && break
     : > "$OUT/logs/turns_$s.txt"
     case $s in
-        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F|Z) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F|Z|R) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q|J|O) step_$s ;;
         M|S|A) step_$s ;;
         *) bad "no step $s" ;;
