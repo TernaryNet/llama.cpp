@@ -56,6 +56,11 @@ static ggml_backend_buffer_type_t find_repack_buft(ggml_backend_dev_t dev) {
 static bool is_fork_type(ggml_type type) {
     return type == GGML_TYPE_T3_2 || type == GGML_TYPE_T3_3 || type == GGML_TYPE_U27_1 || type == GGML_TYPE_P5_1;
 }
+// whether the fork's repack takes weights of the type: Q8_0 where there is vpdpbusd, else upstream's does
+static bool in_fork_repack(ggml_type type) {
+    return is_fork_type(type) ||
+        (type == GGML_TYPE_Q8_0 && (ggml_cpu_has_avx_vnni() || (ggml_cpu_has_avx512_vnni() && ggml_cpu_has_avx512_vbmi())));
+}
 
 // random weights: random bytes with random fp16 scales for the fork's types, quantized normal numbers for the others
 static std::vector<uint8_t> random_weights(const ggml_tensor * w, std::mt19937 & rng) {
@@ -261,7 +266,7 @@ static void test_expert_stacks(tester & t, const stacks_case & c, const std::vec
         w[i]     = ggml_new_tensor_3d(ctx_w[i], c.type[i], c.K, c.M, E);
         buf_w[i] = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w[i], c.repacked[i] ? t.repack : ggml_backend_cpu_buffer_type());
         packed   = packed && (!c.repacked[i] || w[i]->extra != nullptr);
-        knows    = knows && (!c.repacked[i] || is_fork_type(c.type[i]));
+        knows    = knows && (!c.repacked[i] || in_fork_repack(c.type[i]));
         what    += std::string(" ") + ggml_type_name(c.type[i]) + (c.repacked[i] ? " repacked" : "");
     }
     auto free_weights = [&]() {

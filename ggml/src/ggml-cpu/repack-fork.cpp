@@ -6051,7 +6051,7 @@ static constexpr int64_t plain_tokens(ggml_type type) {
 static ggml::cpu::tensor_traits * plain_product(const struct ggml_tensor * op) {
     const ggml_tensor * w = op->src[0];
     const ggml_tensor * x = op->src[1];
-    if (w->ne[1] < ROWS || x->ne[3] != 1 || x->type != GGML_TYPE_F32) {
+    if (w->ne[1] < ROWS || w->ne[3] != 1 || x->type != GGML_TYPE_F32) {
         return nullptr;
     }
     if (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q5_0) {
