@@ -596,6 +596,10 @@ step_MIX() {
         done
     done
     [ -n "$MODEL" ] || { log "no MODEL: the rest is left out"; return; }
+    # (two half-layers in each of the 40 layers)
+    # shellcheck disable=SC2086
+    r=$(GGML_MIX_STEP=1 GGML_MIX_COUNT=1 LD_LIBRARY_PATH="$W/mix/build/bin" timeout 600 "$BENCH" -m "$MODEL" -ngl 0 -t "$ONE" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 0 -ub 512 -r 1 --no-warmup -o csv 2>&1 > /dev/null < /dev/null | awk '$1 == "MIX_STEPS" {print $2}')
+    log "a prompt of 512 tokens takes the step ${r:-?} times"; [ "${r:-0}" = 80 ] || bad "step MIX: the step is taken ${r:-?} times, not 80"
     for r in $(rounds 4); do for x in $(order "$r" mix mix_step mix_place mix_both); do turn MIX "$r" "$x" "$TWO" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 32 -ub 512 -r 1; done; done
     log "T-Qwen4, repacked, a prompt of 512 tokens, 32 generated ones: tokens a second"; table MIX mix mix_step mix_place mix_both
 }

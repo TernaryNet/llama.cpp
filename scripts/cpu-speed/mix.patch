@@ -1,3 +1,17 @@
+diff --git a/ggml/include/ggml-cpu.h b/ggml/include/ggml-cpu.h
+index dc6453c6e..9cdf51d0f 100644
+--- a/ggml/include/ggml-cpu.h
++++ b/ggml/include/ggml-cpu.h
+@@ -138,6 +138,9 @@ extern "C" {
+ 
+     GGML_BACKEND_API void ggml_backend_cpu_set_use_ref(ggml_backend_t backend_cpu, bool use_ref);
+ 
++    // fork: how many times the backend has computed several nodes in one step so far, the last of them a node of this kind (for tests)
++    GGML_BACKEND_API int ggml_backend_cpu_n_fused(enum ggml_op op);
++
+     GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cpu_reg(void);
+ 
+     GGML_BACKEND_API void ggml_cpu_fp32_to_fp32(const float *,       float *, int64_t);
 diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
 index 90082d861..5227c26e2 100644
 --- a/ggml/src/ggml-alloc.c
@@ -37,18 +51,21 @@ index 90082d861..5227c26e2 100644
                  if (!ggml_gallocr_is_own(galloc, parent)) {
                      AT_PRINTF("not reusing parent %s for %s as %p is external\n", parent->name, node->name, parent->data);
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index c91c6fb67..012ef108a 100644
+index c91c6fb67..26f37d0ec 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -3089,6 +3089,7 @@ void ggml_threadpool_resume(struct ggml_threadpool * threadpool) {
+@@ -3089,6 +3089,10 @@ void ggml_threadpool_resume(struct ggml_threadpool * threadpool) {
  }
  
  static bool ggml_cpu_disable_fusion; // see ggml_cpu_try_fuse_ops
 +__attribute__((visibility("default"))) int ggml_cpu_mix_step = 0; // trial
++static void ggml_cpu_mix_count(void) {
++    fprintf(stderr, "MIX_STEPS %d\n", ggml_backend_cpu_n_fused(GGML_OP_DSV4_HC_PRE));
++}
  static bool ggml_cpu_fuse_experts;   // fork
  
  // fork: with the argument fused
-@@ -3345,6 +3346,9 @@ struct ggml_cplan ggml_graph_plan_ext(
+@@ -3345,6 +3349,9 @@ struct ggml_cplan ggml_graph_plan_ext(
          if (fused && node->op == GGML_OP_MUL_MAT_ID && !ggml_cpu_disable_fusion && ggml_cpu_fuse_experts) {
              cur = MAX(cur, ggml_cpu_extra_fused_size(n_threads, cgraph, i));
          }
@@ -58,7 +75,20 @@ index c91c6fb67..012ef108a 100644
  
          work_size = MAX(work_size, cur);
      }
-@@ -3451,6 +3455,14 @@ static int ggml_cpu_try_fuse_ops(
+@@ -3439,6 +3446,12 @@ static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_in
+ // fork: whether the experts of a layer are fused, set there too. On Arm neither fusion is faster (Neoverse N2)
+ static bool ggml_cpu_fuse_experts = true;
+ 
++static atomic_int ggml_cpu_n_fused[GGML_OP_COUNT]; // fork
++
++int ggml_backend_cpu_n_fused(enum ggml_op op) {
++    return atomic_load_explicit(&ggml_cpu_n_fused[op], memory_order_relaxed);
++}
++
+ static int ggml_cpu_try_fuse_ops(
+         const struct ggml_cgraph * cgraph,
+         const int node_n,
+@@ -3451,6 +3464,14 @@ static int ggml_cpu_try_fuse_ops(
  
      struct ggml_tensor * node = cgraph->nodes[node_n];
  
@@ -73,14 +103,41 @@ index c91c6fb67..012ef108a 100644
      if (node->op == GGML_OP_RMS_NORM) {
          // RMS_NORM + MUL fusion
          const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
-@@ -4335,6 +4347,7 @@ void ggml_cpu_init(void) {
+@@ -3543,6 +3564,9 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+         if (n_fused > 0) {
+             node_n += n_fused;
++            if (state->ith == 0) {
++                atomic_fetch_add_explicit(&ggml_cpu_n_fused[cgraph->nodes[node_n]->op], 1, memory_order_relaxed);
++            }
+         } else {
+             ggml_compute_forward(&params, node);
+         }
+@@ -4335,6 +4359,10 @@ void ggml_cpu_init(void) {
              const char * env = getenv("GGML_CPU_DISABLE_FUSION");
              ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
          }
 +        ggml_cpu_mix_step = getenv("GGML_MIX_STEP") != NULL && atoi(getenv("GGML_MIX_STEP")) != 0; // trial
++        if (getenv("GGML_MIX_COUNT") != NULL) { // trial: how many times the step was taken, at the end
++            atexit(ggml_cpu_mix_count);
++        }
  #if defined(__aarch64__) || defined(_M_ARM64)
          {
              const char * env = getenv("GGML_CPU_FUSE_EXPERTS"); // fork
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index 4b9e0698b..e9640c383 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -775,6 +775,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
+     if (strcmp(name, "ggml_backend_cpu_set_use_ref") == 0) {
+         return (void *)ggml_backend_cpu_set_use_ref;
+     }
++    if (strcmp(name, "ggml_backend_cpu_n_fused") == 0) {
++        return (void *)ggml_backend_cpu_n_fused;
++    }
+ 
+     // threadpool - TODO:  move to ggml-base
+     if (strcmp(name, "ggml_threadpool_new") == 0) {
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
 index 748f31be0..58a312b27 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
@@ -137,7 +194,7 @@ index 72fe4ab4e..38191c3b2 100644
  void ggml_compute_forward_l2_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_out_prod(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cpu/repack-fork.cpp b/ggml/src/ggml-cpu/repack-fork.cpp
-index f009e89f5..f3a0bc172 100644
+index f009e89f5..48fe0b2c0 100644
 --- a/ggml/src/ggml-cpu/repack-fork.cpp
 +++ b/ggml/src/ggml-cpu/repack-fork.cpp
 @@ -4507,7 +4507,7 @@ class shares {
@@ -149,7 +206,7 @@ index f009e89f5..f3a0bc172 100644
  class expert_traits : public ggml::cpu::repack::tensor_traits_base {
    public:
      // K floats converted for a product; kernels of the same kind read the same form
-@@ -5956,12 +5956,395 @@ class expert_block {
+@@ -5956,12 +5956,421 @@ class expert_block {
      }
  };
  
@@ -160,17 +217,18 @@ index f009e89f5..f3a0bc172 100644
 +//
 +//     f     = MUL(RMS_NORM(x), gamma)                  {E, S, T}
 +//     low   = SCALE(MUL_MAT(w_down, RESHAPE(f)))       {rows of w_down, T}
-+//     gate  = MUL_MAT(w_up, SILU(VIEW(low)))           {E S, T}
++//     act   = SILU(VIEW(low))                          {inputs of w_up, T}, and in T-Qwen4 MUL_MAT(hadamard, MUL(act, signs))
++//     gate  = MUL_MAT(w_up, act)                       {E S, T}
 +//     mixed = DSV4_HC_PRE(RESHAPE(f), RESHAPE(gate))   {E, T}, an element's sum over the streams of f/(1 + exp(-gate))
 +//
 +// with both weights in the fork's repack. One by one, the nodes write f and gate, each as large as the streams, tens of MB for
 +// the tokens of a prompt, and the next nodes read them once or twice. In one step they are never written:
 +//   A thread takes its tokens in blocks. A stream is normed into a buffer and converted for the product with w_down; the block's
-+//   product, scaled, is low, which other nodes may read; and its SILU is converted for the product with w_up.
++//   product, scaled, is low, which other nodes may read; and act is converted for the product with w_up.
 +//   Then the gates of all streams for some elements and a block of tokens, the same elements of f, once more from x and the
 +//   scales of the first pass, and the sums.
-+// SCALE, SILU and the sums are computed by the functions of their nodes, a part of the rows at a time. low and mixed have the
-+// bits that the nodes give one by one.
++// The nodes from SCALE to act and the sums are computed by the functions of their nodes, a part of the rows at a time. low and
++// mixed have the bits that the nodes give one by one.
 +//
 +// The threads divide the tokens, as in the nodes before and after the step, so that a thread finds its rows in its own caches.
 +class stream_mix {
@@ -187,6 +245,8 @@ index f009e89f5..f3a0bc172 100644
 +    const ggml_tensor * down;
 +    const ggml_tensor * low;
 +    const ggml_tensor * silu;
++    const ggml_tensor * signs; // null: none
++    const ggml_tensor * turn;  // the Hadamard transform behind them, null: none
 +    const ggml_tensor * up;
 +    const ggml_tensor * mixed;
 +    int64_t             E, S, T;
@@ -197,12 +257,13 @@ index f009e89f5..f3a0bc172 100644
 +        return static_cast<const expert_traits *>(static_cast<const ggml::cpu::tensor_traits *>(op->src[0]->extra));
 +    }
 +
-+    // a product of a matrix that the kernels here take with one of floats {k, t}
++    // a product, without a scale of its own, of a matrix that the kernels here take with one of floats {k, t}
 +    static bool takes(const ggml_tensor * op, int64_t k, int64_t t) {
 +        const ggml_tensor * w = op->src[0];
 +        const ggml_tensor * y = op->src[1];
 +        const ggml::cpu::tensor_traits * traits = ggml_repack_fork_get_traits(w);
-+        return traits != nullptr && w->extra == (const void *) traits && ggml_nrows(w) == w->ne[1] && w->ne[0] == k && k % SUB == 0 &&
++        return traits != nullptr && w->extra == (const void *) traits && op->src[2] == nullptr && op->src[3] == nullptr &&
++               ggml_nrows(w) == w->ne[1] && w->ne[0] == k && k % SUB == 0 &&
 +               y->type == GGML_TYPE_F32 && y->ne[0] == k && y->ne[1] == t && ggml_nrows(y) == t;
 +    }
 +
@@ -213,10 +274,11 @@ index f009e89f5..f3a0bc172 100644
 +    }
 +
 +    int match(const ggml_cgraph * cgraph, const int node_n) {
-+        // the nodes that compute something
-+        static constexpr ggml_op OPS[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_PRE };
-+        static constexpr int     N_OPS = sizeof(OPS)/sizeof(OPS[0]);
-+        const ggml_tensor * op[N_OPS];
++        // the nodes that compute something. A weight may read its input times signs and through a Hadamard transform: w_up may, w_down not
++        enum { NORM, GAMMA, DOWN, LOW, SILU, SIGNS, TURN, UP, MIXED, N_OPS };
++        static constexpr ggml_op OPS[N_OPS] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT,
++            GGML_OP_DSV4_HC_PRE };
++        const ggml_tensor * op[N_OPS] = {};
 +        int last = node_n - 1;
 +        for (int k = 0; k < N_OPS; ) {
 +            if (++last >= cgraph->n_nodes || last > node_n + 3*N_OPS) {
@@ -226,18 +288,22 @@ index f009e89f5..f3a0bc172 100644
 +            if (ggml_op_is_empty(t->op)) {
 +                continue;
 +            }
++            k += k == SIGNS && t->op != GGML_OP_MUL;
++            k += k == TURN  && ggml_get_op_params_i32(t, 1) != GGML_HINT_SRC0_IS_HADAMARD;
 +            if (t->op != OPS[k] || t->type != GGML_TYPE_F32 || !(t->flags & GGML_TENSOR_FLAG_COMPUTE)) {
 +                return 0;
 +            }
 +            op[k++] = t;
 +        }
-+        const ggml_tensor * f = op[1];
-+        norm  = op[0];
-+        down  = op[2];
-+        low   = op[3];
-+        silu  = op[4];
-+        up    = op[5];
-+        mixed = op[6];
++        const ggml_tensor * f = op[GAMMA];
++        norm  = op[NORM];
++        down  = op[DOWN];
++        low   = op[LOW];
++        silu  = op[SILU];
++        signs = op[SIGNS];
++        turn  = op[TURN];
++        up    = op[UP];
++        mixed = op[MIXED];
 +        x     = norm->src[0];
 +        gamma = f->src[f->src[0] == norm ? 1 : 0];
 +
@@ -249,8 +315,10 @@ index f009e89f5..f3a0bc172 100644
 +            return t;
 +        };
 +        const ggml_tensor * part = silu->src[0];
++        const ggml_tensor * from = signs ? signs : silu;
 +        if ((f->src[0] != norm && f->src[1] != norm) || source(down->src[1]) != f || low->src[0] != down || part->op != GGML_OP_VIEW ||
-+            part->src[0] != low || source(up->src[1]) != silu || source(mixed->src[0]) != f || source(mixed->src[1]) != up) {
++            part->src[0] != low || (signs && source(signs->src[0]) != silu) || (turn && source(turn->src[1]) != from) ||
++            source(up->src[1]) != (turn ? turn : from) || source(mixed->src[0]) != f || source(mixed->src[1]) != up) {
 +            return 0;
 +        }
 +
@@ -259,7 +327,7 @@ index f009e89f5..f3a0bc172 100644
 +        T = x->ne[2];
 +        R = down->ne[0];
 +        K = up->src[0]->ne[0];
-+        if (T < MIN_TOKENS || x->ne[3] != 1 || x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || E % QK8_0 != 0 || E % ROWS != 0) {
++        if (T < MIN_TOKENS || E*S*R*K == 0 || x->ne[3] != 1 || x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || E % QK8_0 != 0 || E % ROWS != 0) {
 +            return 0;
 +        }
 +        // (R: any number of rows, a repacked weight has whole groups)
@@ -272,6 +340,11 @@ index f009e89f5..f3a0bc172 100644
 +        if (ggml_get_op_params_f32(low, 1) != 0.0f || !ggml_is_contiguous(low) || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
 +            part->ne[0] != K || part->ne[1] != T || ggml_nrows(part) != T || part->nb[0] != sizeof(float) || part->nb[1] != low->nb[1] ||
 +            part->view_offs < low->view_offs || part->view_offs + K*sizeof(float) > low->view_offs + R*sizeof(float)) {
++            return 0;
++        }
++        // the same signs for every token, and a transform of parts of a token's values
++        if ((signs && (signs->ne[0] != K || ggml_nelements(signs->src[1]) != K || signs->src[1]->ne[0] != K)) ||
++            (turn && (K % turn->ne[0] != 0 || ggml_nelements(turn) != K*T))) {
 +            return 0;
 +        }
 +        for (int s = 0; s < 2; s++) {
@@ -436,6 +509,16 @@ index f009e89f5..f3a0bc172 100644
 +        ggml_tensor si = rows_of(silu, y, K, n, K*sizeof(float));
 +        si.src[0] = &in;
 +        forward(one, &si);
++        if (signs) {
++            in = si = rows_of(signs, y, K, n, K*sizeof(float));
++            si.src[0] = &in;
++            forward(one, &si);
++        }
++        if (turn) {
++            in = si = rows_of(turn, y, turn->ne[0], n*(K/turn->ne[0]), turn->ne[0]*sizeof(float));
++            si.src[1] = &in;
++            forward(one, &si);
++        }
 +        for (int64_t j = 0; j < n; j++) {
 +            kern(up)->to_act(y + j*K, m.act + (t0 + j)*act_stride(K), K);
 +        }
@@ -527,7 +610,7 @@ index f009e89f5..f3a0bc172 100644
 +            for (int64_t i = p.n > 1 ? p.i : 0; i < (p.n > 1 ? p.i + 1 : blocks*parts); i++) {
 +                const int64_t b = i/parts, q = i % parts;
 +                const int64_t t0 = s0 + l*b/blocks, n = s0 + l*(b + 1)/blocks - t0;
-+                for (int64_t k = q0 + nq*q/parts; k < q0 + nq*(q + 1)/parts && n > 0; k++) {
++                for (int64_t k = q0 + nq*q/parts; k < q0 + nq*(q + 1)/parts; k++) {
 +                    second_pass(m, own, &one, forward, t0, n, k*PART, std::min(PART, E - k*PART));
 +                }
 +            }

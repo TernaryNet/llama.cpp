@@ -1,5 +1,6 @@
-// mix.cpp: the hyper-connection chain of T-Qwen4 (src/models/qwen4exp.cpp, build_hc_mix and build_hc_combine) by itself, without a model: RMS_NORM and MUL, the product with the low-rank weights, SILU, the product that
-// gives the gates, the gated sum of the four streams, and the block's output added to the streams. Needs mix.patch. Four forms in turns, and whether they give the same bits:
+// mix.cpp: the hyper-connection chain of T-Qwen4 (src/models/qwen4exp.cpp, build_hc_mix and build_hc_combine) by itself, without a model: RMS_NORM and MUL, the product with the low-rank weights, SILU, signs and
+// a Hadamard transform (the model's file has them for the second weights), the product that gives the gates, the gated sum of the four streams, and the block's output added to the streams. Needs mix.patch. Four
+// forms in turns, whether they give the same bits, and whether the step was taken:
 //   as it is; "step": the nodes from RMS_NORM to DSV4_HC_PRE in one step; "place": the streams' sums in the place of the old streams; both
 //   Build: g++ -std=c++17 -O2 -I<tree>/ggml/include mix.cpp -o mix -L<build>/bin -Wl,-rpath,<build>/bin -lggml -lggml-cpu -lggml-base
 //   Run:   ./mix <threads> [tokens (512)] [half-layers (8)] [rounds (24)]
@@ -29,7 +30,7 @@ struct chain {
     ggml_tensor  * out;
 };
 
-static chain build(const std::vector<ggml_tensor *> & down, const std::vector<ggml_tensor *> & up, const std::vector<ggml_tensor *> & gam, ggml_tensor * x0, int in_place) {
+static chain build(const std::vector<ggml_tensor *> & down, const std::vector<ggml_tensor *> & up, const std::vector<ggml_tensor *> & gam, ggml_tensor * x0, ggml_tensor * signs, ggml_tensor * turn, int in_place) {
     const int64_t T = x0->ne[2];
     chain c;
     ggml_init_params ip = { 4096*ggml_tensor_overhead() + 2*ggml_graph_overhead(), nullptr, true };
@@ -41,7 +42,9 @@ static chain build(const std::vector<ggml_tensor *> & down, const std::vector<gg
         ggml_tensor * li   = ggml_scale(cg, ggml_mul_mat(cg, down[l], f), 0.25f);
         ggml_tensor * lo   = ggml_silu(cg, ggml_view_2d(cg, li, LR, T, li->nb[1], 0));
         ggml_tensor * inj  = ggml_view_2d(cg, li, HC, T, li->nb[1], LR*sizeof(float));
-        ggml_tensor * gate = ggml_mul_mat(cg, up[l], lo);
+        ggml_tensor * h    = ggml_mul_mat(cg, turn, ggml_reshape_2d(cg, ggml_mul(cg, lo, signs), LR, T));
+        ggml_mul_mat_set_hint(h, GGML_HINT_SRC0_IS_HADAMARD);
+        ggml_tensor * gate = ggml_mul_mat(cg, up[l], ggml_reshape_2d(cg, h, LR, T));
         ggml_tensor * b    = ggml_dsv4_hc_pre_gated(cg, ggml_reshape_3d(cg, f, E, HC, T), ggml_reshape_3d(cg, gate, E, HC, T), 0.25f);
         // (the layer's block would be here)
         b = ggml_scale(cg, b, 1.0f);
@@ -77,6 +80,7 @@ int main(int argc, char ** argv) {
         gam .push_back(ggml_new_tensor_2d(cn, GGML_TYPE_F32, E, HC));
     }
     ggml_tensor * x0 = ggml_new_tensor_3d(cn, GGML_TYPE_F32, E, HC, T);
+    ggml_tensor * signs = ggml_new_tensor_1d(cn, GGML_TYPE_F32, LR), * turn = ggml_new_tensor_2d(cn, GGML_TYPE_F32, LR, LR);
     ggml_backend_alloc_ctx_tensors_from_buft(cw, repack);
     ggml_backend_alloc_ctx_tensors(cn, be);
     std::mt19937 rng(1);
@@ -95,22 +99,30 @@ int main(int argc, char ** argv) {
     for (ggml_tensor * g : gam) { for (int64_t i = 0; i < ggml_nelements(g); i++) { ((float *) g->data)[i] = 0.5f + (rng() % 1000)*1e-3f; } }
     for (int64_t i = 0; i < ggml_nelements(x0); i++) { ((float *) x0->data)[i] = (float) (rng() % 2001)*0.001f - 1.0f; }
 
-    const chain c[2] = { build(down, up, gam, x0, 0), build(down, up, gam, x0, 1) };
+    for (int64_t i = 0; i < LR; i++) {
+        ((float *) signs->data)[i] = rng() % 2 ? 1.0f : -1.0f;
+        for (int64_t j = 0; j < LR; j++) { ((float *) turn->data)[i*LR + j] = (__builtin_popcountll(i & j) % 2 ? -1.0f : 1.0f)/16.0f; }
+    }
+
+    const chain c[2] = { build(down, up, gam, x0, signs, turn, 0), build(down, up, gam, x0, signs, turn, 1) };
     static const char * const NAME[] = { "as it is", "step", "place", "both" };
     std::vector<double> t[4], ratio[4];
     std::vector<float> y[4];
+    int steps[4] = {};
     for (int r = -1; r < R; r++) {
-        double turn[4];
+        double took[4];
         for (int i = 0; i < 4; i++) {
             const int k = r % 2 ? 3 - i : i;
             ggml_cpu_mix_step = k & 1;
             const chain & g = c[k >> 1];
+            const int before = ggml_backend_cpu_n_fused(GGML_OP_DSV4_HC_PRE);
             const double a = now();
             ggml_backend_graph_compute(be, g.gf);
-            turn[k] = now() - a;
+            took[k] = now() - a;
+            steps[k] = ggml_backend_cpu_n_fused(GGML_OP_DSV4_HC_PRE) - before;
             if (y[k].empty()) { y[k].assign((const float *) g.out->data, (const float *) g.out->data + ggml_nelements(g.out)); }
         }
-        for (int k = 0; k < 4 && r >= 0; k++) { t[k].push_back(turn[k]); ratio[k].push_back(turn[0]/turn[k]); }
+        for (int k = 0; k < 4 && r >= 0; k++) { t[k].push_back(took[k]); ratio[k].push_back(took[0]/took[k]); }
     }
     printf("%d threads, %d tokens:", nth, T);
     for (int k = 0; k < 4; k++) {
@@ -119,6 +131,6 @@ int main(int argc, char ** argv) {
         printf("  %s %.1f us a half-layer", NAME[k], 1e6*t[k][R/2]/L);
         if (k > 0) { printf(" (times as fast: %.3f, quarters %.3f %.3f%s)", ratio[k][R/2], ratio[k][R/4], ratio[k][3*R/4], y[k] == y[0] ? "" : ", OTHER BITS"); }
     }
-    printf("\n");
+    printf("  steps taken %d %d %d %d of %d\n", steps[0], steps[1], steps[2], steps[3], L);
     return 0;
 }
