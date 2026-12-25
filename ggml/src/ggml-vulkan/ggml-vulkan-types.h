@@ -300,6 +300,7 @@ struct vk_matmul_pipeline_pair {
     vk_pipeline aligned;
     uint32_t align;
     uint32_t narrow_n_max = 0;
+    uint32_t n_max = 0; // fork: a tile for products of at most so many columns
 };
 
 struct vk_tile_config {
@@ -307,6 +308,7 @@ struct vk_tile_config {
     std::array<uint32_t, 3> wg_denoms;
     uint32_t align;
     uint32_t narrow_n_max = 0;
+    uint32_t n_max = 0; // fork: a tile for products of at most so many columns
 };
 
 using matmul_tile_selector_t = std::function<uint32_t(
@@ -639,12 +641,47 @@ static constexpr std::initializer_list<std::array<int, 3>> fwht_silu_signs_edges
     { 3, 1, 2 }, // mul_mat->src[1] == reshape
 };
 
+// fork: the same with another operation before the signs
+static constexpr std::initializer_list<ggml_op> fwht_glu_signs_pattern { GGML_OP_GLU, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+static constexpr std::initializer_list<ggml_op> fwht_mix_signs_pattern { GGML_OP_DSV4_HC_PRE, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+static constexpr std::initializer_list<ggml_op> fwht_mul_signs_pattern { GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+
+static constexpr std::initializer_list<std::array<int, 3>> fwht_mul_signs_edges {
+    { 1, 0, 0 }, // reshape->src[0] == mul
+    { 2, 0, 1 }, // signs->src[0]   == reshape
+    { 3, 0, 2 }, // reshape->src[0] == signs
+    { 4, 1, 3 }, // mul_mat->src[1] == reshape
+};
+
+// fork: a SWIGLU of two sums: the gate and its partner come out of two stacks of experts each
+static constexpr std::initializer_list<ggml_op> fwht_sums_signs_pattern { GGML_OP_ADD, GGML_OP_ADD, GGML_OP_GLU, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+
+// fork: a product times a constant
+static constexpr std::initializer_list<ggml_op> mul_mat_scale_pattern { GGML_OP_MUL_MAT, GGML_OP_SCALE };
+
 // fork: values of an F32 table as I32 (the rows of the experts in a stack)
 static constexpr std::initializer_list<ggml_op> get_rows_i32_pattern { GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_CPY };
 
 static constexpr std::initializer_list<std::array<int, 3>> get_rows_i32_edges {
     { 1, 0, 0 }, // reshape->src[0] == get_rows
     { 2, 0, 1 }, // cpy->src[0]     == reshape
+};
+
+// fork: a projection whose experts lie in two stacks, a slot has a negative id in the stack without its expert
+static constexpr std::initializer_list<ggml_op> expert_stacks_pattern { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_ADD };
+
+static constexpr std::initializer_list<std::array<int, 3>> expert_stacks_edges {
+    { 2, 0, 0 }, // add->src[0] == the product with the first stack
+    { 2, 1, 1 }, // add->src[1] == the product with the second stack
+};
+
+// fork: the most slots a token has in the merged sum over its experts: two nodes a slot and two more, ggml_can_fuse_subgraph takes 31
+static constexpr int sum_slots_max = 14;
+
+struct vk_sum_slots {
+    int n_nodes = 0;                   // of the merge, 0 for none
+    uint32_t two_stacks = 0;           // 1: an ADD of the rows out of two stacks comes first
+    const ggml_tensor * last = nullptr; // what the ADD at the end adds to the sum
 };
 
 static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
@@ -1046,6 +1083,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_fwht_f16[num_fwht_pipelines];
     vk_pipeline pipeline_fwht_signs_f32[num_fwht_pipelines]; // fork
     vk_pipeline pipeline_fwht_signs_f32_y[2][num_fwht_pipelines]; // fork: the result also as Q8_1 [0] or F16 [1]
+    vk_pipeline pipeline_fwht_signs[3][num_fwht_pipelines]; // fork: signs before the transform; the result also as Q8_1 [1] or F16 [2]
     uint32_t    fwht_rows_per_wg[num_fwht_pipelines] = {};
     vk_pipeline pipeline_cumsum_f32;
     vk_pipeline pipeline_cumsum_small_f32;
@@ -1123,6 +1161,8 @@ struct vk_device_struct {
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
     vk_pipeline pipeline_count_experts;
     vk_pipeline pipeline_zero_skipped_slots; // fork
+    vk_pipeline pipeline_sum_slots; // fork
+    vk_pipeline pipeline_rms_norm_y[2][num_fwht_pipelines]; // fork: the result also as Q8_1 [0] or F16 [1]
 
     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];
@@ -1243,6 +1283,8 @@ typedef std::vector<vk_submission> vk_sequence;
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE 0x10
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC 0x20
 #define MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D 0x40
+// fork: the result times a constant (SCALE)
+#define MAT_VEC_FUSION_FLAGS_RESULT_SCALE 0x80
 
 struct vk_staging_memcpy {
     vk_staging_memcpy(void * _dst, const void * _src, size_t _n) : dst(_dst), src(_src), n(_n) {}
@@ -1453,6 +1495,8 @@ struct ggml_backend_vk_context {
     // fork
     bool fused_fwht_signs {};
     bool fused_get_rows_i32 {};
+    bool fused_expert_stacks {};
+    bool fused_sum_slots {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER

@@ -71,6 +71,7 @@ struct vk_mat_vec_push_constants {
     uint32_t ne12;
     uint32_t broadcast2;
     uint32_t broadcast3;
+    float result_scale; // fork
 };
 
 struct vk_mat_vec_p021_push_constants {
@@ -106,6 +107,7 @@ struct vk_mat_mat_id_push_constants {
     uint32_t nei0; uint32_t nei1; uint32_t nbi1; uint32_t ne11;
     uint32_t n_experts;
     uint32_t row_ids_offset;
+    uint32_t accumulate; // fork
 };
 
 struct vk_mat_vec_id_push_constants {
@@ -213,7 +215,10 @@ struct vk_op_fwht_push_constants {
     // fork: only for the shaders with signs
     uint32_t signs_offset;
     uint32_t n_signs;
-    uint32_t silu;
+    uint32_t func;        // that makes the input: 0: none, 1: SILU, 2: SWIGLU, 3: MUL, 4: DSV4_HC_PRE, 5: SWIGLU of two sums
+    uint32_t src1_offset;
+    float    mix_scale;
+    uint32_t mix_offset;
 };
 
 struct vk_op_dsv4_hc_comb_push_constants {
@@ -326,6 +331,19 @@ struct vk_op_count_experts_push_constants {
 // fork
 struct vk_op_fork_to_q8_0_push_constants {
     uint32_t n_pairs;
+};
+
+struct vk_op_sum_slots_push_constants {
+    uint32_t ne0;
+    uint32_t n_slots;
+    uint32_t two_stacks;
+    uint32_t add_last;
+};
+
+struct vk_op_rms_norm_y_push_constants {
+    uint32_t n_rows;
+    uint32_t n_weights;
+    float eps;
 };
 
 struct vk_op_zero_skipped_slots_push_constants {
@@ -1090,8 +1108,8 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
     p.src_offset = get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type);
     p.dst_offset = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
     p.signs_offset = src1 ? get_misalign_bytes(ctx, src1) / ggml_type_size(src1->type) : 0;
+    p.src1_offset = src2 ? get_misalign_bytes(ctx, src2) / ggml_type_size(src2->type) : 0;
 
-    GGML_UNUSED(src2);
     GGML_UNUSED(src3);
 }
 

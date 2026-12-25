@@ -1134,6 +1134,11 @@ void process_shaders() {
     string_to_spv("fwht_shmem_f32", "fwht.comp", {{"A_TYPE", "float"}, {"FWHT_SHMEM", "1"}});
     string_to_spv("fwht_f16", "fwht.comp", {{"A_TYPE", "float16_t"}});
     string_to_spv("fwht_shmem_f16", "fwht.comp", {{"A_TYPE", "float16_t"}, {"FWHT_SHMEM", "1"}});
+    string_to_spv("fwht_signs", "fwht_signs.comp", {});
+    string_to_spv("fwht_signs_q8_1", "fwht_signs.comp", {{"Y_Q8_1", "1"}});
+    string_to_spv("rms_norm_y_q8_1", "rms_norm_y.comp", {{"Y_Q8_1", "1"}});
+    string_to_spv("rms_norm_y_f16", "rms_norm_y.comp", {{"Y_F16", "1"}});
+    string_to_spv("fwht_signs_f16", "fwht_signs.comp", {{"Y_F16", "1"}});
     string_to_spv("fwht_signs_f32", "fwht.comp", {{"A_TYPE", "float"}, {"FWHT_SIGNS", "1"}});
     string_to_spv("fwht_signs_shmem_f32", "fwht.comp", {{"A_TYPE", "float"}, {"FWHT_SHMEM", "1"}, {"FWHT_SIGNS", "1"}});
     for (const std::string y : {"q8_1", "f16"}) {
@@ -1155,6 +1160,7 @@ void process_shaders() {
     string_to_spv("count_experts", "count_experts.comp", merge_maps(base_dict, {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}}));
     string_to_spv("count_experts_subgroup", "count_experts.comp", merge_maps(base_dict, {{"A_TYPE", "uint"}, {"D_TYPE", "uint"}, {"USE_SUBGROUPS", "1"}}));
     string_to_spv("zero_skipped_slots", "zero_skipped_slots.comp", {});
+    string_to_spv("sum_slots", "sum_slots.comp", {});
 
     for (std::string dim_str : {"", "_3d"}) {
         for (bool bda : {false, true}) {

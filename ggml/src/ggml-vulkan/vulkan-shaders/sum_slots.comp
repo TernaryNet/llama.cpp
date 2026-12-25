@@ -1,0 +1,44 @@
+#version 450
+
+// fork: the output of a mixture of experts: for each token the sum over its slots of the slot's row times the slot's weight. The rows can
+// lie in two stacks (their sum is the row), and another tensor can be added to the result. In the order and with the roundings of the
+// separate operations, an ADD, a MUL, a chain of ADDs and an ADD.
+
+layout (push_constant) uniform parameter
+{
+    uint ne0;
+    uint n_slots;
+    uint two_stacks;
+    uint add_last;
+} p;
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A {float data_a[];};
+layout (binding = 1) readonly buffer W {float data_w[];};
+layout (binding = 2) writeonly buffer D {float data_d[];};
+layout (binding = 3) readonly buffer A2 {float data_a2[];};
+layout (binding = 4) readonly buffer L {float data_l[];};
+
+void main() {
+    const uint i     = gl_GlobalInvocationID.x;
+    const uint token = gl_WorkGroupID.y;
+    if (i >= p.ne0) {
+        return;
+    }
+    const uint first = token * p.n_slots;
+
+    precise float sum = 0.0;
+    for (uint slot = first; slot < first + p.n_slots; ++slot) {
+        precise float v = data_a[slot * p.ne0 + i];
+        if (p.two_stacks != 0) {
+            v = v + data_a2[slot * p.ne0 + i];
+        }
+        v = v * data_w[slot];
+        sum = slot == first ? v : sum + v;
+    }
+    if (p.add_last != 0) {
+        sum = sum + data_l[token * p.ne0 + i];
+    }
+    data_d[token * p.ne0 + i] = sum;
+}

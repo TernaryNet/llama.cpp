@@ -1,0 +1,156 @@
+#version 450
+
+// fork: a row times signs, then its fast Walsh-Hadamard transform, with the operation that makes the row: a SILU, a SWIGLU or a product of
+// two rows, a SWIGLU of two sums, or the mix of the residual streams (DSV4_HC_PRE). The result can be written a second time in the type
+// that the next product reads.
+//
+// The transform is a step of sums and differences for each bit of a value's position. An invocation holds the R values whose positions
+// differ in LOG_R neighbouring bits, and does the steps of these bits in registers. Then the invocations trade their values through shared
+// memory for the next bits, from the highest bits to the lowest: two trades for a row of 512 or 2048 values. At the end an invocation
+// holds neighbours, as a block of the 8-bit type needs them.
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#ifdef Y_Q8_1
+#include "types.glsl"
+#endif
+
+layout(constant_id = 0) const uint W = 64; // N / R invocations
+layout(constant_id = 1) const uint LOG_N = 9;
+layout(constant_id = 2) const uint LOG_R = 3;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_rows;
+    uint src_offset;
+    uint dst_offset;
+    float scale;
+    uint signs_offset;
+    uint n_signs; // they repeat over the input
+    uint func;    // that makes the row, see input_value
+    uint src1_offset;
+    float mix_scale;
+    uint mix_offset; // of the mix in data_m, ~0: nobody else reads it
+};
+
+layout(binding = 0, std430) readonly buffer A { float data_a[]; };
+layout(binding = 1, std430) writeonly buffer D { float data_d[]; };
+layout(binding = 1, std430) writeonly buffer D4 { vec4 data_d4[]; };
+layout(binding = 2, std430) readonly buffer S { float data_s[]; };
+layout(binding = 3, std430) readonly buffer B { float data_b[]; };
+layout(binding = 4, std430) writeonly buffer M { float data_m[]; };
+layout(binding = 4, std430) readonly buffer A2 { float data_a2[]; };
+layout(binding = 5, std430) readonly buffer B2 { float data_b2[]; };
+#define Y_BINDING 6
+
+const uint N = 1u << LOG_N;
+const uint R = 1u << LOG_R;
+
+#include "second_result.glsl"
+
+const uint TRADES = (LOG_N - 1) / LOG_R;
+
+shared float values[N];
+
+// the position of value r of invocation t while the bits lo .. lo + LOG_R - 1 count the values of an invocation
+uint position(const uint t, const uint r, const uint lo) {
+    return ((t >> lo) << (lo + LOG_R)) | (r << lo) | (t & ((1u << lo) - 1u));
+}
+
+// where shared memory has the value of a position: 32 neighbouring invocations always meet 32 banks of four bytes
+uint place(const uint pos) {
+    return pos ^ ((pos >> LOG_R) & 31u);
+}
+
+float silu(const float x) {
+    return x / (1.0 + exp(-x));
+}
+
+const uint STREAMS = 4;
+
+// value i of a row before the signs
+float input_value(const uint f, const uint row, const uint i) {
+    const uint pos = row * N + i;
+    if (f == 4) {
+        // the residual streams of a token, each value weighted by the sigmoid of its gate (dsv4_hc_pre.comp)
+        float mix = 0.0;
+        [[unroll]] for (uint s = 0; s < STREAMS; ++s) {
+            const uint at = (row * STREAMS + s) * N + i;
+            mix = fma(data_a[src_offset + at], 1.0 / (1.0 + exp(-data_b[src1_offset + at])), mix);
+        }
+        mix *= mix_scale;
+        if (mix_offset != ~0u) {
+            data_m[mix_offset + pos] = mix;
+        }
+        return mix;
+    }
+    if (f == 5) {
+        return silu(data_a[src_offset + pos] + data_a2[pos]) * (data_b[src1_offset + pos] + data_b2[pos]);
+    }
+    const float x = data_a[src_offset + pos];
+    return f == 0 ? x :
+           f == 1 ? silu(x) :
+           f == 2 ? silu(x) * data_b[src1_offset + pos] :
+                    x * data_b[src1_offset + pos];
+}
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+
+    for (uint row = gl_WorkGroupID.x; row < n_rows; row += gl_NumWorkGroups.x) {
+        float v[R];
+
+        [[unroll]] for (uint f = 0; f <= 5; ++f) {
+            if (f == func) {
+                [[unroll]] for (uint r = 0; r < R; ++r) {
+                    v[r] = input_value(f, row, position(t, r, LOG_N - LOG_R));
+                }
+            }
+        }
+        [[unroll]] for (uint r = 0; r < R; ++r) {
+            v[r] *= data_s[signs_offset + (row * N + position(t, r, LOG_N - LOG_R)) % n_signs] * scale;
+        }
+
+        [[unroll]] for (uint k = 0; k <= TRADES; ++k) {
+            // the bits from hi on are done
+            const uint hi = LOG_N - k * LOG_R;
+            const uint lo = hi > LOG_R ? hi - LOG_R : 0;
+            if (k > 0) {
+                // an invocation writes to the places from which it read in the last trade, so that nobody has to wait for the others' reads
+                [[unroll]] for (uint r = 0; r < R; ++r) {
+                    values[place(position(t, r, hi))] = v[r];
+                }
+                barrier();
+                [[unroll]] for (uint r = 0; r < R; ++r) {
+                    v[r] = values[place(position(t, r, lo))];
+                }
+            }
+            [[unroll]] for (uint h = 1; h < (1u << (hi - lo)); h <<= 1) {
+                [[unroll]] for (uint r = 0; r < R; ++r) {
+                    if ((r & h) == 0) {
+                        const float x = v[r];
+                        const float y = v[r + h];
+                        v[r] = x + y;
+                        v[r + h] = x - y;
+                    }
+                }
+            }
+        }
+
+        const uint first = row * N + t * R;
+        if (dst_offset % 4 == 0) {
+            [[unroll]] for (uint r = 0; r < R; r += 4) {
+                data_d4[(dst_offset + first + r) / 4] = vec4(v[r], v[r + 1], v[r + 2], v[r + 3]);
+            }
+        } else {
+            [[unroll]] for (uint r = 0; r < R; ++r) {
+                data_d[dst_offset + first + r] = v[r];
+            }
+        }
+        write_y(v, t, first);
+        // the next row writes to places which others may still read
+        barrier();
+    }
+}

@@ -5716,8 +5716,14 @@ struct test_qwen4_tier_glu : public test_case {
 // fork: a tiered down projection as the model builds it, the input one row a slot (the experts' SwiGLU outputs):
 // x is [k, n_used, n]
 struct test_tier_down_slots : public test_qwen4_tier_glu {
-    test_tier_down_slots(ggml_type type_lo, ggml_type type_hi, int n_exp, int n_used, int64_t m, int64_t n, int64_t k)
-        : test_qwen4_tier_glu(type_lo, type_hi, n_exp, n_used, m, n, k, false) {}
+    const int weighted; // 1: then the sum over the slots of a token, each times its weight; 2: and one more tensor; 3: the tensor first
+
+    test_tier_down_slots(ggml_type type_lo, ggml_type type_hi, int n_exp, int n_used, int64_t m, int64_t n, int64_t k, int weighted = 0)
+        : test_qwen4_tier_glu(type_lo, type_hi, n_exp, n_used, m, n, k, false), weighted(weighted) {}
+
+    std::string vars() override {
+        return test_qwen4_tier_glu::vars() + (weighted ? ",weighted=" + std::to_string(weighted) : "");
+    }
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -5753,6 +5759,28 @@ struct test_tier_down_slots : public test_qwen4_tier_glu {
         ggml_tensor * hi = ggml_new_tensor_3d(ctx, type_hi, k, m, n_hi());
         ggml_set_name(hi, "down_hi");
         ggml_tensor * out = ggml_add(ctx, ggml_mul_mat_id(ctx, lo, x, ids_lo), ggml_mul_mat_id(ctx, hi, x, ids_hi));
+        if (weighted) {
+            // in the order of llm_graph_context::build_moe_ffn
+            ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n);
+            ggml_set_name(weights, "weights");
+            ggml_tensor * rows = ggml_mul(ctx, out, weights);
+            std::vector<ggml_tensor *> slots(n_used);
+            for (int s = 0; s < n_used; ++s) {
+                slots[s] = ggml_view_2d(ctx, rows, m, n, rows->nb[2], s * rows->nb[1]);
+                if (gf) {
+                    ggml_build_forward_expand(gf, slots[s]);
+                }
+            }
+            out = slots[0];
+            for (int s = 1; s < n_used; ++s) {
+                out = ggml_add(ctx, out, slots[s]);
+            }
+            if (weighted > 1) {
+                ggml_tensor * other = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, n);
+                ggml_set_name(other, "other");
+                out = weighted == 2 ? ggml_add(ctx, out, other) : ggml_add(ctx, other, out);
+            }
+        }
         ggml_set_name(out, "out");
         return out;
     }
@@ -6015,6 +6043,48 @@ struct test_qwen4_gdn_out : public test_case {
     }
 };
 
+// fork: the residual streams of a token: their RMS norm with weights is read as one row by a product, whose result is scaled, and once more
+struct test_norm_product : public test_case {
+    const ggml_type type_w;
+    const int64_t   n;     // values a stream
+    const int64_t   n_tok;
+    const bool      each;  // weights for each of the four streams, otherwise the same ones for all
+    const float     bias;  // of the scaling
+    const bool      reuse; // something else reads the product
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "NORM_PRODUCT";
+    }
+
+    std::string vars() override { return VARS_TO_STR6(type_w, n, n_tok, each, bias, reuse); }
+
+    test_norm_product(ggml_type type_w, int64_t n = 2048, int64_t n_tok = 1, bool each = true, float bias = 0.0f, bool reuse = false)
+        : type_w(type_w), n(n), n_tok(n_tok), each(each), bias(bias), reuse(reuse) {}
+
+    // the whole graph at once, so that a backend that fuses the group runs it fused
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, 4, n_tok);
+        ggml_set_name(x, "x");
+        ggml_tensor * weights = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, each ? 4 : 1);
+        ggml_set_name(weights, "weights");
+        ggml_tensor * norm = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), weights);
+        ggml_tensor * row  = ggml_reshape_2d(ctx, norm, 4 * n, n_tok);
+        ggml_tensor * mul  = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, type_w, 4 * n, 260), row);
+        ggml_tensor * out  = ggml_scale_bias(ctx, mul, 0.37f, bias);
+        if (reuse) {
+            out = ggml_add(ctx, out, mul);
+        }
+        out = ggml_concat(ctx, out, row, 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // the rotation of a weight's input (build_hadamard_input): MUL by the signs -> RESHAPE -> Hadamard-hinted MUL_MAT. reuse:
 // an ADD also reads the signed input (a backend that fuses the group must not); signs_node: the signs computed in the
 // graph (the SGN of an input) instead of a leaf
@@ -6025,7 +6095,10 @@ struct test_hadamard_input : public test_case {
     const bool    reuse;
     const bool    signs_node;
     const bool    inplace; // the MUL in place and the input read again: no fusion
-    const int     silu;    // 1: the input goes through a SILU first; 2: and something else reads its result; 3: a GELU instead
+    const int     silu;    // 1: the input goes through a SILU first; 2: and something else reads its result; 3: a GELU instead;
+                           // 4: a SWIGLU of the input and another tensor; 5: of the other tensor and the input; 6: a REGLU;
+                           // 7: a product with another tensor; 8: the mix of four rows (DSV4_HC_PRE); 9: and something else reads it;
+                           // 10: a SWIGLU of two sums; 11: and something else reads one of them
     const int     products; // of the result: 1: one; 2: two, by different reshapes; 3: one, after a product of its squares
     const ggml_type type_w; // of their matrices
 
@@ -6080,7 +6153,30 @@ struct test_hadamard_input : public test_case {
         }
         ggml_tensor * had = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rot_n, rot_n);
         ggml_set_name(had, "had");
-        if (silu > 0) {
+        ggml_tensor * sum = nullptr;
+        if (silu >= 10) {
+            ggml_tensor * t[3];
+            for (int i = 0; i < 3; ++i) {
+                t[i] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_tok);
+                ggml_format_name(t[i], "t%d", i);
+            }
+            sum = ggml_add(ctx, x, t[0]);
+            x = ggml_swiglu_split(ctx, sum, ggml_add(ctx, t[1], t[2]));
+        } else if (silu >= 8) {
+            ggml_tensor * streams = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, 4, n_tok);
+            ggml_tensor * gate    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, 4, n_tok);
+            ggml_set_name(streams, "streams");
+            ggml_set_name(gate, "gate");
+            x = ggml_dsv4_hc_pre_gated(ctx, streams, gate, 0.5f);
+        } else if (silu == 7) {
+            ggml_tensor * y = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_tok);
+            ggml_set_name(y, "y");
+            x = ggml_reshape_2d(ctx, ggml_mul(ctx, x, y), n, n_tok);
+        } else if (silu >= 4) {
+            ggml_tensor * y = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_tok);
+            ggml_set_name(y, "y");
+            x = silu == 4 ? ggml_swiglu_split(ctx, x, y) : silu == 5 ? ggml_swiglu_split(ctx, y, x) : ggml_reglu_split(ctx, x, y);
+        } else if (silu > 0) {
             x = silu == 3 ? ggml_gelu(ctx, x) : ggml_silu(ctx, x);
         }
         ggml_tensor * m   = inplace ? ggml_mul_inplace(ctx, x, signs) : ggml_mul(ctx, x, signs);
@@ -6090,9 +6186,12 @@ struct test_hadamard_input : public test_case {
         if (reuse) {
             out = ggml_add(ctx, out, m);
         }
-        if (inplace || silu == 2) {
+        if (inplace || silu == 2 || silu == 9) {
             // the input of the MUL, with inplace after the MUL wrote it
             out = ggml_add(ctx, out, x);
+        }
+        if (silu == 11) {
+            out = ggml_add(ctx, out, sum);
         }
         if (products > 0) {
             // a backend may convert the result for the next product while it writes it
@@ -13480,6 +13579,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_hadamard_input(256, 512, 3, false, false, false, 2)); // the SILU read twice: fusion without it
     test_cases.emplace_back(new test_hadamard_input(256, 512, 3, true, false, false, 1));
     test_cases.emplace_back(new test_hadamard_input(256, 512, 3, false, false, false, 3)); // another function: fusion without it
+    test_cases.emplace_back(new test_hadamard_input(512, 512, 5, false, false, false, 4));
+    test_cases.emplace_back(new test_hadamard_input(1024, 2048, 1, false, false, false, 5));
+    test_cases.emplace_back(new test_hadamard_input(256, 512, 3, true, false, false, 4));
+    test_cases.emplace_back(new test_hadamard_input(256, 512, 3, false, false, false, 6)); // another GLU: fusion without it
+    test_cases.emplace_back(new test_hadamard_input(256, 1024, 3, false, false, false, 7));
+    test_cases.emplace_back(new test_hadamard_input(2048, 2048, 1, false, false, false, 8));
+    test_cases.emplace_back(new test_hadamard_input(512, 512, 5, false, false, false, 9));
+    test_cases.emplace_back(new test_hadamard_input(256, 1024, 3, false, false, false, 8)); // several transforms a row: fusion without the mix
+    test_cases.emplace_back(new test_hadamard_input(512, 512, 8, false, false, false, 10));
+    test_cases.emplace_back(new test_hadamard_input(256, 512, 3, false, false, false, 11)); // fusion without the sums
     for (int64_t rot_n : {256, 1024}) {
         for (int64_t n_tok : {1, 16}) {
             // Q4_K reads the sums of the blocks as well
@@ -13488,6 +13597,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     }
     test_cases.emplace_back(new test_hadamard_input(512, 2048, 1, false, false, false, 1, 2, GGML_TYPE_T3_2));
     test_cases.emplace_back(new test_hadamard_input(128, 2048, 1, false, false, false, 0, 3));
+
+    for (ggml_type type_w : { GGML_TYPE_U27_1, GGML_TYPE_U81_1 }) {
+        test_cases.emplace_back(new test_norm_product(type_w));
+        test_cases.emplace_back(new test_norm_product(type_w, 512, 9));
+    }
+    test_cases.emplace_back(new test_norm_product(GGML_TYPE_U27_1, 512, 1, false));
+    test_cases.emplace_back(new test_norm_product(GGML_TYPE_U27_1, 512, 2));
+    test_cases.emplace_back(new test_norm_product(GGML_TYPE_U27_1, 512, 1, true, 0.5f));       // the scaling adds something: no fusion
+    test_cases.emplace_back(new test_norm_product(GGML_TYPE_U27_1, 512, 1, true, 0.0f, true)); // the product read twice: no fusion with the scaling
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U27_1, 128, 32, false, true, 256));
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_F32, 128, 32, false, true, 4096));
     test_cases.emplace_back(new test_qwen4_conv_step(4, 8192, true));
@@ -13510,6 +13628,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_T3_2, GGML_TYPE_P5_1, 256, 8, 512, 1, 2048, true));  // Qwen4 gate/up
     test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_T3_2, GGML_TYPE_P5_1, 256, 8, 2048, 1, 512, false)); // Qwen4 down
     test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_T3_2, GGML_TYPE_T3_2, 16, 4, 64, 1, 2048, true));
+    // the output of the experts: one token, the least and more tokens of the matrix products
+    for (int64_t n_tokens : {1, 9, 33}) {
+        for (int weighted : { 1, 2, 3 }) {
+            test_cases.emplace_back(new test_tier_down_slots(GGML_TYPE_T3_2, GGML_TYPE_P5_1, 16, 4, 96, n_tokens, 512, weighted));
+        }
+    }
+    test_cases.emplace_back(new test_tier_overlap(GGML_TYPE_T3_2, GGML_TYPE_P5_1, 16, 4, 64, 17, 2048, true));
     for (int64_t n_embd : {96, 256}) {
         for (int64_t n_tokens : {1, 64}) {
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, true,  true));

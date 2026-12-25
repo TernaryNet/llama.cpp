@@ -1,0 +1,82 @@
+#version 450
+
+// fork: RMS norm of rows, then a product with weights. The result is also written in the type that the next product reads.
+//
+// A row is a workgroup, an invocation holds neighbouring values, as a block of the 8-bit type needs them.
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#ifdef Y_Q8_1
+#include "types.glsl"
+#endif
+
+layout(constant_id = 0) const uint W = 128; // N / R invocations
+layout(constant_id = 1) const uint LOG_N = 11;
+layout(constant_id = 2) const uint LOG_R = 4;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_rows;
+    uint n_weights; // they repeat over the rows
+    float eps;
+};
+
+layout(binding = 0, std430) readonly buffer A { vec4 data_a[]; };
+layout(binding = 1, std430) readonly buffer B { vec4 data_b[]; };
+layout(binding = 2, std430) writeonly buffer D { vec4 data_d[]; };
+#define Y_BINDING 3
+
+const uint N = 1u << LOG_N;
+const uint R = 1u << LOG_R;
+
+#include "second_result.glsl"
+
+// the invocations whose sums one invocation adds
+const uint GROUP = W < 8 ? W : W < 128 ? 8 : 16;
+
+shared float sums[W];
+shared float group_sums[W / GROUP];
+
+void main() {
+    const uint t = gl_LocalInvocationID.x;
+
+    for (uint row = gl_WorkGroupID.x; row < n_rows; row += gl_NumWorkGroups.x) {
+        const uint first = row * N + t * R;
+
+        vec4 x[R / 4];
+        float sum = 0.0;
+        [[unroll]] for (uint i = 0; i < R / 4; ++i) {
+            x[i] = data_a[first / 4 + i];
+            sum += dot(x[i], x[i]);
+        }
+        sums[t] = sum;
+        barrier();
+        if (t < W / GROUP) {
+            sum = 0.0;
+            [[unroll]] for (uint k = 0; k < GROUP; ++k) {
+                sum += sums[t * GROUP + k];
+            }
+            group_sums[t] = sum;
+        }
+        barrier();
+        sum = 0.0;
+        [[unroll]] for (uint k = 0; k < W / GROUP; ++k) {
+            sum += group_sums[k];
+        }
+        const float scale = inversesqrt(sum / float(N) + eps);
+
+        float v[R];
+        [[unroll]] for (uint i = 0; i < R / 4; ++i) {
+            x[i] = scale * x[i] * data_b[(first % n_weights) / 4 + i];
+            data_d[first / 4 + i] = x[i];
+            [[unroll]] for (uint k = 0; k < 4; ++k) {
+                v[4 * i + k] = x[i][k];
+            }
+        }
+        write_y(v, t, first);
+        // the next row
+        barrier();
+    }
+}

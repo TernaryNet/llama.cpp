@@ -41,6 +41,7 @@ layout (push_constant) uniform parameter
     uint ne12;
     uint broadcast2;
     uint broadcast3;
+    float result_scale;
 #endif
 } p;
 
@@ -139,10 +140,19 @@ void zero_rows(const uint d_offset, const uint first_row, const uint num_rows, c
 #else
 #define WEIGHT_SCALE_INDEX(row) (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC) != 0) ? (row) : 0u)
 #endif
+#if defined(FORK_CODES) && !defined(MUL_MAT_ID)
+#define APPLY_RESULT_SCALE(acc) \
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_RESULT_SCALE) != 0) { \
+        (acc) = FLOAT_TYPE(float(acc) * p.result_scale); \
+    }
+#else
+#define APPLY_RESULT_SCALE(acc)
+#endif
 #define APPLY_WEIGHT_SCALE(acc, row) \
     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE) != 0) { \
         (acc) *= FLOAT_TYPE(data_fuse0[WEIGHT_SCALE_INDEX(row)]); \
-    }
+    } \
+    APPLY_RESULT_SCALE(acc)
 
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
 void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
