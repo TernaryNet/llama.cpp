@@ -4388,6 +4388,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_f32,       "dsv4_hc_post_f32",       dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_nocomb_f32,"dsv4_hc_post_nocomb_f32",dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 0 }, 1);
 
+    ggml_vk_create_pipeline(device, device->pipeline_concat_gather0_f32, "concat_gather0_f32", concat_gather0_f32_len, concat_gather0_f32_data, "main", 4, sizeof(vk_op_concat_gather0_push_constants), {256, 1, 1}, {}, 1);
+
     const uint32_t top_k_mask_wg = std::min({256u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f16, "top_k_mask_f16", top_k_mask_f16_len, top_k_mask_f16_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f32, "top_k_mask_f32", top_k_mask_f32_len, top_k_mask_f32_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
@@ -8639,6 +8641,35 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
     init_pushconst_tensor_offsets(ctx, pc, x, residual, p_src, comb, dst);
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, r_buf, p_buf, c_buf, d_buf }, pc, { n_embd, n_tokens, 1 });
+}
+
+void ggml_vk_concat_gather0(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * a, const ggml_tensor * b, const ggml_tensor * rows, ggml_tensor * dst) {
+    VK_LOG_DEBUG("ggml_vk_concat_gather0(" << a << ", " << b << ", " << rows << ", " << dst << ")");
+
+    vk_pipeline pipeline = ctx->device->pipeline_concat_gather0_f32;
+    GGML_ASSERT(pipeline != nullptr);
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer a_buf = ggml_vk_tensor_subbuffer(ctx, a,    true);
+    const vk_subbuffer b_buf = ggml_vk_tensor_subbuffer(ctx, b,    true);
+    const vk_subbuffer r_buf = ggml_vk_tensor_subbuffer(ctx, rows, true);
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst,  true);
+
+    const uint32_t n_r = (uint32_t)dst->ne[0];
+    const uint32_t n_t = (uint32_t)dst->ne[1];
+
+    vk_op_concat_gather0_push_constants pc = {
+        (uint32_t)a->ne[0], n_r,
+        ggml_vk_nb_elem(a,    0), ggml_vk_nb_elem(a,   1),
+        ggml_vk_nb_elem(b,    0), ggml_vk_nb_elem(b,   1),
+        ggml_vk_nb_elem(rows, 0),
+        ggml_vk_nb_elem(dst,  0), ggml_vk_nb_elem(dst, 1),
+        0, 0, 0, 0,
+    };
+    init_pushconst_tensor_offsets(ctx, pc, a, b, rows, nullptr, dst);
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a_buf, b_buf, r_buf, d_buf }, pc, { n_r, n_t, 1 });
 }
 
 void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
@@ -14804,6 +14835,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         ggml_vk_dsv4_hc_post(ctx, compute_ctx, src0, src1, src2, src3, node);
 
         break;
+    case GGML_OP_CONCAT_GATHER0:
+        ggml_vk_concat_gather0(ctx, compute_ctx, src0, src1, src2, node);
+
+        break;
     case GGML_OP_MEAN:
         ggml_vk_mean(ctx, compute_ctx, src0, node);
 
@@ -18182,6 +18217,13 @@ static bool ggml_vk_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) 
                     return device->pipeline_dsv4_hc_comb_f32 != nullptr;
                 }
                 return true;
+            }
+        case GGML_OP_CONCAT_GATHER0:
+            {
+                const auto & max_groups = device->properties.limits.maxComputeWorkGroupCount;
+                return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                       op->src[2]->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32 &&
+                       CEIL_DIV(op->ne[0], 256) <= max_groups[0] && op->ne[1] <= max_groups[1];
             }
         case GGML_OP_SOLVE_TRI:
             {
