@@ -26,6 +26,8 @@
 // heads of an attention layer give them) and with room behind those of each matrix. The same bounds hold there, and the
 // same promises.
 //
+// And products with a size of 0, as a device gets them that is left without a part of a tensor.
+//
 // Usage: test-mul-mat-float [--threads a,b,..]
 //
 // Shapes: row lengths on both sides of the vector steps (4, 8, 32, 64) and not a multiple of 4 (no matrix kernel takes
@@ -514,6 +516,52 @@ static void run_in_a_row(ggml_type type) {
     ggml_free(cw);
 }
 
+// A device that takes a part of every tensor of a model can be left with no part of one: products whose rows have no weights (the
+// result is zeros), and products without rows, columns or matrices. The device does not build them, it gets the finished graph with a
+// size cut to 0, and so does this.
+static void run_empty(ggml_type type) {
+    const int64_t K = 64, M = 12, N = 9, G = 3;
+
+    for (int64_t n : { N, (int64_t) 1 }) {
+        for (int64_t cut : { K, M, N, G }) {
+            for (int wanted : THREADS) {
+                const int n_threads = threads_of(wanted);
+
+                ggml_init_params ip = { 1024*1024, nullptr, false };
+                ggml_context * ctx = ggml_init(ip);
+                ggml_tensor * w = ggml_new_tensor_3d(ctx, type, K, M, G);
+                ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, n, G);
+                for (int64_t i = 0; i < ggml_nelements(w); i++) {
+                    set_weight(w, i, 1.0f);
+                }
+                for (int64_t i = 0; i < ggml_nelements(x); i++) {
+                    ((float *) x->data)[i] = 1.0f;
+                }
+                ggml_tensor * out = ggml_mul_mat(ctx, w, x);
+                for (ggml_tensor * t : { w, x, out }) {
+                    for (int d = 0; d < 3; d++) {
+                        if (t->ne[d] == cut) {
+                            t->ne[d] = 0;
+                            std::fill(t->nb + d + 1, t->nb + GGML_MAX_DIMS, 0);
+                        }
+                    }
+                }
+                // (a single column with the cut N keeps all its sizes: every value is a sum of K ones)
+                const float  want = cut == K ? 0.0f : (float) K;
+                const size_t size = (size_t) ggml_nelements(out);
+                const std::vector<float> r = compute(ctx, out, n_threads, false);
+                ggml_free(ctx);
+                n_check++;
+                if (size != (size_t) (cut == K || (cut == N && n == 1) ? M*n*G : 0) ||
+                    !std::all_of(r.begin(), r.end(), [&](float v) { return v == want; })) {
+                    fail(std::string(ggml_type_name(type)) + ", " + std::to_string(n) + " columns, the size " + std::to_string(cut) + " cut to 0, " +
+                         std::to_string(n_threads) + " threads: wrong result");
+                }
+            }
+        }
+    }
+}
+
 // row i holds a single 1.0, at place[i]: every one of the last M places once
 static void run_picks(ggml_type type, const shape & s) {
     const int64_t K = s.K;
@@ -602,6 +650,7 @@ int main(int argc, char ** argv) {
             run_shape(type, s, V_RANGE);
         }
         run_in_a_row(type);
+        run_empty(type);
         for (const shape & s : PICKS) {
             run_picks(type, s);
         }
