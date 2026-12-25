@@ -11,13 +11,14 @@ The switches of ggml/src/ggml-cpu/experts-tier.h against each other, each set of
                0:0 is all the memory there is, with all experts in it
   --answers N  questions of a run (default 4); the first two fill the memory and do not count for the mean
   --sets       only these, in this order; the same one twice shows how far two equal runs differ. The ones for long prompts on
-               the graphics card have to be named: mapped, direct, device, guess
+               the graphics card have to be named: mapped, direct, device, guess, ram. So has question
 
 Results: WORK/out_page/experts_tier.jsonl, the server's logs beside it, and a table at the end. A run with 32 GB takes about five
 minutes with T-DeepSeek-V4.1-Flash. Python's standard library only."""
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -37,18 +38,20 @@ SETS = {
     "readers": (1, 1, 1, 16, 0, 0, 0, 0),
     # "prompt", and the threads take the work piece by piece as it comes
     "share": (1, 1, 1, 8, 1, 0, 0, 0),
-    # and the experts of a question's last tokens stay for the answer
-    "question": (1, 1, 1, 8, 1, 16, 0, 0),
-    # and rows are packed four at a time: everything on
-    "pack": (1, 1, 1, 8, 1, 16, 1, 0),
+    # and rows are packed four at a time: everything on that has made something faster
+    "pack": (1, 1, 1, 8, 1, 0, 1, 0),
     # the first one again: how far do two equal runs differ?
     "again": (0, 0, 0, 8, 0, 0, 0, 0),
 }
 DEFAULT = ",".join(SETS)
+# "pack", and the experts of a question's last tokens stay for the answer: 2 % slower where it was measured
+SETS["question"] = (1, 1, 1, 8, 1, 16, 1, 0)
 # "pack", and the graphics card computes the parts of a prompt with 1500 tokens and more; their experts come from the drive
-SETS["device"] = (1, 1, 1, 8, 1, 16, 1, 1500)
+SETS["device"] = (1, 1, 1, 8, 1, 0, 1, 1500)
 # the same, and the first experts of the next layer are read before they are chosen
 SETS["guess"] = SETS["device"]
+# the same, and the experts that the processor has in its memory are copied from there and not read
+SETS["ram"] = SETS["device"]
 # nothing kept on the drive by the program: the experts stay in the mapped file (--no-repack instead of --no-host), and the card
 # computes every part with 32 tokens and more. "mapped" is what a release does, "direct" reads their experts around the file cache
 MAPPED = {"mapped": 0, "direct": 1}
@@ -62,7 +65,12 @@ def variables(name, mib):
     values = dict(zip(SWITCHES, SETS[name]))
     if mib == 0:
         return f"GGML_EXPERTS_TIER_EARLY={values['EARLY']}"
-    return " ".join([f"GGML_EXPERTS_TIER_MIB={mib}"] + [f"GGML_EXPERTS_TIER_{k}={v}" for k, v in values.items()] + [f"LLAMA_EXPERTS_GUESS={int(name == 'guess')}"])
+    reader = {"GUESS": name in ("guess", "ram"), "RAM": name == "ram"}
+    return " ".join(
+        [f"GGML_EXPERTS_TIER_MIB={mib}"]
+        + [f"GGML_EXPERTS_TIER_{k}={v}" for k, v in values.items()]
+        + [f"LLAMA_EXPERTS_{k}={int(v)}" for k, v in reader.items()]
+    )
 
 
 def run(drive, work, model, command, ram, answers, log):
@@ -95,7 +103,10 @@ def used(log, name):
             print("  " + line, flush=True)
     kept = any("experts tier: memory taken" in line for line in lines)
     read = any(line.startswith(READER) and "tokens in" in line for line in lines)
-    return {"mapped": not kept and not read, "direct": read, "device": kept and read, "guess": kept and read}.get(name, kept and not read)
+    copied = sum(float(gb) for line in lines if line.startswith(READER) for gb in re.findall(r"([0-9.]+) GB from RAM", line)) > 0
+    if name in MAPPED:
+        return read if MAPPED[name] else not kept and not read
+    return kept and (read, copied) == (name in ("device", "guess", "ram"), name == "ram")
 
 
 def table(title, runs):

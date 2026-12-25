@@ -24,9 +24,9 @@ must allow packed weights: `--no-host`, no `--no-repack`. The first two answers 
 | `GGML_EXPERTS_TIER_PACK` | rows are packed four at a time with vectors | one after the other |
 
 `GGML_EXPERTS_TIER_QUESTION=N`: the experts of the last N tokens of a question or a prompt count as used, since the answer begins
-with many of the same ones (16; 0: the order of last use knows answers only). A part of 2^k tokens, 128 or more, is taken for the
-middle of a longer prompt. `GGML_EXPERTS_TIER_IO=N` is the number of threads that read (8), `GGML_EXPERTS_TIER_CHUNK_KIB=N` the
-size of one read (256).
+with many of the same ones. A part of 2^k tokens, 128 or more, is taken for the middle of a longer prompt. It made answers 2 %
+slower, with 32 and with 64 GB, so it is off (0: the order of last use knows answers only). `GGML_EXPERTS_TIER_IO=N` is the number
+of threads that read (8), `GGML_EXPERTS_TIER_CHUNK_KIB=N` the size of one read (256).
 
 ## Long prompts on the graphics card
 
@@ -42,9 +42,10 @@ the card computes the first ones. The form is that of the reader in upstream's M
 | `LLAMA_EXPERTS_DIRECT_IO=1` | without it: for the experts of a mapped file that a release would copy through the file cache (`--no-repack`) |
 | `LLAMA_EXPERTS_AHEAD=0` | only the experts of the product that starts are read |
 | `LLAMA_EXPERTS_GUESS=1` | when all chosen experts are on their way, the first ones of the next layer are read before they are chosen, as many as the pinned memory holds: a large part uses most of them (0) |
-| `LLAMA_EXPERTS_PINNED_MIB=N`, `LLAMA_EXPERTS_PIECE_KIB=N`, `LLAMA_EXPERTS_IO=N` | pinned memory for each card (512), the size of one read (2048), threads that read (8) |
+| `LLAMA_EXPERTS_RAM=0` | with `GGML_EXPERTS_TIER_DEVICE`: experts are read even if the processor has them in its memory. By default they are copied from there, by threads of their own, so that they hold up no read |
+| `LLAMA_EXPERTS_PINNED_MIB=N`, `LLAMA_EXPERTS_PIECE_KIB=N`, `LLAMA_EXPERTS_IO=N`, `LLAMA_EXPERTS_COPY=N` | pinned memory for each card (512, and a quarter of it for the copies), the size of one read (2048), threads that read (8) and that copy (4) |
 
-For each part the server's log says how long it took, how much was read and how long nothing was on its way.
+For each part the server's log says how long it took, how much was read, how much came from RAM and how long nothing was on its way.
 
 | file | |
 |---|---|
@@ -72,5 +73,5 @@ g++ -O2 -std=c++17 -pthread trial/scripts/experts-tier/arrive.cpp -o arrive && .
 # long prompts on the graphics card: one answer and the prompt with each of the ways, all in parts of 4096 tokens
 python3 trial/scripts/experts-tier/compare.py tests/scripts/speed-tests/drive.py WORK deepseek \
   "./build/bin/llama-server -m T-DeepSeek-V4.1-Flash-1214-00001-of-00005.gguf ... --no-host -b 4096 -ub 4096" \
-  64:52000 --answers 1 --sets mapped,direct,pack,device,guess
+  64:52000 --answers 1 --sets mapped,direct,pack,device,guess,ram
 ```
