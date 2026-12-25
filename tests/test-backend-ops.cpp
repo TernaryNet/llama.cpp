@@ -6085,6 +6085,51 @@ struct test_norm_product : public test_case {
     }
 };
 
+// a depthwise convolution along the rows of a matrix (the n-gram memory of qwen4exp): IM2COL -> RESHAPE -> MUL_MAT with a kernel for
+// each channel
+struct test_conv_dw_rows : public test_case {
+    const ggml_type type_w;
+    const int64_t   length;   // of a kernel
+    const int64_t   n;        // results a channel
+    const int64_t   channels;
+    const int64_t   n_seqs;
+    const std::array<int, 3> spd; // stride, padding, dilation
+    const int       other;    // 1: something else reads the windows, too; 2: one kernel for all channels: no fusion
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "CONV_DW_ROWS";
+    }
+
+    std::string vars() override { return VARS_TO_STR7(type_w, length, n, channels, n_seqs, spd, other); }
+
+    test_conv_dw_rows(ggml_type type_w, int64_t length, int64_t n, int64_t channels, int64_t n_seqs = 1, std::array<int, 3> spd = {1, 0, 1}, int other = 0)
+        : type_w(type_w), length(length), n(n), channels(channels), n_seqs(n_seqs), spd(spd), other(other) {}
+
+    // the whole graph at once, so that a backend that fuses the group runs it fused
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 1e-5; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t width = (n - 1) * spd[0] + (length - 1) * spd[2] + 1 - 2 * spd[1];
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, width, 1, channels * n_seqs);
+        ggml_set_name(x, "x");
+        ggml_tensor * shape   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, length, 1);
+        ggml_tensor * windows = ggml_im2col(ctx, shape, x, spd[0], 0, spd[1], 0, spd[2], 0, false, GGML_TYPE_F32);
+        GGML_ASSERT(windows->ne[1] == n);
+        windows = ggml_reshape_4d(ctx, windows, length, n, channels, n_seqs);
+        ggml_tensor * kernels = ggml_new_tensor_3d(ctx, type_w, length, 1, other == 2 ? 1 : channels);
+        ggml_set_name(kernels, "kernels");
+        ggml_tensor * out = ggml_mul_mat(ctx, kernels, windows);
+        if (other == 1) {
+            out = ggml_add(ctx, out, ggml_sum_rows(ctx, windows));
+        }
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // the rotation of a weight's input (build_hadamard_input): MUL by the signs -> RESHAPE -> Hadamard-hinted MUL_MAT. reuse:
 // an ADD also reads the signed input (a backend that fuses the group must not); signs_node: the signs computed in the
 // graph (the SGN of an input) instead of a leaf
@@ -13598,6 +13643,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_hadamard_input(512, 2048, 1, false, false, false, 1, 2, GGML_TYPE_T3_2));
     test_cases.emplace_back(new test_hadamard_input(128, 2048, 1, false, false, false, 0, 3));
 
+    // a prompt and one token of qwen4exp, more results than the first two dimensions of a dispatch hold, several sequences, padding, stride
+    test_cases.emplace_back(new test_conv_dw_rows(GGML_TYPE_BF16, 4, 32, 256, 1, {1, 0, 3}));
+    test_cases.emplace_back(new test_conv_dw_rows(GGML_TYPE_BF16, 4, 1, 8192, 1, {1, 0, 3}));
+    test_cases.emplace_back(new test_conv_dw_rows(GGML_TYPE_BF16, 4, 600, 1000, 1, {1, 0, 3}));
+    test_cases.emplace_back(new test_conv_dw_rows(GGML_TYPE_F16, 3, 40, 33, 2, {1, 0, 2}));
+    test_cases.emplace_back(new test_conv_dw_rows(GGML_TYPE_F32, 4, 17, 20, 3, {1, 3, 1}));
+    test_cases.emplace_back(new test_conv_dw_rows(GGML_TYPE_F32, 5, 16, 12, 1, {2, 2, 1}));
+    test_cases.emplace_back(new test_conv_dw_rows(GGML_TYPE_BF16, 4, 32, 256, 1, {1, 0, 3}, 1));
+    test_cases.emplace_back(new test_conv_dw_rows(GGML_TYPE_BF16, 4, 32, 256, 1, {1, 0, 3}, 2));
+
     for (ggml_type type_w : { GGML_TYPE_U27_1, GGML_TYPE_U81_1 }) {
         test_cases.emplace_back(new test_norm_product(type_w));
         test_cases.emplace_back(new test_norm_product(type_w, 512, 9));
@@ -13628,6 +13683,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_T3_2, GGML_TYPE_P5_1, 256, 8, 512, 1, 2048, true));  // Qwen4 gate/up
     test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_T3_2, GGML_TYPE_P5_1, 256, 8, 2048, 1, 512, false)); // Qwen4 down
     test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_T3_2, GGML_TYPE_T3_2, 16, 4, 64, 1, 2048, true));
+    test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_T3_2, GGML_TYPE_P5_1, 16, 4, 64, 130, 512, false)); // more than 512 ids to look up
     // the output of the experts: one token, the least and more tokens of the matrix products
     for (int64_t n_tokens : {1, 9, 33}) {
         for (int weighted : { 1, 2, 3 }) {

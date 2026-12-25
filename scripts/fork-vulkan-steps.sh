@@ -92,6 +92,7 @@ order=(
     "s08.order      order,inside         answers -"
     "s09.inputs     glu,mix,product      answers -"
     "s10.sums       scale,sums,pairs     answers -"
+    "s10b.conv      conv,values          prompt  -"
     "s11.direct     norm                 answers text"
 )
 declare -A ways
@@ -130,7 +131,7 @@ if [ ! -f $reference ]; then
 fi
 khr=GGML_VK_DISABLE_COOPMAT2=1
 int="GGML_VK_DISABLE_COOPMAT2=1 GGML_VK_DISABLE_COOPMAT=1"
-merges=HADAMARD_INPUT,NORM_PRODUCT,TIER_DOWN_SLOTS,TIER_OVERLAP,QWEN4_TIER_GLU
+merges=HADAMARD_INPUT,NORM_PRODUCT,CONV_DW_ROWS,TIER_DOWN_SLOTS,TIER_OVERLAP,QWEN4_TIER_GLU
 step compare.before 120 env ${ways[s00.before]} "$BIN/fork-model-check" compare "$reference" "$model" "$second"
 for path in all khr int; do
     vars=$all
