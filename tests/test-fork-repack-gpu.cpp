@@ -356,8 +356,9 @@ static void test_support(const char * where, ggml_backend_dev_t dev, ggml_backen
 
 enum outcome { REFUSED, WRONG, RIGHT };
 
-// the weights that a product reads: a (or matrix e of a stack) times the identity, n_cols columns a product
-static outcome reads(ggml_backend_t backend, ggml_tensor * a, int64_t e, int64_t n_cols, const std::vector<float> & want) {
+// the weights that a product reads: a (or matrix e of a stack) times the identity, n_cols columns a product; with a factor other than 1
+// a SCALE of the product follows, which a backend may merge into it
+static outcome reads(ggml_backend_t backend, ggml_tensor * a, int64_t e, int64_t n_cols, const std::vector<float> & want, float factor = 1.0f) {
     const int64_t n_k     = a->ne[0];
     const int64_t n_m     = a->ne[1];
     const int64_t n_nodes = n_k/n_cols;
@@ -371,6 +372,9 @@ static outcome reads(ggml_backend_t backend, ggml_tensor * a, int64_t e, int64_t
             in.push_back(ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, n_k, 1, n_cols));
             ids.push_back(ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, n_cols));
             out.push_back(ggml_mul_mat_id(ctx.get(), a, in.back(), ids.back()));
+        }
+        if (factor != 1.0f) {
+            out.back() = ggml_scale(ctx.get(), out.back(), factor);
         }
     }
     if (!ggml_backend_supports_op(backend, out[0])) {
@@ -398,7 +402,7 @@ static outcome reads(ggml_backend_t backend, ggml_tensor * a, int64_t e, int64_t
         ggml_backend_tensor_get(out[i], got.data(), 0, ggml_nbytes(out[i]));
         for (int64_t c = 0; c < n_cols; c++) {
             for (int64_t m = 0; m < n_m; m++) {
-                const float ref = want[m*n_k + i*n_cols + c];
+                const float ref = factor*want[m*n_k + i*n_cols + c];
                 // the input is exact, the weight may be rounded to half precision
                 ok = ok && std::fabs(got[c*n_m + m] - ref) <= std::fabs(ref)/1024;
             }
@@ -448,6 +452,10 @@ static void test_products(const char * where, ggml_backend_t backend, ggml_backe
             const std::string how = n_cols == 1 ? ", 1 column" : ", 256 columns";
             check(where, type, "product with " + (c.what + how) + (res == REFUSED ? " (refused)" : ""), res == RIGHT || (res == REFUSED && c.may_refuse));
         }
+    }
+    for (int64_t n_cols : { (int64_t) 1, (int64_t) 256 }) {
+        const std::string how = n_cols == 1 ? ", 1 column" : ", 256 columns";
+        check(where, type, "product with a matrix of a stack times -0.3" + how, reads(backend, matrix, -1, n_cols, part(M*K, M, K, K), -0.3f) == RIGHT);
     }
 }
 
