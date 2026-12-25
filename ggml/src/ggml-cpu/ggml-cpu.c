@@ -1434,7 +1434,7 @@ void ggml_compute_forward_mul_mat(
         return;
     }
 
-    // fork: float weights and two columns or more, all matrices of the node in one pool of jobs
+    // fork: float weights and two columns or more (on x86 also one), all matrices of the node in one pool of jobs
     if (ggml_compute_forward_mul_mat_float(params, dst)) {
         ggml_compute_forward_mul_mat_scale(params, dst);
         return;

@@ -22,16 +22,17 @@
 //    promise is for two columns and more, and a column on its own must be that dot product, row for row.
 //
 // The same products once more as stacks of matrices, with a matrix of weights for each matrix of columns and with one
-// for all, and with the columns side by side and as a permuted view (the columns of a matrix lie a stack apart, as the
-// heads of an attention layer give them). The same bounds hold there, and the same promises.
+// for all, and with the columns side by side, as a permuted view (the columns of a matrix lie a stack apart, as the
+// heads of an attention layer give them) and with room behind those of each matrix. The same bounds hold there, and the
+// same promises.
 //
 // Usage: test-mul-mat-float [--threads a,b,..]
 //
 // Shapes: row lengths on both sides of the vector steps (4, 8, 32, 64) and not a multiple of 4 (no matrix kernel takes
 // those), row counts that are a multiple of 16, of 8, of 4 and of none (a matrix kernel packs rows in fours and
 // eights, and its jobs in blocks of rows or in a share of the rows a thread), rows longer than the values that a job
-// works off at a time (768 of F32 and 1536 of BF16 on x86, 3072 and 6144 on Arm), and the shapes of a model's own float
-// matrices.
+// works off at a time (768 of F32 and 1536 of BF16 on x86, 3072 and 6144 on Arm), rows enough for one column in jobs from
+// a counter (2048 x 521 with two threads, on x86), and the shapes of a model's own float matrices.
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -72,7 +73,7 @@ static const shape SHAPES[] = {
     {    4,  16 }, {    8,   4 }, {   12,   7 }, {   28,  32 }, {   32,   8 }, {   36,  12 }, {   60,  48 }, {   64,  64 },
     {   68,   1 }, {  100,  24 }, {  128,   3 }, {  256,  16 }, {   61,  16 }, {   63,  32 }, {   65,   8 }, {  127,   5 },
     {  130,  20 }, {  512, 128 }, { 1024,  40 }, { 2048, 256 }, {   64,  12 }, {   32,  20 }, {   16,  44 }, {   24,  52 },
-    {  772,  72 }, { 1544,  68 }, { 1541,  70 }, { 3076,  20 }, { 6152,  12 },
+    {  772,  72 }, { 1544,  68 }, { 1541,  70 }, { 3076,  20 }, { 6152,  12 }, { 2048, 521 },
 };
 
 // the matrices of a stack and the numbers of columns they are computed with
@@ -120,7 +121,7 @@ static bool batch_invariant(ggml_type type) {
     // column_alone_by_rows: at every number from two up)
     return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
 #elif defined(__x86_64__) || defined(_M_X64)
-    // builds with the jobs of mul-mat-float.cpp, from two columns up
+    // builds with the jobs of mul-mat-float.cpp
     const bool jobs = ggml_cpu_has_avx512() || (ggml_cpu_has_avx2() && ggml_cpu_has_fma() && ggml_cpu_has_f16c());
     return jobs && (type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16);
 #else
@@ -141,7 +142,15 @@ static bool batch_invariant(ggml_type type) {
 static bool column_alone_by_rows() {
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(_MSC_VER)
     return SGEMM_FORK_COLUMN_BY_ROWS != 0;
-#elif defined(__x86_64__) || defined(_M_X64)
+#else
+    return false;
+#endif
+}
+
+// Whether the promise for one column holds wherever the columns of a stack lie. On Arm the matrix kernel takes one column
+// only where they lie one behind the other.
+static bool column_anywhere() {
+#if defined(__x86_64__) || defined(_M_X64)
     return true;
 #else
     return false;
@@ -220,22 +229,30 @@ static int64_t stack_col(int64_t g, int64_t j) {
 }
 
 // w [K, M] for every matrix of the stack, or [K, M, STACK], times STACK matrices of n columns; the columns lie side by
-// side, or (apart) are a permuted view; returns out [M, n, STACK]
-static std::vector<float> stack_product(ggml_tensor * w, const std::vector<float> & xv, int64_t n, bool apart, int n_threads, bool use_ref) {
+// side, or (apart) are a permuted view, or (room) there is room for one more column behind those of each matrix; returns
+// out [M, n, STACK]
+static std::vector<float> stack_product(ggml_tensor * w, const std::vector<float> & xv, int64_t n, bool apart, bool room, int n_threads, bool use_ref) {
     const int64_t K = w->ne[0];
     const int64_t M = w->ne[1];
 
-    ggml_init_params ip = { (size_t) ((K + M)*n*STACK*sizeof(float)) + 4u*1024*1024, nullptr, false };
+    const int64_t nr = room ? n + 1 : n;
+    ggml_init_params ip = { (size_t) ((K*nr + M*n)*STACK*sizeof(float)) + 4u*1024*1024, nullptr, false };
     ggml_context * ctx = ggml_init(ip);
 
-    ggml_tensor * x = apart ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, STACK, n) : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, n, STACK);
+    ggml_tensor * x = apart ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, STACK, nr) : ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, nr, STACK);
+    for (int64_t i = 0; i < ggml_nelements(x); i++) {
+        ((float *) x->data)[i] = NAN;
+    }
     for (int64_t g = 0; g < STACK; g++) {
         for (int64_t j = 0; j < n; j++) {
-            memcpy((float *) x->data + (apart ? j*STACK + g : g*n + j)*K, xv.data() + stack_col(g, j)*K, (size_t) K*sizeof(float));
+            memcpy((float *) x->data + (apart ? j*STACK + g : g*nr + j)*K, xv.data() + stack_col(g, j)*K, (size_t) K*sizeof(float));
         }
     }
     if (apart) {
         x = ggml_permute(ctx, x, 0, 2, 1, 3);
+    }
+    if (room) {
+        x = ggml_view_3d(ctx, x, K, n, STACK, x->nb[1], x->nb[2], 0);
     }
 
     const std::vector<float> r = compute(ctx, ggml_mul_mat(ctx, w, x), n_threads, use_ref);
@@ -383,11 +400,12 @@ static void run_shape(ggml_type type, const shape & s, value_mode values) {
         }
     }
     for (int64_t n : STACK_COLS) {
-        for (int layout = 0; layout < 4; layout++) {
+        for (int layout = 0; layout < (n > 1 || column_anywhere() ? 6 : 4); layout++) {
             const bool one_weight = layout & 1;
             const bool apart      = layout & 2;
+            const bool room       = layout & 4;
             const std::string what = name + (one_weight ? ", one matrix for a stack of " : ", a stack of ") + std::to_string(STACK) + " by " +
-                                     std::to_string(n) + (apart ? " columns of a permuted view" : " columns");
+                                     std::to_string(n) + (apart ? " columns of a permuted view" : room ? " columns with room behind them" : " columns");
             // the output of row i and column j of matrix g among those of all rows and columns
             const auto at = [&](int64_t g, int64_t j, int64_t i) {
                 return (size_t) (stack_col(g, j)*M + (one_weight ? i : (i + g)%M));
@@ -395,7 +413,7 @@ static void run_shape(ggml_type type, const shape & s, value_mode values) {
             std::vector<float> first;
             for (int wanted : { THREADS.front(), THREADS.back() }) {
                 const int n_threads = threads_of(wanted);
-                const std::vector<float> r = stack_product(one_weight ? w : ws, xv, n, apart, n_threads, false);
+                const std::vector<float> r = stack_product(one_weight ? w : ws, xv, n, apart, room, n_threads, false);
                 n_check++;
                 if (!first.empty()) {
                     if (memcmp(r.data(), first.data(), r.size()*sizeof(float)) != 0) {
@@ -424,7 +442,7 @@ static void run_shape(ggml_type type, const shape & s, value_mode values) {
             }
             // the reference mode
             if (n == 5) {
-                const std::vector<float> r = stack_product(one_weight ? w : ws, xv, n, apart, threads_of(THREADS.back()), true);
+                const std::vector<float> r = stack_product(one_weight ? w : ws, xv, n, apart, room, threads_of(THREADS.back()), true);
                 n_check++;
                 int64_t n_diff = 0;
                 for (int64_t g = 0; g < STACK; g++) {
@@ -456,6 +474,53 @@ static void run_shape(ggml_type type, const shape & s, value_mode values) {
         }
     }
 
+    ggml_free(cw);
+}
+
+// Three products in one graph have the bits of each on its own: the jobs of a node start from the first one, whatever the
+// node before it has left in the counter.
+static void run_in_a_row(ggml_type type) {
+    const int64_t K = 2048, M = 521;
+
+    ggml_init_params ip = { (size_t) (K*M*sizeof(float)) + 1024*1024, nullptr, false };
+    ggml_context * cw = ggml_init(ip);
+    ggml_tensor * w = ggml_new_tensor_2d(cw, type, K, M);
+    for (int64_t i = 0; i < K*M; i++) {
+        set_weight(w, i, rand_weight(V_TRAINED));
+    }
+    std::vector<float> xv((size_t) (K*MAX_COLS));
+    for (float & v : xv) {
+        v = rand_act(V_TRAINED);
+    }
+
+    for (int64_t n : { (int64_t) 1, (int64_t) 5, (int64_t) 13 }) {
+        for (int wanted : THREADS) {
+            const int n_threads = threads_of(wanted);
+
+            ggml_init_params ig = { (size_t) (3*(K + 2*M)*n*sizeof(float)) + 4u*1024*1024, nullptr, false };
+            ggml_context * ctx = ggml_init(ig);
+            ggml_tensor * out = nullptr;
+            for (int g = 0; g < 3; g++) {
+                ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, n);
+                memcpy(x->data, xv.data() + g*n*K, (size_t) (K*n)*sizeof(float));
+                ggml_tensor * y = ggml_mul_mat(ctx, w, x);
+                for (int64_t i = 0; i < ggml_nelements(y); i++) {
+                    ((float *) y->data)[i] = NAN;
+                }
+                out = out ? ggml_concat(ctx, out, y, 1) : y;
+            }
+            const std::vector<float> r = compute(ctx, out, n_threads, false);
+            ggml_free(ctx);
+            n_check++;
+            for (int g = 0; g < 3; g++) {
+                const std::vector<float> one = product(w, xv, g*n, n, 1, false);
+                if (memcmp(r.data() + g*n*M, one.data(), one.size()*sizeof(float)) != 0) {
+                    fail(name_of(type, K, M, "in a row") + ", " + std::to_string(n) + " columns, " + std::to_string(n_threads) + " threads: product " +
+                         std::to_string(g + 1) + " of three in a graph has other bits than on its own");
+                }
+            }
+        }
+    }
     ggml_free(cw);
 }
 
@@ -546,6 +611,7 @@ int main(int argc, char ** argv) {
             run_shape(type, s, V_TRAINED);
             run_shape(type, s, V_RANGE);
         }
+        run_in_a_row(type);
         for (const shape & s : PICKS) {
             run_picks(type, s);
         }

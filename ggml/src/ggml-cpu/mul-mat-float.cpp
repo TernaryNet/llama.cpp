@@ -10,6 +10,7 @@
 //    rows by a few columns, and all of the job's stretch fits in the second-level cache;
 //  - a sum is formed as the matrix kernel forms it: the same vector of partial sums, added up in the same order. A
 //    product that both take has the same bits from both.
+// On x86 one column (a generated token) has a path of its own here, with the same sums.
 
 #include "mul-mat-float.h"
 
@@ -47,6 +48,10 @@ constexpr bool TAILS = true;
 constexpr int  W     = 16;
 constexpr int  TILE  = 6;
 inline vec  vload (const float * p)     { return _mm512_loadu_ps(p); }
+inline vec  vload (const ggml_fp16_t * p) { return _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) p)); }
+inline vec  vload (const ggml_bf16_t * p) {
+    return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *) p)), 16));
+}
 inline void vstore(float * p, vec v)    { _mm512_storeu_ps(p, v); }
 inline vec  vfma  (vec a, vec b, vec c) { return _mm512_fmadd_ps(a, b, c); }
 #elif defined(MUL_MAT_FLOAT_X86)
@@ -55,6 +60,10 @@ constexpr bool TAILS = true;
 constexpr int  W     = 8;
 constexpr int  TILE  = 3;
 inline vec  vload (const float * p)     { return _mm256_loadu_ps(p); }
+inline vec  vload (const ggml_fp16_t * p) { return _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) p)); }
+inline vec  vload (const ggml_bf16_t * p) {
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *) p)), 16));
+}
 inline void vstore(float * p, vec v)    { _mm256_storeu_ps(p, v); }
 inline vec  vfma  (vec a, vec b, vec c) { return _mm256_fmadd_ps(a, b, c); }
 #else
@@ -79,7 +88,8 @@ struct f32_step {
     typedef vec   V;
     static constexpr int STEP = W;
     static inline vec madd(V a, V b, vec c) { return vfma(a, b, c); }
-    static inline V   load(const float * p) { return vload(p); }
+    template <typename Y>
+    static inline V   load(const Y * p) { return vload(p); }
 };
 
 // Two exact products a sum and a step. Not on Intel's cores with AMX, where this instruction does half the products of
@@ -541,15 +551,200 @@ void node(const ggml_compute_params * params, ggml_tensor * dst) {
     }
 }
 
+#if defined(MUL_MAT_FLOAT_X86)
+// ---------------------------------------------------------------------------------------------------------------------
+// One column: a generated token. (On Arm it goes to tinyBLAS::column of llamafile/sgemm.cpp.)
+//
+// Every weight is read once, and mostly from memory. Nothing is worth keeping in a cache, so there are no stretches: rows
+// are read from end to end, eight at a time, and widened in the register. A sum is formed as in a tile, so a column has
+// the same bits alone and among others.
+
+#define EACH_ROW(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+
+// RM rows of k weights (`a`, `as` bytes apart) by the column b, the outputs to d
+template <class T, typename ROW, int RM>
+inline void rows_by_column(const char * a, size_t as, const typename T::X * b, int64_t k, float * d) {
+    typedef typename T::X X;
+    typedef typename T::V V;
+    static_assert(RM >= 1 && RM <= 8, "no such number of rows");
+
+#define ZERO(i) [[maybe_unused]] vec c##i = {}; [[maybe_unused]] const ROW * a##i = (const ROW *) (a + (RM > i ? i : 0)*as);
+    EACH_ROW(ZERO)
+#undef ZERO
+
+    int64_t l = 0;
+    for (; l + T::STEP <= k; l += T::STEP) {
+        const V v = T::load(b + l);
+#define STEP_OF(i) if constexpr (RM > i) { c##i = T::madd(T::load(a##i + l), v, c##i); }
+        EACH_ROW(STEP_OF)
+#undef STEP_OF
+    }
+    if (l < k) {
+        // a last step of fewer values, the others zero
+        alignas(64) ROW ra[T::STEP] = {};
+        alignas(64) X   rb[T::STEP] = {};
+        memcpy(rb, b + l, (k - l)*sizeof(X));
+        const V v = T::load(rb);
+#define STEP_OF(i) if constexpr (RM > i) { memcpy(ra, a##i + l, (k - l)*sizeof(ROW)); c##i = T::madd(T::load(ra), v, c##i); }
+        EACH_ROW(STEP_OF)
+#undef STEP_OF
+    }
+
+    alignas(64) float s[(RM + 3)/4*4*W] = {};
+#define GIVE(i) if constexpr (RM > i) { vstore(s + i*W, c##i); }
+    EACH_ROW(GIVE)
+#undef GIVE
+    for (int i = 0; i < RM; i += 4) {
+        finish_some(s + i*W, 1, std::min(4, RM - i), (char *) (d + i), 0);
+    }
+}
+
+// m rows
+template <class T, typename ROW>
+void some_rows(const char * a, size_t as, const typename T::X * b, int64_t k, int64_t m, float * d) {
+    int64_t r = 0;
+    for (; r + 8 <= m; r += 8) {
+        rows_by_column<T, ROW, 8>(a + r*as, as, b, k, d + r);
+    }
+    if (r + 4 <= m) {
+        rows_by_column<T, ROW, 4>(a + r*as, as, b, k, d + r);
+        r += 4;
+    }
+    switch (m - r) {
+        case 3: rows_by_column<T, ROW, 3>(a + r*as, as, b, k, d + r); break;
+        case 2: rows_by_column<T, ROW, 2>(a + r*as, as, b, k, d + r); break;
+        case 1: rows_by_column<T, ROW, 1>(a + r*as, as, b, k, d + r); break;
+        default: break;
+    }
+}
+
+// The column x as the kernel takes it. For BF16 weights it is rounded to BF16 first, as the backend does it for them, by
+// every thread for itself: that takes less time than to wait for the others.
+template <class T, typename ROW>
+const typename T::X * column_for(const float * x, int64_t k, std::vector<float> & buf) {
+    if constexpr (std::is_same<ROW, ggml_bf16_t>::value) {
+        const int64_t kw = (k + 15)/16*16;
+        float       * y  = aligned(buf, (size_t) (2*kw));
+        ggml_bf16_t * z  = (ggml_bf16_t *) (y + kw);
+        ggml_get_type_traits_cpu(GGML_TYPE_BF16)->from_float(x, z, k);
+        if constexpr (std::is_same<typename T::X, ggml_bf16_t>::value) {
+            return z;
+        } else {
+            widen(z, y, k);
+            return y;
+        }
+    } else {
+        (void) k;
+        (void) buf;
+        return x;
+    }
+}
+
+// products below which one more thread does not pay, and those of a job where the jobs come from the counter
+constexpr int64_t COLUMN_SHARE = 4096;
+constexpr int64_t COLUMN_JOB   = 64*2048;
+
+template <class T, typename ROW>
+void column_node(const ggml_compute_params * params, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    // as in ggml_compute_forward_mul_mat
+    GGML_ASSERT(ne0 == ne01 && ne1 == ne11 && ne2 == ne12 && ne3 == ne13);
+    GGML_ASSERT(nb00 == sizeof(ROW) && nb10 == sizeof(float) && nb0 == sizeof(float));
+    GGML_ASSERT(nb0 <= nb1 && nb1 <= nb2 && nb2 <= nb3);
+
+    const int64_t r2 = ne12/ne02;
+    const int64_t r3 = ne13/ne03;
+    // the rows of all matrices, one matrix behind the other
+    const int64_t m  = ne01*ne12*ne13;
+
+    static thread_local std::vector<float> col_buf;
+    const typename T::X * b = nullptr;
+    int64_t of = -1;  // the matrix whose column b is
+
+    auto rows = [&](int64_t r0, int64_t r1) {
+        while (r0 < r1) {
+            const int64_t g   = r0/ne01;
+            const int64_t r   = r0 % ne01;
+            const int64_t n   = std::min(r1 - r0, ne01 - r);
+            const int64_t i12 = g % ne12;
+            const int64_t i13 = g/ne12;
+            if (of != g) {
+                b  = column_for<T, ROW>((const float *) ((const char *) src1->data + i12*nb12 + i13*nb13), ne00, col_buf);
+                of = g;
+            }
+            some_rows<T, ROW>((const char *) src0->data + r*nb01 + i12/r2*nb02 + i13/r3*nb03, nb01, b, ne00, n,
+                              (float *) ((char *) dst->data + r*nb0 + i12*nb2 + i13*nb3));
+            r0 += n;
+        }
+    };
+
+    const int64_t nth = params->nth;
+    const int64_t ith = params->ith;
+
+    // Where there are four jobs for every thread they come from the counter, so that cores of two speeds end together.
+    const int64_t job    = std::max((int64_t) 8, COLUMN_JOB/ne00/8*8);
+    const int64_t n_jobs = (m + job - 1)/job;
+    if (nth > 1 && n_jobs >= 4*nth && !ggml_is_numa()) {
+        if (ith == 0) {
+            ggml_threadpool_chunk_set(params->threadpool, (int) nth);
+        }
+        ggml_barrier(params->threadpool);
+        for (int64_t i = ith; i < n_jobs; i = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+            rows(i*job, std::min(m, (i + 1)*job));
+        }
+        return;
+    }
+
+    // Otherwise a share each, and no thread waits before the end of the node: in fours where there are rows enough.
+    const int64_t n  = std::min(nth, std::max((int64_t) 1, m*ne00/COLUMN_SHARE));
+    const int64_t u  = m >= 16*n ? 4 : 1;
+    const int64_t mu = (m + u - 1)/u;
+    if (ith < n) {
+        rows(std::min(m, mu*ith/n*u), std::min(m, mu*(ith + 1)/n*u));
+    }
+}
+
+bool one_column(const ggml_compute_params * params, ggml_tensor * dst) {
+    switch (dst->src[0]->type) {
+        case GGML_TYPE_F32:
+            column_node<f32_step, float>(params, dst);
+            return true;
+        case GGML_TYPE_F16:
+            column_node<f32_step, ggml_fp16_t>(params, dst);
+            return true;
+        case GGML_TYPE_BF16:
+#if defined(MUL_MAT_FLOAT_BFDOT)
+            column_node<bf16_dot_step, ggml_bf16_t>(params, dst);
+#else
+            column_node<f32_step, ggml_bf16_t>(params, dst);
+#endif
+            return true;
+        default:
+            return false;
+    }
+}
+#endif
+
 } // namespace
 
 bool ggml_compute_forward_mul_mat_float(const struct ggml_compute_params * params, struct ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
 
-    // One column stays where it is: a thread reads the weights once, and that decides its time. So do one to three rows,
-    // for which a dot product a column is as fast as a tile.
-    if (params->use_ref || src1->type != GGML_TYPE_F32 || src1->ne[1] < 2 || src0->ne[1] < 4 || src0->ne[0] == 0) {
+    // One to three rows go to the dot product, at every number of columns: it is as fast as a tile there.
+    if (params->use_ref || src1->type != GGML_TYPE_F32 || src0->ne[1] < 4 || src0->ne[0] == 0) {
+        return false;
+    }
+#if defined(MUL_MAT_FLOAT_X86)
+    if (src1->ne[1] == 1) {
+        return one_column(params, dst);
+    }
+#endif
+    if (src1->ne[1] < 2) {
         return false;
     }
     // Rows that the matrix kernel leaves to the dot product go there from here too, at every number of columns.
