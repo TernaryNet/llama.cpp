@@ -1,0 +1,305 @@
+// The test of an experiment (ggml-cpu/experts-tier.h): the products of a layer's experts with all experts in memory against experts
+// that are read from a file when they are needed, bit for bit. Linux only; elsewhere there is nothing to test.
+//
+// The layers are those of a model whose projections have two stacks of experts each: up and gate K -> R, their product, down R -> K.
+// A map gives an expert's place in each of the two stacks, -1 in the one that does not hold it, and the results are added.
+//
+//   test-experts-tier                              with the switches of experts-tier.h as they are by default, and with one or
+//                                                  several of them off, each in a program of its own (they are read once)
+//   test-experts-tier FILE MIB GRAPHS THREADS      one of them, with the variables as they are; FILE is written and deleted
+
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+#if defined(__linux__)
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/sysinfo.h>
+#include <unistd.h>
+
+static ggml_backend_buffer_type_t repack_buft(ggml_backend_dev_t dev) {
+    auto fn = (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_get_extra_bufts");
+    for (ggml_backend_buffer_type_t * b = fn ? fn(dev) : nullptr; b && *b; ++b) {
+        if (strcmp(ggml_backend_buft_name(*b), "CPU_REPACK") == 0) {
+            return *b;
+        }
+    }
+    return nullptr;
+}
+
+// an expert of the second stack of `down` takes two blocks of memory with 65 and 63 groups of rows
+static constexpr int64_t K = 2048, R = 256;
+static constexpr int     N = 48;      // experts
+static constexpr int     N_HI = 12;   // of them in the second stack
+static constexpr int     USED = 6;    // of them for one token
+static constexpr int     LAYERS = 6;
+
+struct projection {
+    ggml_tensor * lo = nullptr;
+    ggml_tensor * hi = nullptr;
+    std::vector<float> map_lo, map_hi;
+};
+
+// stops a graph after some of its nodes, as a program does whose user does not want the answer any more
+static bool stop_after(void * data) {
+    int & left = *(int *) data;
+    return left >= 0 && left-- == 0;
+}
+
+static int run(const char * path, int mib, int graphs, int threads) {
+    std::mt19937 rng(7);
+    ggml_backend_t backend = ggml_backend_cpu_init();
+    ggml_backend_cpu_set_n_threads(backend, threads);
+    ggml_backend_buffer_type_t buft = repack_buft(ggml_backend_get_device(backend));
+    if (!buft) {
+        printf("no repacked weights in this build: nothing to test\n");
+        return 0;
+    }
+    const bool early = !getenv("GGML_EXPERTS_TIER_EARLY") || atoi(getenv("GGML_EXPERTS_TIER_EARLY")) != 0;
+
+    // the file: every tensor at a multiple of 32, as in a GGUF file
+    ggml_context * cw = ggml_init({ (size_t) 1 << 20, nullptr, true });
+    std::vector<projection> P[2]; // [all in memory, read when needed]
+    std::vector<size_t> offs;
+    size_t end = 4096 + 32;
+    for (int v = 0; v < 2; v++) {
+        for (int l = 0; l < LAYERS; l++) {
+            for (int k = 0; k < 3; k++) { // up, gate, down
+                projection p;
+                const int64_t ne0 = k < 2 ? K : R, ne1 = k < 2 ? R : K;
+                p.lo = ggml_new_tensor_3d(cw, k < 2 ? GGML_TYPE_T3_2 : GGML_TYPE_T3_4, ne0, ne1, N - N_HI);
+                p.hi = ggml_new_tensor_3d(cw, GGML_TYPE_U9_2, ne0, ne1, N_HI);
+                if (v == 0) {
+                    std::vector<int> order(N);
+                    for (int i = 0; i < N; i++) {
+                        order[i] = i;
+                    }
+                    std::shuffle(order.begin(), order.end(), rng);
+                    p.map_lo.assign(N, -1.0f);
+                    p.map_hi.assign(N, -1.0f);
+                    for (int i = 0; i < N; i++) {
+                        (i < N_HI ? p.map_hi : p.map_lo)[order[i]] = (float) (i < N_HI ? i : i - N_HI);
+                    }
+                    for (const ggml_tensor * t : { p.lo, p.hi }) {
+                        offs.push_back(end);
+                        end += GGML_PAD(ggml_nbytes(t), 32) + 32*(l % 3);
+                    }
+                } else {
+                    p.map_lo = P[0][3*l + k].map_lo;
+                    p.map_hi = P[0][3*l + k].map_hi;
+                }
+                P[v].push_back(p);
+            }
+        }
+    }
+    {
+        FILE * f = fopen(path, "wb");
+        if (!f) {
+            printf("cannot write %s\n", path);
+            return 2;
+        }
+        std::vector<uint32_t> buf(1 << 16);
+        for (size_t w = 0; w < end;) {
+            for (auto & x : buf) {
+                x = rng();
+            }
+            const size_t n = std::min(end - w, buf.size()*4);
+            if (fwrite(buf.data(), 1, n, f) != n) {
+                printf("cannot write %s\n", path);
+                return 2;
+            }
+            w += n;
+        }
+        fclose(f);
+    }
+    const int fd = open(path, O_RDONLY);
+    const uint8_t * file = (const uint8_t *) mmap(nullptr, end, PROT_READ, MAP_SHARED, fd, 0);
+    GGML_ASSERT(file != MAP_FAILED);
+
+    std::vector<ggml_backend_buffer_t> weights;
+    for (int v = 0; v < 2; v++) {
+        if (v == 1) {
+            setenv("GGML_EXPERTS_TIER_MIB", std::to_string(mib).c_str(), 1);
+            // a model larger than the memory: the buffer for its packed weights must still be granted
+            struct sysinfo info;
+            sysinfo(&info);
+            const size_t larger = (size_t) (info.totalram + info.totalswap)*info.mem_unit + ((size_t) 1 << 30);
+            ggml_backend_buffer_t b = ggml_backend_buft_alloc_buffer(buft, larger);
+            if (!b) {
+                printf("FAIL: no buffer of %.1f GB\n", larger/1e9);
+                return 1;
+            }
+            ggml_backend_buffer_free(b);
+        }
+        for (size_t i = 0; i < P[v].size(); i++) {
+            for (int s = 0; s < 2; s++) {
+                ggml_tensor * t = s ? P[v][i].hi : P[v][i].lo;
+                ggml_backend_buffer_t b = ggml_backend_buft_alloc_buffer(buft, ggml_nbytes(t));
+                ggml_backend_buffer_set_usage(b, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                ggml_backend_tensor_alloc(b, t, ggml_backend_buffer_get_base(b));
+                ggml_backend_tensor_set(t, file + offs[2*i + s], 0, ggml_nbytes(t));
+                weights.push_back(b);
+            }
+        }
+    }
+
+    printf("%.0f MB of experts, %d MiB of memory for them, %d threads\n", end/1e6, mib, threads);
+    fflush(stdout);
+    int    bad = 0, stopped = 0, left = -1;
+    ggml_backend_cpu_set_abort_callback(backend, stop_after, &left);
+    double secs[2] = {};
+    std::normal_distribution<float> normal;
+    for (int r = 0; r < graphs; r++) {
+        const int T = r % 7 == 6 ? 40 : r % 7 == 5 ? 12 : r % 7 == 4 ? 3 : 1; // a prompt, drafted tokens, answers
+        std::vector<float> X(K*T);
+        for (auto & x : X) {
+            x = normal(rng);
+        }
+        // a few experts are chosen often, and which ones drifts
+        std::vector<std::vector<int32_t>> choice(LAYERS);
+        for (int l = 0; l < LAYERS; l++) {
+            for (int t = 0; t < T; t++) {
+                std::vector<int32_t> c;
+                while (c.size() < USED) {
+                    const int e = ((int) (std::abs(normal(rng))*9) + r/40 + 5*l) % N;
+                    if (std::find(c.begin(), c.end(), e) == c.end()) {
+                        c.push_back(e);
+                    }
+                }
+                choice[l].insert(choice[l].end(), c.begin(), c.end());
+            }
+        }
+        std::vector<uint8_t> out[2];
+        for (int v = 0; v < 2; v++) {
+            ggml_context * c = ggml_init({ (size_t) 4 << 20, nullptr, true });
+            ggml_cgraph * g = ggml_new_graph(c);
+            ggml_tensor * x = ggml_new_tensor_3d(c, GGML_TYPE_F32, K, 1, T);
+            std::vector<ggml_tensor *> ids(LAYERS), maps[2], res;
+            for (int l = 0; l < LAYERS; l++) {
+                ids[l] = ggml_new_tensor_1d(c, GGML_TYPE_I32, USED*T);
+                ggml_tensor * mapped[3][2];
+                auto look_up = [&](int k) {
+                    for (int s = 0; s < 2; s++) {
+                        ggml_tensor * map = ggml_new_tensor_2d(c, GGML_TYPE_F32, 1, N);
+                        maps[s].push_back(map);
+                        mapped[k][s] = ggml_cast(c, ggml_reshape_2d(c, ggml_get_rows(c, map, ids[l]), USED, T), GGML_TYPE_I32);
+                        ggml_build_forward_expand(g, mapped[k][s]);
+                    }
+                };
+                if (early) {
+                    for (int k = 0; k < 3; k++) {
+                        look_up(k);
+                    }
+                }
+                auto product = [&](int k, ggml_tensor * in) {
+                    if (!early) {
+                        look_up(k);
+                    }
+                    const projection & p = P[v][3*l + k];
+                    ggml_tensor * sum = ggml_add(c, ggml_mul_mat_id(c, p.lo, in, mapped[k][0]), ggml_mul_mat_id(c, p.hi, in, mapped[k][1]));
+                    ggml_build_forward_expand(g, sum);
+                    return sum;
+                };
+                ggml_tensor * up   = product(0, x);
+                ggml_tensor * gate = product(1, x);
+                res.push_back(product(2, ggml_mul(c, up, gate)));
+            }
+            ggml_backend_buffer_t b = ggml_backend_alloc_ctx_tensors(c, backend);
+            ggml_backend_tensor_set(x, X.data(), 0, ggml_nbytes(x));
+            for (int l = 0; l < LAYERS; l++) {
+                ggml_backend_tensor_set(ids[l], choice[l].data(), 0, ggml_nbytes(ids[l]));
+                for (int k = 0; k < 3; k++) {
+                    ggml_backend_tensor_set(maps[0][3*l + k], P[v][3*l + k].map_lo.data(), 0, N*sizeof(float));
+                    ggml_backend_tensor_set(maps[1][3*l + k], P[v][3*l + k].map_hi.data(), 0, N*sizeof(float));
+                }
+            }
+            if (v == 1 && r % 4 == 3) {
+                // experts may still be on their way then, which no later product of that graph asks for
+                left = (int) (rng() % ggml_graph_n_nodes(g));
+                stopped += ggml_backend_graph_compute(backend, g) == GGML_STATUS_ABORTED;
+                left = -1;
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            GGML_ASSERT(ggml_backend_graph_compute(backend, g) == GGML_STATUS_SUCCESS);
+            secs[v] += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            for (ggml_tensor * t : res) {
+                const size_t o = out[v].size();
+                out[v].resize(o + ggml_nbytes(t));
+                ggml_backend_tensor_get(t, out[v].data() + o, 0, ggml_nbytes(t));
+            }
+            ggml_backend_buffer_free(b);
+            ggml_free(c);
+        }
+        // a wrong place in a map would give rows of zeros on both sides: not here
+        double sum = 0;
+        for (size_t i = 0; i + 4 <= out[0].size(); i += 4) {
+            float f;
+            memcpy(&f, out[0].data() + i, 4);
+            sum += std::abs((double) f);
+        }
+        if (out[0] != out[1] || !(sum > 0) || !std::isfinite(sum)) {
+            if (bad++ < 5) {
+                printf("FAIL: graph %d with %d tokens: %s\n", r, T, out[0] != out[1] ? "other bits" : "no sensible output");
+            }
+        }
+    }
+    printf("%d of %d graphs differ, %d others were stopped; %.2f s in memory, %.2f s with reads\n", bad, graphs, stopped, secs[0], secs[1]);
+    for (ggml_backend_buffer_t b : weights) {
+        ggml_backend_buffer_free(b);
+    }
+    ggml_backend_free(backend);
+    ggml_free(cw);
+    munmap(const_cast<uint8_t *>(file), end);
+    close(fd);
+    unlink(path);
+    return bad != 0;
+}
+
+int main(int argc, char ** argv) {
+    if (argc == 5) {
+        return run(argv[1], atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
+    }
+    int bad = 0, n = 0;
+    // memory for a third of the experts, and for hardly more than those of one product
+    const std::pair<const char *, int> ways[] = { { "", 40 }, { "ORDER", 40 }, { "EARLY", 40 }, { "PROMPT", 40 }, { "OVERLAP", 40 }, { "AHEAD", 40 },
+        { "ORDER EARLY PROMPT", 40 }, { "", 5 }, { "PROMPT OVERLAP", 5 }, { "ORDER", 8 } };
+    for (const auto & [off, mib] : ways) {
+        std::string command;
+        std::istringstream words(off);
+        for (std::string w; words >> w;) {
+            command += "GGML_EXPERTS_TIER_" + w + "=0 ";
+        }
+        printf("off: %s\n", *off ? off : "nothing");
+        fflush(stdout);
+        command += std::string("'") + argv[0] + "' ./test-experts-tier.tmp " + std::to_string(mib) + " 210 4";
+        bad += system(command.c_str()) != 0;
+        n++;
+    }
+    printf("%d of %d ways failed\n", bad, n);
+    return bad != 0;
+}
+
+#else
+
+int main(void) {
+    printf("Linux only: nothing to test\n");
+    return 0;
+}
+
+#endif
