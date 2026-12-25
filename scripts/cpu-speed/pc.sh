@@ -17,6 +17,7 @@
 #   prof   base with prof.patch; far: rows with prof.patch and distance.patch: the time of each operation (GGML_FORK_PROF), the distances of the requests from the environment
 #   bar    rows with prof.patch and barrier.patch: the kind of barrier from the environment; own: rows with prof.patch, built without OpenMP; allp: all with prof.patch
 #   noomp  base, built without OpenMP: the threads are ggml's own
+#   thr    qwen4-default-threads 488031763: the number of threads that the programs choose by themselves
 # Steps:
 #   K. T-Qwen4, repacked: 48 generated tokens with 1 thread up to all hardware threads: rows, ask
 #   B. T-Qwen4, repacked: a prompt of 512 tokens and 64 generated ones; one thread a core and all hardware threads, and one for each large core where there are two kinds
@@ -28,6 +29,8 @@
 #   G. what the threads' waiting for each other costs, and threads on small cores: barrier.cpp, then generated tokens of T-Qwen4 with other barriers, free and bound to the large cores; about 10 minutes, STEPS="G H"
 #   W. T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones, one thread a large core: base and all, each as it is, with GOMP_SPINCOUNT=300000 ("spin": the threads wait awake for each other. GCC's OpenMP library
 #      lets them sleep at once on Intel's processors with two kinds of cores since version 14), bound to the large cores, and both; base without OpenMP, free and bound; about 15 minutes, STEPS="W"
+#   X. the same with two other programs that keep two processors busy: base, base with "spin", noomp, and the barriers of step G, not bound; about 10 minutes, STEPS="X"
+#   N. the number of threads that base and thr choose by themselves, and T-Qwen4 with it; about 5 minutes, STEPS="N"
 #   H. T-Qwen4, repacked, a prompt of 512 tokens: the time of each operation with the large cores and with all of them: allp
 #   and where the time of a generated token goes (STEPS="M P L", about 20 minutes):
 #   M. memory.cpp: what the threads get out of memory, without a model
@@ -41,6 +44,7 @@ SHA_share=88c0b7bee085f1b1cd05d5f31ce6d8e7eac30b9a
 SHA_block=51589542f5aefb954258bfeb0f76c9147f4a5e50
 SHA_all=ded7796581e40260c7506dbc4fcd5b266abdcbaf
 SHA_q8=4e575c48ed5049df9506e1c85fa5f25cdb75c727
+SHA_thr=488031763379e4dad7dfa3c8ab41a2c9db2b262b
 HERE=$(cd "$(dirname "$0")" && pwd)
 if [ -z "${STEPS:-}" ]; then STEPS="K B C Q D"; ! grep -q GenuineIntel /proc/cpuinfo || STEPS="B C D Q"; fi
 MODEL=${MODEL:-} PLE=${PLE:-} MODEL_8=${MODEL_8:-} MODEL_5=${MODEL_5:-} QUICK=${QUICK:-0} FAKE_BENCH=${FAKE_BENCH:-}
@@ -125,14 +129,16 @@ has P && want="$want prof far"
 has L && want="$want far"
 has W && want="$want all noomp"
 has G && want="$want bar own"
+has X && want="$want noomp bar own"
+has N && want="$want thr"
 has H && want="$want allp"
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
     tree $n || finish
-    if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench || finish; elif [ $n = base ]; then build base ggml || finish; else build $n ggml test-fork-repack || finish; fi
+    if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench || finish; elif [ $n = base ]; then build base ggml || finish; elif [ $n = thr ]; then build thr llama-bench || finish; else build $n ggml test-fork-repack || finish; fi
 done
 BENCH=${FAKE_BENCH:-$W/base/build/bin/llama-bench}
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
-    [ $n = base ] && continue
+    case $n in base|thr) continue ;; esac
     r=$(timeout 300 "$W/$n/build/bin/test-fork-repack" 2> /dev/null | tail -n 1); case "$r" in OK*) ;; *) bad "$n: test-fork-repack: $r" ;; esac
     log "$n: test-fork-repack: $r"
     [ -n "$FAKE_BENCH" ] || case "$(LD_LIBRARY_PATH="$W/$n/build/bin" ldd "$BENCH" 2>&1)" in *"$W/$n/build/bin/libggml-cpu.so"*) ;; *) bad "llama-bench does not load the library of $n" ;; esac
@@ -269,6 +275,27 @@ step_W() {
     # shellcheck disable=SC2086
     table W $names
 }
+step_X() {
+    log ""; log "== X. T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones, $ONE threads, beside two programs that keep two processors busy: tokens a second"
+    local names="base base_spin noomp bar_spin bar_flags bar_rounds own" r x a b
+    sh -c 'while :; do :; done' & a=$!; sh -c 'while :; do :; done' & b=$!
+    # shellcheck disable=SC2086
+    for r in $(rounds 4); do for x in $(order "$r" $names); do turn X "$r" "$x" "$ONE" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
+    kill $a $b; wait $a $b 2> /dev/null
+    # shellcheck disable=SC2086
+    table X $names
+}
+step_N() {
+    local x r b n
+    log ""; log "== N. the number of threads that llama-bench chooses by itself, and T-Qwen4, repacked, with it (a prompt of 512 tokens, 64 generated ones)"
+    for x in base thr; do log "$x: $("$W/$x/build/bin/llama-bench" --help 2>&1 | grep -E 'threads <n>' | tr -s ' ')"; done
+    for r in $(rounds 3); do for x in $(order "$r" base thr); do
+        b=$W/$x/build/bin/llama-bench; [ -z "$FAKE_BENCH" ] || b=$FAKE_BENCH
+        n=$("$W/$x/build/bin/llama-bench" --help 2>&1 | sed -n 's/.*threads <n>.*default: \([0-9]*\).*/\1/p')
+        late || LD_LIBRARY_PATH="$W/$x/build/bin" timeout 280 "$b" -m "$MODEL" -ngl 0 -t "${n:-1}" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1 -o csv 2> "$OUT/logs/last_N.err" < /dev/null | python3 -c 'import csv, sys
+for r in csv.DictReader(sys.stdin): print("%-5s round %s, %s threads, %s: %s" % (sys.argv[1], sys.argv[2], r["n_threads"], "prompt" if int(r["n_prompt"]) else "token", r["avg_ts"]))' "$x" "$r" | tee -a "$T"
+    done; done
+}
 step_H() {
     log ""; log "== H. T-Qwen4, repacked, a prompt of 512 tokens: the time of each operation"
     profile "prompt_large_cores_${ONE}_threads" allp "GGML_BARRIER=0 taskset -c $CPUS_HERE" -t "$ONE" -p 512 -n 0 -ub 512
@@ -296,7 +323,7 @@ for s in $STEPS; do
     late && break
     : > "$OUT/logs/turns_$s.txt"
     case $s in
-        K|B|C|D|P|L|U|G|H|W) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        K|B|C|D|P|L|U|G|H|W|X|N) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q) step_Q ;;
         M) step_M ;;
         *) bad "no step $s" ;;
