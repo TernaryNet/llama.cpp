@@ -147,8 +147,8 @@ def config(topk: int, window: int) -> dict:
 
 def vision_shapes(vc: dict) -> dict[str, tuple[int, ...]]:
     # the names and shapes of the vision tower, as the reference's own module has them
-    from transformers.models.glm_loop.configuration_glm_loop import GlmLoopVisionConfig
-    from transformers.models.glm_loop.modeling_glm_loop import GlmLoopVisionModel
+    from transformers.models.glm_loop.configuration_glm_loop import GlmLoopVisionConfig  # pyright: ignore[reportMissingImports]
+    from transformers.models.glm_loop.modeling_glm_loop import GlmLoopVisionModel  # pyright: ignore[reportMissingImports]
 
     with torch.device("meta"):
         m = GlmLoopVisionModel(GlmLoopVisionConfig(**vc))
@@ -301,7 +301,7 @@ def make(out: pathlib.Path, tok_dir: pathlib.Path, seed: int, topk: int, window:
     (out / "config.json").write_text(json.dumps(cfg, indent=2))
     for f in TOKENIZER_FILES:
         shutil.copy(tok_dir / f, out / f)
-    print(json.dumps({"out": str(out), "tensors": len(t), "fp8": fp8, "bytes": total}))
+    print(json.dumps({"out": str(out), "tensors": len(t), "fp8": fp8, "bytes": total}))  # noqa: NP100
 
 
 def main() -> None:

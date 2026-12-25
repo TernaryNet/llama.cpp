@@ -152,7 +152,7 @@ def main() -> int:
             g1.bias.copy_(b0)
 
     if a.negative == "no_topk":
-        from transformers.models.glm_loop.modeling_glm_loop import GlmLoopIndexer
+        from transformers.models.glm_loop.modeling_glm_loop import GlmLoopIndexer  # pyright: ignore[reportMissingImports]
 
         for m in lm.modules():
             if isinstance(m, GlmLoopIndexer):
@@ -178,7 +178,7 @@ def main() -> int:
             v, k = torch.sort(lp[i - 1], descending=True, stable=True)
             tops.append([[int(k[r]), float(v[r])] for r in range(a.top)])
         out_prompts.append({"id": p["id"], "ids": p["ids"], "top": tops})
-        print(json.dumps({"id": p["id"], "positions": n - 1}))
+        print(json.dumps({"id": p["id"], "positions": n - 1}))  # noqa: NP100
     (a.out / "readback.json").write_text(json.dumps({"prompts": out_prompts}))
     return 0
 

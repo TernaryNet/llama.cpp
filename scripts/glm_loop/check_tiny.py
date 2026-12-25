@@ -102,7 +102,7 @@ def main() -> int:
             per_prompt[p["id"]] = {"positions": len(kl_p), "kl_max": max(kl_p), "same_top": same_p}
     kl_mean = sum(kls) / len(kls)
     ok = kl_mean < a.kl_tol and same >= a.min_same_top * n_pos
-    print(json.dumps({
+    print(json.dumps({  # noqa: NP100
         "mode": "dump" if a.dump is not None else "readback",
         "positions": n_pos,
         "kl_mean": kl_mean,
