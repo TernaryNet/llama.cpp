@@ -4562,7 +4562,8 @@ static bool u27_1_is_grown(const struct ggml_tensor * cur) {
 static ggml::cpu::tensor_traits * plain_product(const struct ggml_tensor * op) {
     const ggml_tensor * w = op->src[0];
     const ggml_tensor * x = op->src[1];
-    if (w->ne[1] < ROWS || x->ne[3] != 1 || x->type != GGML_TYPE_F32) {
+    // (a device that takes a part of the rows' weights may get none of them: its sums are zeros)
+    if (w->ne[1] < ROWS || w->ne[0] == 0 || x->ne[3] != 1 || x->type != GGML_TYPE_F32) {
         return nullptr;
     }
     auto traits = [&](auto type, auto nparts, auto scale) -> ggml::cpu::tensor_traits * {
