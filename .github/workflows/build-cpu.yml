@@ -17,6 +17,36 @@ permissions:
   contents: read
 
 jobs:
+  ready:
+    if: ${{ inputs.script == 'ready' }}
+    name: ${{ matrix.set.name }}, ${{ matrix.build }}
+    runs-on: windows-2025
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        set: ${{ fromJSON(inputs.trees) }}
+        build: [native, avx512, avx2, sse42]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: kit
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.set.base }}
+          path: src
+          fetch-depth: 0
+      - name: Merge the ready pull requests
+        shell: bash
+        run: |
+          cd src
+          git config user.name scratch && git config user.email scratch@localhost
+          for p in ${{ matrix.set.pulls }}; do git fetch -q origin pull/$p/head && git merge -q --no-edit -m "with #$p" FETCH_HEAD || exit 1; done
+          git log --oneline -8 --first-parent
+      - name: Build and test
+        shell: pwsh
+        run: ./kit/bench/ready.ps1 ${{ matrix.build }}
+
   queue:
     if: ${{ inputs.script == 'queue' }}
     name: ${{ matrix.tree }}, ${{ matrix.build }}
@@ -40,7 +70,7 @@ jobs:
         run: ./kit/bench/queue.ps1 ${{ matrix.tree }} ${{ matrix.build }}
 
   msvc:
-    if: ${{ inputs.script != 'full' && inputs.script != 'threads' && inputs.script != 'queue' }}
+    if: ${{ inputs.script != 'full' && inputs.script != 'threads' && inputs.script != 'queue' && inputs.script != 'ready' }}
     name: ${{ inputs.script }} ${{ matrix.n }}
     runs-on: windows-2025
     timeout-minutes: 120
