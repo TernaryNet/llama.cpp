@@ -35,6 +35,9 @@
 #include "traits.h"
 #include "repack.h"
 #include "repack-fork.h"
+#if defined(__linux__)
+#include "experts-tier.h"
+#endif
 
 #include <cstddef>
 #include <cstdint>
@@ -830,6 +833,18 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
 
     int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
         GGML_LOG_DEBUG("%s: repack tensor %s with %s_16rows\n", __func__, t->name, ggml_type_name(t->type));
+#if defined(__linux__)
+        const ggml_tensor like = *t;
+        if (ggml::cpu::experts_tier::add(t, data, [this, like](const uint8_t * src, uint8_t * dst, int64_t nrows) {
+                    ggml_tensor part = like;
+                    part.ne[1] = nrows;
+                    part.ne[2] = 1;
+                    part.data  = dst;
+                    repack_tensor(td, &part, src, ggml_nbytes(&part));
+                })) {
+            return 0;
+        }
+#endif
         return repack_tensor(td, t, data, data_size);
     }
 
@@ -925,18 +940,21 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         }
         ggml_barrier(params->threadpool);
 
+#if defined(__linux__)
+        const auto * tier = ggml::cpu::experts_tier::find(src0);
+        if (tier) {
+            ggml::cpu::experts_tier::prepare(params, op);
+        }
+#endif
+
         const int64_t g0 = (params->ith*ngroup)/params->nth;
         const int64_t g1 = ((params->ith + 1)*ngroup)/params->nth;
         std::vector<const act_chunk *> acols;
         std::vector<float *> outs;
-        for (int64_t e = 0; e < n_as; e++) {
+        auto compute = [&](int64_t e, const uint8_t * w) {
             const int64_t cnt = counts[e];
-            if (cnt == 0 || g0 >= g1) {
-                continue;
-            }
             acols.resize(cnt);
             outs.resize(cnt);
-            const uint8_t * w = (const uint8_t *) src0->data + e*nb02;
             for (int64_t g = g0; g < g1; g++) {
                 for (int64_t k = 0; k < cnt; k++) {
                     const int32_t * sl = slots + 2*(e*cap + k);
@@ -945,6 +963,31 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                     outs[k]  = (float *) ((char *) dst->data + id*nb1 + t*nb2) + g*ROWS;
                 }
                 group_dot_n<NPARTS, FP16_SCALE>((int) cnt, w + g*ROWS*nb01, nsub, acols.data(), outs.data());
+            }
+        };
+#if defined(__linux__)
+        if (tier) {
+            // first what is there, then what is on its way
+            std::vector<int64_t> rest;
+            for (int64_t e = 0; e < n_as; e++) {
+                if (counts[e] == 0) {
+                    continue;
+                }
+                if (ggml::cpu::experts_tier::is_coming(tier, e)) {
+                    rest.push_back(e);
+                } else {
+                    compute(e, ggml::cpu::experts_tier::where(tier, e));
+                }
+            }
+            ggml::cpu::experts_tier::finish(params, tier, rest, [&](int64_t e) {
+                compute(e, ggml::cpu::experts_tier::where(tier, e));
+            });
+            return;
+        }
+#endif
+        for (int64_t e = 0; e < n_as; e++) {
+            if (counts[e] > 0 && g0 < g1) {
+                compute(e, (const uint8_t *) src0->data + e*nb02);
             }
         }
     }
