@@ -1,0 +1,94 @@
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 5eee1c037..d95605648 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -636,6 +636,57 @@ struct ggml_state {
+ 
+ static struct ggml_state g_state = {0};
+ 
++#ifdef GGML_USE_OPENMP
++// (for a measurement, one graph at a time: GGML_BARRIER=1 is a line for each thread, which the first one reads, 2 is in rounds, anything else is OpenMP's)
++#include <sched.h>
++struct bar_line { _Alignas(128) atomic_int v; };
++static struct bar_line bar_go, bar_arrived[GGML_MAX_N_THREADS], bar_stage[GGML_MAX_N_THREADS][10];
++static int bar_kind = -1;
++
++static void bar_reset(int i) {
++    atomic_store_explicit(&bar_arrived[i].v, 0, memory_order_relaxed);
++    for (int r = 0; r < 10; r++) {
++        atomic_store_explicit(&bar_stage[i][r].v, 0, memory_order_relaxed);
++    }
++    if (i == 0) {
++        atomic_store_explicit(&bar_go.v, 0, memory_order_relaxed);
++    }
++    #pragma omp barrier
++}
++
++static inline void bar_wait(struct bar_line * l, int g) {
++    for (long n = 1; atomic_load_explicit(&l->v, memory_order_acquire) < g; n++) {
++        if (n % (1 << 16) == 0) {
++            sched_yield();
++        }
++        ggml_thread_cpu_relax();
++    }
++}
++
++static void bar_own(int i, int n) {
++    const int g = atomic_load_explicit(&bar_arrived[i].v, memory_order_relaxed) + 1;
++    if (bar_kind == 2) {
++        atomic_store_explicit(&bar_arrived[i].v, g, memory_order_relaxed);
++        for (int r = 0; (1 << r) < n; r++) {
++            atomic_store_explicit(&bar_stage[(i + (1 << r)) % n][r].v, g, memory_order_release);
++            bar_wait(&bar_stage[i][r], g);
++        }
++        return;
++    }
++    if (i == 0) {
++        for (int k = 1; k < n; k++) {
++            bar_wait(&bar_arrived[k], g);
++        }
++    }
++    atomic_store_explicit(&bar_arrived[i].v, g, memory_order_release);
++    if (i == 0) {
++        atomic_store_explicit(&bar_go.v, g, memory_order_release);
++    } else {
++        bar_wait(&bar_go, g);
++    }
++}
++#endif
++
+ void ggml_barrier(struct ggml_threadpool * tp) {
+     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
+     if (n_threads == 1) {
+@@ -643,6 +694,10 @@ void ggml_barrier(struct ggml_threadpool * tp) {
+     }
+ 
+ #ifdef GGML_USE_OPENMP
++    if (bar_kind > 0) {
++        bar_own(omp_get_thread_num(), n_threads);
++        return;
++    }
+     #pragma omp barrier
+ #else
+     int n_passed = atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed);
+@@ -3766,6 +3821,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
+     }
+ 
+ #ifdef GGML_USE_OPENMP
++    if (bar_kind < 0) {
++        const char * k = getenv("GGML_BARRIER");
++        bar_kind = k != NULL ? atoi(k) : 0;
++    }
+     if (n_threads > 1) {
+         #pragma omp parallel num_threads(n_threads)
+         {
+@@ -3778,6 +3837,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
+ 
+             // Apply thread CPU mask and priority
+             int ith = omp_get_thread_num();
++            if (bar_kind > 0) {
++                bar_reset(ith);
++            }
+ 
+             ggml_thread_apply_priority(threadpool->prio);
+             if (ggml_thread_cpumask_is_valid(threadpool->workers[ith].cpumask)) {

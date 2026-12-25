@@ -15,6 +15,7 @@
 #   q8     cpu-repack-q8-q5 4e575c48e: rows, and Q8_0 and Q5_0 weights with the repack's kernels
 #   ask    rows with ask.patch: every core asks for dense weights before it needs them, not only Intel's
 #   prof   base with prof.patch; far: rows with prof.patch and distance.patch: the time of each operation (GGML_FORK_PROF), the distances of the requests from the environment
+#   bar    rows with prof.patch and barrier.patch: the kind of barrier from the environment; own: rows with prof.patch, built without OpenMP; allp: all with prof.patch
 # Steps:
 #   K. T-Qwen4, repacked: 48 generated tokens with 1 thread up to all hardware threads: rows, ask
 #   B. T-Qwen4, repacked: a prompt of 512 tokens and 64 generated ones; one thread a core and all hardware threads, and one for each large core where there are two kinds
@@ -23,6 +24,8 @@
 #   Q. an ordinary model, Qwen3-4B, in Q8_0 and in Q5_0: base, q8 repacked, q8 with --no-repack
 # Steps that are not among the usual ones
 #   U. T-Qwen4, repacked, a prompt of 2048 tokens taken 128, 256, 512 or 1024 at a time (-ub): base, all; about 10 minutes, STEPS="U"
+#   G. what the threads' waiting for each other costs, and threads on small cores: barrier.cpp, then generated tokens of T-Qwen4 with other barriers, free and bound to the large cores; about 10 minutes, STEPS="G H"
+#   H. T-Qwen4, repacked, a prompt of 512 tokens: the time of each operation with the large cores and with all of them: allp
 #   and where the time of a generated token goes (STEPS="M P L", about 20 minutes):
 #   M. memory.cpp: what the threads get out of memory, without a model
 #   P. T-Qwen4, repacked, generated tokens: the time of each operation, one thread a large core and one thread: prof, far
@@ -75,6 +78,7 @@ LARGE=${LARGE:-$LARGE_HERE}; [ "$LARGE" -ge "$CORES" ] && LARGE=0
 # the numbers of threads: the large cores if there are two kinds, all cores, all hardware threads
 TWO=$( { [ "$LARGE" -gt 0 ] && echo "$LARGE"; echo "$CORES"; echo "$NP"; } | sort -un | paste -sd,)
 ONE=${TWO%%,*}
+MASK=$(python3 -c 'import sys; print(hex(sum(1 << int(c) for c in sys.argv[1].split(","))))' "$CPUS_HERE")
 log "== cpu_speed_pc $(date -u +%FT%TZ): $NP hardware threads on $CORES cores$([ "$LARGE" -gt 0 ] && echo ", $LARGE of them large"); steps $STEPS; model ${MODEL##*/}"
 lscpu | grep -E 'Model name|L1d|L2|L3|MHz' | tr -s ' ' | tee -a "$T"
 for f in avx2 fma f16c avx_vnni avx512f avx512_vnni; do printf '%s %s  ' $f "$(grep -m1 -c -w $f /proc/cpuinfo || true)"; done | tee -a "$T"; log ""
@@ -85,16 +89,24 @@ log ""; log "== trees and builds"
 [ -d "$W/repo" ] || git init -q "$W/repo"
 tree() {  # <name>
     local v=SHA_$1 ps="" p
-    case $1 in ask) v=SHA_rows ps="ask.patch" ;; far) v=SHA_rows ps="prof.patch distance.patch" ;; prof) v=SHA_base ps="prof.patch" ;; esac
+    case $1 in
+        ask)  v=SHA_rows ps="ask.patch" ;;
+        far)  v=SHA_rows ps="prof.patch distance.patch" ;;
+        prof) v=SHA_base ps="prof.patch" ;;
+        bar)  v=SHA_rows ps="prof.patch barrier.patch" ;;
+        own)  v=SHA_rows ps="prof.patch" ;;
+        allp) v=SHA_all ps="prof.patch" ;;
+    esac
     local sha=${!v}
     [ -e "$W/$1/CMakeLists.txt" ] && return 0
     { git -C "$W/repo" fetch -q --depth 1 "$REPO" "$sha" && git -C "$W/repo" worktree add -q --detach "$W/$1" "$sha"; } 2>> "$OUT/logs/trees.txt" || { bad "no tree $1: $(tail -n 1 "$OUT/logs/trees.txt")"; return 1; }
     for p in $ps; do git -C "$W/$1" apply "$HERE/$p" 2>> "$OUT/logs/trees.txt" || { bad "$p does not apply"; rm -f "$W/$1/CMakeLists.txt"; return 1; }; done
 }
 build() {  # <name> <targets>
-    local n=$1; shift
+    local n=$1 f=""; shift
+    [ "$n" = own ] && f="-DGGML_OPENMP=OFF"
     # shellcheck disable=SC2086
-    { cmake -S "$W/$n" -B "$W/$n/build" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_EXAMPLES=OFF ${CMAKE_MORE:-} && timeout 1200 cmake --build "$W/$n/build" -j "$NP" --target "$@"; } > "$OUT/logs/build_$n.log" 2>&1 ||
+    { cmake -S "$W/$n" -B "$W/$n/build" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_EXAMPLES=OFF $f ${CMAKE_MORE:-} && timeout 1200 cmake --build "$W/$n/build" -j "$NP" --target "$@"; } > "$OUT/logs/build_$n.log" 2>&1 ||
         { bad "build of $n: $(grep -m 1 'error' "$OUT/logs/build_$n.log" | cut -c1-200)"; return 1; }
     log "built $n $(git -C "$W/$n" rev-parse --short=9 HEAD) $(date -u +%T); warnings: $(grep -c 'warning:' "$OUT/logs/build_$n.log")"
 }
@@ -107,6 +119,8 @@ has Q && want="$want rows q8"
 has U && want="$want all"
 has P && want="$want prof far"
 has L && want="$want far"
+has G && want="$want bar own"
+has H && want="$want allp"
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
     tree $n || finish
     if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench || finish; elif [ $n = base ]; then build base ggml || finish; else build $n ggml test-fork-repack || finish; fi
@@ -132,17 +146,18 @@ print(*(n if r % 2 == 0 else n[::-1]))' "$@"; }
 turn() {
     local s=$1 r=$2 x=$3 th=$4 m=$5; shift 5
     late && return 0
-    local e="GGML_AHEAD_NONE=0"
+    local e="GGML_AHEAD_NONE=0" b=""
+    case $x in *_bound) b="taskset -c $CPUS_HERE" ;; *_mask) set -- "$@" -C "$MASK" --cpu-strict 1 ;; esac
+    case $x in *_flags*) e="GGML_BARRIER=1" ;; *_rounds*) e="GGML_BARRIER=2" ;; esac
     case $x in
         far_off)  e="GGML_AHEAD_L1=0 GGML_AHEAD_L2=0" ;;
         far_both) e="GGML_AHEAD_BOTH=1" ;;
         far_4k)   e="GGML_AHEAD_BOTH=1 GGML_AHEAD_L1=4096 GGML_AHEAD_L2=16384" ;;
         far_8k)   e="GGML_AHEAD_BOTH=1 GGML_AHEAD_L1=8192 GGML_AHEAD_L2=32768" ;;
         far_huge) e="GLIBC_TUNABLES=glibc.malloc.hugetlb=1" ;;
-        far_bound) e="taskset -c $CPUS_HERE" ;;
     esac
     # shellcheck disable=SC2086
-    LD_LIBRARY_PATH="$W/${x%%_*}/build/bin" timeout 280 env $e "$BENCH" -m "$m" -ngl 0 -t "$th" "$@" -o csv 2> "$OUT/logs/last_$s.err" < /dev/null | python3 -c 'import csv, sys
+    LD_LIBRARY_PATH="$W/${x%%_*}/build/bin" timeout 280 env $e $b "$BENCH" -m "$m" -ngl 0 -t "$th" "$@" -o csv 2> "$OUT/logs/last_$s.err" < /dev/null | python3 -c 'import csv, sys
 for r in csv.DictReader(sys.stdin): print(sys.argv[1] + ("_ub" + r["n_ubatch"] if sys.argv[3] == "U" else ""), sys.argv[2], r["n_threads"], "prompt" if int(r["n_prompt"]) else "token", r["avg_ts"])' "$x" "$r" "$s" >> "$OUT/logs/turns_$s.txt"
     [ "${PIPESTATUS[0]}" = 0 ] || bad "step $s: $x, round $r: $(tail -n 1 "$OUT/logs/last_$s.err" | cut -c1-200)"
 }
@@ -216,6 +231,36 @@ step_P() {
         grep "FORK_PROF op" "$OUT/logs/prof_$x.$th.txt" | head -n 24 | cut -c1-120 | tee -a "$T"; grep "FORK_PROF w" "$OUT/logs/prof_$x.$th.txt" | head -n 14 | cut -c1-160 | tee -a "$T"
     done; done
 }
+# <name of the profile> <library> <llama-bench arguments>; what stands before the library is the environment
+profile() {
+    local o=$OUT/logs/prof_$1.txt n=$1 x=$2 e=$3; shift 3
+    late && return 0
+    # shellcheck disable=SC2086
+    GGML_FORK_PROF=1 LD_LIBRARY_PATH="$W/$x/build/bin" timeout 280 env $e "$BENCH" -m "$MODEL" -ngl 0 ${PLE:+--ple "$PLE"} --repack 1 "$@" -r 1 -o csv > /dev/null 2> "$o" < /dev/null || bad "profile $n"
+    log "$n"; grep "FORK_PROF [0-9]" "$o" | tee -a "$T"; grep "FORK_PROF op" "$o" | head -n 26 | cut -c1-120 | tee -a "$T"
+}
+step_G() {
+    log ""; log "== G. the threads' waiting for each other (barrier.cpp), then T-Qwen4, repacked, 48 generated tokens, $ONE threads: tokens a second"
+    g++ -O2 -march=native -fopenmp "$HERE/barrier.cpp" -o "$W/barrier" 2> "$OUT/logs/barrier.txt" || { bad "barrier.cpp: $(grep -m 1 error "$OUT/logs/barrier.txt")"; return; }
+    log "bound to processors $CPUS_HERE"; timeout 280 "$W/barrier" "$( { echo 2; echo 4; echo "$ONE"; } | awk -v n="$ONE" '$1 <= n' | sort -un | paste -sd,)" "$CPUS_HERE" | tee -a "$T"
+    log "not bound"; timeout 280 "$W/barrier" "$TWO" | sed '/^a line from/d' | tee -a "$T"
+    local names="bar bar_bound bar_mask bar_flags_bound bar_rounds_bound bar_rounds own own_bound" r x
+    # shellcheck disable=SC2086
+    for r in $(rounds 5); do for x in $(order "$r" $names); do turn G "$r" "$x" "$ONE" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 0 -n 48 -r 1; done; done
+    # shellcheck disable=SC2086
+    table G $names
+    log ""; log "the time of each operation, 48 generated tokens, $ONE threads"
+    profile token_openmp bar GGML_BARRIER=0 -t "$ONE" -p 0 -n 48
+    profile token_openmp_bound bar "GGML_BARRIER=0 taskset -c $CPUS_HERE" -t "$ONE" -p 0 -n 48
+    profile token_rounds_bound bar "GGML_BARRIER=2 taskset -c $CPUS_HERE" -t "$ONE" -p 0 -n 48
+    profile token_own_bound own "GGML_BARRIER=0 taskset -c $CPUS_HERE" -t "$ONE" -p 0 -n 48
+}
+step_H() {
+    log ""; log "== H. T-Qwen4, repacked, a prompt of 512 tokens: the time of each operation"
+    profile "prompt_large_cores_${ONE}_threads" allp "GGML_BARRIER=0 taskset -c $CPUS_HERE" -t "$ONE" -p 512 -n 0 -ub 512
+    [ "$CORES" = "$ONE" ] || profile "prompt_all_cores_${CORES}_threads" allp GGML_BARRIER=0 -t "$CORES" -p 512 -n 0 -ub 512
+    [ "$NP" = "$CORES" ] || profile "prompt_all_${NP}_threads" allp GGML_BARRIER=0 -t "$NP" -p 512 -n 0 -ub 512
+}
 step_L() {
     log ""; log "== L. T-Qwen4, repacked, 48 generated tokens, $ONE threads, requests at other distances: tokens a second"
     local names="far far_off far_both far_4k far_8k far_huge far_bound" r x
@@ -237,7 +282,7 @@ for s in $STEPS; do
     late && break
     : > "$OUT/logs/turns_$s.txt"
     case $s in
-        K|B|C|D|P|L|U) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        K|B|C|D|P|L|U|G|H) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q) step_Q ;;
         M) step_M ;;
         *) bad "no step $s" ;;
