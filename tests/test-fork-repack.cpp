@@ -1208,13 +1208,12 @@ int main(int argc, char ** argv) {
         { GGML_TYPE_Q8_0, 10240 }, { GGML_TYPE_Q8_0, 1536 }, { GGML_TYPE_Q8_0, 320 }, { GGML_TYPE_Q8_0, 128 },
     };
     int fails = 0, cases = 0, skips = 0;
+    const bool fork_repack = has_fork_repack(repack_buft);
     for (const auto & tc : types) {
-#if !defined(__x86_64__) && !defined(_M_X64) && !defined(__aarch64__)
-        // elsewhere upstream's own repack has them, or nothing has
-        if (upstream_type(tc.type)) {
+        // in a build without the fork's repack upstream's own has them, or nothing has
+        if (upstream_type(tc.type) && !fork_repack) {
             continue;
         }
-#endif
         int tf = 0, tn = 0;
         double worst = 0.0;
         auto record = [&](const char * what, const result & r) {
