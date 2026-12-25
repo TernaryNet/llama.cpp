@@ -70,7 +70,7 @@ jobs:
             -DGGML_NATIVE=OFF \
             -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod \
             -DLLAMA_FATAL_WARNINGS=ON
-          time cmake --build build --config Release -j $(nproc) --target test-fork-vec-dot test-fork-repack test-fork-decode
+          time cmake --build build --config Release -j $(nproc) --target test-fork-vec-dot test-fork-repack test-fork-decode test-fork-repack-gpu test-fork-repack-model
 
       - name: Test
         id: cmake_test

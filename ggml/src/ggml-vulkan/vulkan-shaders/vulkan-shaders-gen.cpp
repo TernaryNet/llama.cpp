@@ -84,6 +84,7 @@ const std::vector<std::string> type_names = {
     "t3_2",
     "u81_1",
     "t3_3",
+    "u27_2",
 };
 
 enum MatMulIdType {
@@ -258,7 +259,7 @@ bool is_iq_quant(const std::string& type_name) {
 // fork: the block types of fork_types.glsl
 bool is_fork_quant(const std::string& type_name) {
     return type_name == "p5_0" || type_name == "t3_1" || type_name == "p5_1" || type_name == "u9_1" || type_name == "u27_1" ||
-           type_name == "t3_2" || type_name == "u81_1" || type_name == "t3_3";
+           type_name == "t3_2" || type_name == "u81_1" || type_name == "t3_3" || type_name == "u27_2";
 }
 
 bool is_lut_quant(const std::string& type_name) {
@@ -884,8 +885,8 @@ void process_shaders() {
         if (tname != "f16" && tname != "bf16") {
             string_to_spv("dequant_" + tname, is_fork_quant(tname) ? "dequant_fork.comp" : "dequant_" + tname + ".comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float16_t"}}));
         }
-        // fork: the types whose scale is a half, as Q8_0
-        if (is_fork_quant(tname) && tname != "t3_2") {
+        // fork: three types whose scale is a half, as Q8_0 (measurement only)
+        if (tname == "p5_1" || tname == "u27_1" || tname == "u81_1") {
             string_to_spv("fork_to_q8_0_" + tname, "fork_to_q8_0.comp", merge_maps(base_dict, {{data_a_key, "1"}}));
         }
         // Fused dequant+transpose variant for FA quant-KV (per-head-contiguous f16 scratch).
@@ -895,6 +896,10 @@ void process_shaders() {
 
         shader = (tname == "f32" || tname == "f16" || tname == "bf16" || tname == "f8_e4m3") ? "get_rows.comp" : "get_rows_quant.comp";
 
+        if (tname == "u27_2") {
+            // only a repack buffer holds this block, and GET_ROWS never reads one
+            continue;
+        }
         if (tname == "f16") {
             string_to_spv("get_rows_" + tname, shader, merge_maps(base_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {data_a_key, "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float16_t"}, {"OPTIMIZATION_ERROR_WORKAROUND", "1"}}));
         } else {

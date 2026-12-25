@@ -297,6 +297,7 @@ FORK_DECODE(U27_1, block_u27_1, 4)
 FORK_DECODE(T3_2,  block_t3_2,  4)
 FORK_DECODE(U81_1, block_u81_1, 4)
 FORK_DECODE(T3_3,  block_t3_3,  2)
+FORK_DECODE(U27_2, block_u27_2, 4)
 #endif
 
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTQ2_0 {

@@ -1935,8 +1935,9 @@ static bool ggml_vk_mmq_use_sudot(const vk_device& device) {
     return device->integer_dot_mixed && !device->integer_dot_signed;
 }
 
-// fork: this fork's block types with the names of their shaders (vulkan-shaders/fork_types.glsl)
-#define FOR_EACH_FORK_TYPE(X) \
+// fork: this fork's block types with the names of their shaders (vulkan-shaders/fork_types.glsl). First the types that the
+// shaders read as they are in a file
+#define FOR_EACH_FORK_FILE_TYPE(X) \
     X(GGML_TYPE_P5_0,  p5_0)  \
     X(GGML_TYPE_T3_1,  t3_1)  \
     X(GGML_TYPE_P5_1,  p5_1)  \
@@ -1945,6 +1946,10 @@ static bool ggml_vk_mmq_use_sudot(const vk_device& device) {
     X(GGML_TYPE_T3_2,  t3_2)  \
     X(GGML_TYPE_U81_1, u81_1) \
     X(GGML_TYPE_T3_3,  t3_3)
+// these, and the types of a repack buffer
+#define FOR_EACH_FORK_TYPE(X) \
+    FOR_EACH_FORK_FILE_TYPE(X) \
+    X(GGML_TYPE_U27_2, u27_2)
 // as labels of a switch, as items of a list
 #define FORK_TYPE_CASE(TYPE, name) case TYPE:
 #define FORK_TYPE_ITEM(TYPE, name) TYPE,
@@ -2933,7 +2938,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             spec.push_back(device->subgroup_size);     // subgroup_size
             if (type != UINT32_MAX) {
                 spec.push_back(type);                  // MmTypeA
-                spec.push_back((uint32_t)ggml_type_size((ggml_type)type)); // MmABlockBytes
+                spec.push_back((uint32_t)ggml_type_size((ggml_type)type) * (type == GGML_TYPE_U27_2 ? 2 : 1)); // MmABlockBytes
             }
             return spec;
         };
@@ -4016,7 +4021,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_Q1_0], "get_rows_q1_0", get_rows_q1_0_len, get_rows_q1_0_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
 #define X_FORK(TYPE, name) \
     ggml_vk_create_pipeline(device, device->pipeline_get_rows[TYPE], "get_rows_" #name, get_rows_##name##_len, get_rows_##name##_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    FOR_EACH_FORK_TYPE(X_FORK)
+    FOR_EACH_FORK_FILE_TYPE(X_FORK)
 #undef X_FORK
     ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_Q2_0], "get_rows_q2_0", get_rows_q2_0_len, get_rows_q2_0_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_get_rows[GGML_TYPE_Q4_0], "get_rows_q4_0", get_rows_q4_0_len, get_rows_q4_0_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
@@ -4052,7 +4057,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_Q1_0], "get_rows_q1_0_f32", get_rows_q1_0_f32_len, get_rows_q1_0_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
 #define X_FORK(TYPE, name) \
     ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[TYPE], "get_rows_" #name "_f32", get_rows_##name##_f32_len, get_rows_##name##_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
-    FOR_EACH_FORK_TYPE(X_FORK)
+    FOR_EACH_FORK_FILE_TYPE(X_FORK)
 #undef X_FORK
     ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_Q2_0], "get_rows_q2_0_f32", get_rows_q2_0_f32_len, get_rows_q2_0_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_get_rows_f32[GGML_TYPE_Q4_0], "get_rows_q4_0_f32", get_rows_q4_0_f32_len, get_rows_q4_0_f32_data, "main", 3, sizeof(vk_op_binary_push_constants), {1024, 1, 1}, {}, 1);
@@ -6211,6 +6216,10 @@ vk_device ggml_vk_get_device(size_t idx) {
             /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_vk_reg(), idx),
             /* .context  = */ new ggml_backend_vk_buffer_type_context{ device->name, device },
         };
+        device->repack_buffer_type = device->buffer_type;
+        device->repack_buffer_type.context = new ggml_backend_vk_buffer_type_context{ device->name + "_REPACK", device, true };
+        device->extra_buffer_types[0] = &device->repack_buffer_type;
+        device->extra_buffer_types[1] = nullptr;
 
         device->idx = idx;
 
@@ -8301,7 +8310,8 @@ static bool ggml_vk_mat_vec_folds_weight_scale(const ggml_tensor * scale, bool s
 
 static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx, bool swap_inputs = false) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
-    const ggml_tensor * src0 = dst->src[swap_inputs ? 1 : 0];
+    ggml_tensor repacked;
+    const ggml_tensor * src0 = ggml_vk_repack_view(dst->src[swap_inputs ? 1 : 0], repacked);
     const ggml_tensor * src1 = dst->src[swap_inputs ? 0 : 1];
 
     VK_LOG_DEBUG("ggml_vk_mul_mat_vec_q_f16((" << src0 << ", name=" << src0->name << ", type=" << src0->type << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
@@ -8796,7 +8806,8 @@ bool ggml_vk_can_use_fwht(const ggml_backend_vk_context * ctx, const ggml_tensor
 
 // fork: the type to which a product converts its operand in prealloc_y, GGML_TYPE_COUNT if it reads the operand as it is
 static ggml_type ggml_vk_mul_mat_y_type(ggml_backend_vk_context * ctx, const ggml_tensor * node) {
-    const ggml_tensor * src0 = node->src[0];
+    ggml_tensor repacked;
+    const ggml_tensor * src0 = ggml_vk_repack_view(node->src[0], repacked);
     const ggml_tensor * src1 = node->src[1];
     const bool     mul_mat_id = node->op == GGML_OP_MUL_MAT_ID;
     const uint32_t n          = mul_mat_id ? src1->ne[2] : src1->ne[1];
@@ -9237,7 +9248,8 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
 
 void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
-    ggml_tensor * src0 = dst->src[0];
+    ggml_tensor repacked;
+    ggml_tensor * src0 = ggml_vk_repack_view(dst->src[0], repacked);
     ggml_tensor * src1 = dst->src[1];
     VK_LOG_DEBUG("ggml_vk_mul_mat(" << src0 << ", " << src1 << ", " << dst << ")");
 
@@ -9694,7 +9706,8 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
 static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
-    ggml_tensor * src0 = dst->src[0];
+    ggml_tensor repacked;
+    ggml_tensor * src0 = ggml_vk_repack_view(dst->src[0], repacked);
     ggml_tensor * src1 = dst->src[1];
     ggml_tensor * ids = dst->src[2];
     VK_LOG_DEBUG("ggml_vk_mul_mat_vec_id_q_f16((" << src0 << ", name=" << src0->name << ", type=" << src0->type << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
@@ -9955,7 +9968,8 @@ bool ggml_vk_use_mul_mat_vec_id(const struct ggml_cgraph * cgraph, int node_idx)
 
 void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
-    ggml_tensor * src0 = dst->src[0];
+    ggml_tensor repacked;
+    ggml_tensor * src0 = ggml_vk_repack_view(dst->src[0], repacked);
     ggml_tensor * src1 = dst->src[1];
     ggml_tensor * src2 = dst->src[2];
     VK_LOG_DEBUG("ggml_vk_mul_mat_id(" << src0 << ", " << src1 << ", " << src2 << ", " << dst << ")");
@@ -15910,7 +15924,7 @@ bool ggml_backend_vk_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_
         return true;
     }
 
-    if (ggml_backend_buffer_is_vk(src->buffer)) {
+    if (ggml_backend_buffer_is_vk(src->buffer) && !ggml_vk_in_repack_buffer(src)) {
         ggml_backend_vk_buffer_context * src_buf_ctx = (ggml_backend_vk_buffer_context *)src->buffer->context;
         ggml_backend_vk_buffer_context * dst_buf_ctx = (ggml_backend_vk_buffer_context *)dst->buffer->context;
 
@@ -15958,7 +15972,7 @@ void ggml_backend_vk_buffer_get_tensor_n(ggml_backend_buffer_t buffer, const ggm
 bool ggml_backend_vk_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, const ggml_tensor * const * srcs, ggml_tensor * const * dsts, size_t n_tensors) {
     VK_LOG_DEBUG("ggml_backend_vk_buffer_cpy_tensor_n(" << buffer << ", " << n_tensors << ")");
     for (size_t i = 0; i < n_tensors; i++) {
-        if (!ggml_backend_buffer_is_vk(srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer)) {
+        if (!ggml_backend_buffer_is_vk(srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer) || ggml_vk_in_repack_buffer(srcs[i])) {
             return false;
         }
     }
@@ -16001,7 +16015,7 @@ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buff
 
     ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(dev_buffer), ctx->name);
 
-    return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
+    return ggml_backend_buffer_init(buft, ctx->repack ? ggml_backend_vk_repack_buffer_interface : ggml_backend_vk_buffer_interface, bufctx, size);
 }
 
 size_t ggml_backend_vk_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
@@ -16015,9 +16029,8 @@ size_t ggml_backend_vk_buffer_type_get_max_size(ggml_backend_buffer_type_t buft)
 }
 
 size_t ggml_backend_vk_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
-    return ggml_nbytes(tensor);
-
-    UNUSED(buft);
+    ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
+    return ctx->repack ? ggml_vk_repack_alloc_size(tensor) : ggml_nbytes(tensor);
 }
 
 ggml_backend_buffer_type_t ggml_backend_vk_buffer_type(size_t dev_num) {
@@ -16246,7 +16259,7 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
         return true;
     }
 
-    if (dst->buffer->buft != ggml_backend_vk_get_default_buffer_type(backend_dst)) {
+    if (dst->buffer->buft != ggml_backend_vk_get_default_buffer_type(backend_dst) || ggml_vk_in_repack_buffer(src)) {
         return false;
     }
 
@@ -16516,7 +16529,9 @@ static bool ggml_vk_can_fuse_mul_mat_scale(const struct ggml_cgraph * cgraph, in
     }
     const ggml_tensor * mul   = cgraph->nodes[node_idx];
     const ggml_tensor * scale = cgraph->nodes[node_idx + 1];
-    return ggml_vk_is_fork_type(mul->src[0]->type) && mul->src[2] == nullptr && ggml_nrows(mul) == 1 && mul->type == GGML_TYPE_F32 &&
+    // the type in the shader: a repacked weight can be of a stock type, and the stock shaders have no such scale
+    ggml_tensor repacked;
+    return ggml_vk_is_fork_type(ggml_vk_repack_view(mul->src[0], repacked)->type) && mul->src[2] == nullptr && ggml_nrows(mul) == 1 && mul->type == GGML_TYPE_F32 &&
            scale->type == GGML_TYPE_F32 && scale->view_src == nullptr && ggml_get_op_params_f32(scale, 1) == 0.0f;
 }
 
@@ -16587,7 +16602,8 @@ static bool ggml_vk_can_fuse_expert_stacks(ggml_backend_vk_context * ctx, const 
     for (const ggml_tensor * mul : { sum->src[0], sum->src[1] }) {
         const ggml_tensor * experts = mul->src[0];
         const ggml_tensor * x       = mul->src[1];
-        if (!ggml_vk_is_fork_type(experts->type) || !ggml_is_contiguous(experts) || x->type != GGML_TYPE_F32 || !ggml_vk_dim01_contiguous(x) ||
+        if (!ggml_vk_is_fork_type(experts->type) || ggml_vk_in_repack_buffer(experts) || !ggml_is_contiguous(experts) ||
+            x->type != GGML_TYPE_F32 || !ggml_vk_dim01_contiguous(x) ||
             mul->src[3] != nullptr || !ggml_are_same_shape(mul, sum) || ggml_vk_use_mul_mat_vec_id(mul) ||
             ggml_vk_get_mul_mat_mat_pipeline_map(ctx, experts->type, x->type, ggml_prec_get_acc(mul), true) == nullptr) {
             return false;
@@ -18908,7 +18924,7 @@ static ggml_backend_t ggml_backend_vk_device_init(ggml_backend_dev_t dev, const 
     return ggml_backend_vk_init(ctx->device);
 }
 
-static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+static bool ggml_vk_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
     const vk_device& device = ggml_vk_get_device(ctx->device);
 
@@ -19176,7 +19192,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     case GGML_TYPE_NVFP4:
                     case GGML_TYPE_TQ1_0:
                     case GGML_TYPE_TQ2_0:
-                    FOR_EACH_FORK_TYPE(FORK_TYPE_CASE)
+                    FOR_EACH_FORK_FILE_TYPE(FORK_TYPE_CASE)
                     case GGML_TYPE_F8_E4M3:
                     case GGML_TYPE_I32:
                         return true;
@@ -19635,6 +19651,27 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
     UNUSED(dev);
 }
 
+// fork: a repack buffer's weights are read by MUL_MAT and MUL_MAT_ID only, as the type they have there
+static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
+    if (ggml_op_is_empty(op->op)) {
+        return ggml_vk_supports_op(dev, op);
+    }
+    const bool mul_mat = op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID;
+    for (int i = mul_mat ? 1 : 0; i < GGML_MAX_SRC; i++) {
+        if (op->src[i] && ggml_vk_in_repack_buffer(op->src[i])) {
+            return false;
+        }
+    }
+    if (mul_mat && ggml_vk_in_repack_buffer(op->src[0])) {
+        ggml_tensor repacked;
+        ggml_tensor op_repacked = *op;
+        op_repacked.src[0] = ggml_vk_repack_view(op->src[0], repacked);
+        return op_repacked.src[0] && ggml_vk_supports_op(dev, &op_repacked);
+    }
+    // the shaders of this type read the repacked layout only
+    return !(mul_mat && op->src[0]->type == GGML_TYPE_U27_2) && ggml_vk_supports_op(dev, op);
+}
+
 static bool ggml_backend_vk_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
     if (buft->iface.get_name != ggml_backend_vk_buffer_type_name) {
         return false;
@@ -19809,8 +19846,17 @@ static ggml_backend_dev_t ggml_backend_vk_reg_get_device(ggml_backend_reg_t reg,
     return devices[device];
 }
 
+static ggml_backend_buffer_type_t * ggml_backend_vk_device_get_extra_bufts(ggml_backend_dev_t dev) {
+    ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
+    return ggml_vk_get_device(ctx->device)->extra_buffer_types;
+}
+
 static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     UNUSED(reg);
+    if (strcmp(name, "ggml_backend_dev_get_extra_bufts") == 0) {
+        ggml_backend_dev_get_extra_bufts_t fct = ggml_backend_vk_device_get_extra_bufts;
+        return (void *) fct;
+    }
 #if !defined(_WIN32)
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *) ggml_backend_vk_comm_init;

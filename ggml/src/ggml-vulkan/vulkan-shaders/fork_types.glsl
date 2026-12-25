@@ -14,7 +14,8 @@
 // This file is included without a condition and guards itself: the build records the includes of one variant of a shader only,
 // and would miss a change of a file that this variant does not include.
 #if defined(MULMAT_QUANT) || defined(DATA_A_P5_0) || defined(DATA_A_T3_1) || defined(DATA_A_P5_1) || defined(DATA_A_U9_1) || \
-    defined(DATA_A_U27_1) || defined(DATA_A_T3_2) || defined(DATA_A_U81_1) || defined(DATA_A_T3_3)
+    defined(DATA_A_U27_1) || defined(DATA_A_T3_2) || defined(DATA_A_U81_1) || defined(DATA_A_T3_3) || \
+    defined(DATA_A_U27_2)
 
 // A byte b holds digits of base B: digit n is ((b B^n) % 256) B / 256. Four such bytes are decoded at once, the lanes 0..3 of
 // an int (four weights). x: (b B^n) % 256 of the lanes 0, 2 (x.x) and 1, 3 (x.y), 16 bits a lane.
@@ -370,6 +371,29 @@ uvec2 p5_0_lanes(const uint b, const uint m) {
     } }
 #define P5_0_UNPACK(BLK, C, Q) { uint sum[8]; P5_0_SUMS(BLK, C, sum) fork_signed_chunk(sum, P5_0_OFFSET, Q); }
 
+// ---- 5-bit codes in groups: U27_1 and U27_2 as a repack buffer holds them (ggml-vulkan-repack.cpp), the codes + 13 (0..26) of
+// 256 weights and their two scales. Weight 32c + 4i + k (chunk c: 0..7): the low 4 bits of its code at bit 8k + 4 (i % 2) of
+// w[5c + i / 2], the fifth bit at bit 8k + i of w[5c + 4]. The scale of the weights 0..127 is the low half of w[40].
+#define QUANT_K_U27_2 256
+struct block_u27_2
+{
+    uint32_t w[41];
+};
+// The codes + 13 of int i, a byte a lane. lo: w[5c + i / 2]; hi: w[5c + 4].
+uint u27_2_lanes(const uint lo, const uint hi, const uint i) {
+    return ((lo >> (4u * (i & 1u))) & 0x0F0F0F0Fu) | ((i < 5u ? hi << (4u - i) : hi >> (i - 4u)) & 0x10101010u);
+}
+#define U27_2_CODES(BLK, J) \
+    fork_signed(u27_2_lanes(BLK.w[5u * ((J) >> 3u) + (((J) & 7u) >> 1u)], BLK.w[5u * ((J) >> 3u) + 4u], (J) & 7u), 13u)
+#define U27_2_SCALE(BLK, J) unpackHalf2x16(BLK.w[40])[(J) >> 5u]
+#define U27_2_OFFSET 13u
+#define U27_2_SUMS(BLK, C, SUM) { \
+    const uint hi = BLK.w[5u * (C) + 4u]; \
+    [[unroll]] for (uint i = 0; i < 8; ++i) { \
+        SUM[i] = u27_2_lanes(BLK.w[5u * (C) + (i >> 1u)], hi, i); \
+    } }
+#define U27_2_UNPACK(BLK, C, Q) { uint sum[8]; U27_2_SUMS(BLK, C, sum) fork_signed_chunk(sum, U27_2_OFFSET, Q); }
+
 // ---- the type of source 0 in a shader for one type
 #if defined(DATA_A_P5_0)
 #define QUANT_K QUANT_K_P5_0
@@ -402,6 +426,12 @@ uvec2 p5_0_lanes(const uint b, const uint m) {
 #define FORK_SCALE(BLK, J) P5_1_SCALE(BLK, J)
 #define FORK_SCALE_BITS(BLK) P5_1_SCALE_BITS(BLK)
 #define FORK_UNPACK(BLK, C, Q) P5_1_UNPACK(BLK, C, Q)
+#elif defined(DATA_A_U27_2)
+#define QUANT_K QUANT_K_U27_2
+#define A_TYPE block_u27_2
+#define FORK_CODES(BLK, J) U27_2_CODES(BLK, J)
+#define FORK_SCALE(BLK, J) U27_2_SCALE(BLK, J)
+#define FORK_UNPACK(BLK, C, Q) U27_2_UNPACK(BLK, C, Q)
 #elif defined(DATA_A_U27_1)
 #define QUANT_K QUANT_K_U27_1
 #define A_TYPE block_u27_1

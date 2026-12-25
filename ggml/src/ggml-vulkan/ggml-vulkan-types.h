@@ -330,6 +330,7 @@ typedef std::weak_ptr<vk_buffer_struct> vk_buffer_ref;
 struct ggml_backend_vk_buffer_type_context {
     std::string name;
     vk_device device;
+    bool repack = false; // fork: ggml-vulkan-repack.cpp
 };
 
 struct vk_command_buffer {
@@ -1175,6 +1176,10 @@ struct vk_device_struct {
     vk_buffer iq_grid_buf;
 
     ggml_backend_buffer_type buffer_type;
+
+    // fork: ggml-vulkan-repack.cpp; the list ends with a null pointer
+    ggml_backend_buffer_type repack_buffer_type;
+    ggml_backend_buffer_type_t extra_buffer_types[2];
 
     bool disable_fusion;
     std::atomic<bool> fusion_stats_enabled {false};

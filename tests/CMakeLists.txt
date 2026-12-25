@@ -232,6 +232,10 @@ endif()
 llama_build(test-llama-archs.cpp)
 llama_build(fork-gpu-speed.cpp)
 llama_build(fork-model-check.cpp)
+if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+    # reads the buffers of a model's tensors
+    llama_build_and_test(test-fork-repack-model.cpp  LABEL "main behavior")
+endif()
 
 if (GGML_CPU AND (NOT WIN32 OR NOT BUILD_SHARED_LIBS))
     llama_build(test-fp8.cpp)
@@ -404,6 +408,7 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_build_and_test(test-fork-vec-dot.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-fork-repack.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-fork-decode.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-fork-repack-gpu.cpp  LABEL "main behavior"  LINK ggml)
     if (NOT WIN32)
         # a view the repack refuses must stop at the CPU backend's assert, not run on the plain kernel (a child run
         # aborts)
