@@ -82,7 +82,7 @@
 // single precision, causal masks with and without earlier context and with hidden keys, no mask, a mask for each head, a
 // bias, keys through kv_rows, sinks, fewer key heads than query heads, several sequences, a logit soft cap, and head
 // sizes that are and are not a whole number of vectors of each width. A key that is hidden from a query must not touch
-// its output, whatever the key holds.
+// its output, whatever the key holds. The weights of the softmax are compared one by one, for scores that are exact.
 //
 // TANH and SIGMOID of single-precision rows take a vector form where the build has one, so their last bits are the
 // build's. They must be within a few ulp of the exact functions (compared with double precision over the range where a
@@ -1838,6 +1838,7 @@ enum {
     FA_ROWS  = 16, // kv_rows: the keys are rows of a cache that the sequences share, every seventh one is padding (no row)
     FA_SAME  = 32, // k is also v
     FA_SHARP = 64, // scores of up to thousands: the softmax overflows unless it starts from their maximum
+    FA_APART = 128, // q, k and v are permuted views: the rows of a head lie the other heads' rows apart
 };
 
 struct fa_case {
@@ -1873,8 +1874,8 @@ struct fa_case {
         std::string res = format("flash_attn %s D=%lld H=%lld Hkv=%lld N=%lld NKV=%lld B=%lld kv=%s mask=%d softcap=%g",
                 what, (long long) D, (long long) H, (long long) Hkv, (long long) N, (long long) NKV, (long long) B,
                 f16 ? "f16" : "f32", mask, (double) softcap);
-        const char * names[] = { " heads", " alibi", " bias", " sinks", " rows", " same", " sharp" };
-        for (int i = 0; i < 7; i++) {
+        const char * names[] = { " heads", " alibi", " bias", " sinks", " rows", " same", " sharp", " apart" };
+        for (int i = 0; i < 8; i++) {
             res += with & (1 << i) ? names[i] : "";
         }
         return res;
@@ -1952,6 +1953,22 @@ static std::vector<float> fa_run(const fa_case & c, int nth, int64_t iq0 = 0, in
         }
         return res;
     };
+    // a tensor [D, n1, n2, n3] with these values, or a view of [D, n2, n1, n3] that shows it
+    auto values = [&](const std::vector<float> & x, ggml_type type, int64_t n1, int64_t n2, int64_t n3) {
+        const bool apart = c.with & FA_APART;
+        std::vector<float> y(x);
+        for (int64_t i = 0; apart && i < n1*n2*n3; i++) {
+            const int64_t i1 = i % n1, i2 = i/n1 % n2, i3 = i/n1/n2;
+            memcpy(y.data() + c.D*(i2 + n2*(i1 + n1*i3)), x.data() + c.D*i, c.D*sizeof(float));
+        }
+        ggml_tensor * t = ggml_new_tensor_4d(g.ctx, type, c.D, apart ? n2 : n1, apart ? n1 : n2, n3);
+        if (type == GGML_TYPE_F16) {
+            ggml_fp32_to_fp16_row(y.data(), (ggml_fp16_t *) t->data, (int64_t) y.size());
+        } else {
+            memcpy(t->data, y.data(), y.size()*sizeof(float));
+        }
+        return apart ? ggml_permute(g.ctx, t, 0, 2, 1, 3) : t;
+    };
     // k or v with rows of NaN behind the others
     auto kv = [&](const std::vector<float> & x) {
         std::vector<float> y;
@@ -1959,15 +1976,10 @@ static std::vector<float> fa_run(const fa_case & c, int nth, int64_t iq0 = 0, in
             y.insert(y.end(), x.begin() + c.D*c.n_rows()*i, x.begin() + c.D*c.n_rows()*(i + 1));
             y.insert(y.end(), c.D*(n_rows - c.n_rows()), NAN);
         }
-        if (!c.f16) {
-            return g.tensor(y, c.D, n_rows, c.Hkv, c.n_kv_seq());
-        }
-        ggml_tensor * t = ggml_new_tensor_4d(g.ctx, GGML_TYPE_F16, c.D, n_rows, c.Hkv, c.n_kv_seq());
-        ggml_fp32_to_fp16_row(y.data(), (ggml_fp16_t *) t->data, (int64_t) y.size());
-        return t;
+        return values(y, c.f16 ? GGML_TYPE_F16 : GGML_TYPE_F32, n_rows, c.Hkv, c.n_kv_seq());
     };
 
-    ggml_tensor * q = g.tensor(rows_of(c.q, c.D, c.H, c.B), c.D, n, c.H, c.B);
+    ggml_tensor * q = values(rows_of(c.q, c.D, c.H, c.B), GGML_TYPE_F32, n, c.H, c.B);
     ggml_tensor * k = kv(c.k);
     ggml_tensor * v = c.with & FA_SAME ? k : kv(c.v);
 
@@ -2081,6 +2093,8 @@ static std::vector<double> fa_reference(const fa_case & c) {
     }
     return out;
 }
+
+static double fa_weights_error = 0.0; // the largest relative error of a weight
 
 static void test_flash_attn(int64_t D, int64_t H, int64_t Hkv, int64_t N, int64_t NKV, int64_t B, bool f16, int mask, float softcap, int with = 0) {
     fa_case c = { D, H, Hkv, N, NKV, B, f16, mask, softcap, with, {}, {}, {} };
@@ -2805,6 +2819,35 @@ static void test_flash_attn_empty(bool f16, bool rows, int64_t H, int64_t Hkv, i
         check(g.run(out, nth).size() == (size_t) (D*H*N*B), format("flash_attn %s%s heads=%d/%d tokens=%d cells=%d streams=%d threads=%d: an empty node",
                 ggml_type_name(type), rows ? " kv_rows" : "", (int) H, (int) Hkv, (int) N, (int) NKV, (int) B, nth));
     }
+// The weights of the softmax one by one: every score, a multiple of 1/512, and every difference of two of them is exact on every
+// build (one element of a row, times powers of two), the values are rows of zeros with a single one, and each output is the sum of
+// a few weights. The largest score comes late, so that the sums before it are scaled, and some scores are below any that counts.
+static void test_flash_attn_weights(int64_t NKV, int mask, float spread) {
+    const int64_t D = 64;
+    fa_case c = { D, 1, 1, 3, NKV, 1, false, mask, 0.0f, 0, {}, {}, {} };
+    c.q.assign(D*c.N, 0.0f);
+    c.k.assign(D*NKV, 0.0f);
+    c.v.assign(D*NKV, 0.0f);
+    for (int64_t iq = 0; iq < c.N; iq++) {
+        c.q[D*iq] = iq == 1 ? 0.5f : 1.0f;
+    }
+    for (int64_t ik = 0; ik < NKV; ik++) {
+        const double u = ik*0.6180339887498949;
+        c.k[D*ik]          = (float) (rint(32.0*(spread*(u - floor(u)) + 8.0*ik/NKV))/32.0); // (the scale is 1/8)
+        c.v[D*ik + ik % D] = 1.0f;
+    }
+    case_begin(c.name("weights"));
+
+    const std::vector<float>  out = fa_run(c, 1);
+    const std::vector<double> ref = fa_reference(c);
+    double worst = 0.0;
+    for (size_t i = 0; i < ref.size(); i++) {
+        if (ref[i] > 1e-30) {
+            worst = std::max(worst, fabs(out[i]/ref[i] - 1.0));
+        }
+    }
+    fa_weights_error = std::max(fa_weights_error, worst);
+    check(worst < 1e-6, c.name("error of the weights") + format(" spread=%g error=%.2e", (double) spread, worst));
 }
 
 int main(int argc, char ** argv) {
@@ -3058,6 +3101,33 @@ int main(int argc, char ** argv) {
     test_flash_attn( 72, 16, 1, 16,  700, 1, true,  4, 0.0f);
     // the first queries see one key, two keys, ...: every score of some rows is far below 0
     test_flash_attn( 64, 8, 2,  12,   12, 1, true,  1, 0.0f, FA_SHARP);
+    // without a mask: any number of queries, heads that need padding, keys that end inside a tile of 64 cells
+    for (int64_t n : { 1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 17, 24, 29, 31, 47, 59, 60, 61, 70 }) {
+        test_flash_attn(n % 2 ? 72 : 80, 2, 2, n, 40 + 7*n, 1, n % 3 != 0, 0, 0.0f, FA_APART);
+    }
+    test_flash_attn( 72, 16, 16, 64,   64, 1, true,  0, 0.0f, FA_APART);
+    test_flash_attn( 44, 3, 3,  33,  129, 1, true,  0, 0.0f);
+    test_flash_attn( 52, 4, 2,  21,   63, 2, false, 0, 0.0f, FA_APART | FA_SINKS);
+    test_flash_attn( 20, 2, 1,   9,    5, 1, true,  0, 0.0f, FA_SAME);
+    test_flash_attn(128, 6, 2,   1,  200, 1, true,  0, 0.0f);
+    test_flash_attn(256, 4, 1,  10,  260, 1, true,  0, 0.0f, FA_APART);
+    test_flash_attn( 36, 2, 2,  40,  100, 1, true,  0, 3.0f, FA_APART);
+    test_flash_attn( 64, 4, 2,  25,   70, 2, false, 0, 2.0f, FA_SINKS);
+    test_flash_attn( 72, 4, 4,  30,  300, 1, true,  0, 0.0f, FA_APART | FA_SHARP);
+    // (more queries than a thread takes at once)
+    test_flash_attn( 32, 1, 1, 500,  130, 1, true,  0, 0.0f, FA_APART);
+    test_flash_attn( 24, 2, 2, 1100, 70, 1, false, 0, 0.0f);
+    test_flash_attn( 40, 6, 2, 170,   90, 1, true,  0, 0.0f, FA_APART);
+    // the weights of the softmax, with and without a mask
+    for (int mask : { 0, 1 }) {
+        for (float spread : { 8.0f, 60.0f, 500.0f, 1200.0f }) {
+            test_flash_attn_weights( 64, mask, spread);
+            test_flash_attn_weights(150, mask, spread);
+        }
+    }
+    // with a mask, the heads apart
+    test_flash_attn( 72, 4, 2,  33,  150, 1, true,  1, 0.0f, FA_APART);
+    test_flash_attn( 64, 4, 1,   3,  500, 2, false, 3, 0.0f, FA_APART);
 
     for (ggml_op op : { GGML_OP_ADD, GGML_OP_SUB, GGML_OP_MUL, GGML_OP_DIV }) {
         for (int64_t n0 : { 1, 3, 8, 17, 100, 2048 }) {
@@ -3228,6 +3298,7 @@ int main(int argc, char ** argv) {
         printf("DIV: at most %.2f ulp from the rounded quotient\n", div_ulps);
 #endif
         printf("TANH: at most %.2f ulp from the exact value, SIGMOID: %.2f, SWIGLU_CLAMP: %.2f\n", unary_ulps[0], unary_ulps[1], swiglu_ulps);
+        printf("weights of FLASH_ATTN_EXT: at most %.1e off\n", fa_weights_error);
     }
 
     if (n_fail == 0) {
