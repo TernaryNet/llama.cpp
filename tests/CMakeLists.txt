@@ -400,6 +400,7 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_build_and_test(test-quantize-fns.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-fork-vec-dot.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-fork-repack.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-repack-experts.cpp  LABEL "main behavior"  LINK ggml)
     if (NOT WIN32)
         # a view the repack refuses must stop at the CPU backend's assert, not run on the plain kernel (a child run
         # aborts)
