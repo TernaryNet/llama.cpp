@@ -1,0 +1,607 @@
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 0fe1c7405e14..77be8cb0569b 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -125,13 +125,16 @@ struct common_sampler {
+     // for rejection sampling; independent of the draft, or the target distribution is not preserved
+     std::mt19937 rng;
+ 
++    // k of the chain's top-k when every sampler before it is a no-op, else 0
++    int32_t top_k_first = 0;
++
+     void reset() {
+         prev.clear();
+ 
+         llama_sampler_reset(chain);
+     }
+ 
+-    void set_logits(struct llama_context * ctx, int idx) {
++    void set_logits(struct llama_context * ctx, int idx, int32_t top_k = 0) {
+         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
+         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
+         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
+@@ -156,6 +159,12 @@ struct common_sampler {
+         } else {
+             const auto * logits = llama_get_logits_ith(ctx, idx);
+             GGML_ASSERT(logits != nullptr);
++            // return early: given top_k_first is set, reading the raw logits from the model
++            // is safe because no sampler before has modified it.
++            if (common_sampler_top_k_logits(logits, n_vocab, top_k, cur)) {
++                cur_p = { cur.data(), cur.size(), -1, true };
++                return;
++            }
+             cur.resize(n_vocab);
+             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+                 cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
+@@ -212,6 +221,7 @@ struct common_sampler * common_sampler_init(
+     llama_sampler * chain = llama_sampler_chain_init(lparams);
+ 
+     std::vector<llama_sampler *> samplers;
++    llama_sampler * smpl_top_k = nullptr;
+ 
+     const std::string & grammar_str = common_grammar_value(params.grammar);
+     if (grammar_str.compare(0, 11, "%llguidance") == 0) {
+@@ -360,6 +370,7 @@ struct common_sampler * common_sampler_init(
+                     break;
+                 case COMMON_SAMPLER_TYPE_TOP_K:
+                     samplers.push_back(llama_sampler_init_top_k(params.top_k));
++                    smpl_top_k = samplers.back();
+                     break;
+                 case COMMON_SAMPLER_TYPE_TOP_P:
+                     samplers.push_back(llama_sampler_init_top_p(params.top_p, params.min_keep));
+@@ -432,6 +443,20 @@ struct common_sampler * common_sampler_init(
+         params.backend_sampling = false;
+     }
+ 
++    // "?"-named samplers come from llama_sampler_init_empty and do not change the candidates
++    int32_t top_k_first = 0;
++    if (smpl_top_k && params.top_k > 0 && !params.backend_sampling) {
++        for (const auto * smpl : samplers) {
++            if (smpl == smpl_top_k) {
++                top_k_first = params.top_k;
++                break;
++            }
++            if (llama_sampler_name(smpl)[0] != '?') {
++                break;
++            }
++        }
++    }
++
+     auto * result = new common_sampler {
+         /* .params  = */ params,
+         /* .grmr    = */ grmr,
+@@ -442,6 +467,7 @@ struct common_sampler * common_sampler_init(
+         /* .cur_p   = */ {},
+         // mix it, the chain and the draft are seeded from this one too
+         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
++        /* .top_k_first = */ top_k_first,
+     };
+ 
+     return result;
+@@ -526,6 +552,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
+         /* .cur     = */ gsmpl->cur,
+         /* .cur_p   = */ gsmpl->cur_p,
+         /* .rng     = */ gsmpl->rng,
++        /* .top_k_first = */ gsmpl->top_k_first,
+     };
+ }
+ 
+@@ -547,6 +574,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+     dst->cur_p      = src->cur_p;
+     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+     dst->rng        = src->rng;
++    dst->top_k_first = src->top_k_first;
+     dst->t_total_us = src->t_total_us;
+ }
+ 
+@@ -617,7 +645,11 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+     auto & chain = gsmpl->chain;
+     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+ 
+-    gsmpl->set_logits(ctx, idx);
++    // the reasoning budget changes logits only while forcing, the grammar only when applied first
++    const bool use_top_k = common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING &&
++                           !(grammar_first && grammar_should_apply(gsmpl));
++
++    gsmpl->set_logits(ctx, idx, use_top_k ? gsmpl->top_k_first : 0);
+ 
+     // Check if a backend sampler has already sampled a token in which case we
+     // return that token id directly.
+@@ -894,6 +926,72 @@ llama_token common_sampler_last(const struct common_sampler * gsmpl) {
+     return gsmpl->prev.rat(0);
+ }
+ 
++bool common_sampler_top_k_logits(const float * logits, int32_t n_vocab, int32_t k, std::vector<llama_token_data> & out) {
++    // an insertion moves up to k entries, so a large k is left to llama_sampler_top_k
++    if (k < 1 || k > 128 || k >= n_vocab) {
++        return false;
++    }
++
++    // the k + 1 largest so far, by descending logit: the extra one exposes a tie at the k-th
++    const int32_t m = k + 1;
++
++    out.resize(m);
++
++    // insert into the sorted out[0, n), out[n] is overwritten
++    const auto insert = [&](int32_t n, int32_t id, float v) {
++        int32_t j = n;
++        for (; j > 0 && out[j - 1].logit < v; --j) {
++            out[j] = out[j - 1];
++        }
++        out[j] = { id, v, 0.0f };
++    };
++
++    for (int32_t i = 0; i < m; ++i) {
++        if (std::isnan(logits[i])) {
++            return false;
++        }
++        insert(i, i, logits[i]);
++    }
++
++    float thr = out[m - 1].logit;
++
++    // most blocks have no logit above thr: check a whole block before the per-element loop
++    constexpr int32_t nb = 64;
++
++    for (int32_t i = m; i < n_vocab; i += nb) {
++        const int32_t ie = std::min(i + nb, n_vocab);
++
++        int hit = 0;
++        for (int32_t j = i; j < ie; ++j) {
++            hit |= !(logits[j] <= thr);
++        }
++        if (!hit) {
++            continue;
++        }
++
++        for (int32_t j = i; j < ie; ++j) {
++            const float v = logits[j];
++            if (std::isnan(v)) {
++                return false;
++            }
++            if (v > thr) {
++                insert(m - 1, j, v);
++                thr = out[m - 1].logit;
++            }
++        }
++    }
++
++    for (int32_t j = 0; j < k; ++j) {
++        if (!(out[j].logit > out[j + 1].logit)) {
++            return false;
++        }
++    }
++
++    out.resize(k);
++
++    return true;
++}
++
+ std::string common_sampler_print(const struct common_sampler * gsmpl) {
+     std::string result = "logits ";
+ 
+diff --git a/common/sampling.h b/common/sampling.h
+index f19bd27c40f8..132a7edbc412 100644
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -106,6 +106,11 @@ llama_token_data_array * common_sampler_get_candidates(struct common_sampler * g
+ // get the last accepted token
+ llama_token common_sampler_last(const struct common_sampler * gsmpl);
+ 
++// put the k largest logits into out as candidates sorted by descending logit, with p = 0
++// returns false if k < 1, k > 128 or k >= n_vocab, if a logit is NaN, or if two of the k + 1 largest logits are equal
++// when it returns true, out is equal to the result of llama_sampler_top_k on all logits
++bool common_sampler_top_k_logits(const float * logits, int32_t n_vocab, int32_t k, std::vector<llama_token_data> & out);
++
+ // print the sampler chain into a string
+ std::string common_sampler_print(const struct common_sampler * gsmpl);
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 36e48a0f2b44..a06c84b4fdc2 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -184,7 +184,7 @@ llama_build(${LLAMA_CONTEXT_TEST_SRC})
+ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
+     # these tests are disabled on Windows because they use internal functions not exported with LLAMA_API (when building with shared libraries)
+     llama_build_and_test(test-unicode.cpp  LABEL behavior  LINK llama)
+-    llama_build_and_test(test-sampling.cpp  LABEL behavior  LINK llama)
++    llama_build_and_test(test-sampling.cpp  LABEL behavior)
+     llama_build_and_test(test-reasoning-budget.cpp  LABEL behavior)
+     llama_build_and_test(test-grammar-parser.cpp  LABEL behavior  LINK llama)
+     llama_build_and_test(test-grammar-integration.cpp  LABEL behavior)
+diff --git a/tests/test-backend-sampler.cpp b/tests/test-backend-sampler.cpp
+index 62c5ce40b780..8ab071d91ada 100644
+--- a/tests/test-backend-sampler.cpp
++++ b/tests/test-backend-sampler.cpp
+@@ -15,6 +15,7 @@
+ #include <fstream>
+ #include <functional>
+ #include <map>
++#include <numeric>
+ #include <random>
+ #include <string>
+ #include <unordered_map>
+@@ -2060,6 +2061,158 @@ static void test_multi_output_cpu_suffix(const test_params & params) {
+     printf("backend multi-output CPU suffix test PASSED\n");
+ }
+ 
++// samples the logits through smpl and checks the result against a copy of its chain applied to all logits
++static void top_k_sample_and_check(common_sampler * smpl, llama_context * ctx, int32_t idx, const std::vector<float> & logits) {
++    std::copy(logits.begin(), logits.end(), llama_get_logits_ith(ctx, idx));
++
++    std::vector<llama_token_data> cur(logits.size());
++    for (size_t i = 0; i < logits.size(); ++i) {
++        cur[i] = { (llama_token) i, logits[i], 0.0f };
++    }
++    llama_token_data_array ref = { cur.data(), cur.size(), -1, false };
++
++    llama_sampler_ptr chain(llama_sampler_clone(common_sampler_get(smpl)));
++    llama_sampler_apply(chain.get(), &ref);
++
++    const llama_token id = common_sampler_sample(smpl, ctx, idx);
++    const llama_token_data_array * got = common_sampler_get_candidates(smpl, false);
++
++    GGML_ASSERT(ref.selected >= 0 && id == ref.data[ref.selected].id);
++    GGML_ASSERT(got->selected == ref.selected && got->sorted == ref.sorted && got->size == ref.size);
++    GGML_ASSERT(memcmp(got->data, ref.data, ref.size*sizeof(llama_token_data)) == 0);
++
++    common_sampler_accept(smpl, id, true);
++}
++
++// common_sampler takes the chain's leading top-k straight from the logits; the result must not change
++static void test_top_k_from_logits(const test_params & params) {
++    std::vector<llama_sampler_seq_config> configs;
++    test_context test_ctx(params, configs, 1);
++    GGML_ASSERT(test_ctx.decode({{0, "Hello"}}));
++
++    llama_context * ctx = test_ctx.ctx.get();
++    const int32_t idx = test_ctx.idx_for_seq(0);
++    const int32_t n_vocab = test_ctx.n_vocab;
++
++    std::mt19937 rng(99);
++    std::normal_distribution<float> nd(0.0f, 2.5f);
++
++    std::vector<float> logits(n_vocab);
++    std::vector<int32_t> order(n_vocab);
++
++    const auto random_logits = [&]() {
++        for (auto & l : logits) {
++            l = nd(rng);
++        }
++    };
++
++    const auto run = [&](const char * name, common_params_sampling sp) {
++        common_sampler_ptr smpl(common_sampler_init(params.model.get(), sp));
++        const int32_t k = sp.top_k;
++        for (int it = 0; it < 64; ++it) {
++            random_logits();
++            if (it % 4 == 1) {
++                // a tie at the k-th largest falls back to all logits
++                std::iota(order.begin(), order.end(), 0);
++                std::partial_sort(order.begin(), order.begin() + k + 1, order.end(), [&](int32_t a, int32_t b) { return logits[a] > logits[b]; });
++                logits[order[k]] = logits[order[k - 1]];
++            }
++            if (it % 4 == 2) {
++                // a peaked row, where top-p and min-p cut inside the top k
++                logits[it] += 12.0f;
++            }
++            top_k_sample_and_check(smpl.get(), ctx, idx, logits);
++        }
++        printf("top-k from logits, %s: OK\n", name);
++    };
++
++    common_params_sampling base;
++    base.seed  = 1234;
++    base.top_k = 20;
++
++    run("default", base);
++    {
++        auto sp = base;
++        sp.temp = 0.0f;
++        run("temp 0", sp);
++    }
++    {
++        auto sp = base;
++        sp.samplers = { COMMON_SAMPLER_TYPE_TOP_K };
++        sp.top_k    = 1;
++        run("top-k 1", sp);
++    }
++
++    // an active sampler before the top-k
++    {
++        auto sp = base;
++        sp.penalty_repeat = 1.5f;
++        sp.penalty_last_n = 64;
++        run("penalties", sp);
++    }
++    {
++        auto sp = base;
++        sp.logit_bias = { { 5, 20.0f } };
++        run("logit bias", sp);
++    }
++    {
++        auto sp = base;
++        sp.samplers = { COMMON_SAMPLER_TYPE_TOP_P, COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
++        sp.top_p    = 0.5f;
++        run("top-p first", sp);
++    }
++
++    // a forced token outside the top k of the logits
++    {
++        const llama_token tok_start  = 7;
++        const llama_token tok_forced = 9;
++
++        auto sp = base;
++        sp.reasoning_budget_tokens = 0;
++        sp.reasoning_budget_start  = { tok_start };
++        sp.reasoning_budget_end    = { { 8 } };
++        sp.reasoning_budget_forced = { tok_forced };
++
++        common_sampler_ptr smpl(common_sampler_init(params.model.get(), sp));
++
++        // with no budget left, the start tag starts forcing
++        common_sampler_accept(smpl.get(), tok_start, true);
++
++        random_logits();
++        logits[tok_forced] = -100.0f;
++        std::copy(logits.begin(), logits.end(), llama_get_logits_ith(ctx, idx));
++        GGML_ASSERT(common_sampler_sample(smpl.get(), ctx, idx) == tok_forced);
++        printf("top-k from logits, reasoning budget forcing: OK\n");
++    }
++
++    // the tokens the grammar allows are outside the top k of the logits
++    {
++        std::vector<llama_token> toks_a;
++        for (llama_token i = 0; i < n_vocab; ++i) {
++            if (test_ctx.token_to_piece(i, false) == "a") {
++                toks_a.push_back(i);
++            }
++        }
++        GGML_ASSERT(!toks_a.empty());
++
++        auto sp = base;
++        sp.grammar = { COMMON_GRAMMAR_TYPE_USER, "root ::= \"a\"" };
++
++        for (bool grammar_first : { true, false }) {
++            common_sampler_ptr smpl(common_sampler_init(params.model.get(), sp));
++
++            random_logits();
++            for (llama_token tok : toks_a) {
++                logits[tok] = -100.0f;
++            }
++            std::copy(logits.begin(), logits.end(), llama_get_logits_ith(ctx, idx));
++            const llama_token id = common_sampler_sample(smpl.get(), ctx, idx, grammar_first);
++            GGML_ASSERT(std::find(toks_a.begin(), toks_a.end(), id) != toks_a.end());
++        }
++        printf("top-k from logits, grammar: OK\n");
++    }
++}
++
+ struct backend_test_case {
+     std::string name;
+     void (*fn)(const test_params &);
+@@ -2079,6 +2232,7 @@ static const backend_test_case BACKEND_TESTS[] = {
+     { "test_min_p",                  test_min_p,                  true },
+     { "test_logit_bias",             test_logit_bias,             true },
+     { "test_penalties",              test_penalties,              true },
++    { "test_top_k_from_logits",      test_top_k_from_logits,      true },
+     // multiple sequences
+     { "test_multi_sequence",         test_multi_sequence,         true },
+     { "test_dist",                   test_dist,                   true },
+diff --git a/tests/test-sampling.cpp b/tests/test-sampling.cpp
+index 353a5a1a1df2..f1adce5b6b79 100644
+--- a/tests/test-sampling.cpp
++++ b/tests/test-sampling.cpp
+@@ -1,5 +1,6 @@
+ #include "ggml.h"
+ #include "llama.h"
++#include "sampling.h"
+ 
+ #ifdef NDEBUG
+ #undef NDEBUG
+@@ -8,6 +9,10 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdlib>
++#include <cstring>
++#include <functional>
++#include <limits>
++#include <random>
+ #include <string>
+ #include <vector>
+ 
+@@ -297,6 +302,185 @@ static void test_sampler_queue(const size_t n_vocab, const std::string & sampler
+            samplers_sequence.c_str(), n_vocab, top_k, top_p, min_p);
+ }
+ 
++// llama_sampler_top_k on all logits, which common_sampler_top_k_logits must reproduce
++static std::vector<llama_token_data> top_k_ref(const std::vector<float> & logits, int32_t k) {
++    std::vector<llama_token_data> cur(logits.size());
++    for (size_t i = 0; i < logits.size(); ++i) {
++        cur[i] = { (llama_token) i, logits[i], 0.0f };
++    }
++
++    llama_token_data_array arr = { cur.data(), cur.size(), -1, false };
++
++    llama_sampler * smpl = llama_sampler_init_top_k(k);
++    llama_sampler_apply(smpl, &arr);
++    llama_sampler_free(smpl);
++
++    return std::vector<llama_token_data>(arr.data, arr.data + arr.size);
++}
++
++static bool same_token_data(const std::vector<llama_token_data> & a, const std::vector<llama_token_data> & b) {
++    return a.size() == b.size() && (a.empty() || memcmp(a.data(), b.data(), a.size()*sizeof(llama_token_data)) == 0);
++}
++
++// whether the k + 1 largest logits are pairwise distinct: the only case the helper may answer
++static bool top_k_unique(const std::vector<float> & logits, int32_t k) {
++    std::vector<float> v(logits);
++    std::partial_sort(v.begin(), v.begin() + k + 1, v.end(), std::greater<float>());
++    for (int32_t i = 0; i < k; ++i) {
++        if (!(v[i] > v[i + 1])) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static void test_top_k_logits(const std::vector<float> & logits, int32_t k, bool expect_ok) {
++    std::vector<llama_token_data> out;
++    const bool ok = common_sampler_top_k_logits(logits.data(), (int32_t) logits.size(), k, out);
++    if (ok != expect_ok) {
++        fprintf(stderr, "top-k logits n=%zu k=%d: got %d, want %d\n", logits.size(), k, ok, expect_ok);
++        GGML_ASSERT(false);
++    }
++    if (ok) {
++        GGML_ASSERT(same_token_data(out, top_k_ref(logits, k)));
++    }
++}
++
++static void test_top_k_logits() {
++    std::mt19937 rng(42);
++
++    const std::vector<int32_t> ks = { 1, 2, 20, 40, 127, 128 };
++
++    for (int32_t n : { 200, 4096 }) {
++        std::normal_distribution<float> nd(0.0f, 3.0f);
++        std::vector<float> logits(n);
++
++        for (int rep = 0; rep < 4; ++rep) {
++            for (auto & l : logits) {
++                l = nd(rng);
++            }
++            for (int32_t k : ks) {
++                if (k < n) {
++                    test_top_k_logits(logits, k, top_k_unique(logits, k));
++                }
++            }
++        }
++
++        // ascending ids: every logit enters the list
++        for (int32_t i = 0; i < n; ++i) {
++            logits[i] = 1e-3f*i;
++        }
++        test_top_k_logits(logits, 20, true);
++
++        // descending ids: no logit after the first k + 1 enters
++        for (int32_t i = 0; i < n; ++i) {
++            logits[i] = -1e-3f*i;
++        }
++        test_top_k_logits(logits, 20, true);
++
++        std::fill(logits.begin(), logits.end(), 0.5f);
++        test_top_k_logits(logits, 20, false);
++
++        // all -inf but k + 1 of them
++        std::fill(logits.begin(), logits.end(), -INFINITY);
++        for (int32_t i = 0; i <= 20; ++i) {
++            logits[(i*7919) % n] = (float) i;
++        }
++        test_top_k_logits(logits, 20, true);
++
++        // all -inf but k: the k + 1-th largest is -inf, still distinct from the k-th
++        logits[0] = -INFINITY;
++        test_top_k_logits(logits, 20, true);
++
++        // all -inf but k - 1: -inf at the k-th and the k + 1-th
++        logits[7919 % n] = -INFINITY;
++        test_top_k_logits(logits, 20, false);
++    }
++
++    // ties at the k-th and inside the top k fall back, ties below it do not matter
++    {
++        const int32_t n = 4096;
++        const int32_t k = 20;
++        std::vector<float> logits(n);
++        for (int32_t i = 0; i < n; ++i) {
++            logits[i] = (float) ((i*35761u) % 100000u); // distinct, scrambled
++        }
++        test_top_k_logits(logits, k, true);
++
++        std::vector<float> v(logits);
++        std::sort(v.begin(), v.end(), std::greater<float>());
++
++        const auto with_value_at = [&](float value, int32_t rank) {
++            std::vector<float> l(logits);
++            *std::find(l.begin(), l.end(), v[rank]) = value;
++            return l;
++        };
++
++        test_top_k_logits(with_value_at(v[k - 1], k),     k, false);
++        test_top_k_logits(with_value_at(v[3],     4),     k, false);
++        test_top_k_logits(with_value_at(v[k],     k + 1), k, true);
++
++        // +0 and -0 compare equal
++        std::vector<float> l(n);
++        for (int32_t i = 0; i < n; ++i) {
++            l[i] = -1.0f - (float) i;
++        }
++        l[5] = 0.0f;
++        test_top_k_logits(l, k, true);
++        l[9] = -0.0f;
++        test_top_k_logits(l, k, false);
++    }
++
++    // a logit that ties the k-th arrives last, before and after a new maximum moved the threshold
++    {
++        const int32_t n = 4096;
++        std::vector<float> logits(n);
++        for (int32_t k : ks) {
++            for (int32_t i = 0; i < n; ++i) {
++                logits[i] = -(float) i;
++            }
++            logits[n - 1] = logits[k - 1];
++            test_top_k_logits(logits, k, false);
++
++            for (int32_t i = 0; i < n; ++i) {
++                logits[i] = -(float) i;
++            }
++            logits[k + 1] = 1.0f;
++            logits[n - 1] = k >= 2 ? logits[k - 2] : 1.0f;
++            test_top_k_logits(logits, k, false);
++        }
++    }
++
++    // NaN in the first k + 1 logits or after them, in blocks with no other logit above the threshold
++    {
++        const int32_t n = 4096;
++        std::vector<float> logits(n);
++        for (int32_t i = 0; i < n; ++i) {
++            logits[i] = -(float) i;
++        }
++        for (int32_t at : { 0, 5, 20, 21, 1000, n - 1 }) {
++            std::vector<float> l(logits);
++            l[at] = std::numeric_limits<float>::quiet_NaN();
++            test_top_k_logits(l, 20, false);
++        }
++    }
++
++    // arguments the helper does not take
++    {
++        const std::vector<float> logits = { 1.0f, 2.0f, 3.0f };
++        test_top_k_logits(logits, 0, false);
++        test_top_k_logits(logits, 3, false);
++        test_top_k_logits(logits, 4, false);
++
++        std::vector<float> big(1000);
++        for (int32_t i = 0; i < 1000; ++i) {
++            big[i] = (float) i;
++        }
++        test_top_k_logits(big, 128, true);
++        test_top_k_logits(big, 129, false);
++    }
++}
++
+ static void bench(llama_sampler * cnstr, const char * cnstr_name, const std::vector<llama_token_data> & data, int n_iter) {
+     std::vector<llama_token_data> cur(data.size());
+     std::copy(data.begin(), data.end(), cur.begin());
+@@ -424,6 +608,8 @@ int main(void) {
+     test_sampler_queue(10000, "mkp", 100, 0.8f, 0.1f);
+     test_sampler_queue(10000, "mpk", 100, 0.8f, 0.1f);
+ 
++    test_top_k_logits();
++
+     printf("OK\n");
+ 
+     test_perf();

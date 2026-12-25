@@ -69,6 +69,8 @@
 #   IMG. a picture through T-Qwen4's vision encoder (BF16 weights, 0.9 GB more to fetch) on the processor, with qwen4 and with every pull request of its queue merged; about 4 minutes, STEPS="IMG"
 #   KL. what the whole queue does to T-Qwen4's answers: the probabilities of the next token over 16 pieces of 512 tokens (documentation, code in two languages, single lines in many), those of the merged queue against
 #      those of qwen4 (KL divergence), beside qwen4 with a batch of 128 tokens and the queue with --no-repack, which only add in another order; 2 GB of disk, about 5 minutes, STEPS="KL"
+#   SMP. what the choice of a token costs beside its computation: answers of llama-server with qwen4 as it is, with the candidates straight from the logits (topk.patch: upstream's open pull request 32458), and with
+#      the choice in the graph (-bs); T-Qwen4 has 248320 tokens to choose from. With a card: NGL=99 CMAKE_MORE="-DGGML_CUDA=ON"; about 5 minutes and one more build, STEPS="SMP"
 #   OLD. a processor without AVX2: T-Qwen4, repacked: 16 tokens of a prompt and 4 generated ones with base (minutes: there are no kernels for it) and with old, then old with 512 and 64 and one or two threads a core, and where its time
 #      goes; about 15 minutes, STEPS="OLD"
 #   T. how many threads to take where there are two kinds of cores: T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones from one thread a large core to all hardware threads, alone on the machine and beside two
@@ -167,6 +169,7 @@ tree() {  # <name>
         gzp)  v=SHA_base ps="denormals.patch prof.patch" ;;
         oldp) v=SHA_old ps="prof.patch" ;;
         nextp) v=SHA_next ps="prof.patch" ;;
+        topk) v=SHA_base ps="topk.patch" ;;
         mix)  v=SHA_next ps="mix.patch" ;;
         gyp)  v=SHA_base ps="denormals.patch attention.patch prof.patch" ;;
     esac
@@ -175,9 +178,9 @@ tree() {  # <name>
 }
 build() {  # <name> <targets>
     local n=$1 f=""; shift
-    case $n in own|noomp) f="-DGGML_OPENMP=OFF" ;; esac
+    case $n in own|noomp) f="-DGGML_OPENMP=OFF" ;; topk) f="-DGGML_CUDA=OFF" ;; esac
     # shellcheck disable=SC2086
-    { cmake -S "$W/$n" -B "$W/$n/build" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_EXAMPLES=OFF $f ${CMAKE_MORE:-} && timeout 1200 cmake --build "$W/$n/build" -j "$NP" --target "$@"; } > "$OUT/logs/build_$n.log" 2>&1 ||
+    { cmake -S "$W/$n" -B "$W/$n/build" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_EXAMPLES=OFF ${CMAKE_MORE:-} $f && timeout 1200 cmake --build "$W/$n/build" -j "$NP" --target "$@"; } > "$OUT/logs/build_$n.log" 2>&1 ||
         { bad "build of $n: $(grep -m 1 'error' "$OUT/logs/build_$n.log" | cut -c1-200)"; return 1; }
     log "built $n $(made_of "$n") $(date -u +%T); warnings: $(grep -c 'warning:' "$OUT/logs/build_$n.log")"
 }
@@ -209,6 +212,7 @@ has LC && want="$want fa all"
 has NEXT && want="$want next nextp"
 has IMG && want="$want next"
 has KL && want="$want next"
+has SMP && want="$want topk"
 has MIX && want="$want mix"
 has OLD2 && want="$want old next"
 has G && want="$want bar own"
@@ -218,11 +222,11 @@ has Y && want="$want wait noomp"
 has H && want="$want allp"
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
     tree $n || finish
-    if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench $({ has R || has R3; } && echo llama-results; has IMG && echo llama-mtmd-cli; has KL && echo llama-perplexity) || finish; elif [ $n = base ]; then build base ggml || finish; elif [ $n = thr ]; then build thr llama-bench || finish; elif [ $n = dc ] && has I; then build dc ggml test-fork-repack test-cpu-delta-net-cells llama-server llama-results || finish; elif [ $n = f1 ]; then build f1 ggml test-fork-repack test-mul-mat-float llama-results || finish; elif [ $n = n0 ] && [ -z "$FAKE_BENCH" ]; then build n0 ggml test-fork-repack llama-bench || finish; else build $n ggml test-fork-repack || finish; fi
+    if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench $({ has R || has R3; } && echo llama-results; has IMG && echo llama-mtmd-cli; has KL && echo llama-perplexity; has SMP && echo llama-server) || finish; elif [ $n = base ]; then build base ggml || finish; elif [ $n = thr ]; then build thr llama-bench || finish; elif [ $n = topk ]; then build topk llama-common || finish; elif [ $n = dc ] && has I; then build dc ggml test-fork-repack test-cpu-delta-net-cells llama-server llama-results || finish; elif [ $n = f1 ]; then build f1 ggml test-fork-repack test-mul-mat-float llama-results || finish; elif [ $n = n0 ] && [ -z "$FAKE_BENCH" ]; then build n0 ggml test-fork-repack llama-bench || finish; else build $n ggml test-fork-repack || finish; fi
 done
 BENCH=${FAKE_BENCH:-$W/base/build/bin/llama-bench} BENCH_N=${FAKE_BENCH:-$W/n0/build/bin/llama-bench}
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
-    case $n in base|thr) continue ;; esac
+    case $n in base|thr|topk) continue ;; esac
     r=$(timeout 300 "$W/$n/build/bin/test-fork-repack" 2> /dev/null | tail -n 1); case "$r" in OK*) ;; *) bad "$n: test-fork-repack: $r" ;; esac
     log "$n: test-fork-repack: $r"
     b=$BENCH; case $n in n0|nc) b=$BENCH_N ;; esac
@@ -652,6 +656,29 @@ step_KL() {
     done
     rm -f "$k"
 }
+step_SMP() {
+    local r x l lib th="$ONE" f="$OUT/logs/answers.txt"
+    log ""; log "== SMP. llama-server's answers of 256 tokens with T-Qwen4, -ngl ${NGL:-0}, $th threads: tokens a second"
+    mkdir -p "$W/topk_lib" && cp -a "$W/topk/build/bin/"libllama-common.so* "$W/topk_lib/" || { bad "step SMP: no library"; return; }
+    : > "$f"
+    for r in $(rounds 3); do for x in $(order "$r" base topk base_bs); do
+        late && return
+        lib="$W/base/build/bin"; l=""; case $x in topk) lib="$W/topk_lib:$lib" ;; *_bs) l="-bs" ;; esac
+        # shellcheck disable=SC2086
+        LD_LIBRARY_PATH="$lib" timeout 900 python3 -B "$HERE/answers.py" "$W/base/build/bin/llama-server" 18093 3 256 -- -m "$MODEL" ${PLE:+--ple "$PLE"} -ngl "${NGL:-0}" -t "$th" -c 4096 $l | sed "s/^/$x $r /" >> "$f"
+        [ "${PIPESTATUS[0]}" = 0 ] || bad "step SMP: $x, round $r: $(tail -n 1 "$f" | cut -c1-200)"
+    done; done
+    python3 - "$f" <<'PY' | tee -a "$T"
+import collections, statistics as st, sys
+v, t = collections.defaultdict(list), collections.defaultdict(set)
+for l in open(sys.argv[1]):
+    q = l.split()
+    if len(q) == 6: v[q[0]].append(float(q[3])); t[q[0]].add(q[5])
+for x in v:
+    m = st.median(v[x]); b = st.median(v['base'])
+    print('  %-8s middle %8.2f = %6.3f ms a token   / base %.4f   [%s]   %s' % (x, m, 1e3/m, m/b, ' '.join('%.2f' % a for a in v[x]), 'the same text' if t[x] == t['base'] else 'another text'))
+PY
+}
 step_LC() {
     local r x d
     log ""; log "== LC. T-Qwen4, repacked, a prompt of 512 tokens and 32 generated ones behind a long context: tokens a second"
@@ -792,7 +819,7 @@ for s in $STEPS; do
     late && break
     : > "$OUT/logs/turns_$s.txt"
     case $s in
-        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F|Z|R|R2|R3|OLD|OLD2|LC|NEXT|IMG|KL) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F|Z|R|R2|R3|OLD|OLD2|LC|NEXT|IMG|KL|SMP) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q|J|O) step_$s ;;
         M|S|A|MIX) step_$s ;;
         *) bad "no step $s" ;;
