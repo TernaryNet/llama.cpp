@@ -107,6 +107,14 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     a_offset *= QUANT_K / QUANT_K_Q8_1;
     b_offset /= QUANT_K_Q8_1;
 
+#if defined(MUL_MAT_ID) && defined(FORK_CODES)
+    if (expert_skip) {
+        // fork: nothing to multiply
+        zero_rows(d_offset, first_row, num_rows, tid);
+        return;
+    }
+#endif
+
     FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
 
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
