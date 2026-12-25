@@ -5,7 +5,7 @@ stores: the decoder layers under model.language_model, the two loop gates at the
 one expert a tensor, indexer weights on the full layers only, the draft layer past num_hidden_layers and a small
 vision tower, the last two of which the converter must leave out.
 
-    make_tiny.py OUT_DIR --tokenizer-dir DIR [--seed N] [--topk K] [--window W] [--fp8]
+    make_tiny.py OUT_DIR --tokenizer-dir DIR [--seed N] [--topk K] [--window W] [--fp8] [--wide] [--ternary-experts]
 
 The structure follows the published config: a prelude, a shared loop region run twice, a coda; full and shared
 indexer layers (a full layer opens the loop, the coda opens with a shared layer, so it resumes the first cycle's
@@ -17,10 +17,15 @@ Hadamard rotation of the indexer's keys is at least 64 x 64. RoPE uses a base of
 
 With --fp8 the projections the published checkpoint stores in FP8 are E4M3 with a UE8M0 scale per block of 1 x 32
 (weight_scale_inv, quant_method mxfp8), as there; the reference then reads them dequantised (ref_forward.py).
+
+For the fork's ternary types: --wide makes the hidden size and the experts' width 256 (rows of whole 128- and
+256-weight blocks), and --ternary-experts makes every routed expert's weight a scale a block of 128 times -1, 0 or 1
+(a scale exact in BF16 and F16), which the ternary types hold without loss; the shared expert stays as it is.
 """
 
 import argparse
 import json
+import math
 import pathlib
 import shutil
 
@@ -135,20 +140,24 @@ def config(topk: int, window: int) -> dict:
     }
 
 
-def vision_shapes() -> dict[str, tuple[int, ...]]:
+def vision_shapes(vc: dict) -> dict[str, tuple[int, ...]]:
     # the names and shapes of the vision tower, as the reference's own module has them
     from transformers.models.glm_loop.configuration_glm_loop import GlmLoopVisionConfig
     from transformers.models.glm_loop.modeling_glm_loop import GlmLoopVisionModel
 
     with torch.device("meta"):
-        m = GlmLoopVisionModel(GlmLoopVisionConfig(**vision_config()))
+        m = GlmLoopVisionModel(GlmLoopVisionConfig(**vc))
     return {"model.visual." + k: tuple(v.shape) for k, v in m.state_dict().items()}
 
 
-def make(out: pathlib.Path, tok_dir: pathlib.Path, seed: int, topk: int, window: int, fp8: bool) -> None:
+def make(out: pathlib.Path, tok_dir: pathlib.Path, seed: int, topk: int, window: int, fp8: bool, wide: bool = False,
+         ternary_experts: bool = False) -> None:
     g = torch.Generator().manual_seed(seed)
     cfg = config(topk, window)
     tc = cfg["text_config"]
+    if wide:
+        tc.update({"hidden_size": 256, "moe_intermediate_size": 256, "intermediate_size": 512})
+        cfg["vision_config"]["out_hidden_size"] = 256
     d = tc["hidden_size"]
     nh, nope, rope, vd = tc["num_attention_heads"], tc["qk_nope_head_dim"], tc["qk_rope_head_dim"], tc["v_head_dim"]
     ql, kvl = tc["q_lora_rank"], tc["kv_lora_rank"]
@@ -165,6 +174,14 @@ def make(out: pathlib.Path, tok_dir: pathlib.Path, seed: int, topk: int, window:
         t[name + ".weight"] = rnd(rows, cols, scale=scale if scale is not None else cols**-0.5)
         if quantized:
             fp8_names.append(name + ".weight")
+
+    def ternary(name, rows, cols):
+        # a scale a block of 128 (a power of two times 1, 1.25, 1.5 or 1.75) times -1, 0 or 1
+        t3 = torch.randint(-1, 2, (rows, cols), generator=g).float()
+        e = torch.randint(-1, 2, (rows, cols // 128), generator=g).float() + round(math.log2(cols**-0.5))
+        m = 1.0 + torch.randint(0, 4, (rows, cols // 128), generator=g).float() / 4
+        t[name + ".weight"] = (t3 * (torch.pow(2.0, e) * m).repeat_interleave(128, 1)).to(torch.bfloat16)
+        fp8_names.append(name + ".weight")
 
     def norm(name, n):
         t[name + ".weight"] = (1.0 + torch.randn(n, generator=g) * 0.1).to(torch.bfloat16)
@@ -195,9 +212,14 @@ def make(out: pathlib.Path, tok_dir: pathlib.Path, seed: int, topk: int, window:
             # FP32 as the reference keeps it; spread so that the bias moves the choice of experts
             t[p + "mlp.gate.e_score_correction_bias"] = torch.randn(ne, generator=g) * 0.5
             for e in range(ne):
-                mat(p + f"mlp.experts.{e}.gate_proj", ffe, d, quantized=True)
-                mat(p + f"mlp.experts.{e}.up_proj", ffe, d, quantized=True)
-                mat(p + f"mlp.experts.{e}.down_proj", d, ffe, quantized=True)
+                if ternary_experts:
+                    ternary(p + f"mlp.experts.{e}.gate_proj", ffe, d)
+                    ternary(p + f"mlp.experts.{e}.up_proj", ffe, d)
+                    ternary(p + f"mlp.experts.{e}.down_proj", d, ffe)
+                else:
+                    mat(p + f"mlp.experts.{e}.gate_proj", ffe, d, quantized=True)
+                    mat(p + f"mlp.experts.{e}.up_proj", ffe, d, quantized=True)
+                    mat(p + f"mlp.experts.{e}.down_proj", d, ffe, quantized=True)
             mat(p + "mlp.shared_experts.gate_proj", ffe * tc["n_shared_experts"], d, quantized=True)
             mat(p + "mlp.shared_experts.up_proj", ffe * tc["n_shared_experts"], d, quantized=True)
             mat(p + "mlp.shared_experts.down_proj", d, ffe * tc["n_shared_experts"], quantized=True)
@@ -223,7 +245,7 @@ def make(out: pathlib.Path, tok_dir: pathlib.Path, seed: int, topk: int, window:
     norm(p + "shared_head.norm", d)
 
     # the vision tower, which the converter leaves out
-    for name, shape in vision_shapes().items():
+    for name, shape in vision_shapes(cfg["vision_config"]).items():
         t[name] = rnd(*shape, scale=0.05)
 
     if fp8:
@@ -280,8 +302,12 @@ def main() -> None:
     ap.add_argument("--topk", type=int, default=8)
     ap.add_argument("--window", type=int, default=6)
     ap.add_argument("--fp8", action="store_true")
+    ap.add_argument("--wide", action="store_true")
+    ap.add_argument("--ternary-experts", action="store_true")
     a = ap.parse_args()
-    make(a.out, a.tokenizer_dir, a.seed, a.topk, a.window, a.fp8)
+    if a.ternary_experts and not a.wide:
+        ap.error("--ternary-experts needs --wide (blocks of 128)")
+    make(a.out, a.tokenizer_dir, a.seed, a.topk, a.window, a.fp8, a.wide, a.ternary_experts)
 
 
 if __name__ == "__main__":
