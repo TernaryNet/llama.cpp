@@ -67,6 +67,8 @@
 #   NEXT. T-Qwen4 with qwen4 and with every pull request of its queue merged: a prompt of 512 tokens and 64 generated ones, repacked and with --no-repack, the same behind 4096 tokens, and where the time goes;
 #      about 20 minutes, STEPS="NEXT"
 #   IMG. a picture through T-Qwen4's vision encoder (BF16 weights, 0.9 GB more to fetch) on the processor, with qwen4 and with every pull request of its queue merged; about 4 minutes, STEPS="IMG"
+#   KL. what the whole queue does to T-Qwen4's answers: the probabilities of the next token over 16 pieces of 512 tokens (documentation, code in two languages, single lines in many), those of the merged queue against
+#      those of qwen4 (KL divergence), beside qwen4 with a batch of 128 tokens and the queue with --no-repack, which only add in another order; 2 GB of disk, about 5 minutes, STEPS="KL"
 #   OLD. a processor without AVX2: T-Qwen4, repacked: 16 tokens of a prompt and 4 generated ones with base (minutes: there are no kernels for it) and with old, then old with 512 and 64 and one or two threads a core, and where its time
 #      goes; about 15 minutes, STEPS="OLD"
 #   T. how many threads to take where there are two kinds of cores: T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones from one thread a large core to all hardware threads, alone on the machine and beside two
@@ -206,6 +208,7 @@ has OLD && want="$want old oldp"
 has LC && want="$want fa all"
 has NEXT && want="$want next nextp"
 has IMG && want="$want next"
+has KL && want="$want next"
 has MIX && want="$want mix"
 has OLD2 && want="$want old next"
 has G && want="$want bar own"
@@ -215,7 +218,7 @@ has Y && want="$want wait noomp"
 has H && want="$want allp"
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
     tree $n || finish
-    if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench $({ has R || has R3; } && echo llama-results; has IMG && echo llama-mtmd-cli) || finish; elif [ $n = base ]; then build base ggml || finish; elif [ $n = thr ]; then build thr llama-bench || finish; elif [ $n = dc ] && has I; then build dc ggml test-fork-repack test-cpu-delta-net-cells llama-server llama-results || finish; elif [ $n = f1 ]; then build f1 ggml test-fork-repack test-mul-mat-float llama-results || finish; elif [ $n = n0 ] && [ -z "$FAKE_BENCH" ]; then build n0 ggml test-fork-repack llama-bench || finish; else build $n ggml test-fork-repack || finish; fi
+    if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench $({ has R || has R3; } && echo llama-results; has IMG && echo llama-mtmd-cli; has KL && echo llama-perplexity) || finish; elif [ $n = base ]; then build base ggml || finish; elif [ $n = thr ]; then build thr llama-bench || finish; elif [ $n = dc ] && has I; then build dc ggml test-fork-repack test-cpu-delta-net-cells llama-server llama-results || finish; elif [ $n = f1 ]; then build f1 ggml test-fork-repack test-mul-mat-float llama-results || finish; elif [ $n = n0 ] && [ -z "$FAKE_BENCH" ]; then build n0 ggml test-fork-repack llama-bench || finish; else build $n ggml test-fork-repack || finish; fi
 done
 BENCH=${FAKE_BENCH:-$W/base/build/bin/llama-bench} BENCH_N=${FAKE_BENCH:-$W/n0/build/bin/llama-bench}
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
@@ -634,6 +637,21 @@ step_IMG() {
         log "$x, round $r, $ONE threads: the encoder ${ms:-?} ms, its tokens in the model $(sed -n 's/.*image decoded .* in \([0-9]*\) ms.*/\1/p' "$OUT/logs/img_${x}_$r.txt" | paste -sd+) ms"
     done; done
 }
+step_KL() {
+    local x l b="$W/base/build/bin/llama-perplexity" f="$OUT/logs/kl_text.txt" k="$W/kl_base.bin"
+    log ""; log "== KL. T-Qwen4, the probabilities of the next token of the merged queue against those of qwen4, 4080 tokens"
+    (cd "$W/base" && cat docs/t-qwen4.md && head -c 14000 src/llama-graph.cpp && head -c 9000 conversion/bert.py && cat models/ggml-vocab-bert-bge.gguf.inp && head -c 9000 tools/server/README.md) > "$f"
+    # shellcheck disable=SC2086
+    set -- -m "$MODEL" ${PLE:+--ple "$PLE"} -ngl 0 -t "$ONE" -c 512 -b 512 --chunks 16
+    LD_LIBRARY_PATH="$W/base/build/bin" timeout 900 "$b" "$@" -ub 512 -f "$f" --save-all-logits "$k" > "$OUT/logs/kl_base.txt" 2>&1 < /dev/null || { bad "step KL: base: $(tail -n 1 "$OUT/logs/kl_base.txt" | cut -c1-200)"; rm -f "$k"; return; }
+    for x in base next base_ub128 next_plain; do
+        l=""; case $x in *_ub128) l="-ub 128" ;; *_plain) l="--no-repack" ;; esac
+        # shellcheck disable=SC2086
+        LD_LIBRARY_PATH="$W/${x%%_*}/build/bin" timeout 900 "$b" "$@" -ub 512 $l --kl-divergence --kl-divergence-base "$k" > "$OUT/logs/kl_$x.txt" 2>&1 < /dev/null || bad "step KL: $x: $(tail -n 1 "$OUT/logs/kl_$x.txt" | cut -c1-200)"
+        log "$x: $(grep -E '^(Mean|Median|99.0%|Maximum) +KLD|^Same top' "$OUT/logs/kl_$x.txt" | tr -s ' ' | paste -sd'|')"
+    done
+    rm -f "$k"
+}
 step_LC() {
     local r x d
     log ""; log "== LC. T-Qwen4, repacked, a prompt of 512 tokens and 32 generated ones behind a long context: tokens a second"
@@ -774,7 +792,7 @@ for s in $STEPS; do
     late && break
     : > "$OUT/logs/turns_$s.txt"
     case $s in
-        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F|Z|R|R2|R3|OLD|OLD2|LC|NEXT|IMG) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F|Z|R|R2|R3|OLD|OLD2|LC|NEXT|IMG|KL) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q|J|O) step_$s ;;
         M|S|A|MIX) step_$s ;;
         *) bad "no step $s" ;;
