@@ -32,13 +32,19 @@ void bench_parts(const char * label) {
         { "P5_1",           { GGML_TYPE_P5_1,  rf::P5, rf::SC_F16   } },
         { "U27_1, experts", { GGML_TYPE_U27_1, 3,      rf::SC_F16   } },
         { "U27_1, dense",   { GGML_TYPE_U27_1, rf::U5, rf::SC_F16   } },
+#if defined(BENCH_PACK_640)
+        // a tree with the blocks of 640 weights and without U27_2
+        { "P5_4",           { GGML_TYPE_P5_4,  rf::P5, rf::SC_F16X2 } },
+        { "T3_7",           { GGML_TYPE_T3_7,  1,      rf::SC_F16X2 } },
+#else
         { "U27_2",          { GGML_TYPE_U27_2, rf::U5, rf::SC_F16   } },
+#endif
         { "U81_1",          { GGML_TYPE_U81_1, 4,      rf::SC_F16   } },
     };
     // 63 groups of 16 rows: fewer than the kernel file gives to several threads
-    const int64_t n_in  = 2048;
     const int64_t n_out = 63*16;
     for (const auto & form : forms) {
+        const int64_t n_in = ggml_blck_size(form.td.type) == 640 ? 2560 : 2048;
         ggml_tensor t = {};
         t.type  = form.td.type;
         t.ne[0] = n_in;
