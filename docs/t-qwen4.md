@@ -112,14 +112,13 @@ tokens in one step:
     -ngl 99 -fa on -c 16384 -np 1 --spec-type draft-mtp --spec-draft-n-max 1
 ```
 
-The output matrix is stored in two parts, `output_hi` with the 40960 frequent tokens of the
-vocabulary and `output_lo` with the rest. Where `output_lo` lies in host memory (the CPU backend, or
-a card that does not hold the whole model), the draft head leaves it out by default: a drafted token
-reads 71 MB of the matrix instead of 336. Tokens of `output_lo` are then not drafted; the model
-itself still writes them, because it computes all rows and checks every draft. On a processor two
-drafted tokens (`--spec-draft-n-max 2`) are faster than one. On a card that holds the matrix nothing
-changes. `LLAMA_SPEC_MTP_SHORT_HEAD=0` gives the drafts the whole matrix, `=1` the short one
-everywhere.
+The output matrix is stored in two parts: `output_hi` has 40960 rows of the vocabulary, nearly all
+that English text and code are written in, `output_lo` the rest. Where `output_lo` lies in host memory
+(the CPU backend, or a card that does not hold the whole model) and the last tokens of the text are all
+in `output_hi`, the draft head leaves `output_lo` out: a drafted token then reads 71 MB of the matrix
+instead of 336. In a text of other tokens it reads the whole matrix. The model itself always computes
+all rows and checks every draft. On a card that holds the matrix nothing changes.
+`LLAMA_SPEC_MTP_SHORT_HEAD=0` gives the drafts the whole matrix, `=1` always the short one.
 
 ### Benchmark
 
