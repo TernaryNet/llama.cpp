@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   msvc:
-    if: ${{ inputs.script != 'full' }}
+    if: ${{ inputs.script != 'full' && inputs.script != 'threads' }}
     name: ${{ inputs.script }} ${{ matrix.n }}
     runs-on: windows-2025
     timeout-minutes: 120
@@ -59,3 +59,24 @@ jobs:
       - name: Build
         shell: pwsh
         run: ./kit/bench/full.ps1 ${{ matrix.tree }}
+
+  threads:
+    if: ${{ inputs.script == 'threads' }}
+    name: default threads of ${{ matrix.tree }}
+    runs-on: windows-2025
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: ${{ fromJSON(inputs.trees) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: kit
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.tree }}
+          path: src
+      - name: Build and ask
+        shell: pwsh
+        run: ./kit/bench/threads.ps1 ${{ matrix.tree }}
