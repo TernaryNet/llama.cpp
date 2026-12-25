@@ -43,9 +43,9 @@
 #include <omp.h>
 #endif
 
-#if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
-#undef GGML_USE_LLAMAFILE
-#endif
+// fork: upstream undefines GGML_USE_LLAMAFILE here in a build with SVE or the int8 matrix multiply, so that the
+// quantized types take the Arm kernels. The float types went with them and fell to one dot product a row and
+// column. In such a build the choice is now by weight type: ggml_mul_mat_takes_sgemm.
 
 #ifdef GGML_USE_LLAMAFILE
 #include "llamafile/sgemm.h"
@@ -1392,6 +1392,28 @@ static void ggml_compute_forward_mul_mat_scale(
     }
 }
 
+#if GGML_USE_LLAMAFILE && (defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8))
+// fork: whether weights of this type go to the matrix kernel (llamafile_sgemm) in a build with SVE or the int8
+// matrix multiply. Only the float types do: the quantized types keep the route they had while the matrix kernel was
+// compiled out of such a build. F32 weights keep the SVE dot product where an SVE register is wider than the matrix
+// kernel's NEON one.
+static bool ggml_mul_mat_takes_sgemm(enum ggml_type weights) {
+    switch (weights) {
+        case GGML_TYPE_F16:
+        case GGML_TYPE_BF16:
+            return true;
+        case GGML_TYPE_F32:
+#if defined(__ARM_FEATURE_SVE)
+            return ggml_cpu_get_sve_cnt() <= 16;
+#else
+            return true;
+#endif
+        default:
+            return false;
+    }
+}
+#endif
+
 void ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1449,7 +1471,12 @@ void ggml_compute_forward_mul_mat(
 
     const bool src1_cont = ggml_is_contiguous(src1);
 
+#if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
+    // fork: by weight type
+    if (!params->use_ref && src1_cont && ggml_mul_mat_takes_sgemm(src0->type)) {
+#else
     if (!params->use_ref && src1_cont) {
+#endif
         for (int64_t i13 = 0; i13 < ne13; i13++)
             for (int64_t i12 = 0; i12 < ne12; i12++)
                 if (!llamafile_sgemm(params,
@@ -1527,7 +1554,12 @@ UseGgmlGemm1:;
     ggml_barrier(params->threadpool);
 
 #if GGML_USE_LLAMAFILE
+#if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
+    // fork: by weight type
+    if (!params->use_ref && src1->type != vec_dot_type && ggml_mul_mat_takes_sgemm(src0->type)) {
+#else
     if (!params->use_ref && src1->type != vec_dot_type) {
+#endif
         const void* wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 

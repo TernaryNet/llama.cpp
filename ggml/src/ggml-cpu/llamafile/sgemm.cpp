@@ -69,6 +69,33 @@
 #define VECTOR_REGISTERS 16
 #endif
 
+// fork: the builds that get the float kernels the fork adds for aarch64
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(_MSC_VER)
+#define SGEMM_FORK_AARCH64
+// fork: BF16 weights through the BF16 dot instruction. SGEMM_FORK_NO_BFDOT keeps a build that has the instruction
+// on the kernel of one that has not (to compare the two: their last bits differ).
+#if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC) && !defined(SGEMM_FORK_NO_BFDOT)
+#define SGEMM_FORK_BFDOT
+#endif
+// fork: on Apple's cores one column keeps the dot product of the type a row, as upstream has it. A generated token
+// reads every matrix from memory, and there these cores follow one stream of weights at close to their in-cache
+// rate and the eight streams of tinyBLAS::column well below it (Apple M1, one thread, 470 MB of weights: by rows
+// 1.2 to 1.4 times as fast for F32 rows of 2048 to 7168 values, 1.9 to 2.1 times for F16, 1.1 to 1.2 times for
+// BF16). The Arm server cores measured (Neoverse N2 and V3) are faster with the eight rows.
+// SGEMM_FORK_COLUMN_BY_ROWS=1 or =0 on the compiler's command line gives a build the other route (to compare the
+// two: their last bits differ).
+#if !defined(SGEMM_FORK_COLUMN_BY_ROWS)
+#if defined(__APPLE__)
+#define SGEMM_FORK_COLUMN_BY_ROWS 1
+#else
+#define SGEMM_FORK_COLUMN_BY_ROWS 0
+#endif
+#endif
+#if !SGEMM_FORK_COLUMN_BY_ROWS
+#define SGEMM_FORK_COLUMN
+#endif
+#endif
+
 #if defined(__riscv_v)
 #define LMUL 4
 #endif
@@ -158,6 +185,14 @@ inline __m256 madd(__m256bh a, __m256bh b, __m256 c) {
     return _mm256_dpbf16_ps(c, a, b);
 }
 #endif
+#endif
+
+#if defined(SGEMM_FORK_BFDOT)
+// fork: eight BF16 by eight BF16 into four F32 sums, two products a sum
+template <>
+inline float32x4_t madd(bfloat16x8_t a, bfloat16x8_t b, float32x4_t c) {
+    return vbfdotq_f32(c, a, b);
+}
 #endif
 
 #if defined(__ARM_FEATURE_FMA)
@@ -314,6 +349,18 @@ template <> inline float32x4_t load(const ggml_fp16_t *p) {
     return vcvt_f32_f16(vld1_f16((const float16_t *)p));
 }
 #endif // _MSC_VER
+#if defined(SGEMM_FORK_AARCH64)
+// fork: a BF16 value is the upper half of an F32 one: four of them, each above 16 zero bits
+template <> inline float32x4_t load(const ggml_bf16_t *p) {
+    const uint16x8_t x = vcombine_u16(vld1_u16((const uint16_t *)p), vdup_n_u16(0));
+    return vreinterpretq_f32_u16(vzip1q_u16(vdupq_n_u16(0), x));
+}
+#endif
+#if defined(SGEMM_FORK_BFDOT)
+template <> inline bfloat16x8_t load(const ggml_bf16_t *p) {
+    return vld1q_bf16((const bfloat16_t *)p);
+}
+#endif
 #endif // __ARM_NEON
 
 #if defined(__VXE__) || defined(__VXE2__)
@@ -576,6 +623,11 @@ class tinyBLAS {
         if (k % KN != 0)
             return false;
 #endif
+#if defined(SGEMM_FORK_AARCH64)
+        // fork: one column has a path of its own
+        if (n == 1)
+            return column(m);
+#endif
         // compute RM for only need tile with size RM&RM-1
 #if VECTOR_REGISTERS == 32
         if (m % 16 == 0 && (m/16 >= params->nth)) {
@@ -627,8 +679,96 @@ class tinyBLAS {
         }
     }
 
+#if defined(__aarch64__)
+    // fork: gemm_bloc<4, RN> with every sum in a variable of its own. Every sum is formed by the same operations in
+    // the same order, so the bits are those of gemm_bloc. From its arrays GCC (13 and 15) keeps 20 of the 24 sums of
+    // the 4 by 6 tile in memory on aarch64, where there is a register for each.
+    template <int RN>
+    inline void gemm_bloc4(int64_t ii, int64_t jj) {
+#define SGEMM_SUMS(j) [[maybe_unused]] D c##j##0 = {}, c##j##1 = {}, c##j##2 = {}, c##j##3 = {};
+        SGEMM_SUMS(0) SGEMM_SUMS(1) SGEMM_SUMS(2) SGEMM_SUMS(3) SGEMM_SUMS(4) SGEMM_SUMS(5)
+#undef SGEMM_SUMS
+        for (int64_t l = 0; l + KN <= k; l += KN) {
+            const V a0 = load<V>(A + lda * (ii + 0) + l);
+            const V a1 = load<V>(A + lda * (ii + 1) + l);
+            const V a2 = load<V>(A + lda * (ii + 2) + l);
+            const V a3 = load<V>(A + lda * (ii + 3) + l);
+#define SGEMM_COLUMN(j) \
+            if constexpr (RN > j) { \
+                const V b = load<V>(B + ldb * (jj + j) + l); \
+                c##j##0 = madd(a0, b, c##j##0); \
+                c##j##1 = madd(a1, b, c##j##1); \
+                c##j##2 = madd(a2, b, c##j##2); \
+                c##j##3 = madd(a3, b, c##j##3); \
+            }
+            SGEMM_COLUMN(0) SGEMM_COLUMN(1) SGEMM_COLUMN(2) SGEMM_COLUMN(3) SGEMM_COLUMN(4) SGEMM_COLUMN(5)
+#undef SGEMM_COLUMN
+        }
+#define SGEMM_STORE(j) \
+        if constexpr (RN > j) { \
+            C[ldc * (jj + j) + (ii + 0)] = hsum(c##j##0); \
+            C[ldc * (jj + j) + (ii + 1)] = hsum(c##j##1); \
+            C[ldc * (jj + j) + (ii + 2)] = hsum(c##j##2); \
+            C[ldc * (jj + j) + (ii + 3)] = hsum(c##j##3); \
+        }
+        SGEMM_STORE(0) SGEMM_STORE(1) SGEMM_STORE(2) SGEMM_STORE(3) SGEMM_STORE(4) SGEMM_STORE(5)
+#undef SGEMM_STORE
+    }
+#endif
+
+#if defined(SGEMM_FORK_AARCH64)
+    // fork: a tile of eight rows by one column; every sum as gemm_bloc forms it
+    inline void gemm_bloc8x1(int64_t ii, int64_t jj) {
+        D c0 = {}, c1 = {}, c2 = {}, c3 = {}, c4 = {}, c5 = {}, c6 = {}, c7 = {};
+        for (int64_t l = 0; l + KN <= k; l += KN) {
+            const V b = load<V>(B + ldb * jj + l);
+            c0 = madd(load<V>(A + lda * (ii + 0) + l), b, c0);
+            c1 = madd(load<V>(A + lda * (ii + 1) + l), b, c1);
+            c2 = madd(load<V>(A + lda * (ii + 2) + l), b, c2);
+            c3 = madd(load<V>(A + lda * (ii + 3) + l), b, c3);
+            c4 = madd(load<V>(A + lda * (ii + 4) + l), b, c4);
+            c5 = madd(load<V>(A + lda * (ii + 5) + l), b, c5);
+            c6 = madd(load<V>(A + lda * (ii + 6) + l), b, c6);
+            c7 = madd(load<V>(A + lda * (ii + 7) + l), b, c7);
+        }
+        C[ldc * jj + (ii + 0)] = hsum(c0);
+        C[ldc * jj + (ii + 1)] = hsum(c1);
+        C[ldc * jj + (ii + 2)] = hsum(c2);
+        C[ldc * jj + (ii + 3)] = hsum(c3);
+        C[ldc * jj + (ii + 4)] = hsum(c4);
+        C[ldc * jj + (ii + 5)] = hsum(c5);
+        C[ldc * jj + (ii + 6)] = hsum(c6);
+        C[ldc * jj + (ii + 7)] = hsum(c7);
+    }
+
+    // fork: one column (a generated token). The rows are split evenly over the threads, in fours, with no job
+    // counter: a job of gemm would be a few rows. A thread takes its rows eight at a time, then four. Every output
+    // is the sum gemm_bloc forms for it, in its order: a column has the same bits here and in a tile of several
+    // columns, whatever the number of threads.
+    bool column(int64_t m) {
+        if (m % 4 != 0)
+            return false;
+        const int64_t end = m / 4 * (params->ith + 1) / params->nth * 4;
+        int64_t ii = m / 4 * params->ith / params->nth * 4;
+        for (; ii + 8 <= end; ii += 8) {
+            gemm_bloc8x1(ii, 0);
+        }
+        if (ii < end) {
+            gemm_bloc<4, 1>(ii, 0);
+        }
+        return true;
+    }
+#endif
+
     template <int RM, int RN>
     inline void gemm_bloc(int64_t ii, int64_t jj) {
+#if defined(__aarch64__)
+        // fork: see gemm_bloc4
+        if constexpr (RM == 4 && RN <= 6) {
+            gemm_bloc4<RN>(ii, jj);
+            return;
+        }
+#endif
         D Cv[RN][RM] = {};
         for (int64_t l = 0; l + KN <= k; l += KN) {
             // help compiler for op order.
@@ -4353,7 +4493,13 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
     assert(params->ith < params->nth);
 
     // only enable sgemm for prompt processing
-#if !defined(__MMA__)
+#if defined(SGEMM_FORK_COLUMN)
+    // fork: F32, F16 and BF16 weights take the kernel at one column too, so that a column has the same bits at
+    // every number of columns (tinyBLAS::column). Not where SGEMM_FORK_COLUMN_BY_ROWS is set: there one column is
+    // declined below as upstream declines it, and has the bits of the dot product.
+    if (n < 2 && Atype != GGML_TYPE_F32 && Atype != GGML_TYPE_F16 && Atype != GGML_TYPE_BF16)
+        return false;
+#elif !defined(__MMA__)
     if (n < 2)
         return false;
 #endif
@@ -4379,8 +4525,11 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
             (float *)C, ldc};
         return tb.matmul(m, n);
 #elif defined(__ARM_NEON)
+        // fork: at every number of columns on aarch64
+#if !defined(SGEMM_FORK_AARCH64)
         if (n < 4)
             return false;
+#endif
         tinyBLAS<4, float32x4_t, float32x4_t, float, float, float> tb{ params,
             k, (const float *)A, lda,
             (const float *)B, ldb,
@@ -4495,6 +4644,26 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
             #endif
                 return tb.matmul(m, n);
         }
+#elif defined(SGEMM_FORK_AARCH64)
+        // fork: NEON kernels (upstream has none on Arm). Every sum is F32. With the BF16 dot instruction a sum
+        // takes two products a step, each exact, their sum rounded once; without it a weight and an activation
+        // are widened in the register and multiplied and added in one fused step.
+        if (Btype == GGML_TYPE_BF16) {
+#if defined(SGEMM_FORK_BFDOT)
+            if (k % 8 == 0) {
+                tinyBLAS<8, float32x4_t, bfloat16x8_t, ggml_bf16_t, ggml_bf16_t, float> tb{ params, k,
+                    (const ggml_bf16_t *)A, lda,
+                    (const ggml_bf16_t *)B, ldb,
+                    (float *)C, ldc};
+                return tb.matmul(m, n);
+            }
+#endif
+            tinyBLAS<4, float32x4_t, float32x4_t, ggml_bf16_t, ggml_bf16_t, float> tb{ params, k,
+                (const ggml_bf16_t *)A, lda,
+                (const ggml_bf16_t *)B, ldb,
+                (float *)C, ldc};
+            return tb.matmul(m, n);
+        }
 #endif
         return false;
     }
@@ -4531,6 +4700,15 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
             return tb.matmul(m, n);
         }
 #elif defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !defined(_MSC_VER)
+        // fork: F32 columns take the kernel of a build without half-precision arithmetic (the branch below): a
+        // weight is widened in the register and every sum is F32. Upstream has no kernel for them here.
+        if (Btype == GGML_TYPE_F32) {
+            tinyBLAS<4, float32x4_t, float32x4_t, ggml_fp16_t, float, float> tb{ params,
+                k, (const ggml_fp16_t *)A, lda,
+                (const float *)B, ldb,
+                (float *)C, ldc};
+            return tb.matmul(m, n);
+        }
         if (n < 8)
             return false;
         if (Btype == GGML_TYPE_F16) {
