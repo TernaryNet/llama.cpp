@@ -4,7 +4,7 @@
 #   Run:   MODEL=<T-Qwen4 ...-00001-of-00002.gguf> PLE=<...-00002-of-00002.gguf> WORK=<a directory for the trees> bash scripts/cpu-speed/pc.sh     about 40 minutes, alone on the machine; after
 #          55 minutes it starts nothing new, and it ends within 60
 #   Keeps: cpu_speed_pc.txt (the report; its last line starts with "cpu_speed_pc: done") and logs/ in the directory where it is started; the trees stay in WORK
-#   env: STEPS ("B C D Q"), LARGE, CORES, NP (found by themselves), MODEL_8 and MODEL_5 (Qwen3-4B in Q8_0 and Q5_0; fetched from the Hub into WORK, 7 GB, if they are not given), QUICK=1 (a few minutes, to see that everything runs),
+#   env: STEPS ("B C D Q"; "K B C Q D" where the processor is not Intel's), LARGE, CORES, NP (found by themselves), MODEL_8 and MODEL_5 (Qwen3-4B in Q8_0 and Q5_0; fetched from the Hub into WORK, 7 GB, if they are not given), QUICK=1 (a few minutes, to see that everything runs),
 #        FAKE_BENCH=<program> (a rehearsal without a model), CMAKE_MORE, REPO
 # Libraries (Release, for this processor; the tools are base's):
 #   base   qwen4 05390988c
@@ -13,7 +13,9 @@
 #   block  cpu-experts-one-step 51589542f: share, and the experts of a layer in one step
 #   all    cpu-fuse-expert-block ded779658: every kernel branch that waits, but for the weights that are not repacked
 #   q8     cpu-repack-q8-q5 4e575c48e: rows, and Q8_0 and Q5_0 weights with the repack's kernels
+#   ask    rows with ask.patch: every core asks for dense weights before it needs them, not only Intel's
 # Steps:
+#   K. T-Qwen4, repacked: 48 generated tokens with 1 thread up to all hardware threads: rows, ask
 #   B. T-Qwen4, repacked: a prompt of 512 tokens and 64 generated ones; one thread a core and all hardware threads, and one for each large core where there are two kinds
 #   C. T-Qwen4 with --no-repack: a prompt of 128 tokens and 32 generated ones: base, rows
 #   D. T-Qwen4, repacked: rows and all, with 1 thread up to all hardware threads
@@ -26,7 +28,8 @@ SHA_share=88c0b7bee085f1b1cd05d5f31ce6d8e7eac30b9a
 SHA_block=51589542f5aefb954258bfeb0f76c9147f4a5e50
 SHA_all=ded7796581e40260c7506dbc4fcd5b266abdcbaf
 SHA_q8=4e575c48ed5049df9506e1c85fa5f25cdb75c727
-STEPS=${STEPS:-"B C D Q"}
+HERE=$(cd "$(dirname "$0")" && pwd)
+if [ -z "${STEPS:-}" ]; then STEPS="K B C Q D"; ! grep -q GenuineIntel /proc/cpuinfo || STEPS="B C D Q"; fi
 MODEL=${MODEL:-} PLE=${PLE:-} MODEL_8=${MODEL_8:-} MODEL_5=${MODEL_5:-} QUICK=${QUICK:-0} FAKE_BENCH=${FAKE_BENCH:-}
 OUT=$PWD T=$PWD/cpu_speed_pc.txt
 mkdir -p "$OUT/logs"
@@ -70,9 +73,10 @@ for f in avx2 fma f16c avx_vnni avx512f avx512_vnni; do printf '%s %s  ' $f "$(g
 log ""; log "== trees and builds"
 [ -d "$W/repo" ] || git init -q "$W/repo"
 tree() {  # <name>
-    local v=SHA_$1; local sha=${!v}
+    local v=SHA_$1; [ "$1" = ask ] && v=SHA_rows; local sha=${!v}
     [ -e "$W/$1/CMakeLists.txt" ] && return 0
     { git -C "$W/repo" fetch -q --depth 1 "$REPO" "$sha" && git -C "$W/repo" worktree add -q --detach "$W/$1" "$sha"; } 2>> "$OUT/logs/trees.txt" || { bad "no tree $1: $(tail -n 1 "$OUT/logs/trees.txt")"; return 1; }
+    [ "$1" != ask ] || git -C "$W/$1" apply "$HERE/ask.patch" 2>> "$OUT/logs/trees.txt" || { bad "ask.patch does not apply"; rm -f "$W/$1/CMakeLists.txt"; return 1; }
 }
 build() {  # <name> <targets>
     local n=$1; shift
@@ -82,6 +86,7 @@ build() {  # <name> <targets>
     log "built $n $(git -C "$W/$n" rev-parse --short=9 HEAD) $(date -u +%T); warnings: $(grep -c 'warning:' "$OUT/logs/build_$n.log")"
 }
 want="base"
+has K && want="$want rows ask"
 has B && want="$want rows share block all"
 has C && want="$want rows"
 has D && want="$want rows all"
@@ -134,6 +139,12 @@ PY
     [ "${PIPESTATUS[0]}" = 0 ] || bad "step $1: no turns"
 }
 rounds() { if [ "$QUICK" = 1 ]; then echo 0; else seq 0 $(($1 - 1)); fi; }
+step_K() {
+    log ""; log "== K. T-Qwen4, repacked, 48 generated tokens: tokens a second"
+    local th; th=$( { echo 1; echo 2; echo 4; echo "$CORES"; echo "$NP"; } | awk -v n="$NP" '$1 <= n' | sort -un | paste -sd,)
+    for r in $(rounds 6); do for x in $(order "$r" rows ask); do turn K "$r" "$x" "$th" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 0 -n 48 -r 1; done; done
+    table K rows ask
+}
 step_B() {
     log ""; log "== B. T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones: tokens a second"
     for r in $(rounds $([ "$LARGE" -gt 0 ] && echo 4 || echo 5)); do for x in $(order "$r" base rows share block all); do turn B "$r" "$x" $TWO "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
@@ -165,7 +176,7 @@ for s in $STEPS; do
     late && break
     : > "$OUT/logs/turns_$s.txt"
     case $s in
-        B|C|D) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        K|B|C|D) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q) step_Q ;;
         *) bad "no step $s" ;;
     esac

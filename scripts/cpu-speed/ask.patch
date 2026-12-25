@@ -1,0 +1,11 @@
+--- a/ggml/src/ggml-cpu/repack-fork.cpp
++++ b/ggml/src/ggml-cpu/repack-fork.cpp
+@@ -638,7 +638,7 @@
+ #else
+     constexpr int64_t SLOW = 1024;
+ #endif
+-    return cpu_is_intel() || (int64_t) sb_bytes <= SLOW*nc;
++    return true || cpu_is_intel() || (int64_t) sb_bytes <= SLOW*nc;  // to be timed: every core asks
+ }
+ 
+ #if defined(GGML_FORK_REPACK_512)
