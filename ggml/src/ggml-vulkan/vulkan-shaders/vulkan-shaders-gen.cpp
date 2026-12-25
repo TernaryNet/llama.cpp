@@ -77,6 +77,7 @@ const std::vector<std::string> type_names = {
     "bf16",
     "f8_e4m3",
     "u27_1",
+    "u27_2",
 };
 
 enum MatMulIdType {
@@ -250,7 +251,7 @@ bool is_iq_quant(const std::string& type_name) {
 
 // fork: the block types of fork_types.glsl
 bool is_fork_quant(const std::string& type_name) {
-    return type_name == "u27_1";
+    return type_name == "u27_1" || type_name == "u27_2";
 }
 
 bool is_lut_quant(const std::string& type_name) {
@@ -874,6 +875,10 @@ void process_shaders() {
 
         shader = (tname == "f32" || tname == "f16" || tname == "bf16" || tname == "f8_e4m3") ? "get_rows.comp" : "get_rows_quant.comp";
 
+        if (tname == "u27_2") {
+            // only a repack buffer holds this block, and GET_ROWS never reads one
+            continue;
+        }
         if (tname == "f16") {
             string_to_spv("get_rows_" + tname, shader, merge_maps(base_dict, {{"TEMP_TYPE", "FLOAT_TYPE"}, {data_a_key, "1"}, {"B_TYPE", "int"}, {"D_TYPE", "float16_t"}, {"OPTIMIZATION_ERROR_WORKAROUND", "1"}}));
         } else {

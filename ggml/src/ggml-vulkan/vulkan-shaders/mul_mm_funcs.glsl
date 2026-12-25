@@ -670,6 +670,16 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
         const uint k_pair = row * mm_load_vec_a() / 2;
         store_a(col, k_pair,     FLOAT_TYPEV2(v.xy));
         store_a(col, k_pair + 1, FLOAT_TYPEV2(v.zw));
+    } else if (MmTypeA == GGML_TYPE_U27_2) {
+        const uint idx = pos_a + col * p.stride_a / mm_load_vec_a() + row;
+
+        const uint ib = idx / 64;                          // 4 values per idx
+        const uint j = idx % 64;                           // int 0..63 of the block
+        const vec4 v = float(a_u27_2.data[ib].d[j / 32]) * vec4(unpack8(U27_2_CODES(a_u27_2.data[ib], j)));
+
+        const uint k_pair = row * mm_load_vec_a() / 2;
+        store_a(col, k_pair,     FLOAT_TYPEV2(v.xy));
+        store_a(col, k_pair + 1, FLOAT_TYPEV2(v.zw));
     }
 #endif
 }

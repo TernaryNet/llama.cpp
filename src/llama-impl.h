@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml.h" // for ggml_log_level
+#include "ggml-backend.h"
 
 #include <string>
 #include <type_traits>
@@ -34,6 +35,10 @@ void llama_log_callback_default(ggml_log_level level, const char * text, void * 
 //
 // helpers
 //
+
+// The extra buffer types of a device (repack) hold only the weights whose layout they change. For a tensor that goes where
+// a weight is: the default buffer type of the device if buft is one of its extra types, else buft.
+ggml_backend_buffer_type_t llama_default_buft_if_extra(ggml_backend_buffer_type_t buft);
 
 template <typename T>
 struct no_init {

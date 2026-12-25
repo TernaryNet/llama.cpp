@@ -153,6 +153,7 @@ float16_t mmDecodeA(const in decodeBufA bl_in, const in uint blockCoords[2], con
     case GGML_TYPE_TQ1_0: return dequantFuncTQ1_0(decodeBufTQ1_0(bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_TQ2_0: return dequantFuncTQ2_0(decodeBufTQ2_0(bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_U27_1: return dequantFuncU27_1(decodeBufU27_1(bl_in), blockCoords, coordInBlock);
+    case GGML_TYPE_U27_2: return dequantFuncU27_2(decodeBufU27_2(bl_in), blockCoords, coordInBlock);
     default:              return float16_t(0);
     }
 }
@@ -173,6 +174,7 @@ f16vec4 mmDecodeA_v(const in decodeBufA bl_in, const in uint blockCoords[2], con
     case GGML_TYPE_TQ1_0: return dequantFuncTQ1_0_v(decodeBufTQ1_0(bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_TQ2_0: return dequantFuncTQ2_0_v(decodeBufTQ2_0(bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_U27_1: return dequantFuncU27_1_v(decodeBufU27_1(bl_in), blockCoords, coordInBlock);
+    case GGML_TYPE_U27_2: return dequantFuncU27_2_v(decodeBufU27_2(bl_in), blockCoords, coordInBlock);
     default:              return f16vec4(0);
     }
 }

@@ -979,6 +979,9 @@ void ggml_vk_check_results_0(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph
             if (ggml_backend_buffer_is_host(srci->buffer)) {
                 memcpy(srci_clone->data, srci->data, srci_size);
                 memcpy(srci_clone->nb, srci->nb, sizeof(size_t) * GGML_MAX_DIMS);
+            } else if (ggml_vk_in_repack_buffer(srci)) {
+                ggml_backend_tensor_get(srci, srci_clone->data, 0, srci_size);
+                memcpy(srci_clone->nb, srci->nb, sizeof(size_t) * GGML_MAX_DIMS);
             } else if (ggml_backend_buffer_is_vk(srci->buffer)) {
                 ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)srci->buffer->context;
                 vk_buffer& buffer_gpu = buf_ctx->dev_buffer;

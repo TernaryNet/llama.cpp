@@ -1,5 +1,22 @@
 // fork: the signed codes of a block type of fork_types.glsl, a byte a weight. c: a chunk of 32 weights of block ib.
-#if defined(FORK_PARTS)
+#if defined(DATA_A_U27_2)
+
+// weights 32c + 4i .. 32c + 4i + 3
+int32_t fork_unpack4(const uint ib, const uint c, const uint i) {
+    return U27_2_CODES(data_a[ib], 8u * c + i);
+}
+
+// weights 32c .. 32c + 31
+void fork_unpack32(const uint ib, const uint c, out int32_t q[8]) {
+    const uint hi = data_a[ib].w[5u * c + 4u];
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+        const uint lo = data_a[ib].w[5u * c + j];
+        q[2u * j]      = t3_signed(u27_2_lanes(lo, hi, 2u * j),      13);
+        q[2u * j + 1u] = t3_signed(u27_2_lanes(lo, hi, 2u * j + 1u), 13);
+    }
+}
+
+#elif defined(FORK_PARTS)
 
 // weights 32c + 4i .. 32c + 4i + 3
 int32_t fork_unpack4(const uint ib, const uint c, const uint i) {

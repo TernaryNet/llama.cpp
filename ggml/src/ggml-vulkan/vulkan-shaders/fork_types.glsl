@@ -4,7 +4,7 @@
 // fork: the block types of this fork (layouts: ggml-common.h).
 // The files fork_*.glsl are included without a condition and guard themselves: the build records the includes of one variant
 // of a shader only, and would miss a change of a file that this variant does not include.
-#if defined(MULMAT_QUANT) || defined(DATA_A_U27_1)
+#if defined(MULMAT_QUANT) || defined(DATA_A_U27_1) || defined(DATA_A_U27_2)
 
 // The trits of a 128-weight part, laid out as qs / qh of the 28-byte ternary type (id 63). Weight w = 32c + 4i + k (chunk
 // c, int i, lane k): i <= 4: qs[4c + k], digit i; i = 5, 6: qs[16 + 2c + i - 5], digit k; i = 7: k = 0, 1:
@@ -100,12 +100,39 @@ struct block_u27_1_packed32
 #define A_TYPE block_u27_1
 #define A_TYPE_PACKED32 block_u27_1_packed32
 #define FORK_CODE(BLK, W) U27_1_CODE(BLK, W)
-// for fork_unpack.glsl
+// for fork_unpack.glsl: a type of base-3 parts
 #define FORK_PARTS 3
 #define FORK_OFFSET 13
 #define FORK_QS(IB, P, J) U27_1_QS(data_a_packed32[IB], P, J)
 #define FORK_QH(IB, P) U27_1_QH(data_a_packed32[IB], P)
 #define FORK_SCALE(IB, C) float(data_a[IB].d)
+#endif
+
+#define QUANT_K_U27_2 256
+
+// 27 levels as a repack buffer holds them (ggml-vulkan-repack.cpp): the codes + 13 (0..26) of 256 weights and their two
+// scales. Weight w = 32c + 4i + k (chunk c: 0..7): the low 4 bits of its code at bit 8k + 4 (i % 2) of w[5c + i / 2], the
+// fifth bit at bit 8k + i of w[5c + 4]. d[0] is the scale of weights 0..127, d[1] of 128..255.
+struct block_u27_2
+{
+    uint32_t w[40];
+    float16_t d[2];
+};
+
+// The codes + 13 of four weights, a byte a lane. lo: w[5c + i / 2]; hi: w[5c + 4].
+uint u27_2_lanes(const uint lo, const uint hi, const uint i) {
+    return ((lo >> (4u * (i & 1u))) & 0x0F0F0F0Fu) | ((i < 5u ? hi << (4u - i) : hi >> (i - 4u)) & 0x10101010u);
+}
+// The signed codes of weights 4J .. 4J + 3 of the block BLK, a byte each.
+#define U27_2_CODES(BLK, J) \
+    t3_signed(u27_2_lanes(BLK.w[5u * ((J) >> 3u) + (((J) & 7u) >> 1u)], BLK.w[5u * ((J) >> 3u) + 4u], (J) & 7u), 13)
+
+#if defined(DATA_A_U27_2)
+#define QUANT_K QUANT_K_U27_2
+#define QUANT_R 1
+#define A_TYPE block_u27_2
+#define FORK_CODE(BLK, W) int(unpack8(U27_2_CODES(BLK, (W) >> 2u))[(W) & 3u])
+#define FORK_SCALE(IB, C) float(data_a[IB].d[(C) >> 2u])
 #endif
 
 #endif // the block types

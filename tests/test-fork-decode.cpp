@@ -3,7 +3,8 @@
 // Each byte of a block takes all 256 values at every position. GET_ROWS must return the decoder's floats exactly. The
 // products with the identity (one column, eight columns, all columns at once) may round: a backend may hold a weight in
 // half precision or quantize the columns to 8 bits. Their bound is far below the step between two codes of any type, so
-// that a wrong digit, lane, byte or scale cannot pass.
+// that a wrong digit, lane, byte or scale cannot pass. The weights are in the device's default buffer type and in each of
+// its extra ones (repack), which may refuse GET_ROWS.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -80,16 +81,32 @@ static void compare(result & res, float got, float want, float bound) {
     }
 }
 
+// the buffer types that may hold a weight: the default one, then the extra ones
+static std::vector<ggml_backend_buffer_type_t> weight_bufts(ggml_backend_dev_t dev) {
+    std::vector<ggml_backend_buffer_type_t> bufts = { ggml_backend_dev_buffer_type(dev) };
+    auto get_extra_bufts = (ggml_backend_dev_get_extra_bufts_t)
+        ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_get_extra_bufts");
+    for (ggml_backend_buffer_type_t * b = get_extra_bufts ? get_extra_bufts(dev) : nullptr; b && *b; b++) {
+        bufts.push_back(*b);
+    }
+    return bufts;
+}
+
 // n_cols == 0: GET_ROWS of all rows; else the products with the identity, n_cols columns a product
-static result run(ggml_backend_t backend, const fork_type & ft, const std::vector<uint8_t> & data,
+static result run(ggml_backend_t backend, ggml_backend_buffer_type_t weight_buft, const fork_type & ft, const std::vector<uint8_t> & data,
                   const std::vector<float> & want, int64_t n_cols) {
     const int64_t n_embd  = BLOCKS_PER_ROW*ggml_blck_size(ft.type);
     const int64_t n_nodes = n_cols == 0 ? 1 : n_embd/n_cols;
 
+    ggml_init_params params_w = { ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx_w(ggml_init(params_w));
+    ggml_tensor * w = ggml_new_tensor_2d(ctx_w.get(), ft.type, n_embd, N_ROWS);
+    ggml_backend_buffer_ptr buf_w(ggml_backend_alloc_ctx_tensors_from_buft(ctx_w.get(), weight_buft));
+    GGML_ASSERT(buf_w);
+
     ggml_init_params params = { (size_t) (4*n_nodes + 8)*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
     ggml_context_ptr ctx(ggml_init(params));
 
-    ggml_tensor * w = ggml_new_tensor_2d(ctx.get(), ft.type, n_embd, N_ROWS);
     std::vector<ggml_tensor *> in;
     std::vector<ggml_tensor *> out;
     for (int64_t i = 0; i < n_nodes; i++) {
@@ -167,6 +184,7 @@ int main(int argc, char ** argv) {
         }
         ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
         GGML_ASSERT(backend);
+        const std::vector<ggml_backend_buffer_type_t> bufts = weight_bufts(dev);
         for (const fork_type & ft : fork_types) {
             if (!only_type.empty() && only_type != ggml_type_name(ft.type)) {
                 continue;
@@ -176,20 +194,22 @@ int main(int argc, char ** argv) {
             std::vector<float> want(N_ROWS*n_embd);
             ggml_get_type_traits(ft.type)->to_float(data.data(), want.data(), N_ROWS*n_embd);
 
-            for (int64_t n_cols : { (int64_t) 0, (int64_t) 1, (int64_t) 8, n_embd }) {
-                const std::string what = n_cols == 0 ? "GET_ROWS" : "MUL_MAT, " + std::to_string(n_cols) + " columns";
-                printf("%s: %-5s %-21s ", ggml_backend_dev_name(dev), ggml_type_name(ft.type), what.c_str());
-                fflush(stdout);
-                const result res = run(backend.get(), ft, data, want, n_cols);
-                if (res.supported) {
-                    printf("%s (%zu of %zu values wrong, largest relative error %.2e)\n", res.wrong ? "FAIL" : "OK",
-                           res.wrong, want.size(), res.max_error);
-                } else {
-                    printf("not supported\n");
+            for (ggml_backend_buffer_type_t buft : bufts) {
+                for (int64_t n_cols : { (int64_t) 0, (int64_t) 1, (int64_t) 8, n_embd }) {
+                    const std::string what = n_cols == 0 ? "GET_ROWS" : "MUL_MAT, " + std::to_string(n_cols) + " columns";
+                    printf("%-14s: %-5s %-21s ", ggml_backend_buft_name(buft), ggml_type_name(ft.type), what.c_str());
+                    fflush(stdout);
+                    const result res = run(backend.get(), buft, ft, data, want, n_cols);
+                    if (res.supported) {
+                        printf("%s (%zu of %zu values wrong, largest relative error %.2e)\n", res.wrong ? "FAIL" : "OK",
+                               res.wrong, want.size(), res.max_error);
+                    } else {
+                        printf("not supported\n");
+                    }
+                    n_checks += res.supported;
+                    n_failed += res.wrong > 0;
+                    n_absent += !res.supported;
                 }
-                n_checks += res.supported;
-                n_failed += res.wrong > 0;
-                n_absent += !res.supported;
             }
         }
     }

@@ -105,6 +105,19 @@ void replace_all(std::string & s, const std::string & search, const std::string 
     s = std::move(builder);
 }
 
+ggml_backend_buffer_type_t llama_default_buft_if_extra(ggml_backend_buffer_type_t buft) {
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto get_extra_bufts = reg ? (ggml_backend_dev_get_extra_bufts_t)
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts") : nullptr;
+    for (ggml_backend_buffer_type_t * extra = get_extra_bufts ? get_extra_bufts(dev) : nullptr; extra && *extra; ++extra) {
+        if (*extra == buft) {
+            return ggml_backend_dev_buffer_type(dev);
+        }
+    }
+    return buft;
+}
+
 std::string format(const char * fmt, ...) {
     va_list ap;
     va_list ap2;

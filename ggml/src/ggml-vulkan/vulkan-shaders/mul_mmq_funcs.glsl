@@ -203,11 +203,11 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 
 #include "fork_unpack.glsl"
 
-#if defined(DATA_A_Q8_0) || defined(FORK_PARTS)
+#if defined(DATA_A_Q8_0) || defined(FORK_CODE)
 // 2-byte loads for Q8_0 blocks (34 bytes)
 void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
     if (is_in_bounds) {
-#if defined(FORK_PARTS)
+#if defined(FORK_CODE)
         // ib counts chunks of 32 weights
         const uint c = ib % (QUANT_K / 32);
         buf_a[buf_ib].qs[iqs] = mmq_a_store(fork_unpack4(ib / (QUANT_K / 32), c, iqs));

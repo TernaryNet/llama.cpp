@@ -4,17 +4,19 @@
 
 #include "types.glsl"
 
-// fork: the block types of fork_types.glsl
+// fork: the block types of fork_types.glsl. A block may have several scales, so the values come scaled.
 #if defined(FORK_CODE)
 vec2 dequantize(uint ib, uint iqs, uint a_offset) {
-    return vec2(FORK_CODE(data_a[a_offset + ib], iqs), FORK_CODE(data_a[a_offset + ib], iqs + 1u));
+    return FORK_SCALE(a_offset + ib, iqs / 32u) *
+        vec2(FORK_CODE(data_a[a_offset + ib], iqs), FORK_CODE(data_a[a_offset + ib], iqs + 1u));
 }
 vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
-    return vec4(FORK_CODE(data_a[a_offset + ib], iqs),      FORK_CODE(data_a[a_offset + ib], iqs + 1u),
-                FORK_CODE(data_a[a_offset + ib], iqs + 2u), FORK_CODE(data_a[a_offset + ib], iqs + 3u));
+    return FORK_SCALE(a_offset + ib, iqs / 32u) *
+        vec4(FORK_CODE(data_a[a_offset + ib], iqs),      FORK_CODE(data_a[a_offset + ib], iqs + 1u),
+             FORK_CODE(data_a[a_offset + ib], iqs + 2u), FORK_CODE(data_a[a_offset + ib], iqs + 3u));
 }
 vec2 get_dm(uint ib, uint a_offset) {
-    return vec2(float(data_a[a_offset + ib].d), 0);
+    return vec2(1, 0);
 }
 #endif
 

@@ -16,6 +16,7 @@ extern std::string vk_pipeline_stats_filter;
 extern void * const vk_ptr_base;
 extern vk_instance_t vk_instance;
 extern ggml_backend_buffer_i ggml_backend_vk_buffer_interface;
+extern ggml_backend_buffer_i ggml_backend_vk_repack_buffer_interface;
 
 // instance
 vk_device ggml_vk_get_device(size_t idx);
@@ -245,6 +246,13 @@ size_t ggml_backend_vk_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buf
 void ggml_backend_vk_free(ggml_backend_t backend);
 ggml_backend_buffer_t ggml_backend_vk_device_buffer_from_host_ptr(ggml_backend_dev_t dev, void * ptr, size_t size, size_t max_tensor_size);
 ggml_backend_reg_t ggml_backend_vk_reg();
+
+// fork: repack
+size_t ggml_vk_repack_alloc_size(const ggml_tensor * tensor);
+bool ggml_vk_in_repack_buffer(const ggml_tensor * tensor);
+// The weight as the shaders read it: tensor itself outside of a repack buffer, else its type, strides and offset there,
+// written to view. nullptr: no shader reads this tensor of a repack buffer.
+ggml_tensor * ggml_vk_repack_view(ggml_tensor * tensor, ggml_tensor & view);
 
 // comm
 #if !defined(_WIN32)

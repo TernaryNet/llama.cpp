@@ -356,6 +356,8 @@ static void llama_adapter_lora_init_impl(llama_model & model, FILE * file, llama
                 break;
             }
         }
+        // fork: next to a weight in an extra buffer type of another device: that device's default one
+        buft = llama_default_buft_if_extra(buft);
 
         LLAMA_LOG_DEBUG("%s: lora for '%s' -> '%s'\n", __func__, model_tensor->name, ggml_backend_buft_name(buft));
 

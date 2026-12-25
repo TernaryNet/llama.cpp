@@ -17,8 +17,7 @@ void main() {
         return;
     }
 
-    const uint ib = i / QUANT_K;
-    const vec4 v = dequantize4(ib, i % QUANT_K, 0) * get_dm(ib, 0).x;
+    const vec4 v = dequantize4(i / QUANT_K, i % QUANT_K, 0);
 
     [[unroll]] for (uint j = 0; j < 4; ++j) {
         data_b[i + j] = D_TYPE(v[j]);

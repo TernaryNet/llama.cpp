@@ -683,7 +683,7 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 
 // fork: the block types of fork_types.glsl
 #include "fork_unpack.glsl"
-#if defined(FORK_PARTS)
+#if defined(FORK_CODE)
 struct a_tile {
     int32_t qs[8];
     float d;
