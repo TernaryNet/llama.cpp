@@ -282,6 +282,12 @@ static bool plain_rows(ggml_type type) {
 #endif
 }
 
+// whether a product with this many columns (a matrix's, or those of all experts together) gives the same bits with plain as with
+// repacked weights. In an SME build repacked weights take the SME unit from 32 columns, with another order of the float sums
+static bool same_bits(ggml_type type, int64_t rows, int64_t columns) {
+    return plain_rows(type) && rows >= 16 && (columns < 32 || !ggml_cpu_has_sme());
+}
+
 // one case: a weight tensor [K, M, E] (E = 0: MUL_MAT on [K, M]), the same op on a repacked and a plain copy
 static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K,
                        int64_t M, int64_t E, int64_t n_used, int64_t ne11, int64_t ntok, bool scale, std::mt19937 & rng,
@@ -419,7 +425,7 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
         const std::vector<double> ref = reference(type, w, K, M, E, bv, ne11, ntok*opts.batch, n_used, iv, sv, mag);
         res.nmse = std::max(nmse_of(vr, ref, mag), nmse_of(vp, ref, mag));
         res.ok = (accepted || opts.direct) && canary_ok && res.nmse <= NMSE_TOL;
-        if (plain_rows(type) && M >= 16 && memcmp(vr.data(), vp.data(), vr.size()*sizeof(float)) != 0) {
+        if (same_bits(type, M, E ? ntok*n_used : ntok) && memcmp(vr.data(), vp.data(), vr.size()*sizeof(float)) != 0) {
             printf("  the plain weights' output has other bits than the repacked ones'\n");
             res.ok = false;
         }
@@ -706,7 +712,7 @@ static result grouped_case(ggml_backend_t backend, ggml_backend_buffer_type_t re
         }
         res.nmse = std::max(nmse_of(vr, ref, mag), nmse_of(vp, ref, mag));
         res.ok = accepted && canary_ok && res.nmse <= NMSE_TOL;
-        if (plain_rows(type) && M >= 16 && memcmp(vr.data(), vp.data(), vr.size()*sizeof(float)) != 0) {
+        if (same_bits(type, M, n) && memcmp(vr.data(), vp.data(), vr.size()*sizeof(float)) != 0) {
             printf("  the plain weights' output has other bits than the repacked ones'\n");
             res.ok = false;
         }
