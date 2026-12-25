@@ -7,6 +7,7 @@
 //        c  read through the file cache
 //        d  read around the file cache (O_DIRECT, F_NOCACHE, FILE_FLAG_NO_BUFFERING), a file handle for each reader
 //        s  the same with one handle for all readers (tells on Windows whether they wait for each other)
+//        o  one handle for all readers, on Windows an overlapped one where each read has an event of its own; elsewhere like s
 //        q  like d, but nobody waits for the others after eight pieces: what the drive gives a long prompt
 // Give it files that are larger than the RAM together, or the file cache answers. It only reads.
 //
@@ -66,7 +67,7 @@ static void fail(const char * what) {
 
 // ------------------------------------------------------------------------------------------------------ the systems
 #if defined(_WIN32)
-static HANDLE handles[MOST_FILES][MOST_READERS][2];
+static HANDLE handles[MOST_FILES][MOST_READERS][2], overlapped[MOST_FILES], events[MOST_READERS];
 static double now(void) { LARGE_INTEGER t, f; QueryPerformanceCounter(&t); QueryPerformanceFrequency(&f); return (double) t.QuadPart / (double) f.QuadPart; }
 static void rest(void) { SwitchToThread(); }
 static double system_seconds(void) {
@@ -82,6 +83,8 @@ static void open_file(int f, const char * path) {
             if (handles[f][r][direct] == INVALID_HANDLE_VALUE) { fail(path); }
         }
     }
+    overlapped[f] = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, NULL);
+    if (overlapped[f] == INVALID_HANDLE_VALUE) { fail(path); }
     LARGE_INTEGER size;
     if (!GetFileSizeEx(handles[f][0][0], &size)) { fail(path); }
     files[f].size = size.QuadPart;
@@ -95,6 +98,16 @@ static void read_at(int f, int reader, int direct, char * to, long n, int64_t of
     at.Offset = (DWORD) off;
     at.OffsetHigh = (DWORD) (off >> 32);
     if (!ReadFile(handles[f][reader][direct], to, (DWORD) n, &got, &at) || got != (DWORD) n) { fail("ReadFile"); }
+}
+static void read_overlapped(int f, int reader, char * to, long n, int64_t off) {
+    OVERLAPPED at = {0};
+    DWORD got = 0;
+    if (!events[reader]) { events[reader] = CreateEventA(NULL, TRUE, FALSE, NULL); }
+    at.Offset = (DWORD) off;
+    at.OffsetHigh = (DWORD) (off >> 32);
+    at.hEvent = events[reader];
+    if (!ReadFile(overlapped[f], to, (DWORD) n, NULL, &at) && GetLastError() != ERROR_IO_PENDING) { fail("ReadFile"); }
+    if (!GetOverlappedResult(overlapped[f], &at, &got, TRUE) || got != (DWORD) n) { fail("GetOverlappedResult"); }
 }
 static void ask(int f, int64_t off, long n) {
     WIN32_MEMORY_RANGE_ENTRY range = { files[f].map + off, (SIZE_T) n };
@@ -149,6 +162,7 @@ static void read_at(int f, int reader, int direct, char * to, long n, int64_t of
         got += k;
     }
 }
+static void read_overlapped(int f, int reader, char * to, long n, int64_t off) { (void) reader; read_at(f, 0, 1, to, n, off); }
 static void ask(int f, int64_t off, long n) {
 #if defined(__APPLE__)
     struct radvisory r = { off, (int) n };
@@ -233,6 +247,8 @@ static void work(int reader) {
                 const long o = c % chunks * chunk, n = o + chunk > piece ? piece - o : chunk;
                 if (mode == 'a') {
                     ask(f, pick[k].off + o, n);
+                } else if (mode == 'o') {
+                    read_overlapped(f, reader, buffers + k * piece + o, n, pick[k].off + o);
                 } else {
                     read_at(f, mode == 's' ? 0 : reader, mode != 'c', buffers + k * piece + o, n, pick[k].off + o);
                 }
@@ -262,7 +278,7 @@ int main(int argc, char ** argv) {
         }
     }
     if (i >= argc || piece < PAGES || piece % PAGES || chunk < PAGES || chunk % PAGES || seconds <= 0) {
-        fprintf(stderr, "usage: %s [-t seconds] [-p piece KiB] [-c chunk KiB] [-r readers,...] [-m modes of m a c d s q] FILE...\n(piece and chunk: multiples of 64)\n", argv[0]);
+        fprintf(stderr, "usage: %s [-t seconds] [-p piece KiB] [-c chunk KiB] [-r readers,...] [-m modes of m a c d s o q] FILE...\n(piece and chunk: multiples of 64)\n", argv[0]);
         return 2;
     }
     int64_t bytes = 0;
@@ -284,7 +300,7 @@ int main(int argc, char ** argv) {
         if (*c) { c++; }
         if (readers < 1 || readers > MOST_READERS) { fprintf(stderr, "1 to %d readers\n", MOST_READERS); return 2; }
         for (const char * m = modes; *m; m++) {
-            if (!strchr("macdsq", *m)) { fprintf(stderr, "no mode %c\n", *m); return 2; }
+            if (!strchr("macdsoq", *m)) { fprintf(stderr, "no mode %c\n", *m); return 2; }
             mode = *m;
             atomic_store(&done_pieces, 0);
             atomic_store(&arrived, 0);
