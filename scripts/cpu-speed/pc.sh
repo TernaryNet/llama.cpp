@@ -66,6 +66,7 @@
 #   MIX. the hyper-connections of T-Qwen4 (mix.cpp, mix.patch on next): two trials for the memory that they move in a prompt, by themselves and in the model; about 8 minutes, STEPS="MIX"
 #   NEXT. T-Qwen4 with qwen4 and with every pull request of its queue merged: a prompt of 512 tokens and 64 generated ones, repacked and with --no-repack, the same behind 4096 tokens, and where the time goes;
 #      about 20 minutes, STEPS="NEXT"
+#   IMG. a picture through T-Qwen4's vision encoder (BF16 weights, 0.9 GB more to fetch) on the processor, with qwen4 and with every pull request of its queue merged; about 4 minutes, STEPS="IMG"
 #   OLD. a processor without AVX2: T-Qwen4, repacked: 16 tokens of a prompt and 4 generated ones with base (minutes: there are no kernels for it) and with old, then old with 512 and 64 and one or two threads a core, and where its time
 #      goes; about 15 minutes, STEPS="OLD"
 #   T. how many threads to take where there are two kinds of cores: T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones from one thread a large core to all hardware threads, alone on the machine and beside two
@@ -184,7 +185,7 @@ has B && want="$want rows share block all"
 has C && want="$want rows"
 has D && want="$want rows all"
 has Q && want="$want rows q8"
-has U && want="$want all"
+has U && want="$want next"
 has P && want="$want prof far"
 has L && want="$want far"
 has W && want="$want all noomp"
@@ -204,6 +205,7 @@ has R3 && want="$want gzp gyp"
 has OLD && want="$want old oldp"
 has LC && want="$want fa all"
 has NEXT && want="$want next nextp"
+has IMG && want="$want next"
 has MIX && want="$want mix"
 has OLD2 && want="$want old next"
 has G && want="$want bar own"
@@ -213,7 +215,7 @@ has Y && want="$want wait noomp"
 has H && want="$want allp"
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
     tree $n || finish
-    if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench $({ has R || has R3; } && echo llama-results) || finish; elif [ $n = base ]; then build base ggml || finish; elif [ $n = thr ]; then build thr llama-bench || finish; elif [ $n = dc ] && has I; then build dc ggml test-fork-repack test-cpu-delta-net-cells llama-server llama-results || finish; elif [ $n = f1 ]; then build f1 ggml test-fork-repack test-mul-mat-float llama-results || finish; elif [ $n = n0 ] && [ -z "$FAKE_BENCH" ]; then build n0 ggml test-fork-repack llama-bench || finish; else build $n ggml test-fork-repack || finish; fi
+    if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench $({ has R || has R3; } && echo llama-results; has IMG && echo llama-mtmd-cli) || finish; elif [ $n = base ]; then build base ggml || finish; elif [ $n = thr ]; then build thr llama-bench || finish; elif [ $n = dc ] && has I; then build dc ggml test-fork-repack test-cpu-delta-net-cells llama-server llama-results || finish; elif [ $n = f1 ]; then build f1 ggml test-fork-repack test-mul-mat-float llama-results || finish; elif [ $n = n0 ] && [ -z "$FAKE_BENCH" ]; then build n0 ggml test-fork-repack llama-bench || finish; else build $n ggml test-fork-repack || finish; fi
 done
 BENCH=${FAKE_BENCH:-$W/base/build/bin/llama-bench} BENCH_N=${FAKE_BENCH:-$W/n0/build/bin/llama-bench}
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
@@ -620,6 +622,18 @@ step_NEXT() {
     done
     LONGEST=280
 }
+step_IMG() {
+    local r x ms m="$W/mmproj.gguf"
+    log ""; log "== IMG. a picture (tools/mtmd/test-1.jpeg) through T-Qwen4's vision encoder on the processor: milliseconds"
+    [ -s "$m" ] || timeout 900 curl -sfL -o "$m" "https://huggingface.co/TernaryNet/T-Qwen4-35B-A3B-GGUF/resolve/abeb088ec5102aa0118b80a5aa299d856f658d2e/mmproj-T-Qwen4-35B-A3B-BF16.gguf" || { bad "no file of the encoder"; rm -f "$m"; return; }
+    for r in $(rounds 3); do for x in $(order "$r" base next); do
+        late && return
+        LD_LIBRARY_PATH="$W/$x/build/bin" timeout 600 "$W/base/build/bin/llama-mtmd-cli" -m "$MODEL" ${PLE:+--ple "$PLE"} --mmproj "$m" --image "$W/base/tools/mtmd/test-1.jpeg" -p "What is this?" -n 1 -c 8192 -t "$ONE" -ngl 0 \
+            > "$OUT/logs/img_${x}_$r.txt" 2>&1 < /dev/null || bad "step IMG: $x, round $r: $(tail -n 1 "$OUT/logs/img_${x}_$r.txt" | cut -c1-200)"
+        ms=$(sed -n 's/.*image slice encoded in \([0-9]*\) ms.*/\1/p' "$OUT/logs/img_${x}_$r.txt" | head -n 1)
+        log "$x, round $r, $ONE threads: the encoder ${ms:-?} ms, its tokens in the model $(sed -n 's/.*image decoded .* in \([0-9]*\) ms.*/\1/p' "$OUT/logs/img_${x}_$r.txt" | paste -sd+) ms"
+    done; done
+}
 step_LC() {
     local r x d
     log ""; log "== LC. T-Qwen4, repacked, a prompt of 512 tokens and 32 generated ones behind a long context: tokens a second"
@@ -752,15 +766,15 @@ step_U() {
     local th=$CORES r x u; [ "$LARGE" -gt 0 ] && th=$LARGE,$CORES
     for r in $(rounds 4); do
         u=512,128,256,1024; [ $((r % 2)) = 1 ] && u=1024,256,128,512
-        for x in $(order "$r" base all); do turn U "$r" "$x" "$th" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 2048 -n 0 -b 2048 -ub $u -r 1; done
+        for x in $(order "$r" base next); do turn U "$r" "$x" "$th" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 2048 -n 0 -b 2048 -ub $u -r 1; done
     done
-    table U all_ub512 all_ub128 all_ub256 all_ub1024 base_ub512 base_ub128 base_ub256 base_ub1024
+    table U next_ub512 next_ub128 next_ub256 next_ub1024 base_ub512 base_ub128 base_ub256 base_ub1024
 }
 for s in $STEPS; do
     late && break
     : > "$OUT/logs/turns_$s.txt"
     case $s in
-        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F|Z|R|R2|R3|OLD|OLD2|LC|NEXT) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F|Z|R|R2|R3|OLD|OLD2|LC|NEXT|IMG) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q|J|O) step_$s ;;
         M|S|A|MIX) step_$s ;;
         *) bad "no step $s" ;;
