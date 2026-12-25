@@ -2335,6 +2335,12 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             // the routed stacks go through build_lora_mm / build_lora_mm_id (audited); the compressor, indexer, Engram,
             // hyper-connection and router weights are not listed kinds
             case LLM_ARCH_DEEPSEEK41:
+            // glm-loop and glm-dsa (one graph, models/glm-dsa.cpp): the attention projections (q_a, q_b, kv_a_mqa and
+            // output, on both visits of a loop layer and in the draft layer's graph), the dense FFN, the shared expert
+            // and the routed stacks go through build_lora_mm / build_lora_mm_id (audited); attn_k_b / attn_v_b, the
+            // indexer, the router and the loop gates are not listed kinds
+            case LLM_ARCH_GLM_LOOP:
+            case LLM_ARCH_GLM_DSA:
                 break;
             default:
                 throw std::runtime_error(format(
@@ -2363,6 +2369,9 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
                 // deepseek41: the low-rank attention projections; attn_output_a is one matrix a group, all groups read
                 // the same transform of their own input slice
                 "attn_q_a", "attn_q_b", "attn_kv", "attn_output_a", "attn_output_b",
+                // glm-loop / glm-dsa: the joint down projection of the compressed kv and the rope key (q_a, q_b and
+                // attn_output are listed above)
+                "attn_kv_a_mqa",
             };
             if (name == "output.weight") {
                 return true; // the output head is built through build_lora_mm in every arch

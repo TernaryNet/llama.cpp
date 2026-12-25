@@ -2968,6 +2968,8 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
         llm_arch                 arch;
         bool                     moe;
         std::vector<std::string> kinds;
+        // how the expert stacks are written: split into tiers, or whole (both with a weight scale on every stack)
+        tier_layout              layout = TIER_LAYOUT_SEPARATE;
     };
     // qwen3moe has no shared expert
     std::vector<std::string> kinds_qwen3moe = { "attn_q", "attn_k", "attn_v", "attn_output" };
@@ -2975,10 +2977,18 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
     std::vector<std::string> kinds_deepseek41 = { "attn_q_a", "attn_q_b", "attn_kv", "attn_output_a", "attn_output_b" };
     kinds_deepseek41.insert(kinds_deepseek41.end(), kinds_exps.begin(), kinds_exps.end());
     kinds_deepseek41.insert(kinds_deepseek41.end(), kinds_shexp.begin(), kinds_shexp.end());
+    // glm-dsa: the low-rank attention projections and the output, the dense lead layer's FFN, the shared expert and
+    // the routed stacks, kept whole: the fixture's router bias (a ramp) sends every token to the same two experts, so a
+    // split would leave stacks that no token reads, whose controls cannot bite (a tiered product is the same
+    // build_lora_mm_id, checked on qwen3moe and deepseek41). glm-loop has the same graph but no saver: no fixture here.
+    std::vector<std::string> kinds_glm = { "attn_q_a", "attn_q_b", "attn_kv_a_mqa", "attn_output", "ffn_gate", "ffn_up", "ffn_down",
+        "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps" };
+    kinds_glm.insert(kinds_glm.end(), kinds_shexp.begin(), kinds_shexp.end());
     const std::vector<arch_case> cases = {
         { LLM_ARCH_LLAMA,      false, kinds_dense      },
         { LLM_ARCH_QWEN3MOE,   true,  kinds_qwen3moe   },
         { LLM_ARCH_DEEPSEEK41, true,  kinds_deepseek41 },
+        { LLM_ARCH_GLM_DSA,    true,  kinds_glm,       TIER_LAYOUT_NONE },
     };
 
     size_t n_tests  = 0;
@@ -3000,9 +3010,9 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
                 llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
                 llama_model_save_to_file(model.get(), path_plain.c_str());
             }
-            // the experts split into tiers with separate maps, every stack with its scale
+            // the experts split into tiers with separate maps (or kept whole), every stack with its scale
             const std::string * base = &path_plain;
-            if (c.moe && write_tiered_gguf(path_plain, path_base, TIER_LAYOUT_SEPARATE, TIER_FAULT_NONE, seed, true) > 0) {
+            if (c.moe && write_tiered_gguf(path_plain, path_base, c.layout, TIER_FAULT_NONE, seed, true) > 0) {
                 base = &path_base;
             }
             if (write_rotated_gguf(*base, path_ref, c.kinds, false, "", seed) == 0) {
