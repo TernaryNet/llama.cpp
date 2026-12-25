@@ -7921,6 +7921,10 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
         if (src0_type == GGML_TYPE_Q2_0 || src0_type == GGML_TYPE_Q2_K || src0_type == GGML_TYPE_Q3_K || src0_type == GGML_TYPE_IQ1_S || src0_type == GGML_TYPE_IQ1_M) {
             return true;
         }
+        // fork: at rows of 512 to 6144 weights an RTX 3060 is 1.2 to 2 times as fast as with the float shaders
+        if (ggml_vk_is_fork_type(src0_type)) {
+            return true;
+        }
 
         if (k <= 4096) {
             return false;
