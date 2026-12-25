@@ -1,0 +1,99 @@
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1750,6 +1750,85 @@
+     }
+ }
+ 
++// An experiment, not a feature: before a layer's products start, ask Linux for all chosen experts at once. Without it a thread
++// asks for a missing part only when it gets there, and the drive waits between the requests. Only useful with a mapped model
++// file that does not fit in RAM. GGML_EXPERTS_EARLY=1: the experts of this product; 2: also those of the next products whose
++// choice is known already.
++#if defined(__linux__)
++#include <sys/mman.h>
++
++// one call reads at most the larger of the drive's largest request and the file's read-ahead window: cut the ranges
++#define GGML_EARLY_PIECE ((uintptr_t) 128*1024)
++
++static void ggml_experts_ask(const struct ggml_tensor * dst, int ith, int nth) {
++    const struct ggml_tensor * as  = dst->src[0];
++    const struct ggml_tensor * ids = dst->src[2];
++
++    uint64_t seen[64] = { 0 }; // up to 4096 experts
++    int piece = 0;
++
++    for (int64_t t = 0; t < ids->ne[1]; ++t) {
++        for (int64_t k = 0; k < ids->ne[0]; ++k) {
++            const int32_t a = *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + k*ids->nb[0]);
++            if (a < 0 || a >= as->ne[2] || a >= 4096 || (seen[a/64] >> (a%64) & 1)) {
++                continue;
++            }
++            seen[a/64] |= (uint64_t) 1 << (a%64);
++
++            const uintptr_t beg = ((uintptr_t) as->data + a*as->nb[2]) & ~(uintptr_t) 4095;
++            const uintptr_t end =  (uintptr_t) as->data + (a + 1)*as->nb[2];
++            for (uintptr_t p = beg; p < end; p += GGML_EARLY_PIECE) {
++                if (piece++ % nth == ith) {
++                    madvise((void *) p, MIN(GGML_EARLY_PIECE, end - p), MADV_WILLNEED);
++                }
++            }
++        }
++    }
++}
++
++static int ggml_early_index(const struct ggml_cgraph * g, const struct ggml_tensor * t) {
++    for (int i = 0; i < g->n_nodes; ++i) {
++        if (g->nodes[i] == t) {
++            return i;
++        }
++    }
++    return -1; // computed before this graph
++}
++
++static void ggml_experts_early(const struct ggml_compute_params * params, const struct ggml_tensor * dst) {
++    static int level = -1;
++    if (level < 0) {
++        const char * e = getenv("GGML_EXPERTS_EARLY");
++        level = e ? atoi(e) : 0;
++    }
++    if (level == 0) {
++        return;
++    }
++    if (level == 1) {
++        ggml_experts_ask(dst, params->ith, params->nth);
++        return;
++    }
++
++    const struct ggml_cgraph * g = params->threadpool->cgraph;
++    const int i = ggml_early_index(g, dst);
++
++    // an earlier product, computed when this choice was known, has asked for these experts
++    for (int h = ggml_early_index(g, dst->src[2]) + 1; h < i; ++h) {
++        if (g->nodes[h]->op == GGML_OP_MUL_MAT_ID) {
++            return;
++        }
++    }
++
++    ggml_experts_ask(dst, params->ith, params->nth);
++    for (int j = i + 1; j < g->n_nodes && j <= i + 64; ++j) {
++        const struct ggml_tensor * n = g->nodes[j];
++        if (n->op == GGML_OP_MUL_MAT_ID && ggml_early_index(g, n->src[2]) < i) {
++            ggml_experts_ask(n, params->ith, params->nth);
++        }
++    }
++}
++#endif
++
+ static void ggml_compute_forward_mul_mat_id(
+         const struct ggml_compute_params * params,
+               struct ggml_tensor * dst) {
+@@ -1879,6 +1958,10 @@
+ 
+     ggml_barrier(params->threadpool);
+ 
++#if defined(__linux__)
++    ggml_experts_early(params, dst);
++#endif
++
+     for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+         const int64_t cne1 = matrix_row_counts[cur_a];
+ 
