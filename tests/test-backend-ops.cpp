@@ -15841,6 +15841,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_U27_2, GGML_TYPE_F32, 207360, n, 2048, {1, 1}, {1, 1}));
         }
     }
+    // more columns than the usual tile of a matrix shader has: few rows and long ones (a GPU with many cores splits such a product along K),
+    // rows of an odd number of blocks, and two matrices with two batches each
+    for (ggml_type type_a : {GGML_TYPE_U27_1, GGML_TYPE_U81_1, GGML_TYPE_P5_1, GGML_TYPE_T3_2}) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 260, 129, 4096, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_U27_1, GGML_TYPE_F32, 1027, 300, 384, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_U27_1, GGML_TYPE_F32,  130, 200, 512, {2, 1}, {2, 1}));
     for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1027, 1, 2048, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 3,    1, 2048, {1, 1}, {1, 1}));

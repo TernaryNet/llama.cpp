@@ -300,6 +300,7 @@ struct vk_matmul_pipeline_pair {
     vk_pipeline aligned;
     uint32_t align;
     uint32_t narrow_n_max = 0;
+    uint32_t n_max = 0; // fork: a tile for products of at most so many columns
 };
 
 struct vk_tile_config {
@@ -307,6 +308,7 @@ struct vk_tile_config {
     std::array<uint32_t, 3> wg_denoms;
     uint32_t align;
     uint32_t narrow_n_max = 0;
+    uint32_t n_max = 0; // fork: a tile for products of at most so many columns
 };
 
 using matmul_tile_selector_t = std::function<uint32_t(

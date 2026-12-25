@@ -2758,6 +2758,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 vk_matmul_pipeline_pair pair{};
                 pair.align = tc.align;
                 pair.narrow_n_max = tc.narrow_n_max;
+                pair.n_max = tc.n_max;
                 if (!key.stream_k) {
                     pair.unaligned = std::make_shared<vk_pipeline_struct>();
                 }
@@ -3469,6 +3470,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             {{ 128, 64, 64, 32, mm_warp_8, 32, 2, tm, tn, tk, mm_warp_8 }, {64, 64, 1}, m_align},
             {{ 128, 128, 128, 32, mm_warp_8 * 2, 64, 2, tm, tn, tk, mm_warp_8 }, {128, 128, 1}, l_align},
         };
+        // MUL_MAT takes the smallest tile that holds all columns. For more than 128 of them there is a wide one, which unpacks the weights
+        // once for 256 columns; where that leaves most cores without work, the one of 64 x 64 stays, as for other types.
+        const vk_tile_config wide = {{ 128, 128, 256, 32, mm_warp_8 * 2, 128, 2, tm, tn, tk, mm_warp_8 }, {128, 256, 1}, l_align};
         spec_fn_t fork_spec = [&, type](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec_quant(wt, a, (uint32_t)type); };
         auto fork_create = [&](ggml_type type_b, bool f16acc, bool is_id, const std::string& name, size_t len, const void* data) {
             std::vector<vk_tile_config> tc;
@@ -3476,6 +3480,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 if (ggml_vk_matmul_shmem_support(device, config.warptile, is_id, type)) {
                     tc.push_back(config);
                 }
+            }
+            if (!is_id && ggml_vk_matmul_shmem_support(device, wide.warptile, false, type)) {
+                for (auto & config : tc) {
+                    config.n_max = config.wg_denoms[1];
+                }
+                tc.push_back(wide);
             }
             add_narrow_n_cm1(tc, type, is_id);
             const uint32_t pc_size = is_id ? sizeof(vk_mat_mat_id_push_constants) : sizeof(vk_mat_mat_push_constants);
@@ -3520,6 +3530,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (configs.size() <= 1) return 0;
             for (uint32_t i = 0; i < configs.size(); ++i) {
                 if (configs[i].narrow_n_max != 0 && n <= configs[i].narrow_n_max) return i;
+            }
+            for (uint32_t i = 0; i < configs.size(); ++i) {
+                if (n <= configs[i].n_max) return i;
             }
             uint32_t last = (uint32_t)configs.size() - 1;
             while (last > 0 && configs[last].narrow_n_max != 0) --last;
@@ -7133,11 +7146,26 @@ void deferred_memset(void * dst, uint32_t val, size_t size, std::vector<vk_stagi
     }
 }
 
-static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m, uint32_t n, uint32_t k, bool disable_split_k, const vk_pipeline& pipeline, bool narrow_n) {
+static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m, uint32_t n, uint32_t k, bool disable_split_k, const vk_pipeline& pipeline, bool narrow_n, bool fork_cm1) {
     VK_LOG_DEBUG("ggml_vk_guess_split_k(" << m << ", " << n << ", " << k << ", " << disable_split_k << ")");
 
     if (disable_split_k) {
         return 1;
+    }
+
+    // fork: these tiles are sized for several resident workgroups per core. With fewer than two, aim for four, also where the columns do
+    // not fill a tile.
+    if (fork_cm1 && !narrow_n && ctx->device->shader_core_count != 0) {
+        const uint32_t tiles = CEIL_DIV(m, pipeline->wg_denoms[0]) * CEIL_DIV(n, pipeline->wg_denoms[1]);
+        if (tiles >= 2 * ctx->device->shader_core_count) {
+            return 1;
+        }
+        // at most 8 parts of at least 512 values, on 256-value boundaries like below
+        uint32_t split_k = std::min({8u, CEIL_DIV(4 * ctx->device->shader_core_count, tiles), std::max(1u, k / 512)});
+        while (split_k > 1 && ROUNDUP_POW2(CEIL_DIV(uint64_t(k), split_k), 256) * (split_k - 1) >= k) {
+            --split_k;
+        }
+        return split_k;
     }
 
     const bool rdna = ctx->device->architecture == AMD_RDNA3 || ctx->device->architecture == AMD_RDNA4;
@@ -7820,7 +7848,8 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, ne11, aligned, false);
 
     const bool narrow_n = mmp_map->back().narrow_n_max != 0 && ne11 <= mmp_map->back().narrow_n_max;
-    const uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, narrow_n);
+    const bool fork_cm1 = !qx_needs_dequant && ggml_vk_fork_type_uses_cm1(ctx->device, src0->type);
+    const uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, narrow_n, fork_cm1);
     const uint32_t stream_k_groups = use_stream_k ? ggml_vk_guess_stream_k_groups(ctx, pipeline, ne01, ne11, ne10, stride_d, ne12 * ne13, split_k, disable_split_k) : 0;
     if (use_stream_k && stream_k_groups == 0) {
         pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *regular_mmp_map, ne01, ne11, aligned, false);
