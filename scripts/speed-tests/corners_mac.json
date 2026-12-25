@@ -1,0 +1,283 @@
+{
+ "about": "One day on a Mac mini M4, 32 GB. Filled in by run_corners.py.",
+ "hosts": {
+  "m4": "Mac mini M4, 10 graphics cores, 32 GB"
+ },
+ "models": {
+  "qwen4": {
+   "file": "T-Qwen4-35B-A3B-8.9GB-00001-of-00002.gguf",
+   "table": null,
+   "tag": "t-qwen4-v1.1-7e92780",
+   "repo": "TernaryNet/T-Qwen4-35B-A3B-GGUF",
+   "GB": 31.9
+  },
+  "nano": {
+   "file": "T-NemoChonk-Nano-95B-A7B-Preview.gguf",
+   "table": null,
+   "tag": "t-nemochonk-v1.0-ce0c72e",
+   "repo": "TernaryNet/T-NemoChonk-Nano-95B-A7B-Preview-GGUF",
+   "GB": 24.7
+  },
+  "inkling": {
+   "file": "T-Inkling2-Mini.gguf",
+   "table": null,
+   "tag": "inkling-v1.2-c653d2e",
+   "repo": "TernaryNet/T-Inkling2-Mini-GGUF",
+   "GB": 7.8
+  },
+  "qwen38": {
+   "file": "T-Qwen3.8-Flash-Next.gguf",
+   "table": "T-Qwen3.8-Flash-Next-ngram-IQ4_NL.gguf_file",
+   "tag": "cpu-port-qwen38",
+   "repo": "TernaryNet/T-Qwen3.8-Flash-Next-GGUF",
+   "GB": 66.6
+  },
+  "qwen4-98": {
+   "file": "T-Qwen4-35B-A3B-9.8GB-00001-of-00002.gguf",
+   "table": null,
+   "tag": "t-qwen4-v1.1-7e92780",
+   "repo": "TernaryNet/T-Qwen4-35B-A3B-GGUF",
+   "GB": 31.9
+  }
+ },
+ "corners": [
+  {
+   "id": "m4-qwen4-speed",
+   "on": "m4",
+   "model": "qwen4",
+   "tool": "llama-bench",
+   "args": "-m {model} -ngl 999 -ot \"per_layer_token_embd=CPU\" -p 512,4096 -n 64 -d 0,4096 -r 3 -o jsonl",
+   "row": {},
+   "limit": 900
+  },
+  {
+   "id": "m4-qwen4-batches",
+   "on": "m4",
+   "model": "qwen4",
+   "tool": "llama-bench",
+   "args": "-m {model} -ngl 999 -ot \"per_layer_token_embd=CPU\" -b 4096 -ub 128,512,2048 -p 8192 -n 0 -r 2 -o jsonl",
+   "row": {},
+   "limit": 1200
+  },
+  {
+   "id": "m4-qwen4-f16",
+   "on": "m4",
+   "model": "qwen4",
+   "tool": "llama-bench",
+   "args": "-m {model} -ngl 999 -ot \"per_layer_token_embd=CPU\" -ctk f16 -ctv f16 -p 512 -n 64 -d 32768 -r 2 -o jsonl",
+   "row": {},
+   "limit": 1200
+  },
+  {
+   "id": "m4-qwen4-q8_0",
+   "on": "m4",
+   "model": "qwen4",
+   "tool": "llama-bench",
+   "args": "-m {model} -ngl 999 -ot \"per_layer_token_embd=CPU\" -ctk q8_0 -ctv q8_0 -p 512 -n 64 -d 32768 -r 2 -o jsonl",
+   "row": {},
+   "limit": 1200
+  },
+  {
+   "id": "m4-qwen4-q4_0",
+   "on": "m4",
+   "model": "qwen4",
+   "tool": "llama-bench",
+   "args": "-m {model} -ngl 999 -ot \"per_layer_token_embd=CPU\" -ctk q4_0 -ctv q4_0 -p 512 -n 64 -d 32768 -r 2 -o jsonl",
+   "row": {},
+   "limit": 1200
+  },
+  {
+   "id": "m4-qwen4-long",
+   "on": "m4",
+   "model": "qwen4",
+   "tool": "llama-bench",
+   "args": "-m {model} -ngl 999 -ot \"per_layer_token_embd=CPU\" -p 512 -n 64 -d 100000 -r 1 -o jsonl",
+   "row": {},
+   "limit": 2400
+  },
+  {
+   "id": "m4-qwen4-users",
+   "on": "m4",
+   "model": "qwen4",
+   "tool": "llama-batched-bench",
+   "args": "-m {model} -ngl 999 -ot \"per_layer_token_embd=CPU\" -c 20480 -npp 512 -ntg 64 -npl 1,4,8 --output-format jsonl",
+   "row": {},
+   "limit": 1200
+  },
+  {
+   "id": "m4-qwen4-processor",
+   "on": "m4",
+   "model": "qwen4",
+   "tool": "llama-bench",
+   "args": "-m {model} -ngl 0 -dev none -t {half},{threads} -p 512 -n 64 -r 2 -o jsonl",
+   "row": {
+    "kernels": "packed"
+   },
+   "limit": 1800
+  },
+  {
+   "id": "m4-qwen4-processor-plain",
+   "on": "m4",
+   "model": "qwen4",
+   "tool": "llama-bench",
+   "args": "-m {model} -ngl 0 -dev none --repack 0 -t {threads} -p 256 -n 32 -r 2 -o jsonl",
+   "row": {
+    "kernels": "plain"
+   },
+   "limit": 1800
+  },
+  {
+   "id": "m4-qwen4-processor-deep",
+   "on": "m4",
+   "model": "qwen4",
+   "tool": "llama-bench",
+   "args": "-m {model} -ngl 0 -dev none -t {threads} -p 0 -n 32 -d 4096 -r 1 -o jsonl",
+   "row": {
+    "kernels": "packed"
+   },
+   "limit": 1800
+  },
+  {
+   "id": "m4-inkling-speed",
+   "on": "m4",
+   "model": "inkling",
+   "tool": "llama-bench",
+   "args": "-m {model} -ngl 999 -p 512,4096 -n 64 -d 0,4096 -r 3 -o jsonl",
+   "row": {},
+   "limit": 900
+  },
+  {
+   "id": "m4-inkling-batches",
+   "on": "m4",
+   "model": "inkling",
+   "tool": "llama-bench",
+   "args": "-m {model} -ngl 999 -b 4096 -ub 128,512,2048 -p 8192 -n 0 -r 2 -o jsonl",
+   "row": {},
+   "limit": 1200
+  },
+  {
+   "id": "m4-inkling-f16",
+   "on": "m4",
+   "model": "inkling",
+   "tool": "llama-bench",
+   "args": "-m {model} -ngl 999 -ctk f16 -ctv f16 -p 512 -n 64 -d 32768 -r 2 -o jsonl",
+   "row": {},
+   "limit": 1200
+  },
+  {
+   "id": "m4-inkling-q8_0",
+   "on": "m4",
+   "model": "inkling",
+   "tool": "llama-bench",
+   "args": "-m {model} -ngl 999 -ctk q8_0 -ctv q8_0 -p 512 -n 64 -d 32768 -r 2 -o jsonl",
+   "row": {},
+   "limit": 1200
+  },
+  {
+   "id": "m4-inkling-q4_0",
+   "on": "m4",
+   "model": "inkling",
+   "tool": "llama-bench",
+   "args": "-m {model} -ngl 999 -ctk q4_0 -ctv q4_0 -p 512 -n 64 -d 32768 -r 2 -o jsonl",
+   "row": {},
+   "limit": 1200
+  },
+  {
+   "id": "m4-inkling-long",
+   "on": "m4",
+   "model": "inkling",
+   "tool": "llama-bench",
+   "args": "-m {model} -ngl 999 -p 512 -n 64 -d 100000 -r 1 -o jsonl",
+   "row": {},
+   "limit": 2400
+  },
+  {
+   "id": "m4-inkling-users",
+   "on": "m4",
+   "model": "inkling",
+   "tool": "llama-batched-bench",
+   "args": "-m {model} -ngl 999 -c 20480 -npp 512 -ntg 64 -npl 1,4,8 --output-format jsonl",
+   "row": {},
+   "limit": 1200
+  },
+  {
+   "id": "m4-inkling-processor",
+   "on": "m4",
+   "model": "inkling",
+   "tool": "llama-bench",
+   "args": "-m {model} -ngl 0 -dev none -t {half},{threads} -p 512 -n 64 -r 2 -o jsonl",
+   "row": {
+    "kernels": "packed"
+   },
+   "limit": 1800
+  },
+  {
+   "id": "m4-inkling-processor-plain",
+   "on": "m4",
+   "model": "inkling",
+   "tool": "llama-bench",
+   "args": "-m {model} -ngl 0 -dev none --repack 0 -t {threads} -p 256 -n 32 -r 2 -o jsonl",
+   "row": {
+    "kernels": "plain"
+   },
+   "limit": 1800
+  },
+  {
+   "id": "m4-inkling-processor-deep",
+   "on": "m4",
+   "model": "inkling",
+   "tool": "llama-bench",
+   "args": "-m {model} -ngl 0 -dev none -t {threads} -p 0 -n 32 -d 4096 -r 1 -o jsonl",
+   "row": {
+    "kernels": "packed"
+   },
+   "limit": 1800
+  },
+  {
+   "id": "m4-qwen4-98-speed",
+   "on": "m4",
+   "model": "qwen4-98",
+   "tool": "llama-bench",
+   "args": "-m {model} -ngl 999 -ot \"per_layer_token_embd=CPU\" -p 512,4096 -n 64 -d 0,4096 -r 3 -o jsonl",
+   "row": {},
+   "limit": 900
+  },
+  {
+   "id": "m4-nano-processor",
+   "on": "m4",
+   "model": "nano",
+   "tool": "llama-bench",
+   "args": "-m {model} -ngl 0 -dev none -t {threads} -p 128 -n 32 -r 2 -o jsonl",
+   "row": {
+    "kernels": "plain"
+   },
+   "limit": 2400
+  },
+  {
+   "id": "m4-qwen38-processor-plain",
+   "on": "m4",
+   "model": "qwen38",
+   "tool": "llama-bench",
+   "args": "-m {model} --ple {table} -ngl 0 -dev none --repack 0 -t {threads} -p 128 -n 32 -r 2 -o jsonl",
+   "row": {
+    "kernels": "plain",
+    "experts": "ssd",
+    "ram_limit_gb": 32
+   },
+   "limit": 2400
+  },
+  {
+   "id": "m4-qwen38-processor-packed",
+   "on": "m4",
+   "model": "qwen38",
+   "tool": "llama-bench",
+   "args": "-m {model} --ple {table} -ngl 0 -dev none -t {threads} -p 128 -n 32 -r 2 -o jsonl",
+   "row": {
+    "kernels": "packed",
+    "experts": "ssd",
+    "ram_limit_gb": 32
+   },
+   "limit": 2400
+  }
+ ]
+}
