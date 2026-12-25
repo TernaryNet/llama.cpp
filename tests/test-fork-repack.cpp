@@ -168,6 +168,7 @@ struct case_opts {
     bool neighbour = false; // a second weight allocated just before, repacked after the weight under test
     bool view = false;      // grouped_case: the weight through a view of the stack without each matrix's last 16 rows
     int64_t batch = 1;      // MUL_MAT: this many matrices of ntok columns
+    int64_t streams = 1;    // grouped_case: b in four dimensions, so many times the matrices of the weight
 };
 
 // the squared error over the squared sums of |w y| of each output (not the outputs themselves, which can cancel to
@@ -687,27 +688,10 @@ static result foreign_stack_case(ggml_backend_t backend, ggml_backend_buffer_typ
     return res;
 }
 
-// MUL_MAT on a repacked stack against a b in four dimensions (the forward path walks three): refused
-static result stack_b4d_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K) {
-    result res;
-    ggml_init_params ip = { 8*ggml_tensor_overhead(), nullptr, true };
-    ggml_context * ctx_w = ggml_init(ip);
-    ggml_context * ctx_i = ggml_init(ip);
-    ggml_tensor * w  = ggml_new_tensor_3d(ctx_w, type, K, 16, 3);
-    ggml_tensor * b  = ggml_new_tensor_4d(ctx_i, GGML_TYPE_F32, K, 2, 3, 2);
-    ggml_tensor * op = ggml_mul_mat(ctx_i, w, b);
-    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, repack_buft);
-    res.ok = w->extra != nullptr && !ggml_backend_dev_supports_op(ggml_backend_get_device(backend), op);
-    res.nmse = res.ok ? 0.0 : INFINITY;
-    ggml_backend_buffer_free(buf);
-    ggml_free(ctx_w);
-    ggml_free(ctx_i);
-    return res;
-}
-
 // MUL_MAT on a weight in groups: a stack of G matrices [K, M, G] against b [K, n, G*rep] (matrix i of b takes matrix
 // i / rep of the weight), on a repacked and a plain copy, both against the double reference. With `permuted`, b is a
-// permuted view of a tensor [K, G*rep, n]: its columns are not in memory order
+// permuted view of a tensor [K, G*rep, n]: its columns are not in memory order. With several streams b is
+// [K, n, G*rep, streams], as the streams of a cache give it (attn_v_b)
 static result grouped_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K,
                            int64_t M, int64_t G, int64_t rep, int64_t n, bool permuted, std::mt19937 & rng,
                            const case_opts & opts = {}) {
@@ -717,7 +701,7 @@ static result grouped_case(ggml_backend_t backend, ggml_backend_buffer_type_t re
     ggml_context * ctx_p = ggml_init(ip);
     ggml_context * ctx_i = ggml_init(ip);
     ggml_context * ctx_g = ggml_init(ip);
-    const int64_t nmat = G*rep;
+    const int64_t nmat = G*rep*opts.streams;
 
     ggml_tensor * wn = opts.neighbour ? ggml_new_tensor_3d(ctx_r, type, K, M, G) : nullptr;
     ggml_tensor * wr = ggml_new_tensor_3d(ctx_r, type, K, M, G);
@@ -767,7 +751,8 @@ static result grouped_case(ggml_backend_t backend, ggml_backend_buffer_type_t re
             ggml_backend_tensor_set(xs, &xv, 0, sizeof(xv));
         }
 
-        ggml_tensor * b   = permuted ? ggml_permute(ctx_g, b0, 0, 2, 1, 3) : b0;
+        ggml_tensor * b   = ggml_view_4d(ctx_g, b0, K, n, G*rep, opts.streams, b0->nb[permuted ? 2 : 1], b0->nb[permuted ? 1 : 2],
+                                         G*rep*b0->nb[permuted ? 1 : 2], 0);
         // with `view`: the weights through a view of the stack that leaves out the last 16 rows of every matrix (the
         // stack's own nb[2], so each matrix of the view starts where the stack's does)
         const int64_t Mv = opts.view ? M - 16 : M;
@@ -812,7 +797,7 @@ static result grouped_case(ggml_backend_t backend, ggml_backend_buffer_type_t re
                 ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float(col, q8.data(), K);
                 ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(q8.data(), yf.data(), K);
                 for (int64_t m = 0; m < Mv; m++) {
-                    const float * wrow = wf.data() + ((i12/rep)*M + m)*K;
+                    const float * wrow = wf.data() + ((i12 % (G*rep)/rep)*M + m)*K;
                     double acc = 0.0, am = 0.0;
                     for (int64_t k = 0; k < K; k++) {
                         const double p = (double) wrow[k]*yf[k];
@@ -1489,7 +1474,13 @@ int main(int argc, char ** argv) {
                 }
             }
             record("MUL_MAT 3 groups M=8 refused", refused_case(backend, repack_buft, tc.type, tc.K, 8, 3, true));
-            record("MUL_MAT 3 groups, b in four dimensions, refused", stack_b4d_case(backend, repack_buft, tc.type, tc.K));
+            // b in four dimensions, as the streams of a cache give it
+            for (int64_t n : {1, 3, 40}) {
+                case_opts two;
+                two.streams = 2;
+                record(("MUL_MAT 3 groups, 2 streams n=" + std::to_string(n)).c_str(),
+                       grouped_case(backend, repack_buft, tc.type, tc.K, 48, 3, n == 3 ? 2 : 1, n, n != 40, rng, two));
+            }
             // a 2-D weight padded to whole groups of 16 rows
             for (int64_t M : {40, 24, 7}) {
                 for (int64_t n : {1, 3, 9, 40}) {

@@ -4741,7 +4741,7 @@ class tensor_traits : public expert_traits {
                 size = act;
 #if defined(GGML_FORK_REPACK_SME)
                 if (WITH_SME && src1->ne[1] >= SME_MIN && sme_ok()) {
-                    size += sme_cols_floats(src1->ne[1], src1->ne[0])*src1->ne[2]*sizeof(float) + 64;
+                    size += sme_cols_floats(src1->ne[1], src1->ne[0])*src1->ne[2]*src1->ne[3]*sizeof(float) + 64;
                 }
 #endif
                 return true;
@@ -4823,6 +4823,7 @@ class tensor_traits : public expert_traits {
         // the last group of a 2-D weight padded to 16 rows included
         const int64_t ngroup = (ne01 + ROWS - 1)/ROWS;
         const int64_t r2     = ne12/ne02;
+        const int64_t nmat   = ne12*ne13;  // the matrices of src1, one behind the other (i12 below)
         const size_t  ncf    = sme_cols_floats(ne11, ne00);
         float * A = (float *) GGML_PAD((uintptr_t) (act + ggml_nrows(src1)*act_stride(ne00)), 64);
         std::vector<const act_chunk *> acols(ne11);
@@ -4831,7 +4832,7 @@ class tensor_traits : public expert_traits {
 
         ggml_barrier(params->threadpool);
         const int64_t nq = (int64_t) ncf/ne00/4;  // column quads an i12
-        for (int64_t task = params->ith; task < ne12*nq; task += params->nth) {
+        for (int64_t task = params->ith; task < nmat*nq; task += params->nth) {
             const int64_t i12 = task/nq, q = task % nq;
             for (int64_t i11 = 0; i11 < ne11; i11++) {
                 acols[i11] = act + (i11 + i12*ne11)*act_stride(ne00);
@@ -4841,7 +4842,7 @@ class tensor_traits : public expert_traits {
         ggml_barrier(params->threadpool);
 
         const int     nth   = params->nth;
-        const int64_t nt    = ne12*ngroup;
+        const int64_t nt    = nmat*ngroup;
         const int64_t n_sme = sme_share(nt, nth);
         int64_t t0 = 0, t1 = n_sme;
         if (params->ith > 0) {
@@ -4851,7 +4852,7 @@ class tensor_traits : public expert_traits {
         int64_t last_i12 = -1;
         for (int64_t cur = t0; cur < t1; cur++) {
             const int64_t i12 = cur/ngroup, g = cur % ngroup;
-            const uint8_t * w = (const uint8_t *) src0->data + (i12/r2)*mbytes + g*gbytes;
+            const uint8_t * w = (const uint8_t *) src0->data + (i12 % ne12/r2)*mbytes + g*gbytes;
             if (i12 != last_i12) {
                 for (int64_t i11 = 0; i11 < ne11; i11++) {
                     acols[i11] = act + (i11 + i12*ne11)*act_stride(ne00);
@@ -4919,7 +4920,7 @@ class tensor_traits : public expert_traits {
 
         GGML_ASSERT(src1->type == GGML_TYPE_F32 && nb10 == sizeof(float));
         GGML_ASSERT(nb0 == sizeof(float));
-        GGML_ASSERT(ne03 == 1 && ne13 == 1 && ne12 % ne02 == 0);
+        GGML_ASSERT(ne03 == 1 && ne12 % ne02 == 0 && nb3 == ne2*nb2);
 
         act_chunk * act = convert_src1(params, src1, [](int64_t) { return true; });
 #if defined(GGML_FORK_REPACK_SME)
@@ -4936,16 +4937,17 @@ class tensor_traits : public expert_traits {
         // the last group of a 2-D weight padded to 16 rows included
         const int64_t ngroup = (ne01 + ROWS - 1)/ROWS;
         const int64_t r2     = ne12/ne02;
+        const int64_t nmat   = ne12*ne13;  // the matrices of src1, one behind the other (i12 below)
         shares work(params, act + ggml_nrows(src1)*act_stride(ne00));
         ggml_barrier(params->threadpool);
 
         // the groups of all matrices are one line. An open share's pieces: runs of up to GROUP_BLOCK groups, 8 or more if it has
         // the groups, against blocks of up to COL_BLOCK columns
-        const division div(ne12*ngroup, ne11, params->nth);
+        const division div(nmat*ngroup, ne11, params->nth);
         const int nrow = (int) ((div.ngroup*div.nc + div.nth - 1)/div.nth), ncol = (int) ((ne11 + div.nc - 1)/div.nc);
         const int cols = (ncol + COL_BLOCK - 1)/COL_BLOCK;
         const int runs = std::min(nrow, std::max((nrow + GROUP_BLOCK - 1)/GROUP_BLOCK, (8 + cols - 1)/cols));
-        auto group_at = [&](int64_t u) { return (const uint8_t *) src0->data + (u/ngroup/r2)*mbytes + (u % ngroup)*gbytes; };
+        auto group_at = [&](int64_t u) { return (const uint8_t *) src0->data + (u/ngroup % ne12/r2)*mbytes + (u % ngroup)*gbytes; };
 
         const bool ask = asks_ahead(gbytes/nsub, ne11);
         std::vector<const act_chunk *> acols;
@@ -6107,7 +6109,7 @@ bool ggml_repack_fork_mul_mat_stack(const struct ggml_tensor * op) {
     const struct ggml_tensor * w = op->src[0];
     const struct ggml_tensor * b = op->src[1];
     // what forward_mul_mat asserts of the two
-    return fork_repack_type(w->type) && ggml_n_dims(w) == 3 && b->ne[3] == 1 && b->ne[2] % w->ne[2] == 0;
+    return fork_repack_type(w->type) && ggml_n_dims(w) == 3 && b->ne[2] % w->ne[2] == 0;
 }
 
 const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_tensor * cur) {
