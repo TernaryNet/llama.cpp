@@ -10,7 +10,8 @@ foreach ($p in 'before', 'after') {
         if ($LASTEXITCODE -ne 0) { Write-Output "!! configure fails"; Get-Content "$b.cfg.txt" -Tail 30; exit 1 }
         cmake --build $b --config Release -j $n --target ggml > "$b.build.txt" 2>&1
         if ($LASTEXITCODE -ne 0) { Write-Output "!! build fails"; Select-String -Path "$b.build.txt" -Pattern 'error' | Select-Object -First 25 | ForEach-Object { $_.Line }; exit 1 }
-        Write-Output "$b`: warnings in ggml-cpu.c: $(@(Select-String -Path "$b.build.txt" -Pattern 'ggml-cpu\.c\(.*warning').Count)"
+        $w = @(Select-String -Path "$b.build.txt" -Pattern 'ggml-cpu.c.*warning')
+        Write-Output ($b + ': warnings in ggml-cpu.c: ' + $w.Count)
         cmake -S kit/bench -B "bench_$b" -A x64 "-DSRC=$PWD/src" "-DBUILD=$PWD/$b" -DPROGRAMS=nodes > "bench_$b.txt" 2>&1
         cmake --build "bench_$b" --config Release >> "bench_$b.txt" 2>&1
         if ($LASTEXITCODE -ne 0) { Write-Output "!! the timing does not build"; Get-Content "bench_$b.txt" -Tail 10; exit 1 }
