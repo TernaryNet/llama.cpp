@@ -3458,7 +3458,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #undef FOR_EACH_LUT_TYPE_NONFP4
 #undef FOR_EACH_LUT_FP4_TYPE
 #if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
-    // fork: KHR matrices for this fork's types on a coopmat2 device, with the tiles of a device without coopmat2
+    // fork: KHR matrices for this fork's types on a coopmat2 device: MUL_MAT with the tiles of a device without coopmat2
     for (const ggml_type type : { FOR_EACH_FORK_TYPE(FORK_TYPE_ITEM) }) {
         if (!ggml_vk_fork_type_uses_cm1(device, type)) {
             continue;
@@ -3469,10 +3469,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             {{ 128, 64, 64, 32, mm_warp_8, 32, 2, tm, tn, tk, mm_warp_8 }, {64, 64, 1}, m_align},
             {{ 128, 128, 128, 32, mm_warp_8 * 2, 64, 2, tm, tn, tk, mm_warp_8 }, {128, 128, 1}, l_align},
         };
+        // An invocation unpacks a chunk of a row, so that 128 rows keep all of them busy. An expert has few columns.
+        const std::vector<vk_tile_config> tc_fork_id = {
+            {{ 128, 128,  32, 32, mm_warp_8,     32, 2, tm, tn, tk, mm_warp_8 }, {128,  32, 1}, m_align},
+            {{ 128, 128,  64, 32, mm_warp_8 * 2, 32, 2, tm, tn, tk, mm_warp_8 }, {128,  64, 1}, m_align},
+            tc_fork[2],
+        };
         spec_fn_t fork_spec = [&, type](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec_quant(wt, a, (uint32_t)type); };
         auto fork_create = [&](ggml_type type_b, bool f16acc, bool is_id, const std::string& name, size_t len, const void* data) {
             std::vector<vk_tile_config> tc;
-            for (const auto & config : filter_tc(tc_fork, type, is_id)) {
+            for (const auto & config : filter_tc(is_id ? tc_fork_id : tc_fork, type, is_id)) {
                 if (ggml_vk_matmul_shmem_support(device, config.warptile, is_id, type)) {
                     tc.push_back(config);
                 }
@@ -9024,10 +9030,13 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                                                   y_decode_vector_staging || y_needs_k_padding);
     const bool qy_needs_dequant = y_needs_reformat;
 
-    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, nei1, true));
+    // fork: the tiles of this fork's types with KHR matrices on a coopmat2 device go by the mean number of columns of an expert
+    const uint32_t n_tile = !qx_needs_dequant && ggml_vk_fork_type_uses_cm1(ctx->device, src0->type) ? CEIL_DIV(nei0 * nei1, n_as) : nei1;
+
+    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, n_tile, true));
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8;
 
-    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, nei1, aligned, true);
+    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, n_tile, aligned, true);
 
     const uint32_t bn = pipeline->wg_denoms[1];
     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);
