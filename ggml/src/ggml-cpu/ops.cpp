@@ -13474,9 +13474,11 @@ static void ggml_gated_delta_net_run(
 }
 
 // Rows [r0, r1) of the states of all heads and sequences, one behind the other: S_v rows a head.
+// state_out: where the new states go, behind the outputs in dst or (fork) into the memory cells, which may be those of the old ones.
 static void ggml_compute_forward_gated_delta_net_one_chunk(
     const ggml_compute_params * params,
     ggml_tensor * dst,
+    float * state_out,
     int64_t r0,
     int64_t r1) {
 
@@ -13540,10 +13542,9 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     // output layout: [attn_scores | new_states]
     // attn_scores: S_v * H * n_tokens * n_seqs    floats
     // new_states:  S_v * S_v * H * n_seqs * K     floats  (K snapshot slots; last min(n_tokens, K))
-    const int64_t attn_score_elems    = S_v * H * n_tokens * n_seqs;
     const int64_t state_size_per_snap = S_v * S_v * H * n_seqs;
     float * attn_out_base  = (float *)dst->data;
-    float * state_out_base = (float *)dst->data + attn_score_elems;
+    float * state_out_base = state_out;
 
     // snapshot slot mapping: slot 0 = most recent state, slot s = s tokens back.
     // When n_tokens < K only slots 0..n_tokens-1 are written; older slots are caller-owned.
@@ -13678,7 +13679,8 @@ static int64_t ggml_gated_delta_net_chunk_rows(const int64_t S_v, const int64_t 
 
 static void ggml_compute_forward_gated_delta_net_f32(
         const ggml_compute_params * params,
-        ggml_tensor * dst) {
+        ggml_tensor * dst,
+        float * state_out) {
 
     const ggml_tensor * V = dst->src[2];
 
@@ -13699,7 +13701,7 @@ static void ggml_compute_forward_gated_delta_net_f32(
     ggml_barrier(params->threadpool);
 
     for (int64_t r0 = dr * ith; r0 < n_rows; r0 = dr * ggml_threadpool_chunk_add(params->threadpool, 1)) {
-        ggml_compute_forward_gated_delta_net_one_chunk(params, dst, r0, MIN(r0 + dr, n_rows));
+        ggml_compute_forward_gated_delta_net_one_chunk(params, dst, state_out, r0, MIN(r0 + dr, n_rows));
     }
 }
 
@@ -13711,13 +13713,95 @@ void ggml_compute_forward_gated_delta_net(
     switch (src0->type) {
         case GGML_TYPE_F32:
             {
-                ggml_compute_forward_gated_delta_net_f32(params, dst);
+                // the states lie behind the outputs
+                ggml_compute_forward_gated_delta_net_f32(params, dst, (float *) dst->data + ggml_nelements(dst->src[2]));
             } break;
         default:
             {
                 GGML_ABORT("fatal error");
             }
     }
+}
+
+// fork: GATED_DELTA_NET and the CPY of its new states into the memory cells of a recurrent model in one step: the kernel writes them
+// there, and the part of its output where they would lie is not written. Returns how many nodes behind node_n are done with that, 0 if
+// something else needs that part or the cells hold anything that the kernel still reads; then nothing is computed.
+// The cells may be those of the old states: a row is read before it is written, and by no other thread. (Not with a replay.)
+int ggml_compute_forward_gated_delta_net_into_cells(
+        const ggml_compute_params * params,
+        const ggml_cgraph * cgraph,
+        int node_n) {
+    ggml_tensor * gdn = cgraph->nodes[node_n];
+
+    const ggml_tensor * V       = gdn->src[2];
+    const ggml_tensor * state   = gdn->src[5];
+    const size_t        n_out   = ggml_nelements(V)*sizeof(float);     // the outputs, the states lie behind them
+    const size_t        n_state = ggml_nelements(state)*sizeof(float);
+
+    if (gdn->src[0]->type != GGML_TYPE_F32 || gdn->src[6] != nullptr || ggml_get_op_params_i32(gdn, 0) != 1 || (gdn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+
+    // the next node that computes something is the copy of all states, in their order, to one place
+    int i_cpy = node_n + 1;
+    while (i_cpy < cgraph->n_nodes && ggml_op_is_empty(cgraph->nodes[i_cpy]->op)) {
+        i_cpy++;
+    }
+    if (i_cpy == cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * cpy = cgraph->nodes[i_cpy];
+    if (cpy->op != GGML_OP_CPY || (cpy->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (cpy->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return 0;
+    }
+    const ggml_tensor * from = cpy->src[0];
+    const ggml_tensor * to   = cpy->src[1];
+    if (from->src[0] != gdn || from->view_offs != n_out || ggml_nbytes(from) != n_state || !ggml_is_contiguous(from) ||
+        to->type != GGML_TYPE_F32 || !ggml_is_contiguous(to) || to->data == nullptr) {
+        return 0;
+    }
+
+    // nothing but the copy reads the states: every reader of the result is the view that is copied or a view of outputs. (They stand
+    // near the operation; a graph with one that does not is computed node by node.)
+    const int n_readers = ggml_node_get_use_count(cgraph, node_n);
+    int       n_found   = 0;
+    for (int i = node_n + 1; i < MIN(cgraph->n_nodes, node_n + 100) && n_found < n_readers; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        for (int s = 0; s < GGML_MAX_SRC; s++) {
+            if (node->src[s] != gdn) {
+                continue;
+            }
+            const bool copied = node == from && ggml_node_get_use_count(cgraph, i) == 1;
+            const bool output = node->op == GGML_OP_VIEW && node->view_offs + ggml_nbytes(node) <= n_out;
+            if ((!copied && !output) || (node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                return 0;
+            }
+            n_found++;
+        }
+    }
+    if (n_found != n_readers) {
+        return 0;
+    }
+
+    // the cells are apart from the outputs and from everything that the kernel reads, or they are exactly those of the old states
+    const auto apart = [&](const void * data, size_t size) {
+        const char * a = (const char *) to->data;
+        const char * b = (const char *) data;
+        return a + n_state <= b || b + size <= a;
+    };
+    if (!apart(gdn->data, n_out)) {
+        return 0;
+    }
+    for (int s = 0; s < GGML_MAX_SRC; s++) {
+        const ggml_tensor * src = gdn->src[s];
+        const bool same = s == 5 && src->data == to->data && ggml_is_contiguous(src);
+        if (src && !same && !apart(src->data, ggml_nbytes(src))) {
+            return 0;
+        }
+    }
+
+    ggml_compute_forward_gated_delta_net_f32(params, gdn, (float *) to->data);
+    return i_cpy - node_n;
 }
 
 
