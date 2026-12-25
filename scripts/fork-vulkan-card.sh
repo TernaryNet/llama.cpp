@@ -10,6 +10,10 @@
 # Everything it writes is in vulkan-sdk/, build-vulkan/ and results-vulkan/ of the clone. The results are text;
 # results-vulkan/summary.txt has a line for each step. The last line of the output starts with "vulkan: done".
 #
+# FORK_SHORT=<reference> is for a clone that has run the whole script before and then moved to a newer commit: it builds what
+# changed, runs what a change of the backend's choice of shaders can alter and compares the model with that reference of the
+# CPU. Its results go to results-short/.
+#
 # To try the script itself: FORK_SDK=<unpacked SDK, x86_64> installs and downloads nothing, FORK_QUICK=1 measures little.
 set -uo pipefail
 cd "$(dirname "$0")/.."
@@ -18,7 +22,8 @@ SDK_VERSION=1.4.370.0
 SDK_SHA256=bb620dd5874ca198e07aebaff9a5824af6dc15074927dc93c43dc525bf42fdc4
 JOBS=${FORK_JOBS:-$(nproc)}
 QUICK=${FORK_QUICK:-}
-OUT=$PWD/results-vulkan
+SHORT=${FORK_SHORT:+$(realpath "$FORK_SHORT")}
+OUT=$PWD/results-$([ -n "$SHORT" ] && echo short || echo vulkan)
 BIN=$PWD/build-vulkan/bin
 MODELS=$PWD/build-vulkan/models
 mkdir -p "$OUT" "$MODELS"
@@ -116,6 +121,31 @@ declare -A MODES=(
     [no-integer-dot]="GGML_VK_DISABLE_COOPMAT2=1 GGML_VK_DISABLE_COOPMAT=1 GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1"
     [no-fp16]="GGML_VK_DISABLE_F16=1"
 )
+
+if [ -n "$SHORT" ]; then
+    second=${FORK_MODEL/00001-of-00002/00002-of-00002}
+    types='type_a=(u27_1|u27_2|u81_1|t3_2|p5_1|t3_1|t3_3|u9_1|p5_0),'
+    step decode.default 300 "$BIN/test-fork-decode"
+    step repack-gpu.default 300 "$BIN/test-fork-repack-gpu"
+    step repack-model.default 300 env GGML_VK_VISIBLE_DEVICES=0 "$BIN/test-fork-repack-model"
+    step speed.default 300 "$BIN/fork-gpu-speed"
+    for repack in 0 1; do
+        step "t-qwen4.compare.repack$repack" 600 env FORK_REPACK=$repack "$BIN/fork-model-check" compare "$SHORT" "$FORK_MODEL" "$second"
+    done
+    run=("$BIN/llama-bench" -m "$FORK_MODEL" --ple "$second" -ot per_layer_token_embd=CPU -ngl 99 -fa on)
+    # the two take turns three times
+    step t-qwen4.bench.default 600 "${run[@]}" -p 512 -n 128 -r 5 --repack 0,1,0,1,0,1
+    # the rest of the graph without NVIDIA's own matrices
+    step t-qwen4.bench.no-coopmat2 300 env ${MODES[no-coopmat2]} "${run[@]}" -p 512 -n 128 -r 5 --repack 0,1
+    step t-qwen4.bench.depth 300 "${run[@]}" -p 512 -n 64 -d 4096 -r 3 --repack 0
+    for repack in 0 1; do
+        step "t-qwen4.ops_time.repack$repack" 300 env GGML_VK_PERF_LOGGER=1 "${run[@]}" -p 512 -n 4 -r 1 --no-warmup --repack $repack
+    done
+    step ops.MUL_MAT 420 "$BIN/test-backend-ops" test -b Vulkan0 -o MUL_MAT -p "$types"
+    step ops.MUL_MAT_ID 420 "$BIN/test-backend-ops" test -b Vulkan0 -o MUL_MAT_ID -p "$types"
+    cat "$OUT"/speed.default.txt "$OUT"/*.bench.*.txt
+    finish
+fi
 
 # right?
 for mode in default float-vectors integer-vectors no-coopmat2 no-coopmat no-integer-dot no-fp16; do
