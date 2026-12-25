@@ -201,16 +201,28 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 }
 #endif
 
-#if defined(DATA_A_Q8_0)
+#include "fork_unpack.glsl"
+
+#if defined(DATA_A_Q8_0) || defined(FORK_PARTS)
 // 2-byte loads for Q8_0 blocks (34 bytes)
 void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
     if (is_in_bounds) {
+#if defined(FORK_PARTS)
+        // ib counts chunks of 32 weights
+        const uint c = ib % (QUANT_K / 32);
+        buf_a[buf_ib].qs[iqs] = mmq_a_store(fork_unpack4(ib / (QUANT_K / 32), c, iqs));
+
+        if (iqs == 0) {
+            buf_a[buf_ib].dm = FLOAT_TYPE(FORK_SCALE(ib / (QUANT_K / 32), c));
+        }
+#else
         buf_a[buf_ib].qs[iqs] = mmq_a_store(pack32(i16vec2(data_a_packed16[ib].qs[iqs * 2],
                                                            data_a_packed16[ib].qs[iqs * 2 + 1])));
 
         if (iqs == 0) {
             buf_a[buf_ib].dm = FLOAT_TYPE(data_a_packed16[ib].d);
         }
+#endif
     } else {
         buf_a[buf_ib].qs[iqs] = 0;
 

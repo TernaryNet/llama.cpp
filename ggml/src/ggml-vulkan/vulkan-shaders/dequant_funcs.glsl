@@ -4,6 +4,20 @@
 
 #include "types.glsl"
 
+// fork: the block types of fork_types.glsl
+#if defined(FORK_CODE)
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    return vec2(FORK_CODE(data_a[a_offset + ib], iqs), FORK_CODE(data_a[a_offset + ib], iqs + 1u));
+}
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    return vec4(FORK_CODE(data_a[a_offset + ib], iqs),      FORK_CODE(data_a[a_offset + ib], iqs + 1u),
+                FORK_CODE(data_a[a_offset + ib], iqs + 2u), FORK_CODE(data_a[a_offset + ib], iqs + 3u));
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(float(data_a[a_offset + ib].d), 0);
+}
+#endif
+
 #if defined(DATA_A_F32)
 FLOAT_TYPE dequantize1(uint ib, uint iqs, uint a_offset) {
     return data_a[a_offset + ib];

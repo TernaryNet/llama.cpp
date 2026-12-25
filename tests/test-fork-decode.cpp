@@ -1,0 +1,198 @@
+// fork: the weights that every backend reads out of this fork's block types, against the scalar decoder (to_float).
+//
+// Each byte of a block takes all 256 values at every position. GET_ROWS must return the decoder's floats exactly. The
+// products with the identity (one column, eight columns, all columns at once) may round: a backend may hold a weight in
+// half precision or quantize the columns to 8 bits. Their bound is far below the step between two codes of any type, so
+// that a wrong digit, lane, byte or scale cannot pass.
+
+#include "ggml.h"
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+#include "ggml-cpp.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+struct fork_type {
+    ggml_type           type;
+    std::vector<size_t> half_scales; // byte offsets of the half-precision scales in a block (empty: the scale is a code)
+};
+
+// one line a type
+static const fork_type fork_types[] = {
+    { GGML_TYPE_P5_0,  { 0 }    },
+    { GGML_TYPE_T3_1,  { 0 }    },
+    { GGML_TYPE_P5_1,  { 38 }   },
+    { GGML_TYPE_U9_1,  { 0 }    },
+    { GGML_TYPE_U27_1, { 0 }    },
+    { GGML_TYPE_T3_2,  {}       },
+    { GGML_TYPE_U81_1, { 0 }    },
+    { GGML_TYPE_T3_3,  { 0, 2 } },
+    { GGML_TYPE_U27_2, { 80 }   },
+};
+
+static const int64_t N_ROWS         = 256;
+static const int64_t BLOCKS_PER_ROW = 2;
+static const float   PRODUCT_BOUND  = 1.0f/1024; // relative: half precision rounds by 1/2048
+
+// 2 * 256 blocks: byte p of block b is b + 37 p, so that every position holds every value; then the scales
+static std::vector<uint8_t> make_blocks(const fork_type & ft) {
+    // all normal in half precision, also times the largest code: 1, -1, 0.5, 0.1, 2^-14, 12, 0, -0.33
+    static const uint16_t scales[] = { 0x3C00, 0xBC00, 0x3800, 0x2E66, 0x0400, 0x4A00, 0x0000, 0xB548 };
+
+    const size_t  size = ggml_type_size(ft.type);
+    const int64_t n    = N_ROWS*BLOCKS_PER_ROW;
+    std::vector<uint8_t> data(n*size);
+    for (int64_t b = 0; b < n; b++) {
+        uint8_t * block = data.data() + b*size;
+        for (size_t p = 0; p < size; p++) {
+            block[p] = (uint8_t) (b + 37*p);
+        }
+        for (size_t s = 0; s < ft.half_scales.size(); s++) {
+            // another scale in each of a block's halves; the step over b is odd, so that each value meets several scales
+            const uint16_t h = scales[(b/256 + 3*b + 5*s) % 8];
+            memcpy(block + ft.half_scales[s], &h, sizeof(h));
+        }
+    }
+    return data;
+}
+
+struct result {
+    bool   supported = false;
+    size_t wrong     = 0;    // values outside the bound
+    float  max_error = 0.0f; // largest relative error
+};
+
+static void compare(result & res, float got, float want, float bound) {
+    if (got == want) {
+        return;
+    }
+    const float error = std::fabs(got - want)/std::fabs(want);
+    if (!(error <= bound)) { // also a NaN, and any value where a zero is due
+        res.wrong++;
+    }
+    if (!(error <= res.max_error)) {
+        res.max_error = error;
+    }
+}
+
+// n_cols == 0: GET_ROWS of all rows; else the products with the identity, n_cols columns a product
+static result run(ggml_backend_t backend, const fork_type & ft, const std::vector<uint8_t> & data,
+                  const std::vector<float> & want, int64_t n_cols) {
+    const int64_t n_embd  = BLOCKS_PER_ROW*ggml_blck_size(ft.type);
+    const int64_t n_nodes = n_cols == 0 ? 1 : n_embd/n_cols;
+
+    ggml_init_params params = { (size_t) (4*n_nodes + 8)*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(params));
+
+    ggml_tensor * w = ggml_new_tensor_2d(ctx.get(), ft.type, n_embd, N_ROWS);
+    std::vector<ggml_tensor *> in;
+    std::vector<ggml_tensor *> out;
+    for (int64_t i = 0; i < n_nodes; i++) {
+        if (n_cols == 0) {
+            in.push_back(ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, N_ROWS));
+            out.push_back(ggml_get_rows(ctx.get(), w, in.back()));
+        } else {
+            in.push_back(ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, n_embd, n_cols));
+            out.push_back(ggml_mul_mat(ctx.get(), w, in.back()));
+        }
+    }
+
+    result res;
+    res.supported = ggml_backend_supports_op(backend, out[0]);
+    if (!res.supported) {
+        return res;
+    }
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), backend));
+    GGML_ASSERT(buf);
+    ggml_backend_tensor_set(w, data.data(), 0, data.size());
+    ggml_cgraph * gf = ggml_new_graph(ctx.get());
+    for (int64_t i = 0; i < n_nodes; i++) {
+        if (n_cols == 0) {
+            std::vector<int32_t> ids(N_ROWS);
+            for (int64_t r = 0; r < N_ROWS; r++) {
+                ids[r] = (int32_t) (N_ROWS - 1 - r);
+            }
+            ggml_backend_tensor_set(in[i], ids.data(), 0, ggml_nbytes(in[i]));
+        } else {
+            std::vector<float> x(n_embd*n_cols, 0.0f);
+            for (int64_t c = 0; c < n_cols; c++) {
+                x[c*n_embd + i*n_cols + c] = 1.0f;
+            }
+            ggml_backend_tensor_set(in[i], x.data(), 0, ggml_nbytes(in[i]));
+        }
+        ggml_build_forward_expand(gf, out[i]);
+    }
+    GGML_ASSERT(ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS);
+
+    for (int64_t i = 0; i < n_nodes; i++) {
+        std::vector<float> got(ggml_nelements(out[i]));
+        ggml_backend_tensor_get(out[i], got.data(), 0, ggml_nbytes(out[i]));
+        if (n_cols == 0) {
+            for (int64_t r = 0; r < N_ROWS; r++) {
+                for (int64_t k = 0; k < n_embd; k++) {
+                    compare(res, got[r*n_embd + k], want[(N_ROWS - 1 - r)*n_embd + k], 0.0f);
+                }
+            }
+        } else {
+            for (int64_t c = 0; c < n_cols; c++) {
+                for (int64_t r = 0; r < N_ROWS; r++) {
+                    compare(res, got[c*N_ROWS + r], want[r*n_embd + i*n_cols + c], PRODUCT_BOUND);
+                }
+            }
+        }
+    }
+    return res;
+}
+
+int main(int argc, char ** argv) {
+    // test-fork-decode [backend name [type name]]
+    const std::string only_backend = argc > 1 ? argv[1] : "";
+    const std::string only_type    = argc > 2 ? argv[2] : "";
+
+    ggml_backend_load_all();
+
+    int n_checks = 0;
+    int n_failed = 0;
+    int n_absent = 0;
+    for (size_t d = 0; d < ggml_backend_dev_count(); d++) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(d);
+        if (!only_backend.empty() && only_backend != ggml_backend_dev_name(dev)) {
+            continue;
+        }
+        ggml_backend_ptr backend(ggml_backend_dev_init(dev, nullptr));
+        GGML_ASSERT(backend);
+        for (const fork_type & ft : fork_types) {
+            if (!only_type.empty() && only_type != ggml_type_name(ft.type)) {
+                continue;
+            }
+            const std::vector<uint8_t> data = make_blocks(ft);
+            const int64_t n_embd = BLOCKS_PER_ROW*ggml_blck_size(ft.type);
+            std::vector<float> want(N_ROWS*n_embd);
+            ggml_get_type_traits(ft.type)->to_float(data.data(), want.data(), N_ROWS*n_embd);
+
+            for (int64_t n_cols : { (int64_t) 0, (int64_t) 1, (int64_t) 8, n_embd }) {
+                const std::string what = n_cols == 0 ? "GET_ROWS" : "MUL_MAT, " + std::to_string(n_cols) + " columns";
+                printf("%s: %-5s %-21s ", ggml_backend_dev_name(dev), ggml_type_name(ft.type), what.c_str());
+                fflush(stdout);
+                const result res = run(backend.get(), ft, data, want, n_cols);
+                if (res.supported) {
+                    printf("%s (%zu of %zu values wrong, largest relative error %.2e)\n", res.wrong ? "FAIL" : "OK",
+                           res.wrong, want.size(), res.max_error);
+                } else {
+                    printf("not supported\n");
+                }
+                n_checks += res.supported;
+                n_failed += res.wrong > 0;
+                n_absent += !res.supported;
+            }
+        }
+    }
+    printf("%d checks, %d failed, %d not supported\n", n_checks, n_failed, n_absent);
+    return n_failed > 0 || n_checks == 0 ? 1 : 0;
+}

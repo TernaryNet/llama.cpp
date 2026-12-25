@@ -274,6 +274,24 @@ f16vec4 dequantFuncTQ1_0_v(const in decodeBufTQ1_0 bl, const in uint blockCoords
     return v;
 }
 
+#if defined(MULMAT_QUANT) || defined(DATA_A_U27_1)
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufU27_1 {
+   readonly block_u27_1 block;
+};
+
+float16_t dequantFuncU27_1(const in decodeBufU27_1 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    return bl.block.d * float16_t(U27_1_CODE(bl.block, coordInBlock[1]));
+}
+
+f16vec4 dequantFuncU27_1_v(const in decodeBufU27_1 bl, const in uint blockCoords[2], const in uint coordInBlock[2])
+{
+    const uint w = coordInBlock[1];
+    return bl.block.d * f16vec4(U27_1_CODE(bl.block, w),      U27_1_CODE(bl.block, w + 1u),
+                                U27_1_CODE(bl.block, w + 2u), U27_1_CODE(bl.block, w + 3u));
+}
+#endif
+
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTQ2_0 {
    readonly block_tq2_0 block;
 };
