@@ -147,8 +147,8 @@ def config(topk: int, window: int) -> dict:
 
 def vision_shapes(vc: dict) -> dict[str, tuple[int, ...]]:
     # the names and shapes of the vision tower, as the reference's own module has them
-    from transformers.models.glm_loop.configuration_glm_loop import GlmLoopVisionConfig  # pyright: ignore[reportMissingImports]
-    from transformers.models.glm_loop.modeling_glm_loop import GlmLoopVisionModel  # pyright: ignore[reportMissingImports]
+    from transformers.models.glm_loop.configuration_glm_loop import GlmLoopVisionConfig  # pyright: ignore[reportMissingImports]  # ty: ignore[import-not-found]
+    from transformers.models.glm_loop.modeling_glm_loop import GlmLoopVisionModel  # pyright: ignore[reportMissingImports]  # ty: ignore[import-not-found]
 
     with torch.device("meta"):
         m = GlmLoopVisionModel(GlmLoopVisionConfig(**vc))

@@ -87,6 +87,7 @@ def check_loaded(model, t: dict[str, torch.Tensor], n_layers: int) -> None:
         ln = loaded_name(name)
         if ln is None:
             m = re.match(r"^(.*\.mlp\.experts)\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$", name)
+            assert m is not None, name
             base, e, kind = m.group(1), int(m.group(2)), m.group(3)
             if kind == "down_proj":
                 got = sd[base + ".down_proj"][e]
@@ -117,7 +118,7 @@ def main() -> int:
     ap.add_argument("--negative", choices=["no_damp", "full_window", "gate_swap", "no_topk"])
     a = ap.parse_args()
 
-    from transformers import GlmLoopForConditionalGeneration
+    from transformers import GlmLoopForConditionalGeneration  # ty: ignore[import-not-found]
 
     torch.manual_seed(0)
     cfg = json.loads((a.ckpt / "config.json").read_text())
@@ -152,7 +153,7 @@ def main() -> int:
             g1.bias.copy_(b0)
 
     if a.negative == "no_topk":
-        from transformers.models.glm_loop.modeling_glm_loop import GlmLoopIndexer  # pyright: ignore[reportMissingImports]
+        from transformers.models.glm_loop.modeling_glm_loop import GlmLoopIndexer  # pyright: ignore[reportMissingImports]  # ty: ignore[import-not-found]
 
         for m in lm.modules():
             if isinstance(m, GlmLoopIndexer):
