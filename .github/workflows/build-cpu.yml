@@ -14,7 +14,7 @@ on:
         default: '["qwen4"]'
       builds:
         description: "ready: the builds"
-        default: '["native", "avx512", "avx2", "sse42"]'
+        default: '["native", "avx512", "avxvnni", "avx2", "sse42"]'
 
 permissions:
   contents: read
@@ -184,7 +184,7 @@ jobs:
       fail-fast: false
       matrix:
         tree: ${{ fromJSON(inputs.trees) }}
-        build: [native, avx2, avx, sse42]
+        build: [native, avxvnni, avx2, avx, sse42]
     steps:
       - uses: actions/checkout@v6
         with:
