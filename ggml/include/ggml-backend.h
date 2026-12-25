@@ -345,6 +345,10 @@ extern "C" {
     // `graph` is the compute graph of the split
     typedef bool (*ggml_backend_sched_copy_callback)(ggml_backend_t backend, const struct ggml_tensor * src, struct ggml_tensor * dst, struct ggml_cgraph * graph, void * user_data);
 
+    // an experiment (llama-experts-reader.h): whether the copy callback has the bytes of a weight that is not in a host buffer, so that
+    // `op` can be offloaded. `op` is NULL for the question whether this is such a weight at all. Its copy callback must not return false
+    typedef bool (*ggml_backend_sched_source_callback)(const struct ggml_tensor * weight, const struct ggml_tensor * op, void * user_data);
+
     // Callback when the buffers reserved for a graph are not sufficient and have to be reserved again
     // it happens on the graph allocation path and costs a synchronization of the backends
     // `sched` is the scheduler
@@ -393,6 +397,7 @@ extern "C" {
 
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
+    GGML_API void                 ggml_backend_sched_set_source_callback(ggml_backend_sched_t sched, ggml_backend_sched_source_callback callback, void * user_data);
 
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);

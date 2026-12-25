@@ -1083,11 +1083,32 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
     }
 }
 
+bool ggml_repack_fork_experts_place(const struct ggml_tensor * t, int * fd, uint64_t * offs) {
+#if defined(__linux__)
+    if (const ggml::cpu::experts_tier::tensor_info * info = ggml::cpu::experts_tier::find(t)) {
+        *fd   = info->fd;
+        *offs = info->offs;
+        return true;
+    }
+#endif
+    GGML_UNUSED(t);
+    GGML_UNUSED(fd);
+    GGML_UNUSED(offs);
+    return false;
+}
+
 #else
 
 const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_tensor * cur) {
     GGML_UNUSED(cur);
     return nullptr;
+}
+
+bool ggml_repack_fork_experts_place(const struct ggml_tensor * t, int * fd, uint64_t * offs) {
+    GGML_UNUSED(t);
+    GGML_UNUSED(fd);
+    GGML_UNUSED(offs);
+    return false;
 }
 
 #endif
