@@ -42,14 +42,36 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if !defined(_WIN32)
 #include <sys/resource.h>
 #include <sys/wait.h>
 #endif
+
+// In a build without OpenMP a thread that waits for the others keeps its processor. With more threads than processors the one that it
+// waits for then runs only when a time slice ends, and the test takes minutes or hours instead of seconds. So there it uses no more
+// threads than the machine has, but for one product
+static int limit_threads(int n) {
+    static const int most = [] {
+        ggml_backend_reg_t reg = ggml_backend_cpu_reg();
+        auto * features = (ggml_backend_get_features_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_features");
+        for (ggml_backend_feature * f = features ? features(reg) : nullptr; f && f->name; f++) {
+            if (strcmp(f->name, "OPENMP") == 0) {
+                return std::numeric_limits<int>::max();
+            }
+        }
+        return std::max(1, (int) std::thread::hardware_concurrency());
+    }();
+    return std::min(n, most);
+}
+static void set_threads(ggml_backend_t backend, int n) {
+    ggml_backend_cpu_set_n_threads(backend, limit_threads(n));
+}
 
 static const double NMSE_TOL = 1e-10;
 
@@ -888,7 +910,7 @@ static result tiles_case(ggml_backend_t backend, ggml_backend_buffer_type_t repa
     res.ok = true;
     case_opts o;
     o.exact = true;
-    ggml_backend_cpu_set_n_threads(backend, 1);
+    set_threads(backend, 1);
     for (int64_t groups : {1, 2, 3, 4, 19}) {
         for (int64_t n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 65, 130}) {
             const result r = run_case(backend, repack_buft, type, K, 16*groups, 0, 0, 0, n, false, rng, o);
@@ -900,7 +922,7 @@ static result tiles_case(ggml_backend_t backend, ggml_backend_buffer_type_t repa
             }
         }
     }
-    ggml_backend_cpu_set_n_threads(backend, 4);
+    set_threads(backend, 4);
     return res;
 }
 
@@ -981,7 +1003,7 @@ static result no_columns_case(ggml_backend_t backend, ggml_backend_buffer_type_t
 
 int main(int argc, char ** argv) {
     ggml_backend_t backend = ggml_backend_cpu_init();
-    ggml_backend_cpu_set_n_threads(backend, 4);
+    set_threads(backend, 4);
     ggml_backend_buffer_type_t repack_buft = find_repack_buft(ggml_backend_get_device(backend));
     if (!repack_buft) {
         printf("SKIP: no CPU_REPACK buffer type\n");
@@ -1061,13 +1083,13 @@ int main(int argc, char ** argv) {
         {
             case_opts o;
             o.exact = true;
-            ggml_backend_cpu_set_n_threads(backend, 1);
+            set_threads(backend, 1);
             for (int64_t n : {9, 70}) {
                 record(("MUL_MAT n=" + std::to_string(n) + " M=160 exact 1 thread").c_str(),
                        run_case(backend, repack_buft, tc.type, tc.K, 160, 0, 0, 0, n, false, rng, o));
             }
             record("MUL_MAT_ID tok=80 M=160 exact 1 thread", run_case(backend, repack_buft, tc.type, tc.K, 160, 6, 4, 4, 80, false, rng, o));
-            ggml_backend_cpu_set_n_threads(backend, 4);
+            set_threads(backend, 4);
         }
         // 80 tokens: experts with 32 columns or more (the SME path on SME builds)
         for (int64_t ntok : {1, 5, 9, 33, 80}) {
@@ -1104,14 +1126,14 @@ int main(int argc, char ** argv) {
                 record(("MUL_MAT_ID tok=" + std::to_string(ntok) + " exact").c_str(), run_case(backend, repack_buft, tc.type, tc.K, 32, 6, 4, 4, ntok, false, rng, o));
             }
             for (int nth : {3, 7}) {
-                ggml_backend_cpu_set_n_threads(backend, nth);
+                set_threads(backend, nth);
                 const std::string th = " exact " + std::to_string(nth) + " threads";
                 for (int64_t n : {1, 2, 3}) {
                     record(("MUL_MAT n=" + std::to_string(n) + th).c_str(), run_case(backend, repack_buft, tc.type, tc.K, 48, 0, 0, 0, n, false, rng, o));
                 }
                 record(("MUL_MAT_ID tok=1" + th).c_str(), run_case(backend, repack_buft, tc.type, tc.K, 32, 6, 4, 1, 1, false, rng, o));
             }
-            ggml_backend_cpu_set_n_threads(backend, 4);
+            set_threads(backend, 4);
         }
         // the division among the threads, which does not depend on K: 5 groups, the last one padded, where several threads share
         // groups and divide the columns; the groups of three matrices in one line; 3 groups of each expert, fewer than threads too
@@ -1119,7 +1141,7 @@ int main(int argc, char ** argv) {
             case_opts o;
             o.exact = true;
             for (int nth : {2, 5, 6, 8, 16}) {
-                ggml_backend_cpu_set_n_threads(backend, nth);
+                set_threads(backend, nth);
                 const std::string th = " exact " + std::to_string(nth) + " threads";
                 for (int64_t n : {1, 9, 70, 130}) {
                     record(("MUL_MAT n=" + std::to_string(n) + " M=72" + th).c_str(),
@@ -1139,7 +1161,12 @@ int main(int argc, char ** argv) {
                 record(("MUL_MAT_ID tok=9 ne11=2 M=48" + th).c_str(),
                        run_case(backend, repack_buft, tc.type, tc.K, 48, 6, 4, 2, 9, false, rng, o));
             }
-            ggml_backend_cpu_set_n_threads(backend, 4);
+            if (tc.type == GGML_TYPE_T3_2) {
+                // more threads than the machine has, in every build
+                ggml_backend_cpu_set_n_threads(backend, std::max(16, std::min(256, 2*(int) std::thread::hardware_concurrency())));
+                record("MUL_MAT n=9 M=72 exact, more threads than processors", run_case(backend, repack_buft, tc.type, tc.K, 72, 0, 0, 0, 9, false, rng, o));
+            }
+            set_threads(backend, 4);
         }
         // in place (more groups than one, so a grown tensor's groups overlap their sources), and a neighbour weight
         {
@@ -1178,13 +1205,13 @@ int main(int argc, char ** argv) {
             case_opts o;
             o.exact = true;
             for (int nth : {4, 1, 7}) {
-                ggml_backend_cpu_set_n_threads(backend, nth);
+                set_threads(backend, nth);
                 for (int64_t n : {1, 3, 40}) {
                     record(("MUL_MAT 3 groups M=160 n=" + std::to_string(n) + " permuted b exact " + std::to_string(nth) + " threads").c_str(),
                            grouped_case(backend, repack_buft, tc.type, tc.K, 160, 3, 1, n, true, rng, o));
                 }
             }
-            ggml_backend_cpu_set_n_threads(backend, 4);
+            set_threads(backend, 4);
             o.exact = false;
             o.rerun = 3;
             record("MUL_MAT 3 groups M=160 n=40 rerun", grouped_case(backend, repack_buft, tc.type, tc.K, 160, 3, 1, 40, true, rng, o));
@@ -1220,18 +1247,18 @@ int main(int argc, char ** argv) {
                 case_opts o;
                 o.exact = true;
                 record("MUL_MAT M=40 n=2 exact", run_case(backend, repack_buft, tc.type, tc.K, 40, 0, 0, 0, 2, false, rng, o));
-                ggml_backend_cpu_set_n_threads(backend, 7);
+                set_threads(backend, 7);
                 record("MUL_MAT M=40 n=40 exact 7 threads", run_case(backend, repack_buft, tc.type, tc.K, 40, 0, 0, 0, 40, false, rng, o));
                 // one thread: every group, the padded one included, on the SME path in SME builds (with more threads the
                 // last NEON thread takes it)
-                ggml_backend_cpu_set_n_threads(backend, 1);
+                set_threads(backend, 1);
                 for (int64_t M : {40, 7}) {
                     record(("MUL_MAT M=" + std::to_string(M) + " n=64 exact 1 thread").c_str(),
                            run_case(backend, repack_buft, tc.type, tc.K, M, 0, 0, 0, 64, false, rng, o));
                 }
                 // blocks of groups, then the padded group
                 record("MUL_MAT M=150 n=70 exact 1 thread", run_case(backend, repack_buft, tc.type, tc.K, 150, 0, 0, 0, 70, false, rng, o));
-                ggml_backend_cpu_set_n_threads(backend, 4);
+                set_threads(backend, 4);
                 o.exact = false;
                 o.inplace = true;
                 record("MUL_MAT M=40 n=4 in place", run_case(backend, repack_buft, tc.type, tc.K, 40, 0, 0, 0, 4, false, rng, o));
@@ -1245,7 +1272,7 @@ int main(int argc, char ** argv) {
             case_opts od;
             od.direct = true;
             for (int nth : {4, 1}) {
-                ggml_backend_cpu_set_n_threads(backend, nth);
+                set_threads(backend, nth);
                 for (int64_t M : {40, 7}) {
                     for (int64_t ntok : {5, 40}) {
                         record(("MUL_MAT_ID E=1 M=" + std::to_string(M) + " tok=" + std::to_string(ntok) + " " +
@@ -1254,7 +1281,7 @@ int main(int argc, char ** argv) {
                     }
                 }
             }
-            ggml_backend_cpu_set_n_threads(backend, 4);
+            set_threads(backend, 4);
             record("MUL_MAT view of all 40 rows", view_result_case(backend, repack_buft, tc.type, tc.K, 0, 40, tc.K, rng, 40));
             record("MUL_MAT view rows 0 .. 31 of 40", view_result_case(backend, repack_buft, tc.type, tc.K, 0, 32, tc.K, rng, 40));
             record("MUL_MAT view at row 8 refused", view_case(backend, repack_buft, tc.type, tc.K, 8, 1, true));
