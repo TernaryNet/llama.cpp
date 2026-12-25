@@ -13,10 +13,10 @@ index dc6453c..319cc12 100644
  }
  #endif
 diff --git a/ggml/src/ggml-cpu/experts-tier.h b/ggml/src/ggml-cpu/experts-tier.h
-index 3a77610..79a81c5 100644
+index ecdc985..e58cfd6 100644
 --- a/ggml/src/ggml-cpu/experts-tier.h
 +++ b/ggml/src/ggml-cpu/experts-tier.h
-@@ -301,6 +301,18 @@ inline const tensor_info * find(const ggml_tensor * t) {
+@@ -309,6 +309,18 @@ inline const tensor_info * find(const ggml_tensor * t) {
      return it == T.index.end() ? nullptr : T.tensors[it->second].get();
  }
  
@@ -36,11 +36,11 @@ index 3a77610..79a81c5 100644
  inline uint8_t * where(const tensor_info * t, int64_t e, int64_t g) {
      const store & s = get().stores[t->istore];
 diff --git a/ggml/src/ggml-cpu/repack-fork.cpp b/ggml/src/ggml-cpu/repack-fork.cpp
-index a7c7959..711f8ce 100644
+index 89953d5..ac3f4b7 100644
 --- a/ggml/src/ggml-cpu/repack-fork.cpp
 +++ b/ggml/src/ggml-cpu/repack-fork.cpp
-@@ -1097,7 +1097,23 @@ bool ggml_repack_fork_experts_place(const struct ggml_tensor * t, int * fd, uint
-     return false;
+@@ -1188,7 +1188,23 @@ bool ggml_repack_fork_experts_read(const struct ggml_tensor * t, size_t offs, si
+ #endif
  }
  
 +bool ggml_cpu_experts_there(const struct ggml_tensor * t, uint8_t * out) {
@@ -65,10 +65,10 @@ index a7c7959..711f8ce 100644
      GGML_UNUSED(cur);
 diff --git a/scripts/experts-tier/prior.cpp b/scripts/experts-tier/prior.cpp
 new file mode 100644
-index 0000000..ea37d22
+index 0000000..9d7219e
 --- /dev/null
 +++ b/scripts/experts-tier/prior.cpp
-@@ -0,0 +1,272 @@
+@@ -0,0 +1,271 @@
 +// How much do the answers change, and how much less is read from the drive, when experts that are in memory win close choices?
 +// (GGML_EXPERTS_TIER_PRIOR, see llm_graph_input_moe_prior in src/llama-graph.h; an experiment.)
 +//
@@ -78,9 +78,10 @@ index 0000000..ea37d22
 +// same answers are forced through it with every strength of the preference, and at every token its probabilities are compared with
 +// the first ones: the divergence (KL, in nats), how often the most likely token is another one, and how likely the answer still is.
 +//
-+//   EXPERTS_PRIOR_LIST="0 0.05 0.1 0.2 0.3 0.5 0"   the strengths. The first 0 is the control: the memory is warm, nothing else differs
++//   EXPERTS_PRIOR_LIST="0,0.01,0.02,1 0 8,1 4 12"   settings, "D J M" as in src/llama-graph.h. 0 is the control: the memory is warm, and
++//                                                   nothing else differs from the first pass
 +//   EXPERTS_PRIOR_TOKENS=192                        tokens of each answer
-+//   EXPERTS_PRIOR_OUT=FILE                          a line for each token and strength: question, token, KL, same first token, log p
++//   EXPERTS_PRIOR_OUT=FILE                          a line for each token and setting: question, token, KL, same first token, log p
 +
 +#include "arg.h"
 +#include "chat.h"
@@ -183,12 +184,12 @@ index 0000000..ea37d22
 +    if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) {
 +        return 1;
 +    }
-+    std::vector<float> strengths;
++    std::vector<std::string> settings;
 +    {
 +        const char * e = getenv("EXPERTS_PRIOR_LIST");
-+        std::istringstream in(e ? e : "0 0.05 0.1 0.2 0.3 0.5 0");
-+        for (float x; in >> x;) {
-+            strengths.push_back(x);
++        std::istringstream in(e ? e : "0,0.005,0.01,0.02,0.03,1 0 7,1 0 8,1 4 12,0.05 4,0");
++        for (std::string x; std::getline(in, x, ',');) {
++            settings.push_back(x);
 +        }
 +    }
 +    const int n_answer = getenv("EXPERTS_PRIOR_TOKENS") ? atoi(getenv("EXPERTS_PRIOR_TOKENS")) : 192;
@@ -285,11 +286,9 @@ index 0000000..ea37d22
 +    }
 +
 +    FILE * out = getenv("EXPERTS_PRIOR_OUT") ? fopen(getenv("EXPERTS_PRIOR_OUT"), "w") : nullptr;
-+    printf("\n%9s %10s %10s %10s %10s %10s %14s %12s\n", "strength", "tokens/s", "MB read", "KL mean", "KL middle", "KL 99 %", "other first", "nll - own");
-+    for (size_t k = 0; k < strengths.size(); k++) {
-+        char value[32];
-+        snprintf(value, sizeof(value), "%g", strengths[k]);
-+        setenv("GGML_EXPERTS_TIER_PRIOR", value, 1);
++    printf("\n%12s %10s %10s %10s %10s %10s %14s %12s\n", "setting", "tokens/s", "MB read", "KL mean", "KL middle", "KL 99 %", "other first", "nll - own");
++    for (const std::string & setting : settings) {
++        setenv("GGML_EXPERTS_TIER_PRIOR", setting.c_str(), 1);
 +        result r;
 +        for (size_t q = 0; q < prompts.size(); q++) {
 +            const std::vector<step> & a = answers[q];
@@ -316,7 +315,7 @@ index 0000000..ea37d22
 +                    r.nll       -= lp[a[i].token];
 +                    r.nll_first -= a[i].lp[own];
 +                    if (out) {
-+                        fprintf(out, "%g %zu %d %.6g %d %.5f %.5f\n", strengths[k], q + 1, i, kl, first == a[i].id[0], lp[a[i].token], a[i].lp[own]);
++                        fprintf(out, "%s,%zu,%d,%.6g,%d,%.5f,%.5f\n", setting.c_str(), q + 1, i, kl, first == a[i].id[0], lp[a[i].token], a[i].lp[own]);
 +                    }
 +                }
 +                return a[i].token;
@@ -329,7 +328,7 @@ index 0000000..ea37d22
 +        }
 +        std::sort(r.kl.begin(), r.kl.end());
 +        const double n = std::max<double>(1, r.kl.size());
-+        printf("%9s %10.2f %10.1f %10.5f %10.5f %10.4f %13.2f%% %12.5f\n", value, 1e3*r.tokens/r.ms, r.bytes/1e6/r.tokens,
++        printf("%12s %10.2f %10.1f %10.5f %10.5f %10.4f %13.2f%% %12.5f\n", setting.c_str(), 1e3*r.tokens/r.ms, r.bytes/1e6/r.tokens,
 +            std::accumulate(r.kl.begin(), r.kl.end(), 0.0)/n, r.kl.empty() ? 0 : r.kl[r.kl.size()/2], r.kl.empty() ? 0 : r.kl[(size_t) (0.99*(r.kl.size() - 1))],
 +            100.0*r.other/n, (r.nll - r.nll_first)/n);
 +        fflush(stdout);
@@ -342,7 +341,7 @@ index 0000000..ea37d22
 +    return 0;
 +}
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index b38910c..2b794ac 100644
+index b38910c..b0b2fd0 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -7,6 +7,8 @@
@@ -362,16 +361,28 @@ index b38910c..2b794ac 100644
  #include <algorithm>
  #include <array>
  #include <cstring>
-@@ -400,6 +403,47 @@ bool llm_graph_input_out_ids::can_reuse(const llm_graph_params & params) {
+@@ -400,6 +403,59 @@ bool llm_graph_input_out_ids::can_reuse(const llm_graph_params & params) {
      return res;
  }
  
 +void llm_graph_input_moe_prior::set_input(const llama_ubatch * ubatch) {
-+    // read each time: a tool compares several strengths with one loaded model
-+    const char * e = getenv("GGML_EXPERTS_TIER_PRIOR");
-+    const float  d = e && ubatch->n_tokens == 1 ? (float) atof(e) : 0.0f;
++    GGML_ASSERT(ubatch->n_tokens == 1);
++
++    // read each time: a tool compares several settings with one loaded model
++    float d = 0.0f;
++    int   n_kept = 0;
++    int   n_best = N_RANK;
++    if (const char * e = getenv("GGML_EXPERTS_TIER_PRIOR")) {
++        sscanf(e, "%f %d %d", &d, &n_kept, &n_best);
++    }
 +
 +    const int64_t n_expert = prior->ne[0];
++
++    std::vector<float> add(N_RANK);
++    for (int64_t i = 0; i < N_RANK; ++i) {
++        add[i] = i < n_kept ? 1000.0f : i >= n_best ? -1000.0f : 0.0f;
++    }
++    ggml_backend_tensor_set(rank, add.data(), 0, ggml_nbytes(rank));
 +
 +    std::vector<float> data(ggml_nelements(prior), 1.0f);
 +
@@ -410,7 +421,7 @@ index b38910c..2b794ac 100644
  void llm_graph_input_moe_ids::set_input(const llama_ubatch * ubatch) {
      GGML_ASSERT(ggml_backend_buffer_is_host(ids->buffer));
  
-@@ -1636,6 +1680,7 @@ void llm_graph_result::reset() {
+@@ -1636,6 +1692,7 @@ void llm_graph_result::reset() {
      t_candidates.clear();
      t_sampling_all.clear();
      t_moe_ids.clear();
@@ -418,29 +429,31 @@ index b38910c..2b794ac 100644
  
      params = {};
  
-@@ -2607,6 +2652,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2607,6 +2664,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          cb(selection_probs, "ffn_moe_probs_biased", il);
      }
  
 +    // an experiment: an expert that is not in memory has to be better than one that is
-+    if (selected_experts_in == nullptr) {
-+        if (ggml_tensor * prior = build_inp_moe_prior(il, n_expert, { up_exps, gate_exps, down_exps, gate_up_exps })) {
-+            selection_probs = ggml_mul(ctx0, selection_probs, prior);
-+            cb(selection_probs, "ffn_moe_probs_prior", il);
-+        }
++    if (selected_experts_in == nullptr && n_tokens == 1) {
++        selection_probs = build_moe_prior(il, selection_probs, { up_exps, gate_exps, down_exps, gate_up_exps });
 +    }
 +
      // select top n_group_used expert groups
      // https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/e815299b0bcbac849fa540c768ef21845365c9eb/modeling_deepseek.py#L440-L457
      if (hparams.n_expert_groups > 1 && n_tokens > 0) {
-@@ -3226,6 +3279,40 @@ ggml_tensor * llm_graph_context::build_inp_cls() const {
+@@ -3226,6 +3288,61 @@ ggml_tensor * llm_graph_context::build_inp_cls() const {
      return cur;
  }
  
-+ggml_tensor * llm_graph_context::build_inp_moe_prior(int il, int64_t n_expert, std::initializer_list<const ggml_tensor *> stacks) const {
++ggml_tensor * llm_graph_context::build_moe_prior(int il, ggml_tensor * scores, std::initializer_list<const ggml_tensor *> stacks) const {
 +    static const bool on = getenv("GGML_EXPERTS_TIER_PRIOR") != nullptr;
-+    if (!on || !tiers || il < 0) {
-+        return nullptr;
++
++    const int64_t n_expert = scores->ne[0];
++    const int64_t n_rank   = llm_graph_input_moe_prior::N_RANK;
++
++    // one token of one sequence: the graph of an answer
++    if (!on || !tiers || il < 0 || ubatch.n_tokens != 1 || ggml_nelements(scores) != n_expert || n_expert <= n_rank) {
++        return scores;
 +    }
 +
 +    std::vector<llm_graph_input_moe_prior::part> parts;
@@ -454,7 +467,7 @@ index b38910c..2b794ac 100644
 +        parts.push_back(std::move(p));
 +    }
 +    if (parts.empty()) {
-+        return nullptr;
++        return scores;
 +    }
 +
 +    if (res->inp_moe_prior == nullptr) {
@@ -462,20 +475,36 @@ index b38910c..2b794ac 100644
 +        inp->prior = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_expert, n_layer);
 +        ggml_set_input(inp->prior);
 +        cb(inp->prior, "inp_moe_prior", -1);
++        inp->rank = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, n_rank);
++        ggml_set_input(inp->rank);
++        cb(inp->rank, "inp_moe_rank", -1);
 +        res->inp_moe_prior = (llm_graph_input_moe_prior *) res->add_input(std::move(inp));
 +    }
 +    auto * inp = res->inp_moe_prior;
 +    GGML_ASSERT(inp->prior->ne[0] == n_expert && il < inp->prior->ne[1]);
 +    inp->layers[il] = std::move(parts);
 +
-+    return ggml_view_1d(ctx0, inp->prior, n_expert, il*inp->prior->nb[1]);
++    // the router's best ones, their scores with the preference, and all others out of reach
++    ggml_tensor * best = ggml_argsort_top_k(ctx0, scores, n_rank);
++    best = ggml_cont_1d(ctx0, best, n_rank);
++
++    ggml_tensor * prior = ggml_view_2d(ctx0, inp->prior, 1, n_expert, inp->prior->nb[0], il*inp->prior->nb[1]);
++
++    ggml_tensor * rows = ggml_reshape_2d(ctx0, scores, 1, n_expert);
++    ggml_tensor * cur  = ggml_mul(ctx0, ggml_get_rows(ctx0, rows, best), ggml_get_rows(ctx0, prior, best)); // [1, n_rank]
++    cur = ggml_add(ctx0, cur, inp->rank);
++    cur = ggml_set_rows(ctx0, ggml_fill(ctx0, rows, -INFINITY), cur, best); // [1, n_expert]
++    cur = ggml_reshape_2d(ctx0, cur, n_expert, 1);
++    cb(cur, "ffn_moe_probs_prior", il);
++
++    return cur;
 +}
 +
  ggml_tensor * llm_graph_context::build_inp_moe_ids(int64_t n_used, int64_t n_rows) const {
      auto & ts = res->t_moe_ids;
  
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 122d487..1fb77c8 100644
+index 122d487..4a4b867 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
 @@ -23,6 +23,7 @@ struct llama_model;
@@ -486,13 +515,14 @@ index 122d487..1fb77c8 100644
  struct llama_tier_stacks;
  
  class llama_moe_cache;
-@@ -285,6 +286,32 @@ public:
+@@ -285,6 +286,36 @@ public:
      const int64_t n_expert;
  };
  
-+// an experiment (ggml-cpu/experts-tier.h): experts that are in memory are preferred where the router's choice is close. With
-+// GGML_EXPERTS_TIER_PRIOR=0.1 an expert that is away needs a score of 1/(1 - 0.1) times that of one which is there to be chosen. The
-+// weights of the chosen ones stay as the router gives them. Single tokens only: a prompt is computed as without it.
++// an experiment (ggml-cpu/experts-tier.h): experts that are in memory are preferred where the router's choice is close.
++// GGML_EXPERTS_TIER_PRIOR="D J M": the score of an expert that is away counts 1 - D times (D = 1: one that is there always wins), the
++// J best ones of the router are taken in any case (default 0), and only its M best ones can be chosen at all (default and at most 32).
++// The weights of the chosen ones stay as the router gives them. Single tokens only: a prompt is computed as without it.
 +class llm_graph_input_moe_prior : public llm_graph_input_i {
 +public:
 +    llm_graph_input_moe_prior(const llama_tier_stacks * tiers) : tiers(tiers) {}
@@ -502,7 +532,10 @@ index 122d487..1fb77c8 100644
 +
 +    bool can_reuse(const llm_graph_params & params) override;
 +
++    static constexpr int64_t N_RANK = 32;
++
 +    ggml_tensor * prior = nullptr; // F32 [n_expert, n_layer]
++    ggml_tensor * rank  = nullptr; // F32 [1, N_RANK]: added to the scores of the router's best experts, the first one first
 +
 +    const llama_tier_stacks * tiers;
 +
@@ -519,7 +552,7 @@ index 122d487..1fb77c8 100644
  // max number of spans pooled in one ubatch
  #define LLAMA_MAX_POOL_SPANS 64
  
-@@ -1077,6 +1104,8 @@ public:
+@@ -1077,6 +1108,8 @@ public:
      // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
      std::vector<ggml_tensor *> t_moe_ids;
  
@@ -528,12 +561,12 @@ index 122d487..1fb77c8 100644
      std::vector<llm_graph_input_ptr> inputs;
      std::vector<llm_graph_fused_node> fused_nodes;
  
-@@ -1381,6 +1410,9 @@ struct llm_graph_context {
+@@ -1381,6 +1414,9 @@ struct llm_graph_context {
      ggml_tensor * build_inp_cls() const;
      ggml_tensor * build_inp_moe_ids(int64_t n_used, int64_t n_rows) const;
  
-+    // for each expert of the layer the factor for its score, F32 [n_expert]; nullptr: the choice stays as it is
-+    ggml_tensor * build_inp_moe_prior(int il, int64_t n_expert, std::initializer_list<const ggml_tensor *> stacks) const;
++    // the scores of one token's experts [n_expert, 1] with the preference for those in memory; as they are where there is none
++    ggml_tensor * build_moe_prior(int il, ggml_tensor * scores, std::initializer_list<const ggml_tensor *> stacks) const;
 +
      ggml_tensor * build_inp_cross_embd() const;
      ggml_tensor * build_inp_pos_bucket_enc() const;
