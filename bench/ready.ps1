@@ -22,7 +22,7 @@ Select-String -Path cfg.txt -Pattern 'C compiler identification|Adding CPU backe
 cmake --build build --config Release -j $n --target (@('llama-server') + $tests) > build.txt 2>&1
 $bad = $LASTEXITCODE
 Write-Output "cmake --build: exit $bad"
-Select-String -Path build.txt -Pattern '\): (fatal )?error |: (fatal )?error (C|LNK|MSB)\d+' | ForEach-Object { ($_.Line -replace '\[[^\]]*\]$', '').Trim() } | Sort-Object -Unique | Select-Object -First 60
+Select-String -Path build.txt -Pattern '\): (fatal )?error |: (fatal )?error (C|LNK|MSB)\d+|: (fatal )?error: ' | ForEach-Object { ($_.Line -replace '\[[^\]]*\]$', '').Trim() } | Sort-Object -Unique | Select-Object -First 60
 $server = (Get-ChildItem -Path build -Recurse -Filter 'llama-server.exe' | Select-Object -First 1).FullName
 if ($server) { Write-Output "llama-server --version: $((& $server --version 2>&1 | Select-Object -First 2) -join ' | '), exit $LASTEXITCODE" } else { Write-Output 'llama-server: not built'; $bad = 1 }
 if ($build -eq 'avx512' -and $p -notmatch '9V74|9V45|8573C|8370C|6973P') { Write-Output 'no AVX-512 here: built only'; exit $bad }
