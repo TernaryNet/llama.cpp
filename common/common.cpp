@@ -474,6 +474,14 @@ void common_init() {
     common_log_set_timestamps(common_log_main(), true);
 
     llama_log_set(common_log_default_callback, NULL);
+
+#if defined(LLAMA_GCC_OPENMP) && defined(__x86_64__) && defined(__linux__) && !defined(__ANDROID__)
+    // fork: the library reads its variables when it is loaded, before main(): it is too late to set one here
+    if (is_hybrid_cpu() && getenv("GOMP_SPINCOUNT") == nullptr && getenv("OMP_WAIT_POLICY") == nullptr) {
+        COM_WRN("%s", "this processor has large and small cores, where GCC's OpenMP library (version 14 and later) puts threads to sleep whenever they wait for each other: "
+                      "what the processor computes is slower. Set GOMP_SPINCOUNT=300000 in the environment to keep them awake, with fewer threads than the processor has cores\n");
+    }
+#endif
 }
 
 void common_params_print_info(const common_params & params, bool print_devices) {
