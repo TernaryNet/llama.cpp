@@ -252,6 +252,9 @@ static void fill_weights(ggml_tensor * w, std::mt19937 & rng) {
 #if defined(BENCH_HAS_U27_2)
     if (type == GGML_TYPE_U27_2)                            { scale_at = {80}; }
 #endif
+#if defined(BENCH_HAS_P5_4) && defined(BENCH_HAS_T3_7)
+    if (type == GGML_TYPE_P5_4 || type == GGML_TYPE_T3_7)   { scale_at = {0, 2, 4, 6, 8, 10, 12, 14, 16, 18}; }
+#endif
     std::uniform_real_distribution<float> scale(0.002f, 0.03f);
     for (size_t off = 0; off < data.size(); off += ggml_type_size(type)) {
         for (size_t at : scale_at) {
@@ -476,6 +479,13 @@ static void run_products() {
 #if defined(BENCH_HAS_U9_2)
         { GGML_TYPE_U9_2,  5120,  2304,  32, 8, { 43, 4, 1 } },
         { GGML_TYPE_U9_2,  2304,  5120,  32, 8, { 43, 4, 1 } },
+#endif
+#if defined(BENCH_HAS_P5_4) && defined(BENCH_HAS_T3_7)
+        // rows 2560 and 640 wide: 256 experts, 8 a token, in blocks of 640 weights
+        { GGML_TYPE_P5_4,  2560,   640, 256, 8, { 512, 8, 1 } },
+        { GGML_TYPE_P5_4,   640,  2560, 256, 8, { 512, 8, 1 } },
+        { GGML_TYPE_T3_7,  2560,   640, 256, 8, { 512, 8, 1 } },
+        { GGML_TYPE_T3_7,   640,  2560, 256, 8, { 512, 8, 1 } },
 #endif
         { GGML_TYPE_U27_1, 5120,  2304,   0, 0, { 512, 1 } },
         { GGML_TYPE_U27_1, 2304,  5120,   0, 0, { 512, 1 } },
@@ -711,6 +721,13 @@ static void run_layers() {
 // ops: one graph operation over float inputs
 //
 
+// a node whose result is to lie in the memory of an input, `offset` bytes from its start
+struct placed_tensor {
+    ggml_tensor * node;
+    ggml_tensor * mem;
+    size_t        offset;
+};
+
 struct op_inputs {
     ggml_context *                  ci;
     std::vector<ggml_tensor *>      tensors;
@@ -890,6 +907,27 @@ static ggml_tensor * build_convolution(op_inputs & in, ggml_context * cg, int64_
     return ggml_silu(cg, ggml_ssm_conv(cg, cat, w));
 }
 
+// the same where the memory allocator can put the output: `before` values in front of the input, on the inputs of earlier tokens
+// (negative: behind it). Every run overwrites a part of the input, so a copy writes it first; with_step false: the copy alone.
+static ggml_tensor * build_moved_convolution(op_inputs & in, ggml_context * cg, int64_t n_ch, int64_t n_tok, int64_t before, bool with_step,
+                                             std::vector<placed_tensor> & placed, ggml_tensor ** store) {
+    ggml_tensor * x0    = in.add(GGML_TYPE_F32, 0.0f, 1.0f, n_ch, n_tok);
+    ggml_tensor * mem   = in.add_unset(GGML_TYPE_F32, n_ch*n_tok + std::abs(before));
+    ggml_tensor * x     = ggml_cpy(cg, x0, ggml_view_2d(cg, mem, n_ch, n_tok, n_ch*sizeof(float), std::max<int64_t>(0, before)*sizeof(float)));
+    if (!with_step) {
+        return x;
+    }
+    ggml_tensor * w     = in.add(GGML_TYPE_F32, 0.0f, 0.5f, 4, n_ch);
+    ggml_tensor * state = in.add(GGML_TYPE_F32, 0.0f, 1.0f, 3, n_ch);
+    ggml_tensor * cat   = ggml_concat(cg, state, ggml_transpose(cg, x), 0);
+    ggml_tensor * conv  = ggml_ssm_conv(cg, cat, w);
+    ggml_tensor * y     = ggml_silu(cg, conv);
+    *store = ggml_cpy(cg, ggml_view_2d(cg, cat, 3, n_ch, cat->nb[1], n_tok*sizeof(float)), state);
+    placed.push_back({ conv, mem, (size_t) std::max<int64_t>(0, -before)*sizeof(float) });
+    placed.push_back({ y,    mem, (size_t) std::max<int64_t>(0, -before)*sizeof(float) });
+    return y;
+}
+
 static void run_ops() {
     struct op_case {
         std::string name;
@@ -963,6 +1001,21 @@ static void run_ops() {
         { "convolution of a layer 9216 tok=4",           24,   4, 9216 },
         { "convolution of a layer 9216 tok=2",           24,   2, 9216 },
         { "convolution of a layer 9216 tok=1",           24,   1, 9216 },
+        // with the output on the input of its own token, and 136.6 (of 512) or 34.2 (of 128) tokens in front of it; 25: the
+        // copy of the input alone
+        { "convolution moved by 0 16896 tok=512",        26, 512, 16896, 0 },
+        { "convolution moved by 136.6 16896 tok=512",    26, 512, 16896, 2308608 },
+        { "convolution moved by -136.6 16896 tok=512",   26, 512, 16896, -2308608 },
+        { "convolution moved by 67.5 16896 tok=512",     26, 512, 16896, 67*16896 + 8448 },
+        { "convolution moved by 35.5 16896 tok=512",     26, 512, 16896, 35*16896 + 8448 },
+        { "convolution moved by 19.5 16896 tok=512",     26, 512, 16896, 19*16896 + 8448 },
+        { "convolution moved by 11.5 16896 tok=512",     26, 512, 16896, 11*16896 + 8448 },
+        { "convolution moved: the copy 16896 tok=512",   25, 512, 16896, 2308608 },
+        { "convolution moved by 0 16896 tok=128",        26, 128, 16896, 0 },
+        { "convolution moved by 34.2 16896 tok=128",     26, 128, 16896, 577152 },
+        { "convolution moved by 19.5 16896 tok=128",     26, 128, 16896, 19*16896 + 8448 },
+        { "convolution moved by 11.5 16896 tok=128",     26, 128, 16896, 11*16896 + 8448 },
+        { "convolution moved: the copy 16896 tok=128",   25, 128, 16896, 577152 },
         // rows of 2048 by one value a row (8 rows a token), and unary ops over a vector or a batch of rows
         { "mul 2048x8 by 1x8 tok=1",                      7,   1,    0 },
         { "mul 2048x8 by 1x8 tok=64",                     7,  64,    0 },
@@ -1008,6 +1061,7 @@ static void run_ops() {
         ggml_context * cg = new_context(c.kind == 20 ? 32 + (size_t) c.a : 32);
         ggml_tensor * out   = nullptr;
         ggml_tensor * first = nullptr;
+        std::vector<placed_tensor> placed;
         const int64_t n_tok = c.a;
         switch (c.kind) {
             case 0: {
@@ -1023,6 +1077,10 @@ static void run_ops() {
             } break;
             case 24: {
                 out = build_convolution(in, cg, c.b, n_tok, &first);
+            } break;
+            case 25:
+            case 26: {
+                out = build_moved_convolution(in, cg, c.b, n_tok, c.heads, c.kind == 26, placed, &first);
             } break;
             case 17: {
                 out = build_attention(in, cg, 256, c.heads, c.live, c.a, c.b, c.causal);
@@ -1102,6 +1160,9 @@ static void run_ops() {
             } break;
         }
         ggml_backend_buffer_t buf = in.commit();
+        for (const placed_tensor & p : placed) {
+            ggml_backend_tensor_alloc(p.mem->buffer, p.node, (char *) p.mem->data + p.offset);
+        }
         if (out == nullptr) {
             printf("SKIP %s %s: this tree does not have the operation\n", g_opt.label.c_str(), std::string(c.name).c_str());
         } else {
