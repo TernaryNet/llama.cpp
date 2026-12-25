@@ -29,12 +29,16 @@
 #if GGML_USE_LLAMAFILE
 #if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__) && defined(__F16C__))
 #define MUL_MAT_FLOAT_X86
+#elif defined(__SSE4_1__) || defined(__AVX__)
+// processors before Haswell and small ones up to 2020: no FMA or half floats, so the weights are widened once for all columns
+// of a job, and one column keeps the dot product
+#define MUL_MAT_FLOAT_SSE
 #elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(_MSC_VER)
 #define MUL_MAT_FLOAT_NEON
 #endif
 #endif
 
-#if defined(MUL_MAT_FLOAT_X86) || defined(MUL_MAT_FLOAT_NEON)
+#if defined(MUL_MAT_FLOAT_X86) || defined(MUL_MAT_FLOAT_SSE) || defined(MUL_MAT_FLOAT_NEON)
 
 namespace {
 
@@ -66,6 +70,27 @@ inline vec  vload (const ggml_bf16_t * p) {
 }
 inline void vstore(float * p, vec v)    { _mm256_storeu_ps(p, v); }
 inline vec  vfma  (vec a, vec b, vec c) { return _mm256_fmadd_ps(a, b, c); }
+#elif defined(MUL_MAT_FLOAT_SSE)
+// (a tile's sums, its four rows, the column and a product: 14 registers)
+constexpr bool TAILS = true;
+constexpr int  TILE  = 2;
+#if defined(__AVX__)
+typedef __m256 vec;
+constexpr int  W     = 8;
+inline vec  vload (const float * p)     { return _mm256_loadu_ps(p); }
+inline void vstore(float * p, vec v)    { _mm256_storeu_ps(p, v); }
+#if defined(__FMA__)
+inline vec  vfma  (vec a, vec b, vec c) { return _mm256_fmadd_ps(a, b, c); }
+#else
+inline vec  vfma  (vec a, vec b, vec c) { return _mm256_add_ps(_mm256_mul_ps(a, b), c); }
+#endif
+#else
+typedef __m128 vec;
+constexpr int  W     = 4;
+inline vec  vload (const float * p)     { return _mm_loadu_ps(p); }
+inline void vstore(float * p, vec v)    { _mm_storeu_ps(p, v); }
+inline vec  vfma  (vec a, vec b, vec c) { return _mm_add_ps(_mm_mul_ps(a, b), c); }
+#endif
 #else
 typedef float32x4_t vec;
 constexpr bool TAILS = false;
@@ -207,7 +232,7 @@ tile_fn tile_of(int64_t rm, int64_t rn) {
 // d the outputs of the columns, ds bytes apart; rm rows are wanted.
 
 // the first rm of the four outputs
-#if defined(MUL_MAT_FLOAT_X86)
+#if defined(MUL_MAT_FLOAT_X86) || defined(MUL_MAT_FLOAT_SSE)
 inline void put(char * d, int64_t rm, __m128 v) {
     if (rm == 4) {
         _mm_storeu_ps((float *) d, v);
@@ -271,7 +296,7 @@ void finish_some(const float * s, int64_t n, int64_t rm, char * d, size_t ds) {
     }
 }
 constexpr int64_t FINISH = 4;
-#elif defined(MUL_MAT_FLOAT_X86)
+#elif defined(__AVX__)
 void finish_some(const float * s, int64_t /* n */, int64_t rm, char * d, size_t /* ds */) {
     const vec r0 = vload(s), r1 = vload(s + W), r2 = vload(s + 2*W), r3 = vload(s + 3*W);
     // x[i] + x[i + 4], then x[i] + x[i + 2], then x[0] + x[1]
@@ -281,6 +306,15 @@ void finish_some(const float * s, int64_t /* n */, int64_t rm, char * d, size_t 
                                 _mm256_castpd_ps(_mm256_unpackhi_pd(_mm256_castps_pd(p), _mm256_castps_pd(q))));
     const __m128 lo = _mm256_castps256_ps128(t), hi = _mm256_extractf128_ps(t, 1);
     put(d, rm, _mm_add_ps(_mm_shuffle_ps(lo, hi, 0x88), _mm_shuffle_ps(lo, hi, 0xDD)));
+}
+constexpr int64_t FINISH = 1;
+#elif defined(MUL_MAT_FLOAT_SSE)
+void finish_some(const float * s, int64_t /* n */, int64_t rm, char * d, size_t /* ds */) {
+    const vec r0 = vload(s), r1 = vload(s + W), r2 = vload(s + 2*W), r3 = vload(s + 3*W);
+    // x[i] + x[i + 2], then x[0] + x[1]
+    const vec p = _mm_add_ps(_mm_unpacklo_ps(r0, r1), _mm_unpackhi_ps(r0, r1));
+    const vec q = _mm_add_ps(_mm_unpacklo_ps(r2, r3), _mm_unpackhi_ps(r2, r3));
+    put(d, rm, _mm_add_ps(_mm_movelh_ps(p, q), _mm_movehl_ps(q, p)));
 }
 constexpr int64_t FINISH = 1;
 #else
@@ -301,7 +335,12 @@ void finish(const float * s, int64_t rn, int64_t rm, char * d, size_t ds) {
 
 // STRETCH: bytes of a row or a column that are worked off before the next ones. MOST_ROWS, MOST_COLS: how much of the
 // second-level cache the rows and the columns of a job take.
-#if defined(MUL_MAT_FLOAT_X86)
+#if defined(MUL_MAT_FLOAT_SSE)
+// (256 KB of it on most of these processors)
+constexpr int64_t STRETCH   = 3072;
+constexpr int64_t MOST_ROWS = 96 << 10;
+constexpr int64_t MOST_COLS = 96 << 10;
+#elif defined(MUL_MAT_FLOAT_X86)
 // a tile's columns stay in the first-level cache
 constexpr int64_t STRETCH   = 3072;
 constexpr int64_t MOST_ROWS = 256 << 10;
@@ -751,13 +790,23 @@ bool ggml_compute_forward_mul_mat_float(const struct ggml_compute_params * param
     if (!TAILS && (src0->ne[0] % W != 0 || src0->ne[1] % 4 != 0)) {
         return false;
     }
+#if defined(MUL_MAT_FLOAT_SSE)
+    const bool few = false;
+#else
     // For a few columns side by side the matrix kernel is as fast, which widens the weights in every tile. It takes rows in fours.
     const bool few = src1->ne[1] <= FEW_COLS && ggml_is_contiguous(src1) && src0->ne[1] % 4 == 0;
+#endif
     switch (src0->type) {
         case GGML_TYPE_F32:
 #if defined(__ARM_FEATURE_SVE)
             // the SVE dot product where its registers are wider than NEON's
             if (ggml_cpu_get_sve_cnt() > 16) {
+                return false;
+            }
+#endif
+#if defined(MUL_MAT_FLOAT_SSE) && defined(__AVX__)
+            // one matrix by columns side by side: the matrix kernel is as fast
+            if (ggml_is_contiguous(src1) && src1->ne[2] == 1 && src1->ne[3] == 1) {
                 return false;
             }
 #endif
