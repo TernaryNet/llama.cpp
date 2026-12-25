@@ -17,8 +17,30 @@ permissions:
   contents: read
 
 jobs:
+  queue:
+    if: ${{ inputs.script == 'queue' }}
+    name: ${{ matrix.tree }}, ${{ matrix.build }}
+    runs-on: windows-2025
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: ${{ fromJSON(inputs.trees) }}
+        build: [native, avx2, avx, sse42]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: kit
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.tree }}
+          path: src
+      - name: Build and test
+        shell: pwsh
+        run: ./kit/bench/queue.ps1 ${{ matrix.tree }} ${{ matrix.build }}
+
   msvc:
-    if: ${{ inputs.script != 'full' && inputs.script != 'threads' }}
+    if: ${{ inputs.script != 'full' && inputs.script != 'threads' && inputs.script != 'queue' }}
     name: ${{ inputs.script }} ${{ matrix.n }}
     runs-on: windows-2025
     timeout-minutes: 120
