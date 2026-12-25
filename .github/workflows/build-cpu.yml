@@ -12,6 +12,9 @@ on:
       trees:
         description: "full: the branches to build"
         default: '["qwen4"]'
+      only:
+        description: "crash: only on processors with this in their name"
+        default: ''
       builds:
         description: "ready: the builds"
         default: '["native", "avx512", "avxvnni", "avx2", "sse42"]'
@@ -154,7 +157,7 @@ jobs:
       matrix:
         set: ${{ fromJSON(inputs.trees) }}
         build: ${{ fromJSON(inputs.builds) }}
-        n: [1, 2, 3]
+        n: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -178,7 +181,7 @@ jobs:
           git log --oneline -8 --first-parent
       - name: Build and run
         shell: pwsh
-        run: ./kit/bench/crash.ps1 ${{ matrix.build }} 1
+        run: ./kit/bench/crash.ps1 ${{ matrix.build }} 1 "${{ inputs.only }}"
 
   cards:
     if: ${{ inputs.script == 'cards' }}

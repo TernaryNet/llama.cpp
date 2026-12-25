@@ -1,8 +1,9 @@
-# crash.ps1 <build> <times>: ./src with MSVC's own compiler and symbols; test-backend-ops -b CPU as often as that, and the stacks of all threads if it crashes
-param([string] $build, [int] $times = 1)
+# crash.ps1 <build> <times> <processor>: ./src with MSVC's own compiler and symbols; test-backend-ops -b CPU as often as that, and the stacks of all threads if it crashes
+param([string] $build, [int] $times = 1, [string] $only = '')
 $n = [int] $env:NUMBER_OF_PROCESSORS
 $p = (Get-CimInstance Win32_Processor).Name.Trim()
 Write-Output "$(git -C src log -1 --format='%h %s'), $build, $p, $n hardware threads, $([int] ((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory/1GB)) GB, page file $((Get-CimInstance Win32_PageFileUsage | Measure-Object -Property AllocatedBaseSize -Sum).Sum) MB"
+if ($only -and $p -notmatch $only) { Write-Output 'another processor: nothing to do'; exit 0 }
 $f = @("-DGGML_NATIVE=$(if ($build -eq 'native') { 'ON' } else { 'OFF' })")
 if ($build -ne 'native') { foreach ($x in 'SSE42', 'AVX', 'AVX2', 'FMA', 'F16C', 'BMI2') { $f += "-DGGML_$x=ON" } }
 $l = '/DEBUG /OPT:REF /OPT:ICF /INCREMENTAL:NO'
