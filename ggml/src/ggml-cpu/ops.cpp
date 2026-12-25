@@ -11905,29 +11905,33 @@ static bool ggml_gated_delta_net_finite(const int64_t n, const float * x) {
     return m < 0x7f800000;
 }
 
-// How many rows of the state tokens [t0, t0 + n) of a head have to go through; the rows behind them are zeros and stay zeros.
+// The state of a head is taken in parts of n_part rows: s_in, s, v and attn begin at the part's first row, k, q, g and beta belong
+// to all parts.
+
+// How many rows of a part tokens [t0, t0 + n) have to go through; the rows behind them are zeros and stay zeros.
 // (A model whose value heads are smaller than its key heads fills the values up with zeros, so a part of its state is always 0.)
 // A row of zeros whose value is 0 in every token has the sum 0 and the delta +0 or -0, so x + k*delta is +0 for x = +0, and its
 // outputs are +0: the bits of the computation, for +0 in the state (not -0) and finite inputs (0*inf is NaN).
 // n_state: the rows of s_in from there on are known to be +0.
 static int64_t ggml_gated_delta_net_rows(
         const int64_t S_v,
+        const int64_t n_part,
         const int64_t n_state,
         const ggml_gated_delta_net_src & src,
         const int64_t t0,
         const int64_t n,
         const float * s_in,
         const bool    kda) {
-    if (n == 1 && n_state == S_v) {
+    if (n == 1 && n_state == n_part) {
         // a single token: the look through the state takes the time that the rows would save
-        return S_v;
+        return n_part;
     }
 
     int64_t n_rows = 0;
     for (int64_t t = t0; t < t0 + n; ++t) {
         const float * v = (const float *) (src.v + t*src.nbv);
 
-        int64_t j = S_v;
+        int64_t j = n_part;
         while (j > n_rows && v[j - 1] == 0.0f) {
             --j;
         }
@@ -11944,8 +11948,8 @@ static int64_t ggml_gated_delta_net_rows(
             n_rows = j;
         }
     }
-    if (n_rows == S_v) {
-        return S_v;
+    if (n_rows == n_part) {
+        return n_part;
     }
     for (int64_t t = t0; t < t0 + n; ++t) {
         const float * g = (const float *) (src.g + t*src.nbg);
@@ -11958,16 +11962,17 @@ static int64_t ggml_gated_delta_net_rows(
             finite = finite && g[i] <= 88.0f;
         }
         if (!finite) {
-            return S_v;
+            return n_part;
         }
     }
     return n_rows;
 }
 
-// Tokens [t0, t0 + n) of a head, n <= GGML_GATED_DELTA_NET_TOKENS: from the state at s_in to the state at s.
-// gate holds S_v floats and work GGML_GATED_DELTA_NET_WORK(S_v). The rows of the state from n_state on are known to be zeros.
+// Tokens [t0, t0 + n) of a part of a head, n <= GGML_GATED_DELTA_NET_TOKENS: from the state at s_in to the state at s.
+// gate holds S_v floats and work GGML_GATED_DELTA_NET_WORK(S_v). The rows of the part from n_state on are known to be zeros.
 static void ggml_gated_delta_net_run(
         const int64_t S_v,
+        const int64_t n_part,
         int64_t     & n_state,
         const ggml_gated_delta_net_src & src,
         const int64_t t0,
@@ -11978,14 +11983,14 @@ static void ggml_gated_delta_net_run(
         const float   scale,
         float       * gate,
         float       * work) {
-    const int64_t n_rows = ggml_gated_delta_net_rows(S_v, n_state, src, t0, n, s_in, kda);
+    const int64_t n_rows = ggml_gated_delta_net_rows(S_v, n_part, n_state, src, t0, n, s_in, kda);
     n_state = n_rows;
-    if (n_rows < S_v) {
+    if (n_rows < n_part) {
         if (s != s_in) {
-            memset(s + n_rows*S_v, 0, (S_v - n_rows)*S_v*sizeof(float));
+            memset(s + n_rows*S_v, 0, (n_part - n_rows)*S_v*sizeof(float));
         }
         for (int64_t t = t0; t < t0 + n && src.q; ++t) {
-            memset(src.attn + t*src.na + n_rows, 0, (S_v - n_rows)*sizeof(float));
+            memset(src.attn + t*src.na + n_rows, 0, (n_part - n_rows)*sizeof(float));
         }
     }
 
@@ -12010,7 +12015,7 @@ static void ggml_gated_delta_net_run(
                 memcpy(bq + t*S_v, src.q + (t0 + t)*src.nbq, S_v*sizeof(float));
             }
             if (n > 1) {
-                memcpy(bv + t*S_v, src.v + (t0 + t)*src.nbv, S_v*sizeof(float));
+                memcpy(bv + t*S_v, src.v + (t0 + t)*src.nbv, n_part*sizeof(float));
             }
 
             const float * g_d = (const float *) (src.g + (t0 + t)*src.nbg);
@@ -12062,11 +12067,12 @@ static void ggml_gated_delta_net_run(
     }
 }
 
+// Rows [r0, r1) of the states of all heads and sequences, one behind the other: S_v rows a head.
 static void ggml_compute_forward_gated_delta_net_one_chunk(
     const ggml_compute_params * params,
     ggml_tensor * dst,
-    int64_t ir0,
-    int64_t ir1) {
+    int64_t r0,
+    int64_t r1) {
 
     ggml_tensor * src_q     = dst->src[0];
     ggml_tensor * src_k     = dst->src[1];
@@ -12145,7 +12151,11 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
 
     const float scale = 1.0f / sqrtf((float) S_v);
 
-    for (int64_t ir = ir0; ir < ir1; ++ir) {
+    for (int64_t r = r0, n_part; r < r1; r += n_part) {
+        const int64_t ir = r / S_v;
+        const int64_t j0 = r % S_v; // the first row of this part of the head
+        n_part = MIN(S_v - j0, r1 - r);
+
         const int64_t iv1 = ir % H; // head_index
         const int64_t iv3 = ir / H; // sequence
 
@@ -12159,22 +12169,22 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         // For K>1, work in scratch and copy out per-token when the slot is in range.
         float * s_out = (K > 1 || keep)
             ? state_work
-            : state_out_base + (iv3 * H + iv1) * S_v * S_v;
+            : state_out_base + (iv3 * H + iv1) * S_v * S_v + j0 * S_v;
 
         // the first token reads the input state and writes the working buffer, the others work in place
         // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
-        const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
+        const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v + j0 * S_v;
         // the state the next token starts from
         const float * s_cur = s_in;
         // and how many of its rows may be other than zeros
-        int64_t n_state = S_v;
+        int64_t n_state = n_part;
 
         if (src_pk) {
             const int64_t n_r = ((const int32_t *) src_n_rep->data)[iv3];
             GGML_ASSERT(n_r >= 0 && n_r <= n_pend);
 
             const char * pk  = (const char *) src_pk->data  + iv3*src_pk->nb[3]  + ik1*src_pk->nb[1];
-            const char * pv  = (const char *) src_pv->data  + iv3*src_pv->nb[3]  + iv1*src_pv->nb[1];
+            const char * pv  = (const char *) src_pv->data  + iv3*src_pv->nb[3]  + iv1*src_pv->nb[1] + j0*sizeof(float);
             const char * pgb = (const char *) src_pgb->data + iv3*src_pgb->nb[3] + iv1*src_pgb->nb[1];
 
             // the gates of the pending tokens, then their betas
@@ -12190,14 +12200,14 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             for (int64_t t = 0; t < n_r; ) {
                 const int64_t n = MIN((int64_t) GGML_GATED_DELTA_NET_TOKENS, n_r - t);
 
-                ggml_gated_delta_net_run(S_v, n_state, pending, t, n, s_cur, s_out, kda, scale, delta, block_work);
+                ggml_gated_delta_net_run(S_v, n_part, n_state, pending, t, n, s_cur, s_out, kda, scale, delta, block_work);
                 s_cur = s_out;
                 t += n;
             }
 
             // the committed state, the new tokens go on in the scratch
             if (keep) {
-                memcpy(state_out_base + (iv3 * H + iv1) * S_v * S_v, s_cur, S_v * S_v * sizeof(float));
+                memcpy(state_out_base + (iv3 * H + iv1) * S_v * S_v + j0 * S_v, s_cur, n_part * S_v * sizeof(float));
             }
         }
 
@@ -12207,10 +12217,10 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
         const ggml_gated_delta_net_src tokens = {
             (const char *)src_k->data    + ik3 * nbk3 + ik1 * nbk1, nbk2,
             (const char *)src_q->data    + iq3 * nbq3 + iq1 * nbq1, nbq2,
-            (const char *)src_v->data    + iv3 * nbv3 + iv1 * nbv1, nbv2,
+            (const char *)src_v->data    + iv3 * nbv3 + iv1 * nbv1 + j0 * sizeof(float), nbv2,
             (const char *)src_g->data    + iv3 * nbg3 + iv1 * nbg1, nbg2,
             (const char *)src_beta->data + iv3 * nbb3 + iv1 * nbb1, nbb2,
-            attn_out_base + (iv3 * n_tokens * H + iv1) * S_v, S_v * H,
+            attn_out_base + (iv3 * n_tokens * H + iv1) * S_v + j0, S_v * H,
         };
 
         // the first token after which a snapshot of the state is taken (slot n_tokens - 1 - t is below K)
@@ -12220,7 +12230,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             // a block of tokens; it ends with a token after which a snapshot is taken
             const int64_t n = MIN(MIN((int64_t) GGML_GATED_DELTA_NET_TOKENS, n_tokens - t), MAX(t_snap, t) + 1 - t);
 
-            ggml_gated_delta_net_run(S_v, n_state, tokens, t, n, s_cur, s_out, kda, scale, delta, block_work);
+            ggml_gated_delta_net_run(S_v, n_part, n_state, tokens, t, n, s_cur, s_out, kda, scale, delta, block_work);
             s_cur = s_out;
             t += n;
 
@@ -12228,41 +12238,53 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                 const int64_t target_slot = n_tokens - t;
                 if (target_slot >= 0 && target_slot < K) {
                     float * curr_state_o = state_out_base + target_slot * state_size_per_snap +
-                                     (iv3 * H + iv1) * S_v * S_v;
-                    memcpy(curr_state_o, s_out, S_v * S_v * sizeof(float));
+                                     (iv3 * H + iv1) * S_v * S_v + j0 * S_v;
+                    memcpy(curr_state_o, s_out, n_part * S_v * sizeof(float));
                 }
             }
         }
 
         // no token ran: the output state is the input state
         if (s_cur != s_out && K == 1 && !keep) {
-            memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+            memcpy(s_out, s_in, n_part * S_v * sizeof(float));
         }
     }
 }
 
+// The rows of a chunk: of a few heads, one head, a half and a quarter of one, what gives four chunks a thread and the shortest time
+// of the thread that has most to do (the smallest if none gives four). A part of a head costs the copies of its tokens' keys as
+// well, about the time of four rows. 16 rows are a cache line of the outputs, so no two threads write the same one.
+static int64_t ggml_gated_delta_net_chunk_rows(const int64_t S_v, const int64_t n_heads, const int64_t nth) {
+    int64_t best = 0;
+    int64_t time = 0;
+    for (int64_t dr = S_v*((n_heads + 4*nth - 1)/(4*nth)); ; dr = dr > S_v ? dr - S_v : dr/2) {
+        const int64_t n_chunk = (n_heads*S_v + dr - 1)/dr;
+        const int64_t t       = (n_chunk + nth - 1)/nth * (dr + 4*MAX(dr/S_v, (int64_t) 1));
+        if (n_chunk >= 4*nth && (best == 0 || t < time)) {
+            best = dr;
+            time = t;
+        }
+        if (dr <= S_v && (dr % 32 != 0 || 4*dr <= S_v)) {
+            return best > 0 ? best : dr;
+        }
+    }
+}
 
 static void ggml_compute_forward_gated_delta_net_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
 
-    ggml_tensor * V = dst->src[2];
-    int64_t nr = V->ne[1] * V->ne[3];
+    const ggml_tensor * V = dst->src[2];
 
-    // disable for NUMA
-    const bool disable_chunking = ggml_is_numa();
+    const int64_t n_heads = V->ne[1] * V->ne[3];
+    const int64_t n_rows  = V->ne[0] * n_heads;
 
-    int nth = params->nth;
-    int ith = params->ith;
+    const int nth = params->nth;
+    const int ith = params->ith;
 
-    // 4x chunks per thread
-    int nth_scaled = nth * 4;
-    int64_t chunk_size = (nr + nth_scaled - 1) / nth_scaled;
-    int64_t nchunk     = (nr + chunk_size - 1) / chunk_size;
-
-    if (nth == 1 || nchunk < nth || disable_chunking) {
-      nchunk = nth;
-    }
+    // one chunk a thread with NUMA
+    const int64_t dr = nth == 1 || ggml_is_numa() ? V->ne[0] * ((n_heads + nth - 1) / nth) :
+        ggml_gated_delta_net_chunk_rows(V->ne[0], n_heads, nth);
 
     if (ith == 0) {
       ggml_threadpool_chunk_set(params->threadpool, nth);
@@ -12270,16 +12292,8 @@ static void ggml_compute_forward_gated_delta_net_f32(
 
     ggml_barrier(params->threadpool);
 
-    const int64_t dr = (nr + nchunk - 1) / nchunk;
-
-    int current_chunk = ith;
-
-    while (current_chunk < nchunk) {
-        const int64_t ir0 = dr * current_chunk;
-        const int64_t ir1 = MIN(ir0 + dr, nr);
-
-        ggml_compute_forward_gated_delta_net_one_chunk(params, dst, ir0, ir1);
-        current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
+    for (int64_t r0 = dr * ith; r0 < n_rows; r0 = dr * ggml_threadpool_chunk_add(params->threadpool, 1)) {
+        ggml_compute_forward_gated_delta_net_one_chunk(params, dst, r0, MIN(r0 + dr, n_rows));
     }
 }
 

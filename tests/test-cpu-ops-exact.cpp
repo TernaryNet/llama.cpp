@@ -1095,6 +1095,36 @@ static void test_gdn_snapshots(int64_t S, int64_t Hk, int64_t Hv, int64_t T, int
     }
 }
 
+// The threads take whole heads, or halves and quarters of a head's rows: the bits are those of one thread, which takes whole heads.
+// The last rows of most heads are zeros, so some parts are zeros from their first row on and some from a later one.
+static void test_gdn_parts(int64_t S, int64_t Hk, int64_t Hv, int64_t T, int64_t B, bool kda, int64_t P, bool keep, int64_t K) {
+    gdn_case c = gdn_make(S, Hk, Hv, T, B, kda, P, keep, false);
+    c.K = K;
+    case_begin(gdn_name(c, "parts") + format(" K=%lld", (long long) K));
+
+    const auto rows = [&](int64_t e) { return S - (e % 6)*(S/5); }; // of head e
+    for (std::vector<float> * v : { &c.v, &c.pv }) {
+        for (size_t i = 0; i < v->size(); i++) {
+            const int64_t T1 = v == &c.v ? T : P;
+            const int64_t h  = (int64_t) i/S % Hv;
+            const int64_t b  = (int64_t) i/(S*Hv*T1);
+            if ((int64_t) i % S >= rows(h + Hv*b)) {
+                (*v)[i] = 0.0f;
+            }
+        }
+    }
+    for (size_t i = 0; i < c.state.size(); i++) {
+        if ((int64_t) i/S % S >= rows((int64_t) i/(S*S))) {
+            c.state[i] = 0.0f;
+        }
+    }
+
+    const std::vector<float> one = gdn_run(c, 1);
+    for (int nth : { 2, 3, 5, 6, 7, 10, 12, 23 }) {
+        check(same_bits(gdn_run(c, nth), one), gdn_name(c, "parts, bits against one thread") + format(" K=%lld threads=%d", (long long) K, nth));
+    }
+}
+
 // the largest distance of a gate per channel of GATED_DELTA_NET from exp(g), in ulp
 static double gdn_gate_ulps = 0.0;
 
@@ -1637,6 +1667,21 @@ int main(int argc, char ** argv) {
     test_rms_norm(2048, 4, 3, 1, 4);
     test_rms_norm(17, 2, 3, 2, 4);
     test_rms_norm(300, 50, 1, 1, 4, true);
+
+    for (bool kda : { false, true }) {
+        // S  Hk  Hv  T  B      P  keep  K
+        test_gdn_parts(128, 8, 32, 17, 1, kda, 0, false, 1);
+        test_gdn_parts(128, 8, 32,  1, 1, kda, 0, false, 1);
+        test_gdn_parts( 64, 4, 12,  9, 2, kda, 0, false, 1);
+        test_gdn_parts( 32, 2,  6, 10, 1, kda, 0, false, 1);
+        test_gdn_parts( 96, 1,  5,  3, 1, kda, 0, false, 1);
+        test_gdn_parts(100, 1,  7,  4, 1, kda, 0, false, 1);
+        test_gdn_parts( 64, 2,  8,  3, 2, kda, 9, false, 1);
+        test_gdn_parts( 64, 2,  8,  3, 2, kda, 9, true,  1);
+        test_gdn_parts(128, 2,  4, 11, 1, kda, 0, false, 3);
+        // chunks of several heads, the last one shorter
+        test_gdn_parts( 16, 4, 96,  2, 1, kda, 0, false, 1);
+    }
 
     case_end();
 
