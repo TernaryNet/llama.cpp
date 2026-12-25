@@ -672,10 +672,14 @@ void load_fork_to_shmem(const uint pos_a, const uint col, const uint k) {
         offset = TYPE##_OFFSET; \
         d = TYPE##_SCALE(BUF.data[ib], 8u * c); \
     }
+    LOAD_FORK_TYPE(P5_0,  a_p5_0)
+    LOAD_FORK_TYPE(T3_1,  a_t3_1)
     LOAD_FORK_TYPE(P5_1,  a_p5_1)
+    LOAD_FORK_TYPE(U9_1,  a_u9_1)
     LOAD_FORK_TYPE(U27_1, a_u27_1)
     LOAD_FORK_TYPE(T3_2,  a_t3_2)
     LOAD_FORK_TYPE(U81_1, a_u81_1)
+    LOAD_FORK_TYPE(T3_3,  a_t3_3)
 
     [[unroll]] for (uint i = 0; i < 8; ++i) {
         FLOAT_TYPEV4 v;

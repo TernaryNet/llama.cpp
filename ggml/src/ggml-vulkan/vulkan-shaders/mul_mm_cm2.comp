@@ -54,8 +54,9 @@ layout (constant_id = 6) const uint subgroup_size = 32;
 uint mm_quant_k() {
     // Use ternary expressions instead of a switch to keep qk as a specialization-constant expression.
     return (MmTypeA == GGML_TYPE_T3_2) ? 512u :
-           (MmTypeA == GGML_TYPE_Q1_0 || MmTypeA == GGML_TYPE_P5_1 || MmTypeA == GGML_TYPE_U27_1 || MmTypeA == GGML_TYPE_U81_1) ? 128u :
-           (MmTypeA == GGML_TYPE_Q2_0) ?  64u :
+           (MmTypeA == GGML_TYPE_Q1_0 || MmTypeA == GGML_TYPE_P5_1 || MmTypeA == GGML_TYPE_U27_1 || MmTypeA == GGML_TYPE_U81_1 ||
+            MmTypeA == GGML_TYPE_T3_1 || MmTypeA == GGML_TYPE_U9_1 || MmTypeA == GGML_TYPE_T3_3) ? 128u :
+           (MmTypeA == GGML_TYPE_Q2_0 || MmTypeA == GGML_TYPE_P5_0) ?  64u :
           ((MmTypeA == GGML_TYPE_Q4_0 || MmTypeA == GGML_TYPE_Q4_1 ||
             MmTypeA == GGML_TYPE_Q5_0 || MmTypeA == GGML_TYPE_Q5_1 ||
             MmTypeA == GGML_TYPE_Q8_0) ? 32u : 256u);
@@ -156,10 +157,14 @@ float16_t mmDecodeA(const in decodeBufA bl_in, const in uint blockCoords[2], con
     case GGML_TYPE_Q6_K:  return dequantFuncQ6_K (decodeBufQ6_K (bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_TQ1_0: return dequantFuncTQ1_0(decodeBufTQ1_0(bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_TQ2_0: return dequantFuncTQ2_0(decodeBufTQ2_0(bl_in), blockCoords, coordInBlock);
+    case GGML_TYPE_P5_0:  return dequantFuncP5_0 (decodeBufP5_0 (bl_in), blockCoords, coordInBlock);
+    case GGML_TYPE_T3_1:  return dequantFuncT3_1 (decodeBufT3_1 (bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_P5_1:  return dequantFuncP5_1 (decodeBufP5_1 (bl_in), blockCoords, coordInBlock);
+    case GGML_TYPE_U9_1:  return dequantFuncU9_1 (decodeBufU9_1 (bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_U27_1: return dequantFuncU27_1(decodeBufU27_1(bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_T3_2:  return dequantFuncT3_2 (decodeBufT3_2 (bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_U81_1: return dequantFuncU81_1(decodeBufU81_1(bl_in), blockCoords, coordInBlock);
+    case GGML_TYPE_T3_3:  return dequantFuncT3_3 (decodeBufT3_3 (bl_in), blockCoords, coordInBlock);
     default:              return float16_t(0);
     }
 }
@@ -179,10 +184,14 @@ f16vec4 mmDecodeA_v(const in decodeBufA bl_in, const in uint blockCoords[2], con
     case GGML_TYPE_Q6_K:  return dequantFuncQ6_K_v (decodeBufQ6_K (bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_TQ1_0: return dequantFuncTQ1_0_v(decodeBufTQ1_0(bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_TQ2_0: return dequantFuncTQ2_0_v(decodeBufTQ2_0(bl_in), blockCoords, coordInBlock);
+    case GGML_TYPE_P5_0:  return dequantFuncP5_0_v (decodeBufP5_0 (bl_in), blockCoords, coordInBlock);
+    case GGML_TYPE_T3_1:  return dequantFuncT3_1_v (decodeBufT3_1 (bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_P5_1:  return dequantFuncP5_1_v (decodeBufP5_1 (bl_in), blockCoords, coordInBlock);
+    case GGML_TYPE_U9_1:  return dequantFuncU9_1_v (decodeBufU9_1 (bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_U27_1: return dequantFuncU27_1_v(decodeBufU27_1(bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_T3_2:  return dequantFuncT3_2_v (decodeBufT3_2 (bl_in), blockCoords, coordInBlock);
     case GGML_TYPE_U81_1: return dequantFuncU81_1_v(decodeBufU81_1(bl_in), blockCoords, coordInBlock);
+    case GGML_TYPE_T3_3:  return dequantFuncT3_3_v (decodeBufT3_3 (bl_in), blockCoords, coordInBlock);
     default:              return f16vec4(0);
     }
 }

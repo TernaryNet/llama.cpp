@@ -1937,10 +1937,14 @@ static bool ggml_vk_mmq_use_sudot(const vk_device& device) {
 
 // fork: this fork's block types with the names of their shaders (vulkan-shaders/fork_types.glsl)
 #define FOR_EACH_FORK_TYPE(X) \
+    X(GGML_TYPE_P5_0,  p5_0)  \
+    X(GGML_TYPE_T3_1,  t3_1)  \
     X(GGML_TYPE_P5_1,  p5_1)  \
+    X(GGML_TYPE_U9_1,  u9_1)  \
     X(GGML_TYPE_U27_1, u27_1) \
     X(GGML_TYPE_T3_2,  t3_2)  \
-    X(GGML_TYPE_U81_1, u81_1)
+    X(GGML_TYPE_U81_1, u81_1) \
+    X(GGML_TYPE_T3_3,  t3_3)
 // as labels of a switch, as items of a list
 #define FORK_TYPE_CASE(TYPE, name) case TYPE:
 #define FORK_TYPE_ITEM(TYPE, name) TYPE,

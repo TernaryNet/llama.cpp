@@ -209,12 +209,13 @@ void main() {
 
     for (uint block = start_k; block < end_k; block += BK * BK_STEP) {
 #if defined(FORK_CODES)
-        // fork: an invocation unpacks whole chunks of 32 weights. None is beyond end_k: K is a multiple of 128, BK * BK_STEP
-        // at most 128.
+        // fork: an invocation unpacks whole chunks of 32 weights. Only a type with blocks of less than BK * BK_STEP weights can
+        // have chunks beyond end_k.
         [[unroll]] for (uint l = 0; l < BM * BK_STEP; l += BLOCK_SIZE) {
             const uint buf_ib = l + gl_LocalInvocationID.x;
             if (buf_ib < BM * BK_STEP) {
-                chunk_a_to_shmem(buf_ib, pos_a_ib + (buf_ib % BM) * p.stride_a / BK + buf_ib / BM);
+                const bool is_in_bounds = QUANT_K >= BK * BK_STEP || block + buf_ib / BM * BK < end_k;
+                chunk_a_to_shmem(buf_ib, pos_a_ib + (buf_ib % BM) * p.stride_a / BK + buf_ib / BM, is_in_bounds);
             }
         }
 #else
