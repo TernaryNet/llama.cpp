@@ -16,6 +16,14 @@
 //                           =0  it waits for the reads of a product, then for the packing, and computes then
 //   GGML_EXPERTS_TIER_OVERLAP=0 answers wait for their reads as well
 //   GGML_EXPERTS_TIER_AHEAD=0   no requests for later products
+//   GGML_EXPERTS_TIER_SHARE=1   the threads take the work of a product piece by piece as it comes, and a thread that has packed a
+//                               piece of an expert computes it at once, while it is in its cache (default)
+//                          =0   every thread has the same rows of every expert to compute
+//   GGML_EXPERTS_TIER_QUESTION=N  the experts of the last N tokens of a question or a prompt count as used, since the answer begins
+//                               with them (default 16). Not for parts of 2^k tokens, 128 or more: a longer prompt goes on after them
+//                          =0   the order of last use knows answers only
+//   GGML_EXPERTS_TIER_PACK=1    rows are packed four at a time with vectors (default)
+//                         =0    one after the other
 //   GGML_EXPERTS_TIER_IO=N, _CHUNK_KIB=N   threads that read, and the bytes of one read
 
 #include "ggml.h"
@@ -58,7 +66,11 @@ static constexpr int     WAVE        = 32;   // experts that are read and packed
 static constexpr int     STAGES      = 48;   // experts that are read or packed at the same time otherwise
 static constexpr size_t  BLOCK       = 4096; // direct reads start and end at multiples of this
 static constexpr int64_t GROUP_ROWS  = 16;   // rows that are packed together
-static constexpr int64_t PACK_GROUPS = 8;    // groups that one thread packs at a time
+static constexpr int64_t PACK_GROUPS = 8;    // groups that one thread packs at a time, at most
+static constexpr int     MAX_PIECES  = 64;   // of one expert: a bit for each
+
+// groups of an expert that one thread packs, in one block of memory
+struct piece { int64_t g0, g1; };
 
 // the experts of one tensor
 struct tensor_info {
@@ -74,6 +86,7 @@ struct tensor_info {
     int64_t              per_block = 0; // groups in one block of memory
     int64_t              n_blocks  = 0; // blocks of one expert
     std::vector<int32_t> blocks;        // [n_expert][n_blocks]
+    std::vector<piece>   pieces;        // of every expert
 };
 
 // one expert of one tensor
@@ -112,7 +125,21 @@ struct stage {
 };
 
 struct read_job { int fd; uint64_t offs; size_t size; uint8_t * dst; stage * st; };
-struct pack_job { const tensor_info * t; const uint8_t * src; uint8_t * dst; int64_t rows; stage * st; };
+struct pack_job {
+    const tensor_info * t   = nullptr;
+    const uint8_t *     src = nullptr;
+    uint8_t *           dst = nullptr;
+    int64_t             e   = 0;
+    int                 i   = 0; // tensor_info::pieces[i]
+    stage *             st  = nullptr;
+};
+
+// groups of an expert that are there when a product begins
+struct span {
+    int64_t e, g0, g1;
+    int64_t cost; // of one group
+    int64_t from; // the cost of all spans before this one
+};
 
 // the experts on their way: threads that only read bring them into stages, the computing threads pack them from there
 struct arrivals {
@@ -137,7 +164,8 @@ struct tier {
     std::vector<std::unique_ptr<tensor_info>> tensors;
     std::unordered_map<std::string, int>      files;
     std::vector<entry>                        entries;
-    std::unique_ptr<std::atomic<int8_t>[]>    state; // of each entry
+    std::unique_ptr<std::atomic<int8_t>[]>    state;  // of each entry
+    std::unique_ptr<std::atomic<uint64_t>[]>  packed; // the pieces of each entry that have been packed since it was asked for
     std::vector<store>                        stores;
     bool                                      ready = false;
 
@@ -154,6 +182,12 @@ struct tier {
     size_t                staging_size = 0;
     uint64_t              round        = 0;
 
+    // the work of the running product: what was there when it began, and the pieces that are packed since then
+    std::vector<span>     spans;
+    int64_t               cost = 0; // of all spans
+    std::atomic<int64_t>  cost_next { 0 };
+    std::atomic<int>      own_left { 0 };
+
     int64_t mib        = 0;
     int     io_threads = 8;
     size_t  chunk      = 256*1024;
@@ -161,6 +195,9 @@ struct tier {
     bool    ahead      = true;
     bool    overlap    = true;
     bool    prompt     = true;
+    bool    share      = true;
+    bool    fast_pack  = true;
+    int64_t question   = 16;
 
     arrivals arr;
 
@@ -303,16 +340,35 @@ inline uint64_t add_reads(std::vector<read_job> & jobs, const tensor_info & t, i
     return to - from;
 }
 
-// the pieces in which an expert is packed into its blocks
+// cuts the experts of a tensor into pieces of up to n groups
+inline void cut(tensor_info & t, int64_t n) {
+    t.pieces.clear();
+    for (int64_t g = 0; g < t.groups;) {
+        const int64_t to = std::min(std::min(g + n, t.groups), (g/t.per_block + 1)*t.per_block);
+        t.pieces.push_back({ g, to });
+        g = to;
+    }
+}
+
+// the pieces of an expert that has been read
 template <typename V>
 int add_packs(V & packs, const tensor_info & t, int64_t e, const uint8_t * src, stage * st) {
-    int n_pieces = 0;
-    for (int64_t g = 0; g < t.groups; n_pieces++) {
-        const int64_t n = std::min(std::min(PACK_GROUPS, t.groups - g), t.per_block - g % t.per_block);
-        packs.push_back({ &t, src + g*t.group, where(&t, e, g), n*GROUP_ROWS, st });
-        g += n;
+    for (size_t i = 0; i < t.pieces.size(); i++) {
+        pack_job k;
+        k.t   = &t;
+        k.src = src + t.pieces[i].g0*t.group;
+        k.dst = where(&t, e, t.pieces[i].g0);
+        k.e   = e;
+        k.i   = (int) i;
+        k.st  = st;
+        packs.push_back(k);
     }
-    return n_pieces;
+    return (int) t.pieces.size();
+}
+
+inline void pack(const pack_job & k) {
+    const piece & p = k.t->pieces[k.i];
+    k.t->pack(k.src, k.dst, (p.g1 - p.g0)*GROUP_ROWS);
 }
 
 // a thread that only reads: the pieces of the wanted experts one after the other, each expert into an empty stage
@@ -349,16 +405,20 @@ int add_packs(V & packs, const tensor_info & t, int64_t e, const uint8_t * src, 
     }
 }
 
-// a computing thread packs a piece of an expert that has been read, if there is one
-inline bool help() {
+// a computing thread packs a piece of an expert that has been read, if there is one. own: the running product needs it
+inline bool help(pack_job & k, bool & own) {
     tier & T = get();
     arrivals & A = T.arr;
     if (A.n_packs.load(std::memory_order_relaxed) <= 0) {
         return false;
     }
-    pack_job k;
     {
-        std::lock_guard<std::mutex> lock(A.pack_m);
+        std::unique_lock<std::mutex> lock(A.pack_m, std::defer_lock);
+        if (!T.share) {
+            lock.lock();
+        } else if (!lock.try_lock()) {
+            return false; // others take pieces just now: rather something else, or another try, than to sleep
+        }
         if (A.packs.empty()) {
             return false;
         }
@@ -366,9 +426,14 @@ inline bool help() {
         A.packs.pop_front();
         A.n_packs.store((int) A.packs.size(), std::memory_order_relaxed);
     }
-    k.t->pack(k.src, k.dst, k.rows);
+    const int32_t id = k.t->first + (int32_t) k.e;
+    own = T.entries[id].round == T.round;
+    pack(k);
+    if (T.share) {
+        T.packed[id].fetch_or((uint64_t) 1 << k.i, std::memory_order_relaxed);
+    }
     if (k.st->packs_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        T.state[k.st->id].store(THERE, std::memory_order_release);
+        T.state[id].store(THERE, std::memory_order_release);
         A.n_coming.fetch_sub(1, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(A.read_m);
@@ -377,6 +442,12 @@ inline bool help() {
         A.read_cv.notify_one();
     }
     return true;
+}
+
+inline bool help() {
+    pack_job k;
+    bool     own;
+    return help(k, own);
 }
 
 // Experts lie in whole blocks and groups of rows in one block. Of all sizes the one that needs the least memory for all experts
@@ -406,7 +477,7 @@ inline size_t block_size(const std::vector<const tensor_info *> & tensors) {
     return best;
 }
 
-inline void start() {
+inline void start(int n_threads) {
     tier & T = get();
     T.one_order  = env("GGML_EXPERTS_TIER_ORDER", 1) != 0;
     T.io_threads = (int) env("GGML_EXPERTS_TIER_IO", 8);
@@ -414,6 +485,9 @@ inline void start() {
     T.ahead      = env("GGML_EXPERTS_TIER_AHEAD", 1) != 0;
     T.overlap    = env("GGML_EXPERTS_TIER_OVERLAP", 1) != 0;
     T.prompt     = env("GGML_EXPERTS_TIER_PROMPT", 1) != 0;
+    T.share      = env("GGML_EXPERTS_TIER_SHARE", 1) != 0;
+    T.question   = env("GGML_EXPERTS_TIER_QUESTION", 16);
+    T.fast_pack  = env("GGML_EXPERTS_TIER_PACK", 1) != 0;
 
     // which experts share their memory
     std::map<size_t, std::vector<const tensor_info *>> shares;
@@ -434,6 +508,15 @@ inline void start() {
             t.per_block = s.block/t.group;
             t.n_blocks  = (t.groups + t.per_block - 1)/t.per_block;
             t.blocks.assign(t.n_expert*t.n_blocks, -1);
+            cut(t, PACK_GROUPS);
+            if (T.share) {
+                // some for every thread, so that none waits long for the last ones of the others
+                const size_t most = std::min<size_t>(MAX_PIECES, std::max<size_t>(t.pieces.size(), 3*n_threads));
+                int64_t n = 1;
+                for (cut(t, n); t.pieces.size() > most; cut(t, n)) {
+                    n++;
+                }
+            }
             s.total    += t.n_expert*t.size;
             with_waste += t.n_expert*t.n_blocks*s.block;
         }
@@ -495,8 +578,10 @@ inline void start() {
         }
     }
     T.state.reset(new std::atomic<int8_t>[T.entries.size()]);
+    T.packed.reset(new std::atomic<uint64_t>[T.entries.size()]);
     for (size_t i = 0; i < T.entries.size(); i++) {
         T.state[i].store(AWAY, std::memory_order_relaxed);
+        T.packed[i].store(0, std::memory_order_relaxed);
     }
     T.last_s = now();
     T.ready = true;
@@ -564,6 +649,27 @@ inline void request(const ggml_tensor * op, bool batch, bool own) {
     }
 }
 
+// Whether an answer may follow a batch of n tokens: a longer prompt comes in parts of 2^k tokens, and only its last part is another one
+inline bool ends_prompt(int64_t n) {
+    return n < 128 || (n & (n - 1)) != 0;
+}
+
+// The experts of a question's last tokens count as used, those of the very last token as used last: an answer begins with many of the
+// same ones. By now all of them are there or on their way.
+inline void touch_last(const tensor_info & t, const ggml_tensor * ids) {
+    tier & T = get();
+    store & s = T.stores[t.istore];
+    for (int64_t i1 = std::max<int64_t>(0, ids->ne[1] - T.question); i1 < ids->ne[1]; i1++) {
+        for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
+            const int32_t e = *(const int32_t *) ((const char *) ids->data + i1*ids->nb[1] + i0*ids->nb[0]);
+            if (e >= 0) {
+                unlink(s, t.first + e);
+                to_front(s, t.first + e);
+            }
+        }
+    }
+}
+
 // Room for an expert that is away. What the product that starts now needs stays, and what is on its way; the experts of later
 // products give their room away for this product only. false: no room for an expert of a later product
 inline bool take(int32_t id, bool batch, bool own) {
@@ -615,6 +721,7 @@ inline bool take(int32_t id, bool batch, bool own) {
         t.blocks[(id - t.first)*t.n_blocks + k] = s.free.back();
         s.free.pop_back();
     }
+    T.packed[id].store(0, std::memory_order_relaxed);
     T.state[id].store(COMING, std::memory_order_relaxed);
     x.fresh = !own;
     if (back) { to_back(s, id); } else { to_front(s, id); }
@@ -701,15 +808,114 @@ void finish(const ggml_compute_params * params, const tensor_info * t, std::vect
     }
 }
 
+// First thread, before the others begin to compute: the work of the product. columns: of each expert. What is not packed yet is computed
+// by the threads that pack it.
+inline void share_out(const tensor_info & t, const int64_t * columns) {
+    tier & T = get();
+    int left = 0;
+    T.spans.clear();
+    for (int64_t e = 0; e < t.n_expert; e++) {
+        if (columns[e] == 0) {
+            continue;
+        }
+        const int64_t cost  = columns[e] + 8; // to decode a group takes about as long as 8 columns of it
+        const int8_t  state = T.state[t.first + e].load(std::memory_order_acquire);
+        GGML_ASSERT(state != AWAY);
+        if (state == THERE) {
+            T.spans.push_back({ e, 0, t.groups, cost, 0 });
+            continue;
+        }
+        const uint64_t packed = T.packed[t.first + e].load(std::memory_order_relaxed);
+        for (size_t i = 0; i < t.pieces.size(); i++) {
+            if (packed >> i & 1) {
+                T.spans.push_back({ e, t.pieces[i].g0, t.pieces[i].g1, cost, 0 });
+            } else {
+                left++;
+            }
+        }
+    }
+    // the cheap groups last, when the threads take small parts
+    std::stable_sort(T.spans.begin(), T.spans.end(), [](const span & a, const span & b) { return a.cost > b.cost; });
+    T.cost = 0;
+    for (span & s : T.spans) {
+        s.from  = T.cost;
+        T.cost += s.cost*(s.g1 - s.g0);
+    }
+    T.cost_next.store(0, std::memory_order_relaxed);
+    T.own_left.store(left, std::memory_order_relaxed);
+}
+
+// A part of what was there when the product began: half of an even share of what is left. Not more than an eighth of a thread's share of
+// all, so that it looks for arrivals now and then, and at least one group.
+template <typename F>
+bool next_part(int nth, F && compute) {
+    tier & T = get();
+    int64_t a = T.cost_next.load(std::memory_order_relaxed);
+    int64_t n;
+    do {
+        if (a >= T.cost) {
+            return false;
+        }
+        n = std::max(T.spans[0].cost, std::max(T.cost/(32*nth), std::min(T.cost/(8*nth), (T.cost - a)/(2*nth))));
+    } while (!T.cost_next.compare_exchange_weak(a, a + n, std::memory_order_relaxed));
+    const int64_t b = a + n;
+    auto s = std::upper_bound(T.spans.begin(), T.spans.end(), a, [](int64_t x, const span & y) { return x < y.from; }) - 1;
+    for (; s != T.spans.end() && s->from < b; ++s) {
+        // the groups whose cost begins in a .. b - 1
+        const int64_t i0 = a <= s->from ? 0 : (a - s->from + s->cost - 1)/s->cost;
+        const int64_t i1 = std::min(s->g1 - s->g0, (b - s->from + s->cost - 1)/s->cost);
+        if (i0 < i1) {
+            compute(s->e, s->g0 + i0, s->g0 + i1);
+        }
+    }
+    return true;
+}
+
+// every thread: packs what has been read and computes it at once, if it is for this product, or computes a part of what was there
+template <typename F>
+void work(const ggml_compute_params * params, F && compute) {
+    tier & T = get();
+    bool   parts = true;
+    double since = 0; // when the first thread began to wait
+    auto waited = [&] {
+        if (since > 0) {
+            T.idle_s += now() - since;
+            since = 0;
+        }
+    };
+    while (parts || T.own_left.load(std::memory_order_relaxed) > 0) {
+        pack_job k;
+        bool     own;
+        if (help(k, own)) {
+            waited();
+            if (own) {
+                T.own_left.fetch_sub(1, std::memory_order_relaxed);
+                const piece & p = k.t->pieces[k.i];
+                compute(k.e, p.g0, p.g1);
+            }
+            continue;
+        }
+        if (parts) {
+            parts = next_part(params->nth, compute);
+            continue;
+        }
+        if (params->ith == 0 && since == 0) {
+            since = now();
+        }
+        relax();
+    }
+    waited();
+}
+
 // called by all threads before the product `op`: afterwards its experts are there, or on their way
-inline void prepare(const ggml_compute_params * params, const ggml_tensor * op) {
+inline void prepare(const ggml_compute_params * params, const ggml_tensor * op, const tensor_info * t_op, const int64_t * columns) {
     tier & T = get();
     const bool first = params->ith == 0;
     const bool batch = op->src[2]->ne[1] > 16;
     double t0 = 0;
     if (first) {
         if (!T.ready) {
-            start();
+            start(params->nth);
         }
         t0 = now();
         T.round++;
@@ -745,6 +951,14 @@ inline void prepare(const ggml_compute_params * params, const ggml_tensor * op) 
             T.waves += !T.reads.empty();
             T.next_read = 0;
             T.next_pack = 0;
+            if (T.reads.empty()) {
+                if (batch && T.question > 0 && ends_prompt(op->src[2]->ne[1])) {
+                    touch_last(*t_op, op->src[2]);
+                }
+                if (T.share) {
+                    share_out(*t_op, columns);
+                }
+            }
         }
         ggml_barrier(params->threadpool);
         if (T.reads.empty()) {
@@ -759,8 +973,7 @@ inline void prepare(const ggml_compute_params * params, const ggml_tensor * op) 
         ggml_barrier(params->threadpool);
         const double r1 = first ? now() : 0;
         for (int j; (j = T.next_pack.fetch_add(1)) < (int) T.packs.size();) {
-            const pack_job & k = T.packs[j];
-            k.t->pack(k.src, k.dst, k.rows);
+            pack(T.packs[j]);
         }
         ggml_barrier(params->threadpool);
         if (first) {

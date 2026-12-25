@@ -10,7 +10,7 @@ The switches of ggml/src/ggml-cpu/experts-tier.h against each other, each set of
   RAM:MIB      the memory that the PC is to have, in GB, and how much of it the experts get, for example 32:21000 64:52000;
                0:0 is all the memory there is, with all experts in it
   --answers N  questions of a run (default 4); the first two fill the memory and do not count for the mean
-  --sets       only these, in this order
+  --sets       only these, in this order; the same one twice shows how far two equal runs differ
 
 Results: WORK/out_page/experts_tier.jsonl, the server's logs beside it, and a table at the end. A run with 32 GB takes about five
 minutes with T-DeepSeek-V4.1-Flash. Python's standard library only."""
@@ -22,20 +22,26 @@ import subprocess
 import sys
 import time
 
-SWITCHES = ("ORDER", "EARLY", "PROMPT", "IO")
+SWITCHES = ("ORDER", "EARLY", "PROMPT", "IO", "SHARE", "QUESTION", "PACK")
 SETS = {
     # everything off, as in the first form of the experiment
-    "before": (0, 0, 0, 8),
+    "before": (0, 0, 0, 8, 0, 0, 0),
     # all parts of a missing expert are asked for at once
-    "early": (0, 1, 0, 8),
+    "early": (0, 1, 0, 8, 0, 0, 0),
     # one order of last use instead of a fixed share of the memory for each size of expert
-    "order": (1, 1, 0, 8),
+    "order": (1, 1, 0, 8, 0, 0, 0),
     # a long prompt computes while the rest is read
-    "prompt": (1, 1, 1, 8),
+    "prompt": (1, 1, 1, 8, 0, 0, 0),
     # the same with twice as many threads that read
-    "readers": (1, 1, 1, 16),
+    "readers": (1, 1, 1, 16, 0, 0, 0),
+    # "prompt", and the threads take the work piece by piece as it comes
+    "share": (1, 1, 1, 8, 1, 0, 0),
+    # and the experts of a question's last tokens stay for the answer
+    "question": (1, 1, 1, 8, 1, 16, 0),
+    # and rows are packed four at a time: everything on
+    "pack": (1, 1, 1, 8, 1, 16, 1),
     # the first one again: how far do two equal runs differ?
-    "again": (0, 0, 0, 8),
+    "again": (0, 0, 0, 8, 0, 0, 0),
 }
 IN_RAM = ("early", "before")
 
@@ -117,10 +123,12 @@ def main():
     for pair in sys.argv[5:]:
         ram, mib = map(int, pair.split(":"))
         runs = []
-        for name in [n for n in wanted if mib or n in IN_RAM]:
+        names = [n for n in wanted if mib or n in IN_RAM]
+        for i, name in enumerate(names):
             first = variables(name, mib)
             print(f"== {ram} GB, {name}: {first}", flush=True)
-            log = os.path.join(results, f"tier_{ram}_{name}.log")
+            before = names[:i].count(name)
+            log = os.path.join(results, f"tier_{ram}_{name}{before + 1 if before else ''}.log")
             rows = run(drive, work, model, first + " " + command, ram, answers, log)
             with open(os.path.join(results, "experts_tier.jsonl"), "a", encoding="utf-8") as f:
                 f.write(json.dumps({"ram": ram, "mib": mib, "set": name, "rows": rows}) + "\n")

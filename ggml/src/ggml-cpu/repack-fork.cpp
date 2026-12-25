@@ -206,6 +206,56 @@ static const uint16_t * qh_lut() {
     return lut.data();
 }
 
+// one group from its 16 rows, rsz bytes apart: what repack_tensor does, four rows at a time
+static void pack_group(const type_desc & td, const uint8_t * rows, size_t rsz, int64_t nsub, uint8_t * gd) {
+    const size_t scale_bytes = td.fp16_scale ? 2*ROWS : ROWS;
+    const size_t sb_bytes    = scale_bytes + td.nparts*PART_BYTES;
+    const uint16_t * lut = qh_lut();
+    for (int64_t s = 0; s < nsub; s++) {
+        uint8_t * sb = gd + s*sb_bytes;
+        sub_src ss; // of the first row
+        get_sub(td.type, rows, s, ss);
+        for (int r = 0; r < ROWS; r++) {
+            if (td.fp16_scale) {
+                memcpy(sb + 2*r, ss.scale + r*rsz, 2);
+            } else {
+                sb[r] = ss.scale[r*rsz];
+            }
+        }
+        for (int p = 0; p < td.nparts; p++) {
+            uint8_t * pd = sb + scale_bytes + p*PART_BYTES;
+            for (int r = 0; r < ROWS; r++) {
+                const uint8_t * h = ss.qh[p] + r*rsz;
+                const uint16_t qh = lut[h[0] | (h[1] << 8)];
+                pd[2*r]     = (uint8_t) (qh & 0xFF);
+                pd[2*r + 1] = (uint8_t) (qh >> 8);
+            }
+            for (int r = 0; r < ROWS; r += 4) {
+                const uint8_t * a = ss.qs[p] + r*rsz, * b = a + rsz, * c = b + rsz, * d = c + rsz;
+                uint8_t * quad = pd + 32 + 4*r;      // of the first chunk, the others 96 bytes apart
+                uint8_t * pair = pd + 32 + 64 + 2*r;
+                // four times 4 bytes of each row
+                const __m128i a0 = _mm_loadu_si128((const __m128i *) a), b0 = _mm_loadu_si128((const __m128i *) b);
+                const __m128i c0 = _mm_loadu_si128((const __m128i *) c), d0 = _mm_loadu_si128((const __m128i *) d);
+                const __m128i ab0 = _mm_unpacklo_epi32(a0, b0), ab1 = _mm_unpackhi_epi32(a0, b0);
+                const __m128i cd0 = _mm_unpacklo_epi32(c0, d0), cd1 = _mm_unpackhi_epi32(c0, d0);
+                _mm_storeu_si128((__m128i *) (quad),        _mm_unpacklo_epi64(ab0, cd0));
+                _mm_storeu_si128((__m128i *) (quad +   96), _mm_unpackhi_epi64(ab0, cd0));
+                _mm_storeu_si128((__m128i *) (quad + 2*96), _mm_unpacklo_epi64(ab1, cd1));
+                _mm_storeu_si128((__m128i *) (quad + 3*96), _mm_unpackhi_epi64(ab1, cd1));
+                // four times 2 bytes of each row
+                const __m128i ab = _mm_unpacklo_epi16(_mm_loadl_epi64((const __m128i *) (a + 16)), _mm_loadl_epi64((const __m128i *) (b + 16)));
+                const __m128i cd = _mm_unpacklo_epi16(_mm_loadl_epi64((const __m128i *) (c + 16)), _mm_loadl_epi64((const __m128i *) (d + 16)));
+                const __m128i p0 = _mm_unpacklo_epi32(ab, cd), p1 = _mm_unpackhi_epi32(ab, cd);
+                _mm_storel_epi64((__m128i *) (pair),        p0);
+                _mm_storel_epi64((__m128i *) (pair +   96), _mm_unpackhi_epi64(p0, p0));
+                _mm_storel_epi64((__m128i *) (pair + 2*96), p1);
+                _mm_storel_epi64((__m128i *) (pair + 3*96), _mm_unpackhi_epi64(p1, p1));
+            }
+        }
+    }
+}
+
 static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * data, size_t data_size) {
     GGML_ASSERT(data_size == ggml_nbytes(t));
     const int64_t K     = t->ne[0];
@@ -836,6 +886,17 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
 #if defined(__linux__)
         const ggml_tensor like = *t;
         if (ggml::cpu::experts_tier::add(t, data, [this, like](const uint8_t * src, uint8_t * dst, int64_t nrows) {
+                    if (ggml::cpu::experts_tier::get().fast_pack) {
+                        const size_t rsz = like.nb[1];
+                        static thread_local std::vector<uint8_t> rows;
+                        rows.resize(ROWS*rsz);
+                        for (int64_t r = 0; r < nrows; r += ROWS) {
+                            // first into the cache, in the order of the memory
+                            memcpy(rows.data(), src + r*rsz, ROWS*rsz);
+                            pack_group(td, rows.data(), rsz, like.ne[0]/SUB, dst + r*rsz);
+                        }
+                        return;
+                    }
                     ggml_tensor part = like;
                     part.ne[1] = nrows;
                     part.ne[2] = 1;
@@ -943,7 +1004,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
 #if defined(__linux__)
         const auto * tier = ggml::cpu::experts_tier::find(src0);
         if (tier) {
-            ggml::cpu::experts_tier::prepare(params, op);
+            ggml::cpu::experts_tier::prepare(params, op, tier, counts);
         }
 #endif
 
@@ -951,12 +1012,12 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         const int64_t g1 = ((params->ith + 1)*ngroup)/params->nth;
         std::vector<const act_chunk *> acols;
         std::vector<float *> outs;
-        // group_at(g): the packed weights of the expert's group g
-        auto compute = [&](int64_t e, auto && group_at) {
+        // the expert's groups from .. to - 1; group_at(g): the packed weights of group g
+        auto compute = [&](int64_t e, int64_t from, int64_t to, auto && group_at) {
             const int64_t cnt = counts[e];
             acols.resize(cnt);
             outs.resize(cnt);
-            for (int64_t g = g0; g < g1; g++) {
+            for (int64_t g = from; g < to; g++) {
                 for (int64_t k = 0; k < cnt; k++) {
                     const int32_t * sl = slots + 2*(e*cap + k);
                     const int64_t id = sl[0], t = sl[1];
@@ -968,9 +1029,14 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         };
 #if defined(__linux__)
         if (tier) {
-            auto compute_there = [&](int64_t e) {
-                compute(e, [&](int64_t g) { return ggml::cpu::experts_tier::where(tier, e, g); });
+            auto compute_groups = [&](int64_t e, int64_t from, int64_t to) {
+                compute(e, from, to, [&](int64_t g) { return ggml::cpu::experts_tier::where(tier, e, g); });
             };
+            if (ggml::cpu::experts_tier::get().share) {
+                ggml::cpu::experts_tier::work(params, compute_groups);
+                return;
+            }
+            auto compute_there = [&](int64_t e) { compute_groups(e, g0, g1); };
             // first what is there, then what is on its way; what has been read is packed in between, so that the next can be read
             std::vector<int64_t> rest;
             for (int64_t e = 0; e < n_as; e++) {
@@ -991,7 +1057,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
 #endif
         for (int64_t e = 0; e < n_as; e++) {
             if (counts[e] > 0 && g0 < g1) {
-                compute(e, [&](int64_t g) { return (const uint8_t *) src0->data + e*nb02 + g*ROWS*nb01; });
+                compute(e, g0, g1, [&](int64_t g) { return (const uint8_t *) src0->data + e*nb02 + g*ROWS*nb01; });
             }
         }
     }

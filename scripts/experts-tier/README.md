@@ -20,8 +20,13 @@ must allow packed weights: `--no-host`, no `--no-repack`. The first two answers 
 | `GGML_EXPERTS_TIER_PROMPT` | a long prompt computes with what is there while the rest is read and packed | it waits for the reads of a product, then for the packing, and computes then |
 | `GGML_EXPERTS_TIER_OVERLAP` | the same for answers | answers wait for their reads |
 | `GGML_EXPERTS_TIER_AHEAD` | the experts of later products are asked for as soon as they are known | only those of the product that starts |
+| `GGML_EXPERTS_TIER_SHARE` | the threads take the work of a product piece by piece as it comes, and a thread that has packed a piece of an expert computes it at once, while it is in its cache | every thread has the same rows of every expert to compute |
+| `GGML_EXPERTS_TIER_PACK` | rows are packed four at a time with vectors | one after the other |
 
-`GGML_EXPERTS_TIER_IO=N` is the number of threads that read (8), `GGML_EXPERTS_TIER_CHUNK_KIB=N` the size of one read (256).
+`GGML_EXPERTS_TIER_QUESTION=N`: the experts of the last N tokens of a question or a prompt count as used, since the answer begins
+with many of the same ones (16; 0: the order of last use knows answers only). A part of 2^k tokens, 128 or more, is taken for the
+middle of a longer prompt. `GGML_EXPERTS_TIER_IO=N` is the number of threads that read (8), `GGML_EXPERTS_TIER_CHUNK_KIB=N` the
+size of one read (256).
 
 | file | |
 |---|---|

@@ -62,6 +62,24 @@ static bool stop_after(void * data) {
     return left >= 0 && left-- == 0;
 }
 
+static bool is_on(const char * name) {
+    const char * e = getenv(name);
+    return !e || atoi(e) != 0;
+}
+
+// what this program has read from files so far
+static unsigned long long bytes_read() {
+    unsigned long long n = 0;
+    FILE * f = fopen("/proc/self/io", "r");
+    if (f) {
+        if (fscanf(f, "rchar: %llu", &n) != 1) {
+            n = 0;
+        }
+        fclose(f);
+    }
+    return n;
+}
+
 static int run(const char * path, int mib, int graphs, int threads) {
     std::mt19937 rng(7);
     ggml_backend_t backend = ggml_backend_cpu_init();
@@ -71,7 +89,7 @@ static int run(const char * path, int mib, int graphs, int threads) {
         printf("no repacked weights in this build: nothing to test\n");
         return 0;
     }
-    const bool early = !getenv("GGML_EXPERTS_TIER_EARLY") || atoi(getenv("GGML_EXPERTS_TIER_EARLY")) != 0;
+    const bool early = is_on("GGML_EXPERTS_TIER_EARLY");
 
     // the file: every tensor at a multiple of 32, as in a GGUF file
     ggml_context * cw = ggml_init({ (size_t) 1 << 20, nullptr, true });
@@ -164,6 +182,8 @@ static int run(const char * path, int mib, int graphs, int threads) {
     int    bad = 0, stopped = 0, left = -1;
     ggml_backend_cpu_set_abort_callback(backend, stop_after, &left);
     double secs[2] = {};
+    unsigned long long after_prompt = 0; // read for answers that go on with the experts of a prompt's last token
+    std::vector<std::vector<int32_t>> last(LAYERS);
     std::normal_distribution<float> normal;
     for (int r = 0; r < graphs; r++) {
         const int T = r % 7 == 6 ? 40 : r % 7 == 5 ? 12 : r % 7 == 4 ? 3 : 1; // a prompt, drafted tokens, answers
@@ -173,7 +193,12 @@ static int run(const char * path, int mib, int graphs, int threads) {
         }
         // a few experts are chosen often, and which ones drifts
         std::vector<std::vector<int32_t>> choice(LAYERS);
+        const bool goes_on = r > 0 && r % 7 == 0;
         for (int l = 0; l < LAYERS; l++) {
+            if (goes_on) {
+                choice[l] = last[l];
+                continue;
+            }
             for (int t = 0; t < T; t++) {
                 std::vector<int32_t> c;
                 while (c.size() < USED) {
@@ -183,6 +208,7 @@ static int run(const char * path, int mib, int graphs, int threads) {
                     }
                 }
                 choice[l].insert(choice[l].end(), c.begin(), c.end());
+                last[l] = c;
             }
         }
         std::vector<uint8_t> out[2];
@@ -229,15 +255,26 @@ static int run(const char * path, int mib, int graphs, int threads) {
                     ggml_backend_tensor_set(maps[1][3*l + k], P[v][3*l + k].map_hi.data(), 0, N*sizeof(float));
                 }
             }
+            const unsigned long long before = bytes_read();
             if (v == 1 && r % 4 == 3) {
-                // experts may still be on their way then, which no later product of that graph asks for
-                left = (int) (rng() % ggml_graph_n_nodes(g));
+                // behind a product: experts of later ones may be on their way then, which nothing asks for any more
+                std::vector<int> products;
+                for (int i = 0, computed = 0; i < ggml_graph_n_nodes(g); i++) {
+                    if (ggml_graph_node(g, i)->op == GGML_OP_MUL_MAT_ID) {
+                        products.push_back(computed);
+                    }
+                    computed += ggml_graph_node(g, i)->op != GGML_OP_RESHAPE;
+                }
+                left = products[rng() % products.size()];
                 stopped += ggml_backend_graph_compute(backend, g) == GGML_STATUS_ABORTED;
                 left = -1;
             }
             const auto t0 = std::chrono::steady_clock::now();
             GGML_ASSERT(ggml_backend_graph_compute(backend, g) == GGML_STATUS_SUCCESS);
             secs[v] += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            if (v == 1 && goes_on) {
+                after_prompt += bytes_read() - before;
+            }
             for (ggml_tensor * t : res) {
                 const size_t o = out[v].size();
                 out[v].resize(o + ggml_nbytes(t));
@@ -260,6 +297,12 @@ static int run(const char * path, int mib, int graphs, int threads) {
         }
     }
     printf("%d of %d graphs differ, %d others were stopped; %.2f s in memory, %.2f s with reads\n", bad, graphs, stopped, secs[0], secs[1]);
+    printf("%.1f MB read for %d answers that go on with the experts of a prompt's last token\n", after_prompt/1e6, (graphs - 1)/7);
+    if (mib == 60 && (after_prompt < 1000000) != is_on("GGML_EXPERTS_TIER_QUESTION")) {
+        // with room for the experts of the last 16 tokens
+        printf("FAIL: that is %s\n", after_prompt < 1000000 ? "nothing, and it should not be: this check sees nothing" : "too much");
+        bad++;
+    }
     for (ggml_backend_buffer_t b : weights) {
         ggml_backend_buffer_free(b);
     }
@@ -276,9 +319,10 @@ int main(int argc, char ** argv) {
         return run(argv[1], atoi(argv[2]), atoi(argv[3]), atoi(argv[4]));
     }
     int bad = 0, n = 0;
-    // memory for a third of the experts, and for hardly more than those of one product
+    // memory for a third of the experts, for hardly more than those of one product, and for half
     const std::pair<const char *, int> ways[] = { { "", 40 }, { "ORDER", 40 }, { "EARLY", 40 }, { "PROMPT", 40 }, { "OVERLAP", 40 }, { "AHEAD", 40 },
-        { "ORDER EARLY PROMPT", 40 }, { "", 5 }, { "PROMPT OVERLAP", 5 }, { "ORDER", 8 } };
+        { "SHARE", 40 }, { "QUESTION", 40 }, { "PACK", 40 }, { "ORDER EARLY PROMPT", 40 }, { "ORDER EARLY PROMPT SHARE QUESTION PACK", 40 },
+        { "", 5 }, { "PROMPT OVERLAP", 5 }, { "SHARE", 5 }, { "ORDER", 8 }, { "", 60 }, { "QUESTION", 60 } };
     for (const auto & [off, mib] : ways) {
         std::string command;
         std::istringstream words(off);
