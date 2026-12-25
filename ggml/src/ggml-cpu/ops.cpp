@@ -4244,11 +4244,42 @@ static float ggml_rms_norm_mean(const int64_t ne, const float * x) {
     ggml_float sums[n_lanes] = {};
 
     int64_t i = 0;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    // the same lanes written out, two a register: GCC 15 keeps the array in memory here, at more than twice the time
+    float64x2_t s0 = vdupq_n_f64(0.0), s1 = s0, s2 = s0, s3 = s0, s4 = s0, s5 = s0, s6 = s0, s7 = s0;
+    for (; i + n_lanes <= ne; i += n_lanes) {
+        float32x4_t a = vld1q_f32(x + i);
+        float32x4_t b = vld1q_f32(x + i + 4);
+        float32x4_t c = vld1q_f32(x + i + 8);
+        float32x4_t d = vld1q_f32(x + i + 12);
+        a = vmulq_f32(a, a);
+        b = vmulq_f32(b, b);
+        c = vmulq_f32(c, c);
+        d = vmulq_f32(d, d);
+        s0 = vaddq_f64(s0, vcvt_f64_f32(vget_low_f32(a)));
+        s1 = vaddq_f64(s1, vcvt_high_f64_f32(a));
+        s2 = vaddq_f64(s2, vcvt_f64_f32(vget_low_f32(b)));
+        s3 = vaddq_f64(s3, vcvt_high_f64_f32(b));
+        s4 = vaddq_f64(s4, vcvt_f64_f32(vget_low_f32(c)));
+        s5 = vaddq_f64(s5, vcvt_high_f64_f32(c));
+        s6 = vaddq_f64(s6, vcvt_f64_f32(vget_low_f32(d)));
+        s7 = vaddq_f64(s7, vcvt_high_f64_f32(d));
+    }
+    vst1q_f64(sums +  0, s0);
+    vst1q_f64(sums +  2, s1);
+    vst1q_f64(sums +  4, s2);
+    vst1q_f64(sums +  6, s3);
+    vst1q_f64(sums +  8, s4);
+    vst1q_f64(sums + 10, s5);
+    vst1q_f64(sums + 12, s6);
+    vst1q_f64(sums + 14, s7);
+#else
     for (; i + n_lanes <= ne; i += n_lanes) {
         for (int64_t l = 0; l < n_lanes; l++) {
             sums[l] += (ggml_float)(x[i + l] * x[i + l]);
         }
     }
+#endif
 
     ggml_float sum = 0.0;
     for (int64_t l = 0; l < n_lanes; l++) {
