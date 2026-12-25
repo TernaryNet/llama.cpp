@@ -1,0 +1,158 @@
+#!/bin/bash
+# pc.sh: the CPU kernels on a desktop x86 processor: branches of this repository, the public T-Qwen4, no graphics card.
+#   Needs: git, cmake, g++, python3, curl.
+#   Run:   MODEL=<T-Qwen4 ...-00001-of-00002.gguf> PLE=<...-00002-of-00002.gguf> WORK=<a directory for the trees> bash scripts/cpu-speed/pc.sh     about 40 minutes, alone on the machine; after
+#          55 minutes it starts nothing new, and it ends within 60
+#   Keeps: cpu_speed_pc.txt (the report; its last line starts with "cpu_speed_pc: done") and logs/ in the directory where it is started; the trees stay in WORK
+#   env: STEPS ("B C D Q"), MODEL_8 and MODEL_5 (Qwen3-4B in Q8_0 and Q5_0; fetched from the Hub into WORK, 7 GB, if they are not given), QUICK=1 (a few minutes, to see that everything runs),
+#        FAKE_BENCH=<program> (a rehearsal without a model), CMAKE_MORE, REPO
+# Libraries (Release, for this processor; the tools are base's):
+#   base   qwen4 05390988c
+#   rows   cpu-plain-rows 85edb38b3: parts of the same size for all threads, requests ahead of time, 16 rows at a time for weights that are not repacked
+#   share  cpu-repack-share-out 88c0b7bee: rows, and a slow thread hands out a part of its share
+#   block  cpu-experts-one-step 51589542f: share, and the experts of a layer in one step
+#   all    cpu-fuse-expert-block ded779658: every kernel branch that waits, but for the weights that are not repacked
+#   q8     cpu-repack-q8-q5 4e575c48e: rows, and Q8_0 and Q5_0 weights with the repack's kernels
+# Steps:
+#   B. T-Qwen4, repacked: a prompt of 512 tokens and 64 generated ones; one thread a core and all hardware threads
+#   C. T-Qwen4 with --no-repack: a prompt of 128 tokens and 32 generated ones: base, rows
+#   D. T-Qwen4, repacked: all, with 1 thread up to all hardware threads
+#   Q. an ordinary model, Qwen3-4B, in Q8_0 and in Q5_0: base, q8 repacked, q8 with --no-repack
+set -u
+REPO=${REPO:-https://github.com/TernaryNet/llama.cpp}
+SHA_base=05390988ca02784af6a4b252f19313c97701fc9d
+SHA_rows=85edb38b3b6ccf6335529fcdcce74cc63c1deff2
+SHA_share=88c0b7bee085f1b1cd05d5f31ce6d8e7eac30b9a
+SHA_block=51589542f5aefb954258bfeb0f76c9147f4a5e50
+SHA_all=ded7796581e40260c7506dbc4fcd5b266abdcbaf
+SHA_q8=4e575c48ed5049df9506e1c85fa5f25cdb75c727
+STEPS=${STEPS:-"B C D Q"}
+MODEL=${MODEL:-} PLE=${PLE:-} MODEL_8=${MODEL_8:-} MODEL_5=${MODEL_5:-} QUICK=${QUICK:-0} FAKE_BENCH=${FAKE_BENCH:-}
+OUT=$PWD T=$PWD/cpu_speed_pc.txt
+mkdir -p "$OUT/logs"
+: > "$T"
+log() { echo "$*" | tee -a "$T"; }
+N_BAD=0
+bad() { N_BAD=$((N_BAD + 1)); log "!! $*"; }
+LATE=0
+late() { [ $SECONDS -lt 3300 ] && return 1; [ $LATE = 1 ] || bad "55 minutes are over: what is left is left out"; LATE=1; return 0; }
+has() { case " $STEPS " in *" $1 "*) return 0 ;; esac; return 1; }
+finish() { log "cpu_speed_pc: done $(date -u +%FT%TZ), $((SECONDS/60)) minutes, $N_BAD failed checks"; [ $N_BAD = 0 ] && exit 0; exit 1; }
+W=${WORK:?a directory for the trees}; mkdir -p "$W"; W=$(cd "$W" && pwd)
+for f in "$MODEL" "$PLE" "$MODEL_8" "$MODEL_5"; do [ -z "$f" ] || [ -r "$f" ] || { bad "$f is not readable"; finish; }; done
+for c in git cmake g++ python3 curl; do command -v $c > /dev/null || { bad "no $c"; finish; }; done
+NP=${NP:-$(nproc)}
+CORES=${CORES:-$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)}
+[ "$CORES" -gt "$NP" ] && CORES=$NP
+TWO=$CORES; [ "$NP" -gt "$CORES" ] && TWO=$CORES,$NP
+log "== cpu_speed_pc $(date -u +%FT%TZ): $NP hardware threads on $CORES cores; steps $STEPS; model ${MODEL##*/}"
+lscpu | grep -E 'Model name|L1d|L2|L3|MHz' | tr -s ' ' | tee -a "$T"
+for f in avx2 fma f16c avx_vnni avx512f avx512_vnni; do printf '%s %s  ' $f "$(grep -m1 -c -w $f /proc/cpuinfo || true)"; done | tee -a "$T"; log ""
+{ g++ --version | head -n 1; cmake --version | head -n 1; free -g | head -n 2; uptime; } | tee -a "$T"
+
+# ---- trees and builds
+log ""; log "== trees and builds"
+[ -d "$W/repo" ] || git init -q "$W/repo"
+tree() {  # <name>
+    local v=SHA_$1; local sha=${!v}
+    [ -e "$W/$1/CMakeLists.txt" ] && return 0
+    { git -C "$W/repo" fetch -q --depth 1 "$REPO" "$sha" && git -C "$W/repo" worktree add -q --detach "$W/$1" "$sha"; } 2>> "$OUT/logs/trees.txt" || { bad "no tree $1: $(tail -n 1 "$OUT/logs/trees.txt")"; return 1; }
+}
+build() {  # <name> <targets>
+    local n=$1; shift
+    # shellcheck disable=SC2086
+    { cmake -S "$W/$n" -B "$W/$n/build" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_EXAMPLES=OFF ${CMAKE_MORE:-} && timeout 1200 cmake --build "$W/$n/build" -j "$NP" --target "$@"; } > "$OUT/logs/build_$n.log" 2>&1 ||
+        { bad "build of $n: $(grep -m 1 'error' "$OUT/logs/build_$n.log" | cut -c1-200)"; return 1; }
+    log "built $n $(git -C "$W/$n" rev-parse --short=9 HEAD) $(date -u +%T); warnings: $(grep -c 'warning:' "$OUT/logs/build_$n.log")"
+}
+want="base"
+has B && want="$want rows share block all"
+has C && want="$want rows"
+has D && want="$want all"
+has Q && want="$want rows q8"
+for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
+    tree $n || finish
+    if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench || finish; elif [ $n = base ]; then build base ggml || finish; else build $n ggml test-fork-repack || finish; fi
+done
+BENCH=${FAKE_BENCH:-$W/base/build/bin/llama-bench}
+for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
+    [ $n = base ] && continue
+    r=$(timeout 300 "$W/$n/build/bin/test-fork-repack" 2> /dev/null | tail -n 1); case "$r" in OK*) ;; *) bad "$n: test-fork-repack: $r" ;; esac
+    log "$n: test-fork-repack: $r"
+    [ -n "$FAKE_BENCH" ] || case "$(LD_LIBRARY_PATH="$W/$n/build/bin" ldd "$BENCH" 2>&1)" in *"$W/$n/build/bin/libggml-cpu.so"*) ;; *) bad "llama-bench does not load the library of $n" ;; esac
+done
+if has Q && [ -z "$MODEL_8" ]; then
+    for q in Q8_0 Q5_0; do [ -s "$W/Qwen3-4B-$q.gguf" ] || timeout 900 curl -sfL -o "$W/Qwen3-4B-$q.gguf" "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/bc640142c66e1fdd12af0bd68f40445458f3869b/Qwen3-4B-$q.gguf" || { bad "no Qwen3-4B-$q.gguf"; rm -f "$W/Qwen3-4B-$q.gguf"; }; done
+    MODEL_8=$W/Qwen3-4B-Q8_0.gguf MODEL_5=$W/Qwen3-4B-Q5_0.gguf
+fi
+
+# the names of a round: turned by one from round to round, backwards in every second one
+order() { python3 -c 'import sys
+r, n = int(sys.argv[1]), sys.argv[2:]
+n = n[r//2 % len(n):] + n[:r//2 % len(n)]
+print(*(n if r % 2 == 0 else n[::-1]))' "$@"; }
+# <step> <round> <name> <threads> <model> <llama-bench arguments>. The name's library is what stands before "_"
+turn() {
+    local s=$1 r=$2 x=$3 th=$4 m=$5; shift 5
+    late && return 0
+    LD_LIBRARY_PATH="$W/${x%%_*}/build/bin" timeout 280 "$BENCH" -m "$m" -ngl 0 -t "$th" "$@" -o csv 2> "$OUT/logs/last_$s.err" < /dev/null | python3 -c 'import csv, sys
+for r in csv.DictReader(sys.stdin): print(sys.argv[1], sys.argv[2], r["n_threads"], "prompt" if int(r["n_prompt"]) else "token", r["avg_ts"])' "$x" "$r" >> "$OUT/logs/turns_$s.txt"
+    [ "${PIPESTATUS[0]}" = 0 ] || bad "step $s: $x, round $r: $(tail -n 1 "$OUT/logs/last_$s.err" | cut -c1-200)"
+}
+table() {  # <step> <names>: the middle of the rounds, the ratio to the first name (of the middles, and round by round with its standard error), the rounds
+    python3 - "$OUT/logs/turns_$1.txt" "${@:2}" <<'PY' | tee -a "$T"
+import collections, statistics as st, sys
+v = collections.defaultdict(dict); names = sys.argv[2:]
+for l in open(sys.argv[1]):
+    t, r, n, k, x = l.split(); v[k, int(n), t][int(r)] = float(x)
+for k, n in sorted({(k, n) for k, n, t in v}):
+    print('%s, %d threads' % (k, n))
+    for t in names:
+        a, b = v.get((k, n, t)), v.get((k, n, names[0]), {})
+        if not a: print('  !! no turns of ' + t); continue
+        q = [a[r]/b[r] for r in sorted(a) if r in b]
+        print('  %-9s middle %8.2f   / %s: of the middles %.4f, round by round %.4f +- %.4f   [%s]' % (t, st.median(a.values()), names[0], st.median(a.values())/st.median(b.values()) if b else 0,
+              st.mean(q) if q else 0, st.stdev(q)/len(q)**.5 if len(q) > 1 else 0, ' '.join('%.2f' % a[r] for r in sorted(a))))
+sys.exit(0 if v else 1)
+PY
+    [ "${PIPESTATUS[0]}" = 0 ] || bad "step $1: no turns"
+}
+rounds() { if [ "$QUICK" = 1 ]; then echo 0; else seq 0 $(($1 - 1)); fi; }
+step_B() {
+    log ""; log "== B. T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones: tokens a second"
+    for r in $(rounds 5); do for x in $(order "$r" base rows share block all); do turn B "$r" "$x" $TWO "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
+    table B base rows share block all
+}
+step_C() {
+    log ""; log "== C. T-Qwen4 with --no-repack, a prompt of 128 tokens and 32 generated ones: tokens a second"
+    for r in $(rounds 3); do for x in $(order "$r" base rows); do turn C "$r" "$x" $TWO "$MODEL" ${PLE:+--ple "$PLE"} --repack 0 -p 128 -n 32 -ub 512 -r 1; done; done
+    table C base rows
+}
+step_D() {
+    log ""; log "== D. T-Qwen4, repacked, 1 to $NP threads, a prompt of 256 tokens and 32 generated ones: tokens a second"
+    local th; th=$( { seq 1 "$CORES"; seq $((CORES + 2)) 2 "$NP"; echo "$NP"; } | sort -un | paste -sd,)
+    for r in $(rounds 2); do turn D "$r" all "$th" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 256 -n 32 -ub 512 -r 1; done
+    table D all
+}
+step_Q() {
+    local q m
+    for q in Q8_0 Q5_0; do
+        m=$MODEL_8; [ $q = Q5_0 ] && m=$MODEL_5
+        [ -r "$m" ] || continue
+        log ""; log "== Q. Qwen3-4B in $q, a prompt of 256 tokens and 32 generated ones: tokens a second"
+        : > "$OUT/logs/turns_Q.txt"
+        for r in $(rounds 3); do for x in $(order "$r" base q8 q8_plain); do turn Q "$r" "$x" $TWO "$m" --repack $([ "$x" = q8 ] && echo 1 || echo 0) -p 256 -n 32 -ub 512 -r 1; done; done
+        table Q base q8 q8_plain; cp "$OUT/logs/turns_Q.txt" "$OUT/logs/turns_Q_$q.txt"
+    done
+}
+for s in $STEPS; do
+    late && break
+    : > "$OUT/logs/turns_$s.txt"
+    case $s in
+        B|C|D) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        Q) step_Q ;;
+        *) bad "no step $s" ;;
+    esac
+    log "-- step $s ended $(date -u +%T); $(uptime | sed 's/.*load/load/')"
+done
+finish
