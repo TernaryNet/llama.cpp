@@ -12332,7 +12332,8 @@ int ggml_compute_forward_gated_delta_net_into_cells(
     const size_t        n_out   = ggml_nelements(V)*sizeof(float);     // the outputs, the states lie behind them
     const size_t        n_state = ggml_nelements(state)*sizeof(float);
 
-    if (gdn->src[0]->type != GGML_TYPE_F32 || ggml_get_op_params_i32(gdn, 0) != 1 || (gdn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+    // (a device that takes a part of the heads may get none)
+    if (ggml_is_empty(gdn) || gdn->src[0]->type != GGML_TYPE_F32 || ggml_get_op_params_i32(gdn, 0) != 1 || (gdn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return 0;
     }
 
