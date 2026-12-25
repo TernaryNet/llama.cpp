@@ -104,6 +104,8 @@ export FORK_SDK
 step configure 300 configure || finish
 step build 3000 cmake --build build-vulkan -j "$JOBS" --target \
     test-fork-decode test-backend-ops fork-gpu-speed fork-model-check llama-bench || finish
+# scripts/fork-vulkan-steps.sh wants only the programs
+[ -z "${FORK_ONLY_SETUP:-}" ] || finish
 
 model=${FORK_MODEL:-$PWD/build-vulkan/small-00001-of-00002.gguf}
 second=${model/00001-of-00002/00002-of-00002}

@@ -53,6 +53,12 @@ def times(graphs):
     return {k: statistics.median(r[k] for r in rows) for k in rows[0]} if rows else None
 
 
+def table(text):
+    """The rows of llama-bench's table, each a dictionary by the heads of the columns."""
+    rows = [[cell.strip() for cell in line.strip().strip("|").split("|")] for line in text.splitlines() if line.startswith("|")]
+    return [dict(zip(rows[0], row)) for row in rows[2:]]
+
+
 def main():
     folder, what = pathlib.Path(sys.argv[1]), sys.argv[2]
     if what == "best":
@@ -74,18 +80,29 @@ def main():
         kind, way = path.name.split(".", 1)
         if kind == "bench":
             kind, way = way.split(".", 1)
-            values = re.findall(r"\| +(?:pp|tg)\d+ \| +([0-9.]+) ± [0-9.]+ \|", text)
-            speed[way.rsplit(".", 2)[0]][kind] += [float(v) for v in values]
+            for what, value in re.findall(r"\| +(pp|tg)\d+ \| +([0-9.]+) ± [0-9.]+ \|", text):
+                speed[way.rsplit(".", 2)[0]][{"pp": "prompt", "tg": "answer"}[what] if kind == "both" else kind].append(float(value))
         else:
             for what, value in re.findall(r"^speed, a (prompt|token).*?\(([0-9.]+) tokens/s\)", text, flags=re.M):
                 speed[way.rsplit(".", 2)[0]][{"prompt": "text", "token": "text answer"}[what]].append(float(value))
     if speed:
         kinds = ("prompt", "answer", "text", "text answer")
         print("\ntokens per second without timers, each round")
-        print(f"{'way':16s}" + "".join(f"{k:>20s}" for k in kinds))
+        print(f"{'way':16s}" + "".join(f"{k:>27s}" for k in kinds))
         order = ["before", "step1.rows", "step2.unpack", "step3.tiles", "default"]
         for way in sorted(speed, key=lambda w: (order.index(w) if w in order else len(order), w)):
-            print(f"{way:16s}" + "".join(f"{' / '.join(f'{v:.1f}' for v in speed[way][k]):>20s}" for k in kinds))
+            print(f"{way:16s}" + "".join(f"{' / '.join(f'{v:.1f}' for v in speed[way][k]):>27s}" for k in kinds))
+    # one run with several lengths of the prompt, or sizes of the batch: columns.<way>.<round>.txt, batch.<way>.<round>.txt
+    for kind, head in (("columns", "test"), ("batch", "n_ubatch")):
+        seen = collections.defaultdict(lambda: collections.defaultdict(list))
+        for path in sorted(folder.glob(f"{kind}.*.*.txt")):
+            for row in table(path.read_text(errors="replace")):
+                seen[path.name.split(".")[1]][row[head]].append(float(row["t/s"].split(" ")[0]))
+        if seen:
+            heads = list(dict.fromkeys(w for v in seen.values() for w in v))
+            print(f"\n{kind}, tokens per second of a prompt, each round\n{'way':12s}" + "".join(f"{h:>18s}" for h in heads))
+            for way, values in seen.items():
+                print(f"{way:12s}" + "".join(f"{' / '.join(f'{v:.0f}' for v in values[h]):>18s}" for h in heads))
     stages = collections.defaultdict(list)
     for path in sorted(folder.glob("way.*.txt")):
         _, stage, name = path.name[:-len(".txt")].split(".", 2)
@@ -101,7 +118,7 @@ def main():
             for ms, name, _ in sorted(rows, key=lambda r: r[0]["all"]):
                 print(f"{name:34s}" + "".join(f"{ms[k]:10.2f}" for k in ("all", "experts", "dense", "vectors", "other")) + f"{ms['count']:12.0f}")
     # the products for each way of a stage, by shape: those of the prompt, or of the answer; the median of the graphs
-    for stage in ("forms", "tiles", "columns", "unpack", "split", "paths", "answer"):
+    for stage in ("forms", "tiles", "columns", "unpack", "split", "paths", "prompt", "answer"):
         kind = "answer" if stage == "answer" else "prompt"
         shapes = collections.defaultdict(dict)
         names = [w[0] for w in stages[stage]]
