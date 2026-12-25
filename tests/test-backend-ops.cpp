@@ -6140,7 +6140,7 @@ struct test_hadamard_input : public test_case {
     const bool    reuse;
     const bool    signs_node;
     const bool    inplace; // the MUL in place and the input read again: no fusion
-    const int     silu;    // 1: the input goes through a SILU first; 2: and something else reads its result; 3: a GELU instead;
+    const int     silu;    // 1: the input goes through a SILU first; 2: and something else reads its result; 3: a RELU instead;
                            // 4: a SWIGLU of the input and another tensor; 5: of the other tensor and the input; 6: a REGLU;
                            // 7: a product with another tensor; 8: the mix of four rows (DSV4_HC_PRE); 9: and something else reads it;
                            // 10: a SWIGLU of two sums; 11: and something else reads one of them
@@ -6222,7 +6222,7 @@ struct test_hadamard_input : public test_case {
             ggml_set_name(y, "y");
             x = silu == 4 ? ggml_swiglu_split(ctx, x, y) : silu == 5 ? ggml_swiglu_split(ctx, y, x) : ggml_reglu_split(ctx, x, y);
         } else if (silu > 0) {
-            x = silu == 3 ? ggml_gelu(ctx, x) : ggml_silu(ctx, x);
+            x = silu == 3 ? ggml_relu(ctx, x) : ggml_silu(ctx, x);
         }
         ggml_tensor * m   = inplace ? ggml_mul_inplace(ctx, x, signs) : ggml_mul(ctx, x, signs);
         ggml_tensor * rot = ggml_mul_mat(ctx, had, ggml_reshape_2d(ctx, m, rot_n, n * n_tok / rot_n));
