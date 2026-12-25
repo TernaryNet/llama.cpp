@@ -319,6 +319,19 @@ struct vk_op_count_experts_push_constants {
     uint32_t batch_stride_dst;
 };
 
+// fork
+struct vk_op_zero_skipped_slots_push_constants {
+    uint32_t nei0;
+    uint32_t nei1;
+    uint32_t nbi0;
+    uint32_t nbi1;
+    uint32_t ids_offset;
+    uint32_t slots_per_group;
+    uint32_t ne0;
+    uint32_t stride_d;
+    uint32_t batch_stride_d;
+};
+
 struct vk_op_glu_push_constants {
     uint32_t N;
     uint32_t ne00;
