@@ -632,6 +632,7 @@ static void ggml_vk_init_iq_grids(vk_device & device) {
 //   GGML_VK_FORK_SPLIT=<a>,<b>,<c>     fewer than a tiles a core: parts for b tiles a core, of at least c values
 //   GGML_VK_FORK_ROWS=<n>              rows an invocation of the one-column shaders of MUL_MAT
 //   GGML_VK_FORK_CORES=<n>             the number of cores, for a device that reports none
+//   GGML_VK_FORK_DIRECT=1              a Hadamard transform with signs also writes the operand of the next product
 // GGML_VK_PERF_LOGGER prints the shader of a product, the results of a workgroup and the parts along K behind the shapes.
 static std::vector<uint32_t> ggml_vk_fork_numbers(const char * name, std::vector<uint32_t> numbers) {
     if (const char * s = getenv(name)) {
@@ -4513,6 +4514,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     ggml_vk_create_pipeline(device, device->pipeline_fwht_f32[idx], "fwht_f32", fwht_f32_len, fwht_f32_data, "main", 2, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { device->subgroup_size, n, fwht_rows }, 1, true, true, device->subgroup_size);
                     ggml_vk_create_pipeline(device, device->pipeline_fwht_f16[idx], "fwht_f16", fwht_f16_len, fwht_f16_data, "main", 2, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { device->subgroup_size, n, fwht_rows }, 1, true, true, device->subgroup_size);
                     ggml_vk_create_pipeline(device, device->pipeline_fwht_signs_f32[idx], "fwht_signs_f32", fwht_signs_f32_len, fwht_signs_f32_data, "main", 3, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { device->subgroup_size, n, fwht_rows }, 1, true, true, device->subgroup_size);
+                    if (device->subgroup_arithmetic && device->subgroup_clustered) {
+                        ggml_vk_create_pipeline(device, device->pipeline_fwht_signs_f32_y[0][idx], "fwht_signs_f32_q8_1", fwht_signs_f32_q8_1_len, fwht_signs_f32_q8_1_data, "main", 4, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { device->subgroup_size, n, fwht_rows }, 1, true, true, device->subgroup_size);
+                    }
+                    ggml_vk_create_pipeline(device, device->pipeline_fwht_signs_f32_y[1][idx], "fwht_signs_f32_f16", fwht_signs_f32_f16_len, fwht_signs_f32_f16_data, "main", 4, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { device->subgroup_size, n, fwht_rows }, 1, true, true, device->subgroup_size);
                     device->fwht_rows_per_wg[idx] = fwht_rows;
                 }
             } else {
@@ -4524,6 +4529,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     ggml_vk_create_pipeline(device, device->pipeline_fwht_f32[idx], "fwht_shmem_f32", fwht_shmem_f32_len, fwht_shmem_f32_data, "main", 2, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { block_size, n, rows }, 1);
                     ggml_vk_create_pipeline(device, device->pipeline_fwht_f16[idx], "fwht_shmem_f16", fwht_shmem_f16_len, fwht_shmem_f16_data, "main", 2, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { block_size, n, rows }, 1);
                     ggml_vk_create_pipeline(device, device->pipeline_fwht_signs_f32[idx], "fwht_signs_shmem_f32", fwht_signs_shmem_f32_len, fwht_signs_shmem_f32_data, "main", 3, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { block_size, n, rows }, 1);
+                    ggml_vk_create_pipeline(device, device->pipeline_fwht_signs_f32_y[0][idx], "fwht_signs_shmem_f32_q8_1", fwht_signs_shmem_f32_q8_1_len, fwht_signs_shmem_f32_q8_1_data, "main", 4, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { block_size, n, rows }, 1);
+                    ggml_vk_create_pipeline(device, device->pipeline_fwht_signs_f32_y[1][idx], "fwht_signs_shmem_f32_f16", fwht_signs_shmem_f32_f16_len, fwht_signs_shmem_f32_f16_data, "main", 4, sizeof(vk_op_fwht_push_constants), {1, 1, 1}, { block_size, n, rows }, 1);
                     device->fwht_rows_per_wg[idx] = rows;
                 }
             }
@@ -7778,6 +7785,9 @@ void ggml_vk_quantize_q8_1(ggml_backend_vk_context * ctx, vk_context& subctx, co
     VK_LOG_DEBUG("ggml_vk_quantize_q8_1(" << "buffer in size=" << in.buffer->size << ", buffer out size=" << out.buffer->size << ", " << ne << ")");
 
     vk_pipeline pipeline = ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1);
+    if (vk_enable_sync_logger) {
+        std::cerr << "convert" << std::endl;
+    }
 
     const uint32_t num_blocks = CEIL_DIV(ne, pipeline->wg_denoms[0]);
     // clamp the number of elements to the max workgroup count. The shader will iterate over the total number of blocks.
@@ -7805,6 +7815,14 @@ static vk_pipeline ggml_vk_get_64b_indexing_pipeline(ggml_backend_vk_context * c
     }
 #endif
     return pipeline;
+}
+
+// fork: a reshape has the values of its source, so that both name the same converted operand in prealloc_y
+static const ggml_tensor * ggml_vk_reshaped(const ggml_tensor * t) {
+    while (t->op == GGML_OP_RESHAPE) {
+        t = t->src[0];
+    }
+    return t;
 }
 
 // perf-heuristic for choosing mul_mat b type, based on shader availability
@@ -8072,27 +8090,27 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
     if (y_needs_reformat) {
         if (ctx->prealloc_y_last_pipeline_used != to_fp16_vk_1.get() ||
-            ctx->prealloc_y_last_tensor_used != src1 ||
+            ctx->prealloc_y_last_tensor_used != ggml_vk_reshaped(src1) ||
             ctx->prealloc_y_last_k_padded) {
             if (ctx->prealloc_y_need_sync) {
                 ggml_vk_sync_buffers(ctx, subctx);
             }
             ggml_vk_cpy_to_contiguous(ctx, subctx, to_fp16_vk_1, src1, ggml_vk_subbuffer(ctx, d_Qy, qy_buf_offset), ggml_vk_subbuffer(ctx, d_Y, 0));
             ctx->prealloc_y_last_pipeline_used = to_fp16_vk_1.get();
-            ctx->prealloc_y_last_tensor_used = src1;
+            ctx->prealloc_y_last_tensor_used = ggml_vk_reshaped(src1);
             ctx->prealloc_y_last_k_padded = false;
         }
     }
     if (quantize_y) {
         if (ctx->prealloc_y_last_pipeline_used != to_q8_1.get() ||
-            ctx->prealloc_y_last_tensor_used != src1 ||
+            ctx->prealloc_y_last_tensor_used != ggml_vk_reshaped(src1) ||
             ctx->prealloc_y_last_k_padded) {
             if (ctx->prealloc_y_need_sync) {
                 ggml_vk_sync_buffers(ctx, subctx);
             }
             ggml_vk_quantize_q8_1(ctx, subctx, ggml_vk_subbuffer(ctx, d_Qy, qy_buf_offset), ggml_vk_subbuffer(ctx, d_Y, 0), y_ne);
             ctx->prealloc_y_last_pipeline_used = to_q8_1.get();
-            ctx->prealloc_y_last_tensor_used = src1;
+            ctx->prealloc_y_last_tensor_used = ggml_vk_reshaped(src1);
             ctx->prealloc_y_last_k_padded = false;
         }
     }
@@ -8377,27 +8395,27 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     if (y_non_contig) {
         GGML_ASSERT(y_sz == ggml_type_size(y_kernel_type) * y_ne);
         if (ctx->prealloc_y_last_pipeline_used != to_fp16_vk_1.get() ||
-            ctx->prealloc_y_last_tensor_used != src1 ||
+            ctx->prealloc_y_last_tensor_used != ggml_vk_reshaped(src1) ||
             ctx->prealloc_y_last_k_padded) {
             if (ctx->prealloc_y_need_sync) {
                 ggml_vk_sync_buffers(ctx, subctx);
             }
             ggml_vk_cpy_to_contiguous(ctx, subctx, to_fp16_vk_1, src1, d_Qy, d_Y);
             ctx->prealloc_y_last_pipeline_used = to_fp16_vk_1.get();
-            ctx->prealloc_y_last_tensor_used = src1;
+            ctx->prealloc_y_last_tensor_used = ggml_vk_reshaped(src1);
             ctx->prealloc_y_last_k_padded = false;
         }
     }
     if (quantize_y) {
         if (ctx->prealloc_y_last_pipeline_used != to_q8_1.get() ||
-            ctx->prealloc_y_last_tensor_used != src1 ||
+            ctx->prealloc_y_last_tensor_used != ggml_vk_reshaped(src1) ||
             ctx->prealloc_y_last_k_padded) {
             if (ctx->prealloc_y_need_sync) {
                 ggml_vk_sync_buffers(ctx, subctx);
             }
             ggml_vk_quantize_q8_1(ctx, subctx, d_Qy, d_Y, y_ne);
             ctx->prealloc_y_last_pipeline_used = to_q8_1.get();
-            ctx->prealloc_y_last_tensor_used = src1;
+            ctx->prealloc_y_last_tensor_used = ggml_vk_reshaped(src1);
             ctx->prealloc_y_last_k_padded = false;
         }
     }
@@ -8719,11 +8737,58 @@ bool ggml_vk_can_use_fwht(const ggml_backend_vk_context * ctx, const ggml_tensor
     return true;
 }
 
-// fork: signs (or nullptr) are multiplied with the input or, with silu, with the SILU of the input. They repeat over it.
-void ggml_vk_fwht(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src, ggml_tensor * dst, const ggml_tensor * signs, bool silu) {
+// fork: the type to which a product converts its operand in prealloc_y, GGML_TYPE_COUNT if it reads the operand as it is
+static ggml_type ggml_vk_mul_mat_y_type(ggml_backend_vk_context * ctx, const ggml_tensor * node) {
+    const ggml_tensor * src0 = node->src[0];
+    const ggml_tensor * src1 = node->src[1];
+    const bool     mul_mat_id = node->op == GGML_OP_MUL_MAT_ID;
+    const uint32_t n          = mul_mat_id ? src1->ne[2] : src1->ne[1];
+    const bool     q8_1       = ggml_is_quantized(src0->type) && ggml_vk_src1_prec_allows_q8(node);
+    if (n == 1 || (!mul_mat_id && n <= ggml_vk_mul_mat_vec_max_cols(ctx->device, src0->type))) {
+        return q8_1 && ctx->device->integer_dot_signed && ggml_vk_should_use_mmvq(ctx->device, src0->ne[1], n, src0->ne[0], src0->type) ? GGML_TYPE_Q8_1 : GGML_TYPE_COUNT;
+    }
+    const bool coopmat = ctx->device->coopmat_support || ctx->device->coopmat2;
+    const ggml_type y_type = ggml_vk_mul_mat_b_type(ctx, src0->type, src1, GGML_TYPE_F16, ggml_prec_get_acc(node), mul_mat_id,
+                                                    q8_1 && (ctx->device->integer_dot_product || ctx->device->coopmat_int_support), coopmat && !mul_mat_id);
+    return y_type == src1->type ? GGML_TYPE_COUNT : y_type;
+}
+
+// fork: the type to which the next product with an operand in prealloc_y will convert the result of a Hadamard transform (node
+// rot_idx), GGML_TYPE_COUNT if that product reads something else. A guess is enough: the product checks what prealloc_y holds.
+static ggml_type ggml_vk_fwht_y_type(ggml_backend_vk_context * ctx, const ggml_cgraph * cgraph, int rot_idx) {
+    static const bool direct = ggml_vk_fork_number("GGML_VK_FORK_DIRECT", 0) != 0;
+    const ggml_tensor * rot = cgraph->nodes[rot_idx];
+    if (!direct || ggml_nelements(rot) % 128 != 0) {
+        return GGML_TYPE_COUNT;
+    }
+    for (int i = rot_idx + 1; i < std::min(rot_idx + 40, cgraph->n_nodes); ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if ((node->op != GGML_OP_MUL_MAT && node->op != GGML_OP_MUL_MAT_ID) || ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
+            continue;
+        }
+        const ggml_type y_type = ggml_vk_mul_mat_y_type(ctx, node);
+        if (y_type != GGML_TYPE_COUNT) {
+            return ggml_vk_reshaped(node->src[1]) == rot && (y_type == GGML_TYPE_Q8_1 || y_type == GGML_TYPE_F16) ? y_type : GGML_TYPE_COUNT;
+        }
+    }
+    return GGML_TYPE_COUNT;
+}
+
+// fork: signs (or nullptr) are multiplied with the input or, with silu, with the SILU of the input. They repeat over it. With signs the
+// result is also written as y_type to prealloc_y, where the next product looks for it.
+void ggml_vk_fwht(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src, ggml_tensor * dst, const ggml_tensor * signs, bool silu, ggml_type y_type) {
     const int idx = ggml_vk_fwht_pipeline_idx(dst->ne[0]);
     vk_pipeline pipeline = signs ? ctx->device->pipeline_fwht_signs_f32[idx] :
                            src->type == GGML_TYPE_F16 ? ctx->device->pipeline_fwht_f16[idx] : ctx->device->pipeline_fwht_f32[idx];
+    const uint64_t y_sz = y_type == GGML_TYPE_COUNT ? 0 : ggml_row_size(y_type, ggml_nelements(dst));
+    if (y_type != GGML_TYPE_COUNT) {
+        const vk_pipeline & with_y = ctx->device->pipeline_fwht_signs_f32_y[y_type == GGML_TYPE_F16][idx];
+        if (signs && with_y != nullptr && y_sz <= ctx->device->properties.limits.maxStorageBufferRange) {
+            pipeline = with_y;
+        } else {
+            y_type = GGML_TYPE_COUNT;
+        }
+    }
 
     const uint32_t rows_per_workgroup = ctx->device->fwht_rows_per_wg[idx];
     GGML_ASSERT(rows_per_workgroup > 0);
@@ -8732,6 +8797,10 @@ void ggml_vk_fwht(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
 
     const uint32_t total_workgroups = CEIL_DIV(n_rows, rows_per_workgroup);
     const uint32_t workgroups_x = std::min(total_workgroups, max_workgroups_x);
+    if (y_type != GGML_TYPE_COUNT && ctx->prealloc_size_y < y_sz) {
+        ctx->prealloc_size_y = y_sz;
+        ggml_vk_preallocate_buffers(ctx, subctx);
+    }
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     const vk_subbuffer src_buf = ggml_vk_tensor_subbuffer(ctx, src, true);
@@ -8748,6 +8817,18 @@ void ggml_vk_fwht(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     };
     init_pushconst_tensor_offsets(ctx, pc, src, signs, nullptr, nullptr, dst);
 
+    if (y_type != GGML_TYPE_COUNT) {
+        if (ctx->prealloc_y_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src_buf, dst_buf, ggml_vk_tensor_subbuffer(ctx, signs, true), vk_subbuffer{ ctx->prealloc_y, 0, y_sz } }, pc, { workgroups_x, 1, 1 });
+        // the product syncs before it reads dst
+        ctx->prealloc_y_last_pipeline_used = (y_type == GGML_TYPE_Q8_1 ? ggml_vk_get_quantize_pipeline(ctx, y_type) : ggml_vk_get_cpy_pipeline(ctx, dst, nullptr, y_type)).get();
+        ctx->prealloc_y_last_tensor_used   = dst;
+        ctx->prealloc_y_last_k_padded      = false;
+        ctx->prealloc_y_need_sync          = true;
+        return;
+    }
     if (signs) {
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src_buf, dst_buf, ggml_vk_tensor_subbuffer(ctx, signs, true) }, pc, { workgroups_x, 1, 1 });
         return;
@@ -9345,7 +9426,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     }
     if (y_needs_reformat) {
         if (ctx->prealloc_y_last_pipeline_used != to_fp16_vk_1.get() ||
-            ctx->prealloc_y_last_tensor_used != src1 ||
+            ctx->prealloc_y_last_tensor_used != ggml_vk_reshaped(src1) ||
             ctx->prealloc_y_last_k_padded != y_needs_k_padding) {
             if (ctx->prealloc_y_need_sync) {
                 ggml_vk_sync_buffers(ctx, subctx);
@@ -9368,20 +9449,20 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                 ggml_vk_cpy_to_contiguous(ctx, subctx, to_fp16_vk_1, src1, ggml_vk_subbuffer(ctx, d_Qy, qy_buf_offset), ggml_vk_subbuffer(ctx, d_Y, 0));
             }
             ctx->prealloc_y_last_pipeline_used = to_fp16_vk_1.get();
-            ctx->prealloc_y_last_tensor_used = src1;
+            ctx->prealloc_y_last_tensor_used = ggml_vk_reshaped(src1);
             ctx->prealloc_y_last_k_padded = y_needs_k_padding;
         }
     }
     if (quantize_y) {
         if (ctx->prealloc_y_last_pipeline_used != to_q8_1.get() ||
-            ctx->prealloc_y_last_tensor_used != src1 ||
+            ctx->prealloc_y_last_tensor_used != ggml_vk_reshaped(src1) ||
             ctx->prealloc_y_last_k_padded) {
             if (ctx->prealloc_y_need_sync) {
                 ggml_vk_sync_buffers(ctx, subctx);
             }
             ggml_vk_quantize_q8_1(ctx, subctx, ggml_vk_subbuffer(ctx, d_Qy, qy_buf_offset), ggml_vk_subbuffer(ctx, d_Y, 0), y_ne);
             ctx->prealloc_y_last_pipeline_used = to_q8_1.get();
-            ctx->prealloc_y_last_tensor_used = src1;
+            ctx->prealloc_y_last_tensor_used = ggml_vk_reshaped(src1);
             ctx->prealloc_y_last_k_padded = false;
         }
     }
@@ -9566,27 +9647,27 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
     if (y_non_contig) {
         GGML_ASSERT(y_sz == ggml_type_size(src1->type) * y_ne);
         if (ctx->prealloc_y_last_pipeline_used != to_fp16_vk_1.get() ||
-            ctx->prealloc_y_last_tensor_used != src1 ||
+            ctx->prealloc_y_last_tensor_used != ggml_vk_reshaped(src1) ||
             ctx->prealloc_y_last_k_padded) {
             if (ctx->prealloc_y_need_sync) {
                 ggml_vk_sync_buffers(ctx, subctx);
             }
             ggml_vk_cpy_to_contiguous(ctx, subctx, to_fp16_vk_1, src1, d_Qy, d_Y);
             ctx->prealloc_y_last_pipeline_used = to_fp16_vk_1.get();
-            ctx->prealloc_y_last_tensor_used = src1;
+            ctx->prealloc_y_last_tensor_used = ggml_vk_reshaped(src1);
             ctx->prealloc_y_last_k_padded = false;
         }
     }
     if (quantize_y) {
         if (ctx->prealloc_y_last_pipeline_used != to_q8_1.get() ||
-            ctx->prealloc_y_last_tensor_used != src1 ||
+            ctx->prealloc_y_last_tensor_used != ggml_vk_reshaped(src1) ||
             ctx->prealloc_y_last_k_padded) {
             if (ctx->prealloc_y_need_sync) {
                 ggml_vk_sync_buffers(ctx, subctx);
             }
             ggml_vk_quantize_q8_1(ctx, subctx, d_Qy, d_Y, y_ne);
             ctx->prealloc_y_last_pipeline_used = to_q8_1.get();
-            ctx->prealloc_y_last_tensor_used = src1;
+            ctx->prealloc_y_last_tensor_used = ggml_vk_reshaped(src1);
             ctx->prealloc_y_last_k_padded = false;
         }
     }
@@ -14891,7 +14972,8 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         break;
     case GGML_OP_MUL:
         if (ctx->fused_fwht_signs) {
-            ggml_vk_fwht(ctx, compute_ctx, src0, cgraph->nodes[node_idx + ctx->num_additional_fused_ops], src1);
+            const int rot_idx = node_idx + ctx->num_additional_fused_ops;
+            ggml_vk_fwht(ctx, compute_ctx, src0, cgraph->nodes[rot_idx], src1, false, ggml_vk_fwht_y_type(ctx, cgraph, rot_idx));
         } else if (ctx->num_additional_fused_ops) {
             ggml_vk_snake_dispatch_fused(ctx, compute_ctx, cgraph, node_idx);
         } else {
@@ -15024,7 +15106,8 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             break;
         }
         if (ctx->fused_fwht_signs) {
-            ggml_vk_fwht(ctx, compute_ctx, src0, cgraph->nodes[node_idx + ctx->num_additional_fused_ops], cgraph->nodes[node_idx + 1]->src[1], true);
+            const int rot_idx = node_idx + ctx->num_additional_fused_ops;
+            ggml_vk_fwht(ctx, compute_ctx, src0, cgraph->nodes[rot_idx], cgraph->nodes[node_idx + 1]->src[1], true, ggml_vk_fwht_y_type(ctx, cgraph, rot_idx));
             break;
         }
         if (ctx->num_additional_fused_ops) {

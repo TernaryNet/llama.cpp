@@ -6,6 +6,11 @@
 #extension GL_KHR_shader_subgroup_shuffle : enable
 #endif
 #extension GL_EXT_shader_16bit_storage : require
+#ifdef FWHT_Q8_1
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_clustered : enable
+#include "types.glsl"
+#endif
 
 layout(constant_id = 0) const uint BLOCK_SIZE = 32;
 layout(constant_id = 1) const uint N = 128;
@@ -31,11 +36,82 @@ layout(binding = 1, std430) writeonly buffer D { float data_d[]; };
 #ifdef FWHT_SIGNS
 layout(binding = 2, std430) readonly buffer S { float data_s[]; };
 #endif
+// fork: the result a second time, in the type to which the next product would convert it
+#if defined(FWHT_Q8_1)
+layout(binding = 3, std430) writeonly buffer Y { block_q8_1_x4 data_y[]; };
+#elif defined(FWHT_F16)
+layout(binding = 3, std430) writeonly buffer Y { float16_t data_y[]; };
+#endif
 
 const uint EL_W = N / BLOCK_SIZE;
 
 #ifdef FWHT_SHMEM
 shared float shmem[ROWS * N];
+#endif
+
+#ifdef FWHT_Q8_1
+// The same blocks as quantize_q8_1.comp writes: 32 values, the scale is their largest magnitude / 127.
+#ifdef FWHT_SHMEM
+// an invocation writes words of four values; the values of the row are in shmem
+void write_q8_1(const uint first_value, const uint base, const uint tid) {
+    for (uint w = tid; w < N / 4; w += BLOCK_SIZE) {
+        const uint block = base + w / 8 * 32;
+        float amax = 0.0;
+        [[unroll]] for (uint k = 0; k < 32; ++k) {
+            amax = max(amax, abs(shmem[block + k]));
+        }
+        const float d = amax / 127.0;
+        const float d_inv = d != 0.0 ? 1.0 / d : 0.0;
+        const uint ib = first_value / 32 + w / 8;
+        const vec4 x = vec4(shmem[base + 4 * w], shmem[base + 4 * w + 1], shmem[base + 4 * w + 2], shmem[base + 4 * w + 3]);
+        data_y[ib / 4].qs[ib % 4 * 8 + w % 8] = pack32(i8vec4(round(x * d_inv)));
+        if (w % 8 == 0) {
+            float sum = 0.0;
+            [[unroll]] for (uint k = 0; k < 32; ++k) {
+                sum += round(shmem[block + k] * d_inv);
+            }
+            data_y[ib / 4].ds[ib % 4] = f16vec2(vec2(d, sum * d));
+        }
+    }
+}
+#else
+// the size of a cluster has to be a literal
+float block_max(const float x) {
+    return BLOCK_SIZE > 32 ? subgroupClusteredMax(x, 32) : subgroupMax(x);
+}
+float block_add(const float x) {
+    return BLOCK_SIZE > 32 ? subgroupClusteredAdd(x, 32) : subgroupAdd(x);
+}
+
+// a register has one value of each invocation, a block takes PARTS registers in a subgroup of less than 32
+const uint PARTS = BLOCK_SIZE < 32 ? 32 / BLOCK_SIZE : 1;
+
+void write_q8_1(const uint first_value, const float reg[EL_W], const uint tid) {
+    [[unroll]] for (uint i = 0; i < EL_W; i += PARTS) {
+        float amax = 0.0;
+        [[unroll]] for (uint k = 0; k < PARTS; ++k) {
+            amax = max(amax, abs(reg[i + k]));
+        }
+        const float d = block_max(amax) / 127.0;
+        const float d_inv = d != 0.0 ? 1.0 / d : 0.0;
+        const uint ib = (first_value + i * BLOCK_SIZE + tid) / 32;
+        float sum = 0.0;
+        [[unroll]] for (uint k = 0; k < PARTS; ++k) {
+            const float q = round(reg[i + k] * d_inv);
+            sum += q;
+            const uint pos = (k * BLOCK_SIZE + tid) % 32;
+            const uint word = subgroupClusteredOr((uint(int(q)) & 0xFFu) << (8 * (pos % 4)), 4);
+            if (pos % 4 == 0) {
+                data_y[ib / 4].qs[ib % 4 * 8 + pos / 4] = int32_t(word);
+            }
+        }
+        sum = block_add(sum);
+        if (tid % 32 == 0) {
+            data_y[ib / 4].ds[ib % 4] = f16vec2(vec2(d, sum * d));
+        }
+    }
+}
+#endif
 #endif
 
 void main() {
@@ -122,9 +198,25 @@ void main() {
             [[unroll]]
             for (uint i = 0; i < EL_W; ++i) {
                 data_d[dst_offset + row_offset + i * BLOCK_SIZE + tid] = reg[i];
+#ifdef FWHT_F16
+                data_y[row_offset + i * BLOCK_SIZE + tid] = float16_t(reg[i]);
+#endif
             }
+#if defined(FWHT_Q8_1) && !defined(FWHT_SHMEM)
+            write_q8_1(row_offset, reg, tid);
+#endif
 #ifdef FWHT_SHMEM
         }
+#ifdef FWHT_Q8_1
+        [[unroll]]
+        for (uint i = 0; i < EL_W; ++i) {
+            shmem[shmem_base + i * BLOCK_SIZE + tid] = reg[i];
+        }
+        barrier();
+        if (row < n_rows) {
+            write_q8_1(row_offset, shmem_base, tid);
+        }
+#endif
         barrier();
 #endif
     }

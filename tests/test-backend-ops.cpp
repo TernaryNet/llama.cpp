@@ -6026,6 +6026,8 @@ struct test_hadamard_input : public test_case {
     const bool    signs_node;
     const bool    inplace; // the MUL in place and the input read again: no fusion
     const int     silu;    // 1: the input goes through a SILU first; 2: and something else reads its result; 3: a GELU instead
+    const int     products; // of the result: 1: one; 2: two, by different reshapes; 3: one, after a product of its squares
+    const ggml_type type_w; // of their matrices
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -6033,17 +6035,17 @@ struct test_hadamard_input : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR7(rot_n, n, n_tok, reuse, signs_node, inplace, silu);
+        return VARS_TO_STR9(rot_n, n, n_tok, reuse, signs_node, inplace, silu, products, type_w);
     }
 
     test_hadamard_input(int64_t rot_n = 128, int64_t n = 512, int64_t n_tok = 1, bool reuse = false, bool signs_node = false,
-                        bool inplace = false, int silu = 0)
-        : rot_n(rot_n), n(n), n_tok(n_tok), reuse(reuse), signs_node(signs_node), inplace(inplace), silu(silu) {}
+                        bool inplace = false, int silu = 0, int products = 0, ggml_type type_w = GGML_TYPE_U27_1)
+        : rot_n(rot_n), n(n), n_tok(n_tok), reuse(reuse), signs_node(signs_node), inplace(inplace), silu(silu), products(products), type_w(type_w) {}
 
     // the whole graph at once, so that a backend that fuses the group runs it fused
     bool run_whole_graph() override { return true; }
 
-    double max_nmse_err() override { return 1e-7; }
+    double max_nmse_err() override { return products > 0 ? 5e-4 : 1e-7; }
 
     void initialize_tensors(ggml_context * ctx) override {
         test_case::initialize_tensors(ctx);
@@ -6091,6 +6093,14 @@ struct test_hadamard_input : public test_case {
         if (inplace || silu == 2) {
             // the input of the MUL, with inplace after the MUL wrote it
             out = ggml_add(ctx, out, x);
+        }
+        if (products > 0) {
+            // a backend may convert the result for the next product while it writes it
+            ggml_tensor * other = products == 3 ? ggml_sqr(ctx, out) : out;
+            out = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, type_w, n, 260), other);
+            if (products > 1) {
+                out = ggml_add(ctx, out, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, type_w, n, 260), ggml_reshape_4d(ctx, rot, n, n_tok, 1, 1)));
+            }
         }
         ggml_set_name(out, "out");
         return out;
@@ -13470,6 +13480,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_hadamard_input(256, 512, 3, false, false, false, 2)); // the SILU read twice: fusion without it
     test_cases.emplace_back(new test_hadamard_input(256, 512, 3, true, false, false, 1));
     test_cases.emplace_back(new test_hadamard_input(256, 512, 3, false, false, false, 3)); // another function: fusion without it
+    for (int64_t rot_n : {256, 1024}) {
+        for (int64_t n_tok : {1, 16}) {
+            // Q4_K reads the sums of the blocks as well
+            test_cases.emplace_back(new test_hadamard_input(rot_n, 2048, n_tok, false, false, false, 0, 1, n_tok == 1 ? GGML_TYPE_Q4_K : GGML_TYPE_U27_1));
+        }
+    }
+    test_cases.emplace_back(new test_hadamard_input(512, 2048, 1, false, false, false, 1, 2, GGML_TYPE_T3_2));
+    test_cases.emplace_back(new test_hadamard_input(128, 2048, 1, false, false, false, 0, 3));
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U27_1, 128, 32, false, true, 256));
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_F32, 128, 32, false, true, 4096));
     test_cases.emplace_back(new test_qwen4_conv_step(4, 8192, true));

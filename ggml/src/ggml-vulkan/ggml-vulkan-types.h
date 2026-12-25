@@ -1045,6 +1045,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
     vk_pipeline pipeline_fwht_f16[num_fwht_pipelines];
     vk_pipeline pipeline_fwht_signs_f32[num_fwht_pipelines]; // fork
+    vk_pipeline pipeline_fwht_signs_f32_y[2][num_fwht_pipelines]; // fork: the result also as Q8_1 [0] or F16 [1]
     uint32_t    fwht_rows_per_wg[num_fwht_pipelines] = {};
     vk_pipeline pipeline_cumsum_f32;
     vk_pipeline pipeline_cumsum_small_f32;
