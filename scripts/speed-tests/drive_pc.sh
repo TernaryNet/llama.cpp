@@ -52,17 +52,29 @@ fetch() {  # fetch DIRECTORY REPOSITORY PATTERN: three tries, then with the plai
   done
   return 1
 }
+clone() {  # clone DIRECTORY BRANCH: five tries, a half clone does not stay
+  local i
+  for i in 1 2 3 4 5; do
+    [ ! -e "$1/CMakeLists.txt" ] || return 0
+    rm -rf "$1"; git clone -q --depth 1 -b "$2" https://github.com/TernaryNet/llama.cpp "$1" >> "$L/clone_$1.txt" 2>&1 && return 0
+    sleep $((10 * i))
+  done
+  return 1
+}
 tree() {  # tree DIRECTORY BRANCH TARGET...
   local d=$1 b=$2; shift 2
-  { [ -d "$d" ] || git clone -q --depth 1 -b "$b" https://github.com/TernaryNet/llama.cpp "$d"; } > "$L/build_$d.txt" 2>&1 &&
-    cmake -S "$d" -B "$d/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_CUDA_CCCL_VERSION=v3.4.3 >> "$L/build_$d.txt" 2>&1 && ninja -C "$d/build" "$@" >> "$L/build_$d.txt" 2>&1 &&
+  clone "$d" "$b" &&
+    cmake -S "$d" -B "$d/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_CUDA_CCCL_VERSION=v3.4.3 > "$L/build_$d.txt" 2>&1 && ninja -C "$d/build" "$@" >> "$L/build_$d.txt" 2>&1 &&
     say "$d at $(git -C "$d" rev-parse --short=9 HEAD)" || { bad "build of $d"; tail -n 8 "$L/build_$d.txt"; return 1; }
 }
 
+# without the program, or with one that fails its test, nothing else is worth its time
+stop() { bad "$1"; tar -czf results.tar.gz -C out_page .; say "PC_DONE, $BAD problems, stopped"; exit 1; }
+clone trial experts-tier-trial || stop "no clone of the program"
 fetch deepseek T-DeepSeek-V4.1-Flash-1214-GGUF "T-DeepSeek-V4.1-Flash-1214-0000*" & FETCH=$!
-tree trial experts-tier-trial llama-server test-experts-tier experts-guess
-trial/build/bin/test-experts-tier > $L/test.txt 2>&1 && say "the test of the products: $(tail -n 1 $L/test.txt)" || bad "the test of the products failed, see test.txt"
-wait $FETCH && say "T-DeepSeek is here" || bad "download of T-DeepSeek"
+tree trial experts-tier-trial llama-server test-experts-tier experts-guess || { kill $FETCH; stop "no program"; }
+trial/build/bin/test-experts-tier > $L/test.txt 2>&1 && say "the test of the products: $(tail -n 1 $L/test.txt)" || { kill $FETCH; stop "the test of the products failed, see test.txt"; }
+wait $FETCH && say "T-DeepSeek is here" || stop "download of T-DeepSeek"
 M=T-DeepSeek-V4.1-Flash-1214-00001-of-00005.gguf
 for f in models/deepseek/T-DeepSeek-*.gguf; do ln -sfn "$W/$f" "page/deepseek/${f##*/}"; done; ln -sfn "$W/trial/build" page/deepseek/build
 PLACES='-ngl 999 -ot "per_layer_token_embd=CPU" -ot "ffn_.*_(exps|map)=CPU"'
