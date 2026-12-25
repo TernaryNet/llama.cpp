@@ -9980,6 +9980,10 @@ struct ggml_fa_grouped {
         const ggml_tensor * q = dst->src[0];
         const ggml_tensor * k = dst->src[1];
         const ggml_tensor * v = dst->src[2];
+        // (a device that takes a part of the heads may get none of them, and the plan asks for the work memory of empty nodes, too)
+        if (ggml_is_empty(dst) || ggml_is_empty(k) || (dst->src[5] && ggml_is_empty(dst->src[5]))) {
+            return false;
+        }
         return q->type == GGML_TYPE_F32 && (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16) && k->type == v->type &&
             k->ne[2] == v->ne[2] && k->ne[3] == v->ne[3];
     }
