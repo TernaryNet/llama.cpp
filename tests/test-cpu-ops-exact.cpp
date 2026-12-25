@@ -2775,6 +2775,38 @@ static void test_soft_max_top(int64_t n) {
     check(same_bits(g.run(ggml_soft_max(g.ctx, g.tensor(x, n, n)), 2), e), name);
 }
 
+// A device that takes a part of the heads may get none of them. Its nodes are not computed, but the plan asks for their work
+// memory. And nodes without tokens, streams or cells: what a node writes, if anything, is not checked
+static void test_flash_attn_empty(bool f16, bool rows, int64_t H, int64_t Hkv, int64_t N, int64_t NKV, int64_t B) {
+    const int64_t D = 64;
+    for (int nth : { 1, 4 }) {
+        const ggml_type type = f16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        graph g(0);
+        ggml_tensor * q = ggml_new_tensor_4d(g.ctx, GGML_TYPE_F32, D, 4, 4, 2);
+        ggml_tensor * k = ggml_new_tensor_4d(g.ctx, type, D, 70, 2, rows ? 1 : 2);
+        ggml_tensor * v = ggml_new_tensor_4d(g.ctx, type, D, 70, 2, rows ? 1 : 2);
+        ggml_tensor * m = ggml_new_tensor_4d(g.ctx, GGML_TYPE_F16, 70, 4, 1, 2);
+        ggml_tensor * r = ggml_new_tensor_2d(g.ctx, GGML_TYPE_I32, 70, 2);
+        for (ggml_tensor * t : { q, k, v, m, r }) {
+            memset(t->data, 0, ggml_nbytes(t));
+        }
+        ggml_tensor * out = rows ? ggml_flash_attn_ext_rows(g.ctx, q, k, v, m, r, 0.125f, 0.0f, 0.0f)
+                                 : ggml_flash_attn_ext     (g.ctx, q, k, v, m,    0.125f, 0.0f, 0.0f);
+        // (no function makes such a node: its sizes are cut by hand, as that device's are)
+        q->ne[1] = m->ne[1] = out->ne[2] = N;
+        q->ne[2] = out->ne[1] = H;
+        k->ne[2] = v->ne[2] = Hkv;
+        m->ne[0] = r->ne[0] = NKV;
+        q->ne[3] = m->ne[3] = r->ne[1] = out->ne[3] = B;
+        if (!rows) {
+            k->ne[1] = v->ne[1] = NKV;
+            k->ne[3] = v->ne[3] = B;
+        }
+        check(g.run(out, nth).size() == (size_t) (D*H*N*B), format("flash_attn %s%s heads=%d/%d tokens=%d cells=%d streams=%d threads=%d: an empty node",
+                ggml_type_name(type), rows ? " kv_rows" : "", (int) H, (int) Hkv, (int) N, (int) NKV, (int) B, nth));
+    }
+}
+
 int main(int argc, char ** argv) {
     ggml_time_init();
     ggml_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
@@ -3171,6 +3203,16 @@ int main(int argc, char ** argv) {
             test_fwht(type, n, 3, 2, 2, 5);
         }
         test_fwht(GGML_TYPE_F32, n, 3, 1, 1, 0, true);
+    }
+
+    case_begin("flash_attn empty nodes");
+    for (bool f16 : { false, true }) {
+        for (bool rows : { false, true }) {
+            test_flash_attn_empty(f16, rows, 0, 0, 4, 70, 2);
+            test_flash_attn_empty(f16, rows, 4, 2, 0, 70, 2);
+            test_flash_attn_empty(f16, rows, 4, 2, 4, 70, 0);
+            test_flash_attn_empty(f16, rows, 4, 2, 4,  0, 2);
+        }
     }
 
     case_end();
