@@ -28,7 +28,7 @@
 // threads, where the slices of a column's chunks (decode) are uneven.
 // Every tile of the digit forms (groups of 16 rows by columns) runs once in an exact case, and every scale code of T3_2
 // in an output of its own.
-// Q5_0 and Q8_0 are upstream's types that the fork's repack takes too (Q8_0 on x86). Their blocks are 32 weights, so a row may end inside
+// Q5_0 and Q8_0 are upstream's types that the fork's repack takes too. Their blocks are 32 weights, so a row may end inside
 // its last sub-block, which is then filled up with zeros (K = 320); rows that would grow by more than a quarter are refused. Plain
 // weights of these types take the repack's kernels only from a few columns on: in every build from 8 on, and from 64 tokens on for
 // experts. A build with AMX leaves the Q8_0 weights that the repack takes to it.
@@ -305,11 +305,12 @@ static bool same_bits(ggml_type type, int64_t rows, int64_t columns) {
     return plain_rows(type) && rows >= 16 && (columns < 32 || !ggml_cpu_has_sme());
 }
 
-// whether this build repacks the fork types (a weight of the type in the repack buffer gets traits)
+// whether this build repacks the fork types (a weight of the type in the repack buffer gets traits). Of 10 rows: upstream's own
+// repack takes a Q8_0 whose rows are a multiple of 4
 static bool has_fork_repack(ggml_backend_buffer_type_t repack_buft, ggml_type type = GGML_TYPE_U27_1) {
     ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
     ggml_context * ctx = ggml_init(ip);
-    ggml_tensor * w = ggml_new_tensor_2d(ctx, type, 128, 16);
+    ggml_tensor * w = ggml_new_tensor_2d(ctx, type, 128, 10);
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, repack_buft);
     const bool has = w->extra != nullptr;
     ggml_backend_buffer_free(buf);
@@ -317,8 +318,8 @@ static bool has_fork_repack(ggml_backend_buffer_type_t repack_buft, ggml_type ty
     return has;
 }
 
-// where the repacked weight of a case goes. Q8_0 is repacked only in builds with vpdpbusd: elsewhere both weights are plain, for the
-// kernels that copy their rows
+// where the repacked weight of a case goes. The fork's repack takes Q8_0 only in builds with vpdpbusd: elsewhere both weights are
+// plain, for the kernels that copy their rows
 static ggml_backend_buffer_type_t buft_of(ggml_backend_buffer_type_t repack_buft, ggml_type type) {
     const bool left_out = type == GGML_TYPE_Q8_0 && !has_fork_repack(repack_buft, type) && has_fork_repack(repack_buft);
     return left_out ? ggml_backend_cpu_buffer_type() : repack_buft;
@@ -1200,14 +1201,9 @@ int main(int argc, char ** argv) {
     };
     int fails = 0, cases = 0, skips = 0;
     for (const auto & tc : types) {
-#if !defined(__x86_64__) && !defined(_M_X64)
-        // elsewhere upstream's own repack has Q8_0; and only aarch64 has kernels for the other
-#if defined(__aarch64__)
-        const bool left_out = tc.type == GGML_TYPE_Q8_0;
-#else
-        const bool left_out = upstream_type(tc.type);
-#endif
-        if (left_out) {
+#if !defined(__x86_64__) && !defined(_M_X64) && !defined(__aarch64__)
+        // elsewhere upstream's own repack has them, or nothing has
+        if (upstream_type(tc.type)) {
             continue;
         }
 #endif

@@ -127,17 +127,19 @@ static constexpr int U5            = 5;
 static constexpr int U5_CHUNK      = 8*32 + 64;
 static constexpr int U5_PART_BYTES = 4*U5_CHUNK;
 
-// Two of upstream's types (Q8_0 on x86 only): their blocks are 32 weights with a scale of their own, so a sub-block is four of them and
+// Two of upstream's types: their blocks are 32 weights with a scale of their own, so a sub-block is four of them and
 // starts with 128 scale bytes, the fp16 d of the 16 rows for chunk 0, then for chunks 1, 2 and 3 (SC_F16X4). A row whose length is
 // no multiple of 128 is filled up with weights of zero.
 // Q5_0 is NPARTS Q5: its fields 0 .. 31, for the weights (field - 16) d, lie as U5's codes do.
 // Q8_0 is NPARTS Q8: for each chunk 8 x 64 bytes, code vector q with row r at 4r: row r's weights 32c + 4q .. 4q + 3. Plus 128 for
 // vpdpbusd, which takes the weights as unsigned bytes; as they are for vpmaddubsw, which would saturate with them.
+// NEON has the same bytes in the order its tile reads them, so that nothing is left to decode: quad_codes, or pair_codes where
+// the tile multiplies matrices.
 static constexpr int Q5            = 6;
 static constexpr int Q8            = 8;
 static constexpr int Q8_CHUNK      = 8*64;
 static constexpr int Q8_PART_BYTES = 4*Q8_CHUNK;
-#if defined(GGML_FORK_REPACK_AVX2) && !defined(__AVXVNNI__)
+#if defined(GGML_FORK_REPACK_NEON) || (defined(GGML_FORK_REPACK_AVX2) && !defined(__AVXVNNI__))
 static constexpr int Q8_OFFSET     = 0;
 #else
 static constexpr int Q8_OFFSET     = 128;
@@ -2536,6 +2538,79 @@ static FORK_NOINLINE void group_dot1_u5_neon(const uint8_t * grp, int64_t nsub, 
     }
 }
 
+// The codes of a Q8 sub-block, which lie as the tile reads them
+#if defined(GGML_FORK_REPACK_MMLA)
+typedef pair_codes tile_codes;
+#else
+typedef quad_codes tile_codes;
+#endif
+static_assert(sizeof(tile_codes) == Q8_PART_BYTES, "a Q8 sub-block's weights are its codes");
+static inline const tile_codes & q8_codes(const uint8_t * sb) {
+    return *(const tile_codes *) (sb + scale_bytes(SC_F16X4));
+}
+
+#if defined(GGML_FORK_REPACK_MMLA)
+// where the two halves of a row's sum start (start_offset(Q8) is 0), for two rows
+alignas(16) static const int32_t k_pair_start[4] = { SUM_BIAS_BITS, 0, SUM_BIAS_BITS, 0 };
+static_assert(start_offset(Q8) == 0, "the weights as they are");
+#endif
+
+// one column of a Q8 group
+template <bool PLAIN>
+static FORK_NOINLINE void group_dot1_q8_neon(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out, const read_order & order) {
+    constexpr size_t SB_BYTES = scale_bytes(SC_F16X4) + Q8_PART_BYTES;
+    float32x4_t acc[4];
+    for (int k = 0; k < 4; k++) {
+        acc[k] = zero_f32();
+    }
+    for (int64_t s = 0; s < nsub; s++) {
+        const uint8_t * sb = grp + s*SB_BYTES;
+        const ask_lines<Q8, SB_BYTES, true, PLAIN> ask(order, sb, s);
+        const tile_codes & W = q8_codes(sb);
+        for (int c = 0; c < 4; c++) {
+            ask(c);
+            const act_chunk & a = act[4*s + c];
+            int32x4_t t[4];
+#if defined(GGML_FORK_REPACK_MMLA)
+            // two sums a row, of the first and the last four of every eight weights
+            int32x4_t u[8];
+            for (int i = 0; i < 8; i++) {
+                u[i] = vld1q_s32(own_load(k_pair_start));
+            }
+            for (int e = 0; e < 4; e++) {
+                const int8x16_t y = vreinterpretq_s8_s64(vld1q_dup_s64((const int64_t *) (a.y4 + 2*e)));
+                for (int i = 0; i < 8; i++) {
+                    u[i] = vdotq_s32(u[i], s8(W[c][e][i]), y);
+                }
+            }
+            for (int k = 0; k < 4; k++) {
+                t[k] = vpaddq_s32(u[2*k], u[2*k + 1]);
+            }
+#else
+            int8x16_t y0, y1;
+            act_vecs(a, y0, y1);
+            for (int k = 0; k < 4; k++) {
+                t[k] = vld1q_s32(own_load(a.start));
+            }
+            digit_level_neon<1, 0>(W[c], &y0, &t);
+            digit_level_neon<1, 1>(W[c], &y0, &t);
+            digit_level_neon<1, 2>(W[c], &y0, &t);
+            digit_level_neon<1, 3>(W[c], &y0, &t);
+            digit_level_neon<1, 4>(W[c], &y1, &t);
+            digit_level_neon<1, 5>(W[c], &y1, &t);
+            digit_level_neon<1, 6>(W[c], &y1, &t);
+            digit_level_neon<1, 7>(W[c], &y1, &t);
+#endif
+            for (int k = 0; k < 4; k++) {
+                acc[k] = vfmaq_f32(acc[k], sum_f32(t[k]), chunk_scale_neon(sb, c, k, a.d));
+            }
+        }
+    }
+    for (int k = 0; k < 4; k++) {
+        vst1q_f32(out + 4*k, acc[k]);
+    }
+}
+
 // a sub-block's codes for the digit form's tile
 template <int NPARTS, int SCALE, typename CODES, typename ASK>
 FORK_TILE_FN void decode_sub(const uint8_t * sb, CODES & W, const ASK & ask) {
@@ -2545,6 +2620,19 @@ FORK_TILE_FN void decode_sub(const uint8_t * sb, CODES & W, const ASK & ask) {
         decode_sub_u5s_neon<SCALE>(sb, W, ask);
     } else {
         decode_sub_neon<NPARTS, SCALE>(sb, W, ask);
+    }
+}
+// the same, or where the codes are already
+template <int NPARTS, int SCALE, typename CODES, typename ASK>
+FORK_TILE_FN const CODES & sub_codes(const uint8_t * sb, CODES & W, const ASK & ask) {
+    if constexpr (NPARTS == Q8) {
+        for (int c = 0; c < 4; c++) {
+            ask(c);
+        }
+        return q8_codes(sb);
+    } else {
+        decode_sub<NPARTS, SCALE>(sb, W, ask);
+        return W;
     }
 }
 
@@ -2587,6 +2675,8 @@ static void groups_dot1_neon(int64_t ng, const uint8_t * grp, size_t gbytes, int
             group_dot1_p5_neon<SCALE, PLAIN>(grp + g*gbytes, nsub, act, out + g*ROWS, order);
         } else if constexpr (NPARTS == U5 || NPARTS == Q5) {
             group_dot1_u5_neon<NPARTS, SCALE, PLAIN>(grp + g*gbytes, nsub, act, out + g*ROWS, order);
+        } else if constexpr (NPARTS == Q8) {
+            group_dot1_q8_neon<PLAIN>(grp + g*gbytes, nsub, act, out + g*ROWS, order);
         } else {
             group_dot1_neon<NPARTS, SCALE, PLAIN>(grp + g*gbytes, nsub, act, out + g*ROWS, order);
         }
@@ -2637,14 +2727,15 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                 for (int64_t g = gb; g < ge; g++) {
                     const uint8_t * sb = grp + g*gbytes + s*SB_BYTES;
                     pair_scales_neon<SCALE>(sb, Dp);
-                    decode_sub<NPARTS, SCALE>(sb, W, ask_lines<NPARTS, SB_BYTES, false, PLAIN>(order, sb, s, g));
+                    const ask_lines<NPARTS, SB_BYTES, false, PLAIN> ask(order, sb, s, g);
+                    const pair_codes & w = sub_codes<NPARTS, SCALE>(sb, W, ask);
                     int p = 0;
                     for (; p + 2 <= np; p += 2) {
-                        pair_tile_neon<2, 4, SCALE>(W, 0, ap + 4*p, Dp, acc[g - gb] + p);
-                        pair_tile_neon<2, 4, SCALE>(W, 4, ap + 4*p, Dp, acc[g - gb] + p);
+                        pair_tile_neon<2, 4, SCALE>(w, 0, ap + 4*p, Dp, acc[g - gb] + p);
+                        pair_tile_neon<2, 4, SCALE>(w, 4, ap + 4*p, Dp, acc[g - gb] + p);
                     }
                     if (p < np) {
-                        pair_tile_neon<1, 8, SCALE>(W, 0, ap + 4*p, Dp, acc[g - gb] + p);
+                        pair_tile_neon<1, 8, SCALE>(w, 0, ap + 4*p, Dp, acc[g - gb] + p);
                     }
                 }
             }
@@ -2690,18 +2781,19 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                     const uint8_t * sb = grp + g*gbytes + s*SB_BYTES;
                     float32x4_t D[n_scales(SCALE)][4];
                     sub_scales_neon<SCALE>(sb, D);
-                    decode_sub<NPARTS, SCALE>(sb, W, ask_lines<NPARTS, SB_BYTES, false, PLAIN>(order, sb, s, g));
+                    const ask_lines<NPARTS, SB_BYTES, false, PLAIN> ask(order, sb, s, g);
+                    const quad_codes & w = sub_codes<NPARTS, SCALE>(sb, W, ask);
                     int j0 = jb;
                     for (; j0 + DIGIT_TILE_NEON <= je; j0 += DIGIT_TILE_NEON) {
-                        digit_tile_neon<DIGIT_TILE_NEON, SCALE>(W, act + j0, s, D, acc[g - gb][j0 - jb]);
+                        digit_tile_neon<DIGIT_TILE_NEON, SCALE>(w, act + j0, s, D, acc[g - gb][j0 - jb]);
                     }
                     if constexpr (DIGIT_TILE_NEON > 2) {
                         for (; j0 + 2 <= je; j0 += 2) {
-                            digit_tile_neon<2, SCALE>(W, act + j0, s, D, acc[g - gb][j0 - jb]);
+                            digit_tile_neon<2, SCALE>(w, act + j0, s, D, acc[g - gb][j0 - jb]);
                         }
                     }
                     if (j0 < je) {
-                        digit_tile_neon<1, SCALE>(W, act + j0, s, D, acc[g - gb][j0 - jb]);
+                        digit_tile_neon<1, SCALE>(w, act + j0, s, D, acc[g - gb][j0 - jb]);
                     }
                 }
             }
@@ -4014,6 +4106,43 @@ template <> struct plain_rows<GGML_TYPE_P5_1> {
 };
 static_assert(offsetof(block_p5_1, d) == 38, "the pair field's 6 bytes and the scale end a block");
 
+// upstream's types: blocks of 32 weights. Their copies are in the group's form
+template <> struct plain_rows<GGML_TYPE_Q8_0> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 1;
+    static constexpr size_t BYTES = 4*sizeof(block_q8_0);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        tile_codes & W = *(tile_codes *) (sb + scale_bytes(SC_F16X4));
+        for (int c = 0; c < 4; c++) {
+            const uint8_t * b = p + c*sizeof(block_q8_0);
+            unrolled<ROWS>([&](auto row) FORK_INLINE {
+                constexpr int r = decltype(row)::value;
+                memcpy(sb + 2*ROWS*c + 2*r, b + r*rsz + offsetof(block_q8_0, d), 2);
+            });
+            unrolled<4>([&](auto quad) FORK_INLINE {
+                constexpr int k = decltype(quad)::value;
+                const uint8_t * q = b + 4*k*rsz + offsetof(block_q8_0, qs);
+                unrolled<2>([&](auto half) FORK_INLINE {
+                    constexpr int h = decltype(half)::value;
+#if defined(GGML_FORK_REPACK_MMLA)
+                    // eight weights of two rows a vector
+                    const uint64x2_t r0 = vreinterpretq_u64_u8(vld1q_u8(q + 16*h)),         r1 = vreinterpretq_u64_u8(vld1q_u8(q + rsz + 16*h));
+                    const uint64x2_t r2 = vreinterpretq_u64_u8(vld1q_u8(q + 2*rsz + 16*h)), r3 = vreinterpretq_u64_u8(vld1q_u8(q + 3*rsz + 16*h));
+                    store_two(W[c][2*h] + 2*k,     vreinterpretq_u8_u64(vzip1q_u64(r0, r1)), vreinterpretq_u8_u64(vzip1q_u64(r2, r3)));
+                    store_two(W[c][2*h + 1] + 2*k, vreinterpretq_u8_u64(vzip2q_u64(r0, r1)), vreinterpretq_u8_u64(vzip2q_u64(r2, r3)));
+#else
+                    // four weights of four rows
+                    uint8x16_t v[4];
+                    rows_dwords(q + 16*h, rsz, v);
+                    store_two(W[c][2*h][k],     v[0], v[1]);
+                    store_two(W[c][2*h + 1][k], v[2], v[3]);
+#endif
+                });
+            });
+        }
+    }
+};
+
 // The fifth bits of 4 rows' 32 weights, weight j's in bit j of a row's dword, as U5's groups have them: bit q of byte i of a
 // row is that of weight 4q + i. As numbers of 5 bits, a bit's place goes from q2 q1 q0 i1 i0 to i1 i0 q2 q1 q0.
 static inline uint8x16_t fifth_bits(uint8x16_t x) {
@@ -4028,7 +4157,6 @@ static inline uint8x16_t fifth_bits(uint8x16_t x) {
     return vorrq_u8(vqtbl1q_u8(vld1q_u8(k_low), vandq_u8(e, byte_mask(MASK_LOW))), vqtbl1q_u8(vld1q_u8(k_high), vshrq_n_u8(e, 4)));
 }
 
-// its copies are in the group's form
 template <> struct plain_rows<GGML_TYPE_Q5_0> {
     static constexpr bool   HAS   = true;
     static constexpr int    SUBS  = 1;
@@ -4097,7 +4225,7 @@ static void p5_field_masks(uint8_t * pd) {
 // nsub sub-blocks of copied rows into the group's form
 static void repacked_form(const type_desc & td, int64_t nsub, uint8_t * grp) {
     const size_t sc_bytes = scale_bytes(td.scale), sb_bytes = sc_bytes + part_bytes(td.nparts) + pad_bytes(td.nparts);
-    if (td.nparts == Q5) {
+    if (td.nparts == Q5 || td.nparts == Q8) {
         return;
     }
     for (int64_t s = 0; s < nsub; s++) {
@@ -4812,7 +4940,9 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
 
 // Whether Q8_0 is repacked: where there is vpdpbusd. With AVX2 alone one column of repacked weights that come from memory takes up to
 // 1.1 times as long as with the kernel that goes through the rows one after the other (EPYC 7B13, 1 to 16 threads), and for many
-// columns the copies of plain rows are nearly as fast as repacked ones. So the weights stay as they are there
+// columns the copies of plain rows are nearly as fast as repacked ones. So the weights stay as they are there.
+// On Arm upstream's own repack takes them. This one would be faster on average (1.3 to 1.55 times over 40 products on Neoverse N2 and
+// V3), but not for 4 and 8 columns of weights that come from memory on N2 (0.7 to 1.0)
 #if defined(GGML_FORK_REPACK_512) || (defined(GGML_FORK_REPACK_AVX2) && defined(__AVXVNNI__))
 #define FORK_REPACK_Q8_0
 #endif
@@ -4861,26 +4991,33 @@ static bool is_grown(const struct ggml_tensor * cur) {
 // The least number of columns, and of tokens for experts, from which on plain Q8_0 and Q5_0 rows are copied: fewer are faster with the
 // kernels that take one row after the other. Times faster on a Golden Cove server core with 2, 3, 4 and 8 columns: Q8_0 0.98, 1.29,
 // 1.54, 2.26 with AVX-512, 0.71, 0.98, 1.21, 1.77 with AVX-VNNI, 0.63, 0.83, 0.92, 1.17 with AVX2; Q5_0 from three on at least 1.46.
-// Q5_0 on Arm with the matrix instruction (the lowest of Neoverse N2 and V3) 1.26, 1.64, 2.16, 3.28, without it (Apple M1) 1.45, 1.91,
-// 2.30, 3.21; experts, 8 of 64 a token, with 8, 16 and 64 tokens 1.06, 1.42, 3.22 and 1.00, 1.20, 2.82
+// On Arm with the matrix instruction (the lowest of Neoverse N2 and V3): Q8_0 0.79, 1.41, 1.24, 1.70, Q5_0 1.26, 1.64, 2.16, 3.28;
+// without it (Apple M1): Q8_0 0.61, 0.73, 1.01, 1.25, Q5_0 1.45, 1.91, 2.30, 3.21. Experts, 8 of 64 a token, with 8, 16 and 64 tokens:
+// Q8_0 0.95, 1.31, 2.61, Q5_0 1.06, 1.42, 3.22; without it Q8_0 0.73, 0.93, 1.62, Q5_0 1.00, 1.20, 2.82
 static constexpr int64_t plain_columns(ggml_type type) {
 #if defined(GGML_FORK_REPACK_512)
     GGML_UNUSED(type);
     return 3;
+#elif defined(GGML_FORK_REPACK_MMLA)
+    return type == GGML_TYPE_Q8_0 ? 3 : 2;
 #elif defined(GGML_FORK_REPACK_NEON)
-    GGML_UNUSED(type);
-    return 2;
+    return type == GGML_TYPE_Q8_0 ? 8 : 2;
 #elif defined(__AVXVNNI__)
     return type == GGML_TYPE_Q8_0 ? 4 : 3;
 #else
     return type == GGML_TYPE_Q8_0 ? 8 : 3;
 #endif
 }
-#if defined(GGML_FORK_REPACK_NEON) && !defined(GGML_FORK_REPACK_MMLA)
-static constexpr int64_t PLAIN_TOKENS = 16;
+static constexpr int64_t plain_tokens(ggml_type type) {
+#if defined(GGML_FORK_REPACK_MMLA)
+    return type == GGML_TYPE_Q8_0 ? 16 : 8;
+#elif defined(GGML_FORK_REPACK_NEON)
+    return type == GGML_TYPE_Q8_0 ? 64 : 16;
 #else
-static constexpr int64_t PLAIN_TOKENS = 8;
+    GGML_UNUSED(type);
+    return 8;
 #endif
+}
 
 // the kernels that take 16 plain rows of this MUL_MAT's or MUL_MAT_ID's weight at a time; null: none, the plain kernels do. Any
 // distance between the rows will do
@@ -4891,7 +5028,7 @@ static ggml::cpu::tensor_traits * plain_product(const struct ggml_tensor * op) {
         return nullptr;
     }
     if (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q5_0) {
-        const bool few = op->op == GGML_OP_MUL_MAT_ID ? op->src[2]->ne[1] < PLAIN_TOKENS : x->ne[1] < plain_columns(w->type);
+        const bool few = op->op == GGML_OP_MUL_MAT_ID ? op->src[2]->ne[1] < plain_tokens(w->type) : x->ne[1] < plain_columns(w->type);
         if (few || !row_fits(w->type, w->ne[0])) {
             return nullptr;
         }
