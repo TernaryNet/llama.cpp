@@ -363,95 +363,140 @@ static const uint16_t * qh_lut() {
     return lut.data();
 }
 
-// the bit of a P5 chunk's masks that holds pair j of row r: the kernels' byte lane of weights 24 + j / 28 + j of row r
-static int p5_lane(int r, int j) {
+// the first of the 4 bits of a P5 chunk's masks that hold the pairs of row r: the kernels' byte lane of its weight 24 / 28
+static int p5_lane(int r) {
 #if defined(GGML_FORK_REPACK_512) || defined(GGML_FORK_REPACK_NEON)
-    return 4*r + j;
+    return 4*r;
 #else
     // the AVX2 row halves: rows 0-3 and 8-11, then rows 4-7 and 12-15
-    return 32*((r >> 2) & 1) + 16*(r >> 3) + 4*(r & 3) + j;
+    return 32*((r >> 2) & 1) + 16*(r >> 3) + 4*(r & 3);
 #endif
 }
 
-// row r of a P5_1 sub-block (its 38 code bytes) into the 16-row part at pd
-static void repack_p5_row(uint8_t * pd, int r, const uint8_t * qs) {
-    uint64_t h = 0;
-    memcpy(&h, qs + 32, 6);
-    for (int c = 0; c < 4; c++) {
-        uint8_t * cd = pd + P5_CHUNK*c;
-        memcpy(cd + 4*r,      qs + 8*c,     4);
-        memcpy(cd + 64 + 4*r, qs + 8*c + 4, 4);
-        for (int j = 0; j < 4; j++) {
-            const int t = (int) ((h >> (12*c + 3*j)) & 7);
-            const int l = p5_lane(r, j);
-            for (int k = 0; k < 3; k++) {
-                uint8_t & b = cd[128 + 8*k + l/8];
-                b = (uint8_t) ((b & ~(1 << (l % 8))) | (((t >> k) & 1) << (l % 8)));
-            }
-        }
-    }
-}
-
-// the 128 codes (0..31) of a U27_2 block's little-endian 5-bit stream
-static void u27_2_codes(const uint8_t * q, uint8_t codes[128]) {
-    for (int j = 0; j < 128; j++) {
-        const int p = 5*j;
-        const uint32_t v = (uint32_t) q[p >> 3] | ((uint32_t) q[(p >> 3) + 1] << 8);
-        codes[j] = (uint8_t) ((v >> (p & 7)) & 31u);
-    }
-}
-
-// the 128 codes (9a + 3b + c, 0..26) of a U27_1 block, from its three parts (qs[0..2], qh[0..2]: a, b, c), in weight
-// order (ggml-common.h: chunk c, weight 4i + k digit i of qs[4c + k] (i < 5), 20 + k / 24 + k digit k of qs[16 + 2c] /
-// qs[17 + 2c], 28 / 29 their digit 4, 30 / 31 digits 2 (c % 2), 2 (c % 2) + 1 of qh[c / 2])
-static void u27_1_codes(const sub_src & ss, uint8_t codes[128]) {
-    for (int j = 0; j < 128; j++) {
-        codes[j] = 0;
-    }
-    static const int mult[3] = { 9, 3, 1 };
-    for (int p = 0; p < 3; p++) {
-        const uint8_t * qs = ss.qs[p];
-        const uint8_t * qh = ss.qh[p];
+// sub-block s of 16 rows of P5_1 (the first at row0, rsz bytes each) into the P5 sub-block at sb
+static void repack_p5_sub(const uint8_t * row0, size_t rsz, int64_t s, uint8_t * sb) {
+    uint8_t * pd = sb + scale_bytes(SC_F16);
+    uint64_t mask[3][4] = {};
+    for (int r = 0; r < ROWS; r++) {
+        sub_src ss;
+        get_sub(GGML_TYPE_P5_1, row0 + r*rsz, s, ss);
+        memcpy(sb + 2*r, ss.scale, 2);
+        const uint8_t * qs = ss.qs[0];
         for (int c = 0; c < 4; c++) {
-            int t[32];
-            for (int i = 0; i < 5; i++) {
-                for (int k = 0; k < 4; k++) {
-                    t[4*i + k] = trit_digit(qs[4*c + k], i);
-                }
+            memcpy(pd + P5_CHUNK*c + 4*r,      qs + 8*c,     4);
+            memcpy(pd + P5_CHUNK*c + 64 + 4*r, qs + 8*c + 4, 4);
+        }
+        // 16 pairs of 3 bits, four a chunk
+        uint32_t h0;
+        uint16_t h1;
+        memcpy(&h0, qs + 32, 4);
+        memcpy(&h1, qs + 36, 2);
+        const uint64_t h = h0 | (uint64_t) h1 << 32;
+        for (int k = 0; k < 3; k++) {
+            // bit k of every pair: those of chunk c go to bits 12c .. 12c + 3
+            uint64_t x = (h >> k) & 0x249249249249ull;
+            x = (x | x >> 2) & 0x0C30C30C30C3ull;
+            x = (x | x >> 4) & 0x00F00F00F00Full;
+            for (int c = 0; c < 4; c++) {
+                mask[k][c] |= ((x >> 12*c) & 15) << p5_lane(r);
             }
+        }
+    }
+    for (int c = 0; c < 4; c++) {
+        for (int k = 0; k < 3; k++) {
+            memcpy(pd + P5_CHUNK*c + 128 + 8*k, &mask[k][c], 8);
+        }
+    }
+}
+
+// the codes of a chunk (32 weights) in 16 rows as they go into a U5 chunk: lane 4r + k of vector q is weight 4q + k of row r
+typedef uint16_t u5_codes[8][4*ROWS];
+
+// chunk c of 16 rows of U27_2: codes 0..31, the block's little-endian 5-bit stream
+static void u27_2_codes(const sub_src rows[ROWS], int c, u5_codes codes) {
+    for (int r = 0; r < ROWS; r++) {
+        for (int q = 0; q < 8; q++) {
+            // 20 bits: they start with a byte or in the middle of one
+            const uint8_t * b = rows[r].qs[0] + 20*c + 5*q/2;
+            const uint32_t v = ((uint32_t) b[0] | (uint32_t) b[1] << 8 | (uint32_t) b[2] << 16) >> (q % 2 ? 4 : 0);
             for (int k = 0; k < 4; k++) {
-                t[20 + k] = trit_digit(qs[16 + 2*c], k);
-                t[24 + k] = trit_digit(qs[17 + 2*c], k);
-            }
-            t[28] = trit_digit(qs[16 + 2*c], 4);
-            t[29] = trit_digit(qs[17 + 2*c], 4);
-            t[30] = trit_digit(qh[c >> 1], 2*(c & 1));
-            t[31] = trit_digit(qh[c >> 1], 2*(c & 1) + 1);
-            for (int w = 0; w < 32; w++) {
-                codes[32*c + w] = (uint8_t) (codes[32*c + w] + mult[p]*t[w]);
+                codes[q][4*r + k] = (uint16_t) ((v >> 5*k) & 31u);
             }
         }
     }
 }
 
-// row r's 128 codes into a U5 sub-block part (see U5_CHUNK)
-static void repack_u5_row(uint8_t * pd, int r, const uint8_t codes[128]) {
-    for (int c = 0; c < 4; c++) {
-        uint8_t * cd = pd + U5_CHUNK*c;
-        for (int q = 0; q < 8; q++) {
-            uint8_t * nib = cd + 32*q;
+// chunk c of 16 rows of U27_1: codes 9a + 3b + c, 0..26, from the block's three parts (qs[0..2], qh[0..2]: a, b, c;
+// ggml-common.h: chunk c, weight 4i + k digit i of qs[4c + k] (i < 5), 20 + k / 24 + k digit k of qs[16 + 2c] /
+// qs[17 + 2c], 28 / 29 their digit 4, 30 / 31 digits 2 (c % 2), 2 (c % 2) + 1 of qh[c / 2])
+static void u27_1_codes(const sub_src rows[ROWS], int c, u5_codes codes) {
+    // digit n of a byte b is (x*3) >> 8 with x = b 3^n mod 256. x[p][i]: the x of weights 4q .. 4q + 3 in part p, for
+    // q = 0 (the digits after them are q = 1 .. 4), 5, 6, 7
+    uint16_t x[3][4][4*ROWS];
+    // a byte times this: the byte times 1, 3, 9, 27, a lane each
+    const uint64_t pow3 = 1 | 3 << 16 | 9ull << 32 | 27ull << 48;
+    for (int p = 0; p < 3; p++) {
+        for (int r = 0; r < ROWS; r++) {
+            const uint8_t * qs = rows[r].qs[p];
+            const uint64_t a = qs[16 + 2*c];
+            const uint64_t b = qs[17 + 2*c];
+            const uint64_t h = rows[r].qh[p][c/2]*(c % 2 ? 9 : 1);
+            const uint64_t v[4] = {
+                qs[4*c] | (uint64_t) qs[4*c + 1] << 16 | (uint64_t) qs[4*c + 2] << 32 | (uint64_t) qs[4*c + 3] << 48,
+                a*pow3,
+                b*pow3,
+                (81*a) | (81*b) << 16 | h << 32 | (3*h) << 48,
+            };
             for (int i = 0; i < 4; i++) {
-                const int j = 4*r + i;
-                const uint8_t u = codes[32*c + 4*q + i];
-                if (j < 32) {
-                    nib[j] = (uint8_t) ((nib[j] & 0xF0) | (u & 15));
-                } else {
-                    nib[j - 32] = (uint8_t) ((nib[j - 32] & 0x0F) | ((u & 15) << 4));
-                }
-                uint8_t & h = cd[256 + j];
-                h = (uint8_t) ((h & ~(1 << q)) | (((u >> 4) & 1) << q));
+                memcpy(&x[p][i][4*r], &v[i], sizeof(v[i]));
             }
         }
+    }
+    for (int q = 0; q < 8; q++) {
+        const int i = q < 5 ? 0 : q - 4;
+        uint16_t * xa = x[0][i];
+        uint16_t * xb = x[1][i];
+        uint16_t * xc = x[2][i];
+        for (int j = 0; j < 4*ROWS; j++) {
+            xa[j] = (uint16_t) ((xa[j] & 0xFF)*3);
+            xb[j] = (uint16_t) ((xb[j] & 0xFF)*3);
+            xc[j] = (uint16_t) ((xc[j] & 0xFF)*3);
+            codes[q][j] = (uint16_t) ((xa[j] >> 8)*9 + (xb[j] >> 8)*3 + (xc[j] >> 8));
+        }
+    }
+}
+
+// 16 rows' codes into the U5 chunk at cd (see U5_CHUNK)
+static void repack_u5_chunk(uint8_t * GGML_RESTRICT cd, const u5_codes codes) {
+    uint16_t high[4*ROWS] = {};
+    for (int q = 0; q < 8; q++) {
+        for (int j = 0; j < 32; j++) {
+            cd[32*q + j] = (uint8_t) ((codes[q][j] & 15) | (codes[q][32 + j] & 15) << 4);
+        }
+        for (int j = 0; j < 4*ROWS; j++) {
+            high[j] = (uint16_t) (high[j] | ((codes[q][j] >> 4) & 1) << q);
+        }
+    }
+    for (int j = 0; j < 4*ROWS; j++) {
+        cd[256 + j] = (uint8_t) high[j];
+    }
+}
+
+// sub-block s of 16 rows of U27_1 or U27_2 (the first at row0, rsz bytes each) into the U5 sub-block at sb
+static void repack_u5_sub(ggml_type type, const uint8_t * row0, size_t rsz, int64_t s, uint8_t * sb) {
+    sub_src rows[ROWS];
+    for (int r = 0; r < ROWS; r++) {
+        get_sub(type, row0 + r*rsz, s, rows[r]);
+        memcpy(sb + 2*r, rows[r].scale, 2);
+    }
+    for (int c = 0; c < 4; c++) {
+        u5_codes codes;
+        if (type == GGML_TYPE_U27_1) {
+            u27_1_codes(rows, c, codes);
+        } else {
+            u27_2_codes(rows, c, codes);
+        }
+        repack_u5_chunk(sb + scale_bytes(SC_F16) + U5_CHUNK*c, codes);
     }
 }
 
@@ -503,6 +548,14 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
             for (int64_t s = 0; s < nsub; s++) {
                 uint8_t * sb = gd + s*sb_bytes;
                 memset(sb + sc_bytes + part_bytes(td.nparts), 0, pad_bytes(td.nparts));
+                if (td.nparts == P5) {
+                    repack_p5_sub(tmp.data(), rsz, s, sb);
+                    continue;
+                }
+                if (td.nparts == U5) {
+                    repack_u5_sub(t->type, tmp.data(), rsz, s, sb);
+                    continue;
+                }
                 for (int r = 0; r < ROWS; r++) {
                     sub_src ss;
                     get_sub(t->type, tmp.data() + r*rsz, s, ss);
@@ -517,19 +570,6 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
                             memcpy(sb + 2*r,          ss.scale,     2);
                             memcpy(sb + 2*ROWS + 2*r, ss.scale + 2, 2);
                             break;
-                    }
-                    if (td.nparts == P5) {
-                        repack_p5_row(sb + sc_bytes, r, ss.qs[0]);
-                    }
-                    if (td.nparts == U5) {
-                        uint8_t codes[128];
-                        if (t->type == GGML_TYPE_U27_1) {
-                            u27_1_codes(ss, codes);
-                        } else {
-                            u27_2_codes(ss.qs[0], codes);
-                        }
-                        repack_u5_row(sb + sc_bytes, r, codes);
-                        continue;
                     }
                     for (int p = 0; p < td.nparts; p++) {
                         uint8_t * pd = sb + sc_bytes + p*PART_BYTES;
