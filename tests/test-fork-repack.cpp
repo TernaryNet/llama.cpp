@@ -38,6 +38,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "cpu-threads.h"
 
 #include <algorithm>
 #include <cmath>
@@ -46,7 +47,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
 #include <random>
 #include <string>
 #include <thread>
@@ -57,22 +57,6 @@
 #include <sys/wait.h>
 #endif
 
-// In a build without OpenMP a thread that waits for the others keeps its processor. With more threads than processors the one that it
-// waits for then runs only when a time slice ends, and the test takes minutes or hours instead of seconds. So there it uses no more
-// threads than the machine has, but for one product
-static int limit_threads(int n) {
-    static const int most = [] {
-        ggml_backend_reg_t reg = ggml_backend_cpu_reg();
-        auto * features = (ggml_backend_get_features_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_features");
-        for (ggml_backend_feature * f = features ? features(reg) : nullptr; f && f->name; f++) {
-            if (strcmp(f->name, "OPENMP") == 0) {
-                return std::numeric_limits<int>::max();
-            }
-        }
-        return std::max(1, (int) std::thread::hardware_concurrency());
-    }();
-    return std::min(n, most);
-}
 static void set_threads(ggml_backend_t backend, int n) {
     ggml_backend_cpu_set_n_threads(backend, limit_threads(n));
 }
