@@ -32,7 +32,8 @@
 #      lets them sleep at once on Intel's processors with two kinds of cores since version 14), bound to the large cores, and both; base without OpenMP, free and bound; about 15 minutes, STEPS="W"
 #   X. the same with two other programs that keep two processors busy: base, base with "spin", noomp, and the barriers of step G, not bound; about 10 minutes, STEPS="X"
 #   Y. T-Qwen4, repacked: today's program with OpenMP's barrier and with a counter ("own": the rule of GCC's library for processors with cores all alike, awake for 300000 pauses, then asleep), one and two threads a core;
-#      then twice as many threads as processors, and one thread a core beside two programs that keep two processors busy; about 15 minutes, STEPS="Y"
+#      then twice as many threads as processors, one thread a core beside two programs that keep two processors busy, and one thread a core where the program may use the time of half the processors only, as in many containers
+#      (with systemd and the right to set that limit); about 20 minutes, STEPS="Y"
 #   N. the number of threads that base and thr choose by themselves, and T-Qwen4 with it; about 5 minutes, STEPS="N"
 #   H. T-Qwen4, repacked, a prompt of 512 tokens: the time of each operation with the large cores and with all of them: allp
 #   and where the time of a generated token goes (STEPS="M P L", about 20 minutes):
@@ -171,6 +172,7 @@ turn() {
         far_4k)   e="GGML_AHEAD_BOTH=1 GGML_AHEAD_L1=4096 GGML_AHEAD_L2=16384" ;;
         far_8k)   e="GGML_AHEAD_BOTH=1 GGML_AHEAD_L1=8192 GGML_AHEAD_L2=32768" ;;
         far_huge) e="GLIBC_TUNABLES=glibc.malloc.hugetlb=1" ;;
+        *_limit)  b="$LIMIT env LD_LIBRARY_PATH=$W/${x%%_*}/build/bin $e" ;;
     esac
     # shellcheck disable=SC2086
     LD_LIBRARY_PATH="$W/${x%%_*}/build/bin" timeout 280 env $e $b "$BENCH" -m "$m" -ngl 0 -t "$th" "$@" -o csv 2> "$OUT/logs/last_$s.err" < /dev/null | python3 -c 'import csv, sys
@@ -305,6 +307,12 @@ step_Y() {
     for r in $(rounds 5); do for x in $(order "$r" wait wait_own); do turn Y3 "$r" "$x" "$CORES" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
     kill $a $b; wait $a $b 2> /dev/null
     table Y3 wait wait_own
+    LIMIT="systemd-run --scope -q -p CPUQuota=$((CORES*50))%"; [ "$(id -u)" = 0 ] || LIMIT="sudo -n $LIMIT --uid=$(id -u) --gid=$(id -g)"
+    if ! $LIMIT true 2> "$OUT/logs/limit.txt" < /dev/null; then log "no limit on processor time can be set here: $(tail -n 1 "$OUT/logs/limit.txt" | cut -c1-120)"; return; fi
+    log "$CORES threads and a limit of $((CORES*50)) % of one processor's time, a prompt of 128 tokens and 16 generated ones"
+    : > "$OUT/logs/turns_Y4.txt"
+    for r in $(rounds 5); do for x in $(order "$r" wait_limit wait_own_limit); do turn Y4 "$r" "$x" "$CORES" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 128 -n 16 -ub 512 -r 1; done; done
+    table Y4 wait_limit wait_own_limit
 }
 step_N() {
     local x r b n
