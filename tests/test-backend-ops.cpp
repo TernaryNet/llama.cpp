@@ -15824,6 +15824,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1027, n, 384, {1, 1}, {1, 1}));
         }
     }
+    // one column, rows whose chunks of 32 weights do not fill a subgroup: several rows share one (Vulkan), and the last one of each
+    // matrix of the batch is not full
+    for (ggml_type type_a : {GGML_TYPE_U27_1, GGML_TYPE_U81_1, GGML_TYPE_P5_1}) {
+        for (int64_t k : {384, 640}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1027, 1, k, {3, 1}, {1, 1}));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_T3_2, GGML_TYPE_F32, 1027, 1, 1536, {3, 1}, {1, 1}));
     // the two tensors of a split Qwen4 head (40,960 rows of U81_1, 207,360 of U27_1, K = 2048): one token, the few
     // tokens of a verify step, and batches
     for (int64_t n : {1, 2, 3, 4, 5, 8, 9, 16, 64}) {
