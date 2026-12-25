@@ -143,8 +143,9 @@ fi
 step experts 300 "$BIN/fork-model-check" experts "$model" "$second"
 
 # the shaders' arithmetic, with every product read from the packed weights
-forms=("0 0 0" "1 0 0" "2 0 0" "0 1 0" "0 2 0" "0 3 0" "1 1 0" "1 2 0" "1 3 0" "2 1 0" "2 2 0" "2 3 0" "0 0 1" "1 2 1" "2 3 1")
-[ -z "$QUICK" ] || forms=("0 0 0" "1 2 1")
+# (an RTX 4060 Ti takes 275 to 286 ms with all 15 of them, these are the fastest and the default)
+forms=("0 0 0" "0 2 0" "1 3 0" "2 3 1")
+[ -z "$QUICK" ] || forms=("0 0 0" "2 3 1")
 for f in "${forms[@]}"; do
     read -r d h b <<< "$f"
     way forms "d$d.h$h.b$b" 512 0 $khr GGML_VK_FORK_UNPACK=0 GGML_VK_FORK_DECODE=$d GGML_VK_FORK_HALF=$h GGML_VK_FORK_LOAD_B=$b
@@ -164,8 +165,19 @@ declare -A tiles=(
     [only64]="128,128,64,32,64,32,128,128,64,32,64,32,128,128,64,32,64,32 256,128,256,32,32,128"
     [only128]="128,128,128,32,64,64,128,128,128,32,64,64,128,128,128,32,64,64 0,0,0,0,0,0"
 )
-names=(rows256 deep deep256 narrow only16 only32 only64 only128)
-[ -z "$QUICK" ] || names=()
+# the best of these on an RTX 4060 Ti: every expert with 128x64, dense products with 128x256. And others near to them
+id64=128,128,64,32,64,32
+wide=128,128,256,32,64,128
+tiles[wide]="$id64,$id64,$id64 $wide"
+tiles[wide.rows]="$id64,$id64,$id64 128,128,256,32,128,64"
+tiles[wide.256]="$id64,$id64,$id64 128,256,256,32,128,128"
+tiles[wide.256x256]="$id64,$id64,$id64 256,256,256,32,64,128"
+tiles[wide.half]="64,128,64,32,64,64,64,128,64,32,64,64,64,128,64,32,64,64 64,128,256,32,128,128"
+tiles[wide.64]="64,128,64,32,128,32,64,128,64,32,128,32,64,128,64,32,128,32 64,64,256,32,64,128"
+tiles[wide.8]="256,128,64,32,32,32,256,128,64,32,32,32,256,128,64,32,32,32 $wide"
+tiles[wide.few]="128,128,32,32,32,32,$id64,$id64 $wide"
+names=(deep256 only16 only32 only64 only128 wide wide.rows wide.256 wide.256x256 wide.half wide.64 wide.8 wide.few)
+[ -z "$QUICK" ] || names=(wide)
 way tiles default 512 0 $form_id
 for t in "${names[@]}"; do
     read -r id dense <<< "${tiles[$t]}"
@@ -174,16 +186,18 @@ done
 tile_id=$(best experts tiles)
 echo "best tiles of the experts: $tile_id" | tee -a "$OUT/summary.txt"
 
-# from how many columns on it pays to unpack a dense product to Q8_0 first
+# from how many columns on it pays to unpack a dense product to Q8_0 first, also against the packed weights with the wide tile
+wide_dense=GGML_VK_FORK_TILES=0,0,0,0,0,0,0,0,0,0,0,0,$wide
 [ -z "$khr" ] || form=GGML_VK_FORK_UNPACK=0
 for n in 32 64 128 256 512; do
     [ -z "$QUICK" ] || [ $n = 64 ] || continue
     way unpack "never.$n" $n 0 $form
     way unpack "always.$n" $n 0 ${form/FORK_UNPACK=0/FORK_UNPACK=1}
+    way unpack "wide.$n" $n 0 $form $wide_dense
 done
 
 # the number of parts along K
-for s in off 1,2,512 2,8,512 4,4,512 2,4,1024; do
+for s in off 2,8,512; do
     [ -z "$QUICK" ] || [ $s = off ] || continue
     [ $s = off ] && v=GGML_VK_FORK_OFF=split || v=GGML_VK_FORK_SPLIT=$s
     way split "packed.$s" 512 0 $form_id $v
@@ -194,8 +208,8 @@ done
 way answer default 32 $answers A=1
 small=gate,signs,rows
 rules=short,skip,subgroup,zeros,idtiles,split,$small
-for v in ROWS=2 ROWS=4 DECODE=1 DECODE=2 OFF={short,skip,subgroup,gate,signs,rows}; do
-    [ -z "$QUICK" ] || [ $v = ROWS=2 ] || continue
+for v in DIRECT=1 ROWS=2 ROWS=4 DECODE=1 DECODE=2 OFF={short,skip,subgroup,gate,signs,rows}; do
+    [ -z "$QUICK" ] || [ $v = DIRECT=1 ] || continue
     way answer $v 32 $answers GGML_VK_FORK_$v
 done
 if [ -z "$QUICK" ]; then
@@ -207,6 +221,8 @@ for v in "" GGML_VK_{FORK_ROWS=2,FORK_ROWS=4,FORK_DECODE=1,FORK_DECODE=2,FORK_OF
     step "rows.${v:-default}" 120 env ${v:-A=1} GGML_VK_PERF_LOGGER=1 "$BIN/fork-gpu-speed" rows
 done
 
+# the operand of the next product written by the Hadamard transform
+way rules direct 512 0 GGML_VK_FORK_DIRECT=1
 # the rules of a prompt left out one by one, all others on
 for v in zeros idtiles split gate signs rows; do
     [ -z "$QUICK" ] || [ $v = zeros ] || continue
@@ -235,7 +251,8 @@ fi
 # ---------------------------------------------------------------------------------------------------------------------------
 # the speed without timers, step by step: as in the pull request before these changes; with the rules for one column; also with
 # dense products unpacked first; also with the zeros, tiles and parts of the experts; and with the merges of small operations, which is
-# the default. Then the default without the parts along K, and the fastest ways of a prompt and of an answer
+# the default. Then the default without the parts along K, with the operand of a product written by the transform before it (direct),
+# with the wide tiles and packed weights (wide), both together (next), and the fastest ways of a prompt and of an answer
 fastest_prompt=$(best all paths)
 fastest_answer=$(best vectors answer)
 echo "fastest way: prompt $fastest_prompt, answer $fastest_answer" | tee -a "$OUT/summary.txt"
@@ -246,6 +263,9 @@ declare -A ways=(
     [step3.tiles]="GGML_VK_FORK_OFF=$small"
     [default]=""
     [no-split]="GGML_VK_FORK_OFF=split"
+    [direct]="GGML_VK_FORK_DIRECT=1"
+    [wide]="GGML_VK_FORK_OFF=split GGML_VK_FORK_UNPACK=0 GGML_VK_FORK_ID_TILES=$id64,$id64,$id64 $wide_dense"
+    [next]="GGML_VK_FORK_DIRECT=1 GGML_VK_FORK_OFF=split GGML_VK_FORK_UNPACK=0 GGML_VK_FORK_ID_TILES=$id64,$id64,$id64 $wide_dense"
     [khr]="$khr"
     [fast-prompt]="$fastest_prompt"
     [fast-answer]="$fastest_answer"
@@ -257,10 +277,10 @@ if [ -n "$QUICK" ]; then
     export FORK_ANSWER=8
 fi
 for round in 1 2; do
-    for w in before step1.rows step2.unpack step3.tiles default no-split ${khr:+khr} fast-prompt fast-answer; do
+    for w in before step1.rows step2.unpack step3.tiles default no-split direct wide next ${khr:+khr} fast-prompt fast-answer; do
         step "text.$w.$round" 300 env ${ways[$w]} "$BIN/fork-model-check" speed "$model" "$second"
         [ $w = fast-answer ] || step "bench.prompt.$w.$round" 300 env ${ways[$w]} "${bench[@]}" "${prompt[@]}"
-        case $w in fast-prompt|khr|no-split) continue ;; esac
+        case $w in fast-prompt|khr|no-split|wide) continue ;; esac
         step "bench.answer.$w.$round" 300 env ${ways[$w]} "${bench[@]}" "${answer[@]}"
     done
 done
@@ -272,13 +292,14 @@ fi
 # ---------------------------------------------------------------------------------------------------------------------------
 # right?
 step cpu 900 "$BIN/fork-model-check" save "$OUT/cpu.reference" "$model" "$second"
-for w in default fast-prompt fast-answer; do
+for w in default next fast-prompt fast-answer; do
     step "compare.$w" 600 env ${ways[$w]} "$BIN/fork-model-check" compare "$OUT/cpu.reference" "$model" "$second"
     [ -z "$QUICK" ] || break
 done
 # the ways that the backend can take on one card
 declare -A modes=(
     [default]=""
+    [next]="${ways[next]}"
     [fast-prompt]="$fastest_prompt"
     [fast-answer]="$fastest_answer"
     [float-vectors]="GGML_VK_DISABLE_MMVQ=1"
@@ -290,10 +311,10 @@ declare -A modes=(
     [no-integer-dot]="GGML_VK_DISABLE_COOPMAT2=1 GGML_VK_DISABLE_COOPMAT=1 GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1"
     [no-fp16]="GGML_VK_DISABLE_F16=1"
 )
-for m in default fast-prompt fast-answer float-vectors integer-vectors no-decode-vector no-coopmat2 no-coopmat no-integer-dot no-fp16; do
+for m in default next fast-prompt fast-answer float-vectors integer-vectors no-decode-vector no-coopmat2 no-coopmat no-integer-dot no-fp16; do
     step "decode.$m" 300 env ${modes[$m]} "$BIN/test-fork-decode"
 done
-for m in default fast-prompt fast-answer ${khr:+no-decode-vector.packed}; do
+for m in default next fast-prompt fast-answer ${khr:+no-decode-vector.packed}; do
     case $m in default) columns="1|16|17|33|64|128|129|200|257" ;; fast-answer) columns=1 ;; *) columns="16|17|33|64|128|129|200|257" ;; esac
     [ -z "$QUICK" ] || [ $m = fast-answer ] || columns=17
     for op in MUL_MAT MUL_MAT_ID; do
@@ -306,6 +327,7 @@ for op in HADAMARD_INPUT MUL_MAT_HADAMARD QWEN4_GDN_OUT DSV4_HC_POST,QWEN4_SHEXP
         QWEN4_TIER_GLU,QWEN4_TIER_DOWN_SLOTS,QWEN4_TIER_OVERLAP,TIER_DOWN_SLOTS,TIER_OVERLAP; do
     step "ops.${op%%,*}" 300 "$BIN/test-backend-ops" test -b Vulkan0 -o $op
 done
+step ops.HADAMARD_INPUT.direct 300 env GGML_VK_FORK_DIRECT=1 "$BIN/test-backend-ops" test -b Vulkan0 -o HADAMARD_INPUT
 python3 -I scripts/fork-vulkan-read.py "$OUT" table > "$OUT/table.txt" 2>&1
 cat "$OUT/table.txt"
 cat "$OUT"/bench.*.txt | grep -a "|"
