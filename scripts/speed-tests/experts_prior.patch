@@ -1,0 +1,554 @@
+diff --git a/ggml/include/ggml-cpu.h b/ggml/include/ggml-cpu.h
+index dc6453c..319cc12 100644
+--- a/ggml/include/ggml-cpu.h
++++ b/ggml/include/ggml-cpu.h
+@@ -147,6 +147,9 @@ extern "C" {
+     GGML_BACKEND_API void ggml_cpu_fp32_to_bf16(const float *, ggml_bf16_t *, int64_t);
+     GGML_BACKEND_API void ggml_cpu_bf16_to_fp32(const ggml_bf16_t *, float *, int64_t);
+ 
++    // an experiment (ggml-cpu/experts-tier.h): which experts (ne[2]) of a packed stack are in memory, a byte for each; false: not known
++    GGML_BACKEND_API bool ggml_cpu_experts_there(const struct ggml_tensor * t, uint8_t * out);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/ggml/src/ggml-cpu/experts-tier.h b/ggml/src/ggml-cpu/experts-tier.h
+index 3a77610..79a81c5 100644
+--- a/ggml/src/ggml-cpu/experts-tier.h
++++ b/ggml/src/ggml-cpu/experts-tier.h
+@@ -301,6 +301,18 @@ inline const tensor_info * find(const ggml_tensor * t) {
+     return it == T.index.end() ? nullptr : T.tensors[it->second].get();
+ }
+ 
++// which experts of a tensor are there or on their way: a byte for each. false: the tensor is not kept here
++inline bool which(const ggml_tensor * t, uint8_t * out) {
++    const tensor_info * info = find(t);
++    if (!info || !get().ready) {
++        return false;
++    }
++    for (int64_t e = 0; e < info->n_expert; e++) {
++        out[e] = get().state[info->first + e].load(std::memory_order_relaxed) != AWAY;
++    }
++    return true;
++}
++
+ // group g of expert e, which is there
+ inline uint8_t * where(const tensor_info * t, int64_t e, int64_t g) {
+     const store & s = get().stores[t->istore];
+diff --git a/ggml/src/ggml-cpu/repack-fork.cpp b/ggml/src/ggml-cpu/repack-fork.cpp
+index a7c7959..711f8ce 100644
+--- a/ggml/src/ggml-cpu/repack-fork.cpp
++++ b/ggml/src/ggml-cpu/repack-fork.cpp
+@@ -1097,7 +1097,23 @@ bool ggml_repack_fork_experts_place(const struct ggml_tensor * t, int * fd, uint
+     return false;
+ }
+ 
++bool ggml_cpu_experts_there(const struct ggml_tensor * t, uint8_t * out) {
++#if defined(__linux__)
++    return ggml::cpu::experts_tier::which(t, out);
+ #else
++    GGML_UNUSED(t);
++    GGML_UNUSED(out);
++    return false;
++#endif
++}
++
++#else
++
++bool ggml_cpu_experts_there(const struct ggml_tensor * t, uint8_t * out) {
++    GGML_UNUSED(t);
++    GGML_UNUSED(out);
++    return false;
++}
+ 
+ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_tensor * cur) {
+     GGML_UNUSED(cur);
+diff --git a/scripts/experts-tier/prior.cpp b/scripts/experts-tier/prior.cpp
+new file mode 100644
+index 0000000..ea37d22
+--- /dev/null
++++ b/scripts/experts-tier/prior.cpp
+@@ -0,0 +1,272 @@
++// How much do the answers change, and how much less is read from the drive, when experts that are in memory win close choices?
++// (GGML_EXPERTS_TIER_PRIOR, see llm_graph_input_moe_prior in src/llama-graph.h; an experiment.)
++//
++//   experts-prior -m MODEL -f QUESTIONS [-ngl N, -ot ..., -t N, -ub N: as for llama-server]        a question on each line
++//
++// The model answers every question once with its own choices of experts, drawing its words by chance from a fixed seed. Then the
++// same answers are forced through it with every strength of the preference, and at every token its probabilities are compared with
++// the first ones: the divergence (KL, in nats), how often the most likely token is another one, and how likely the answer still is.
++//
++//   EXPERTS_PRIOR_LIST="0 0.05 0.1 0.2 0.3 0.5 0"   the strengths. The first 0 is the control: the memory is warm, nothing else differs
++//   EXPERTS_PRIOR_TOKENS=192                        tokens of each answer
++//   EXPERTS_PRIOR_OUT=FILE                          a line for each token and strength: question, token, KL, same first token, log p
++
++#include "arg.h"
++#include "chat.h"
++#include "common.h"
++#include "ggml.h"
++#include "llama.h"
++#include "log.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <functional>
++#include <numeric>
++#include <random>
++#include <sstream>
++#include <string>
++#include <utility>
++#include <vector>
++
++static constexpr int N_TOP = 2048; // probabilities that are kept of each token, the rest as one sum
++
++// bytes that this process has read from drives
++static double drive_bytes() {
++    double v = -1;
++    if (FILE * f = fopen("/proc/self/io", "r")) {
++        char line[256];
++        while (fgets(line, sizeof(line), f)) {
++            sscanf(line, "read_bytes: %lf", &v);
++        }
++        fclose(f);
++    }
++    return v;
++}
++
++static std::vector<float> log_softmax(const float * x, int n) {
++    const float most = *std::max_element(x, x + n);
++    double sum = 0;
++    for (int i = 0; i < n; i++) {
++        sum += std::exp(x[i] - most);
++    }
++    const float all = most + (float) std::log(sum);
++    std::vector<float> y(n);
++    for (int i = 0; i < n; i++) {
++        y[i] = x[i] - all;
++    }
++    return y;
++}
++
++struct step {
++    llama_token              token = -1; // that was drawn
++    std::vector<llama_token> id;         // the most likely ones, the first one first
++    std::vector<float>       lp;
++    double                   rest  = 0;  // the probability of all others
++};
++
++struct result {
++    double              ms = 0, bytes = 0;
++    long                tokens = 0, other = 0;
++    double              nll = 0, nll_first = 0;
++    std::vector<double> kl;
++};
++
++// decodes the prompt, then the tokens that `next` gives for the probabilities, until it gives -1. The time and the reads of the answer
++static bool play(llama_context * ctx, const std::vector<llama_token> & prompt, const std::function<llama_token(int, const float *)> & next, double & ms, double & bytes) {
++    llama_memory_clear(llama_get_memory(ctx), true);
++    const int n_batch = (int) llama_n_batch(ctx);
++    for (size_t at = 0; at < prompt.size(); at += n_batch) {
++        common_batch batch(ctx);
++        for (size_t i = at; i < std::min(prompt.size(), at + n_batch); i++) {
++            batch.add(prompt[i], (llama_pos) i, 0, i + 1 == prompt.size());
++        }
++        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
++            return false;
++        }
++    }
++    const float * logits = llama_get_logits_ith(ctx, -1);
++    llama_pos pos = (llama_pos) prompt.size();
++    for (int i = 0;; i++) {
++        const llama_token t = next(i, logits);
++        if (t < 0) {
++            return true;
++        }
++        const double  b0 = drive_bytes();
++        const int64_t t0 = ggml_time_us();
++        common_batch batch(ctx);
++        batch.add(t, pos++, 0, true);
++        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
++            return false;
++        }
++        logits = llama_get_logits_ith(ctx, -1); // waits for the result
++        ms    += 1e-3*(ggml_time_us() - t0);
++        bytes += drive_bytes() - b0;
++    }
++}
++
++int main(int argc, char ** argv) {
++    common_params params;
++    common_init();
++    if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_COMMON)) {
++        return 1;
++    }
++    std::vector<float> strengths;
++    {
++        const char * e = getenv("EXPERTS_PRIOR_LIST");
++        std::istringstream in(e ? e : "0 0.05 0.1 0.2 0.3 0.5 0");
++        for (float x; in >> x;) {
++            strengths.push_back(x);
++        }
++    }
++    const int n_answer = getenv("EXPERTS_PRIOR_TOKENS") ? atoi(getenv("EXPERTS_PRIOR_TOKENS")) : 192;
++    setenv("GGML_EXPERTS_TIER_PRIOR", "0", 1); // the graph has the input from the beginning
++    llama_backend_init();
++    llama_numa_init(params.numa);
++    params.warmup = false;
++    auto init = common_init_from_params(params);
++    llama_model   * model = init->model();
++    llama_context * ctx   = init->context();
++    if (!model || !ctx) {
++        return 1;
++    }
++    const llama_vocab * vocab = llama_model_get_vocab(model);
++    const int n_vocab = llama_vocab_n_tokens(vocab);
++    const int n_top   = std::min(N_TOP, n_vocab);
++
++    // the questions
++    std::vector<std::vector<llama_token>> prompts;
++    if (llama_vocab_type(vocab) == LLAMA_VOCAB_TYPE_NONE) {
++        std::mt19937 rng(7);
++        for (int q = 0; q < 3; q++) {
++            prompts.emplace_back();
++            for (int i = 0; i < 20; i++) {
++                prompts.back().push_back((llama_token) (rng() % n_vocab));
++            }
++        }
++    } else {
++        const auto templates = common_chat_templates_init(model, params.chat_template);
++        std::istringstream in(params.prompt);
++        for (std::string line; std::getline(in, line);) {
++            if (line.empty()) {
++                continue;
++            }
++            common_chat_templates_inputs inputs;
++            common_chat_msg msg;
++            msg.role    = "user";
++            msg.content = line;
++            inputs.messages = { msg };
++            inputs.add_bos  = llama_vocab_get_add_bos(vocab);
++            prompts.push_back(common_tokenize(ctx, common_chat_templates_apply(templates.get(), inputs).prompt.str(), true, true));
++        }
++    }
++    if (prompts.empty()) {
++        LOG_ERR("%s: no questions (-f FILE)\n", __func__);
++        return 1;
++    }
++
++    // the answers with the model's own choices
++    std::vector<std::vector<step>> answers(prompts.size());
++    for (size_t q = 0; q < prompts.size(); q++) {
++        std::mt19937 rng((uint32_t) (1000 + q));
++        double ms = 0, bytes = 0;
++        std::string text;
++        const bool ok = play(ctx, prompts[q], [&](int i, const float * logits) -> llama_token {
++            const std::vector<float> lp = log_softmax(logits, n_vocab);
++            step s;
++            s.id.resize(n_vocab);
++            std::iota(s.id.begin(), s.id.end(), 0);
++            std::partial_sort(s.id.begin(), s.id.begin() + n_top, s.id.end(), [&](int a, int b) { return lp[a] != lp[b] ? lp[a] > lp[b] : a < b; });
++            s.id.resize(n_top);
++            double sum = 0;
++            for (const llama_token t : s.id) {
++                s.lp.push_back(lp[t]);
++                sum += std::exp(lp[t]);
++            }
++            s.rest = std::max(0.0, 1 - sum);
++            double at = std::uniform_real_distribution<double>(0, sum)(rng);
++            s.token = s.id.back();
++            for (int k = 0; k < n_top; k++) {
++                at -= std::exp(s.lp[k]);
++                if (at <= 0) {
++                    s.token = s.id[k];
++                    break;
++                }
++            }
++            if (i >= n_answer || llama_vocab_is_eog(vocab, s.token)) {
++                return -1;
++            }
++            if (llama_vocab_type(vocab) != LLAMA_VOCAB_TYPE_NONE) {
++                text += common_token_to_piece(ctx, s.token);
++            }
++            answers[q].push_back(std::move(s));
++            return answers[q].back().token;
++        }, ms, bytes);
++        if (!ok) {
++            LOG_ERR("%s: failed at question %zu\n", __func__, q);
++            return 1;
++        }
++        std::replace(text.begin(), text.end(), '\n', ' ');
++        printf("question %zu: %zu + %zu tokens, %.2f tokens a second, %.0f MB read a token: %.160s\n", q + 1, prompts[q].size(), answers[q].size(),
++            1e3*answers[q].size()/std::max(1e-9, ms), bytes/1e6/std::max<size_t>(1, answers[q].size()), text.c_str());
++        fflush(stdout);
++    }
++
++    FILE * out = getenv("EXPERTS_PRIOR_OUT") ? fopen(getenv("EXPERTS_PRIOR_OUT"), "w") : nullptr;
++    printf("\n%9s %10s %10s %10s %10s %10s %14s %12s\n", "strength", "tokens/s", "MB read", "KL mean", "KL middle", "KL 99 %", "other first", "nll - own");
++    for (size_t k = 0; k < strengths.size(); k++) {
++        char value[32];
++        snprintf(value, sizeof(value), "%g", strengths[k]);
++        setenv("GGML_EXPERTS_TIER_PRIOR", value, 1);
++        result r;
++        for (size_t q = 0; q < prompts.size(); q++) {
++            const std::vector<step> & a = answers[q];
++            const bool ok = play(ctx, prompts[q], [&](int i, const float * logits) -> llama_token {
++                if (i >= (int) a.size()) {
++                    return -1;
++                }
++                // (the probabilities before the first token come from the prompt, which is always computed with the own choices)
++                if (i > 0) {
++                    const std::vector<float> lp = log_softmax(logits, n_vocab);
++                    double kl = 0, sum = 0;
++                    for (int j = 0; j < n_top; j++) {
++                        const double p = std::exp(a[i].lp[j]);
++                        kl  += p*(a[i].lp[j] - lp[a[i].id[j]]);
++                        sum += std::exp(lp[a[i].id[j]]);
++                    }
++                    if (a[i].rest > 1e-12) {
++                        kl += a[i].rest*std::log(a[i].rest/std::max(1e-12, 1 - sum));
++                    }
++                    const llama_token first = (llama_token) (std::max_element(lp.begin(), lp.end()) - lp.begin());
++                    const auto own = std::find(a[i].id.begin(), a[i].id.end(), a[i].token) - a[i].id.begin();
++                    r.kl.push_back(kl);
++                    r.other     += first != a[i].id[0];
++                    r.nll       -= lp[a[i].token];
++                    r.nll_first -= a[i].lp[own];
++                    if (out) {
++                        fprintf(out, "%g %zu %d %.6g %d %.5f %.5f\n", strengths[k], q + 1, i, kl, first == a[i].id[0], lp[a[i].token], a[i].lp[own]);
++                    }
++                }
++                return a[i].token;
++            }, r.ms, r.bytes);
++            if (!ok) {
++                LOG_ERR("%s: failed at question %zu\n", __func__, q);
++                return 1;
++            }
++            r.tokens += (long) a.size();
++        }
++        std::sort(r.kl.begin(), r.kl.end());
++        const double n = std::max<double>(1, r.kl.size());
++        printf("%9s %10.2f %10.1f %10.5f %10.5f %10.4f %13.2f%% %12.5f\n", value, 1e3*r.tokens/r.ms, r.bytes/1e6/r.tokens,
++            std::accumulate(r.kl.begin(), r.kl.end(), 0.0)/n, r.kl.empty() ? 0 : r.kl[r.kl.size()/2], r.kl.empty() ? 0 : r.kl[(size_t) (0.99*(r.kl.size() - 1))],
++            100.0*r.other/n, (r.nll - r.nll_first)/n);
++        fflush(stdout);
++    }
++    if (out) {
++        fclose(out);
++    }
++    printf("PRIOR_DONE\n");
++    llama_backend_free();
++    return 0;
++}
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index b38910c..2b794ac 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -7,6 +7,8 @@
+ #include "llama-cparams.h"
+ #include "llama-sampler.h"
+ 
++#include "ggml-cpu.h"
++
+ #include "llama-kv-cache.h"
+ #include "llama-kv-cache-iswa.h"
+ #include "llama-kv-cache-dsa.h"
+@@ -19,6 +21,7 @@
+ 
+ #include <cassert>
+ #include <cmath>
++#include <cstdlib>
+ #include <algorithm>
+ #include <array>
+ #include <cstring>
+@@ -400,6 +403,47 @@ bool llm_graph_input_out_ids::can_reuse(const llm_graph_params & params) {
+     return res;
+ }
+ 
++void llm_graph_input_moe_prior::set_input(const llama_ubatch * ubatch) {
++    // read each time: a tool compares several strengths with one loaded model
++    const char * e = getenv("GGML_EXPERTS_TIER_PRIOR");
++    const float  d = e && ubatch->n_tokens == 1 ? (float) atof(e) : 0.0f;
++
++    const int64_t n_expert = prior->ne[0];
++
++    std::vector<float> data(ggml_nelements(prior), 1.0f);
++
++    if (d > 0.0f) {
++        std::vector<uint8_t> lo(n_expert), hi(n_expert);
++        for (auto & [il, parts] : layers) {
++            for (auto & p : parts) {
++                if (p.tier && p.map_lo.empty()) {
++                    for (const auto & [map, rows] : { std::pair { p.tier->map_lo, &p.map_lo }, std::pair { p.tier->map_hi, &p.map_hi } }) {
++                        GGML_ASSERT(map->type == GGML_TYPE_F32 && ggml_nelements(map) == n_expert);
++                        rows->resize(n_expert);
++                        ggml_backend_tensor_get(map, rows->data(), 0, ggml_nbytes(map));
++                    }
++                }
++                const bool known_lo = ggml_cpu_experts_there(p.lo, lo.data());
++                const bool known_hi = p.tier && ggml_cpu_experts_there(p.tier->hi, hi.data());
++                for (int64_t i = 0; i < n_expert; ++i) {
++                    const int row_lo = p.tier ? (int) p.map_lo[i] : (int) i;
++                    const int row_hi = p.tier ? (int) p.map_hi[i] : -1;
++                    if ((row_lo >= 0 && known_lo && !lo[row_lo]) || (row_hi >= 0 && known_hi && !hi[row_hi])) {
++                        data[il*n_expert + i] = 1.0f - d;
++                    }
++                }
++            }
++        }
++    }
++
++    ggml_backend_tensor_set(prior, data.data(), 0, ggml_nbytes(prior));
++}
++
++bool llm_graph_input_moe_prior::can_reuse(const llm_graph_params & params) {
++    GGML_UNUSED(params);
++    return true;
++}
++
+ void llm_graph_input_moe_ids::set_input(const llama_ubatch * ubatch) {
+     GGML_ASSERT(ggml_backend_buffer_is_host(ids->buffer));
+ 
+@@ -1636,6 +1680,7 @@ void llm_graph_result::reset() {
+     t_candidates.clear();
+     t_sampling_all.clear();
+     t_moe_ids.clear();
++    inp_moe_prior = nullptr;
+ 
+     params = {};
+ 
+@@ -2607,6 +2652,14 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+         cb(selection_probs, "ffn_moe_probs_biased", il);
+     }
+ 
++    // an experiment: an expert that is not in memory has to be better than one that is
++    if (selected_experts_in == nullptr) {
++        if (ggml_tensor * prior = build_inp_moe_prior(il, n_expert, { up_exps, gate_exps, down_exps, gate_up_exps })) {
++            selection_probs = ggml_mul(ctx0, selection_probs, prior);
++            cb(selection_probs, "ffn_moe_probs_prior", il);
++        }
++    }
++
+     // select top n_group_used expert groups
+     // https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/e815299b0bcbac849fa540c768ef21845365c9eb/modeling_deepseek.py#L440-L457
+     if (hparams.n_expert_groups > 1 && n_tokens > 0) {
+@@ -3226,6 +3279,40 @@ ggml_tensor * llm_graph_context::build_inp_cls() const {
+     return cur;
+ }
+ 
++ggml_tensor * llm_graph_context::build_inp_moe_prior(int il, int64_t n_expert, std::initializer_list<const ggml_tensor *> stacks) const {
++    static const bool on = getenv("GGML_EXPERTS_TIER_PRIOR") != nullptr;
++    if (!on || !tiers || il < 0) {
++        return nullptr;
++    }
++
++    std::vector<llm_graph_input_moe_prior::part> parts;
++    for (const ggml_tensor * w : stacks) {
++        if (w == nullptr || w->ne[2] == 0 || !llm_in_system_memory(w)) {
++            continue;
++        }
++        llm_graph_input_moe_prior::part p;
++        p.lo   = w;
++        p.tier = tiers->find(w);
++        parts.push_back(std::move(p));
++    }
++    if (parts.empty()) {
++        return nullptr;
++    }
++
++    if (res->inp_moe_prior == nullptr) {
++        auto inp = std::make_unique<llm_graph_input_moe_prior>(tiers);
++        inp->prior = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_expert, n_layer);
++        ggml_set_input(inp->prior);
++        cb(inp->prior, "inp_moe_prior", -1);
++        res->inp_moe_prior = (llm_graph_input_moe_prior *) res->add_input(std::move(inp));
++    }
++    auto * inp = res->inp_moe_prior;
++    GGML_ASSERT(inp->prior->ne[0] == n_expert && il < inp->prior->ne[1]);
++    inp->layers[il] = std::move(parts);
++
++    return ggml_view_1d(ctx0, inp->prior, n_expert, il*inp->prior->nb[1]);
++}
++
+ ggml_tensor * llm_graph_context::build_inp_moe_ids(int64_t n_used, int64_t n_rows) const {
+     auto & ts = res->t_moe_ids;
+ 
+diff --git a/src/llama-graph.h b/src/llama-graph.h
+index 122d487..1fb77c8 100644
+--- a/src/llama-graph.h
++++ b/src/llama-graph.h
+@@ -23,6 +23,7 @@ struct llama_model;
+ struct llama_prec_policy;
+ struct llama_hadamard;
+ struct llama_hadamard_transform;
++struct llama_tier_stack;
+ struct llama_tier_stacks;
+ 
+ class llama_moe_cache;
+@@ -285,6 +286,32 @@ public:
+     const int64_t n_expert;
+ };
+ 
++// an experiment (ggml-cpu/experts-tier.h): experts that are in memory are preferred where the router's choice is close. With
++// GGML_EXPERTS_TIER_PRIOR=0.1 an expert that is away needs a score of 1/(1 - 0.1) times that of one which is there to be chosen. The
++// weights of the chosen ones stay as the router gives them. Single tokens only: a prompt is computed as without it.
++class llm_graph_input_moe_prior : public llm_graph_input_i {
++public:
++    llm_graph_input_moe_prior(const llama_tier_stacks * tiers) : tiers(tiers) {}
++    virtual ~llm_graph_input_moe_prior() = default;
++
++    void set_input(const llama_ubatch * ubatch) override;
++
++    bool can_reuse(const llm_graph_params & params) override;
++
++    ggml_tensor * prior = nullptr; // F32 [n_expert, n_layer]
++
++    const llama_tier_stacks * tiers;
++
++    // the stacks of each layer (up, gate, down), and for each expert its rows in them
++    struct part {
++        const ggml_tensor *        lo   = nullptr;
++        const llama_tier_stack *   tier = nullptr;
++        std::vector<float>         map_lo; // read with the first token
++        std::vector<float>         map_hi;
++    };
++    std::map<int, std::vector<part>> layers;
++};
++
+ // max number of spans pooled in one ubatch
+ #define LLAMA_MAX_POOL_SPANS 64
+ 
+@@ -1077,6 +1104,8 @@ public:
+     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
+     std::vector<ggml_tensor *> t_moe_ids;
+ 
++    llm_graph_input_moe_prior * inp_moe_prior = nullptr;
++
+     std::vector<llm_graph_input_ptr> inputs;
+     std::vector<llm_graph_fused_node> fused_nodes;
+ 
+@@ -1381,6 +1410,9 @@ struct llm_graph_context {
+     ggml_tensor * build_inp_cls() const;
+     ggml_tensor * build_inp_moe_ids(int64_t n_used, int64_t n_rows) const;
+ 
++    // for each expert of the layer the factor for its score, F32 [n_expert]; nullptr: the choice stays as it is
++    ggml_tensor * build_inp_moe_prior(int il, int64_t n_expert, std::initializer_list<const ggml_tensor *> stacks) const;
++
+     ggml_tensor * build_inp_cross_embd() const;
+     ggml_tensor * build_inp_pos_bucket_enc() const;
+     ggml_tensor * build_inp_pos_bucket_dec() const;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index c2232b6..a2c58ef 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -422,6 +422,9 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
+     add_executable(experts-guess ../scripts/experts-tier/guess.cpp) # a tool, not a test
+     target_link_libraries(experts-guess PRIVATE llama-common)
+     target_compile_features(experts-guess PRIVATE cxx_std_17)
++    add_executable(experts-prior ../scripts/experts-tier/prior.cpp) # a tool, not a test
++    target_link_libraries(experts-prior PRIVATE llama-common)
++    target_compile_features(experts-prior PRIVATE cxx_std_17)
+     llama_build_and_test(test-quantize-perf.cpp  LABEL "main behavior backend"  LINK ggml)
+     llama_build_and_test(test-rope.cpp  LABEL "main behavior backend"  LINK ggml)
+     llama_build_and_test(test-col2im-1d.cpp  LABEL "main behavior backend"  LINK ggml)
