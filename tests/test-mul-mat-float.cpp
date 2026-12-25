@@ -147,16 +147,6 @@ static bool column_alone_by_rows() {
 #endif
 }
 
-// Whether the promise for one column holds wherever the columns of a stack lie. On Arm the matrix kernel takes one column
-// only where they lie one behind the other.
-static bool column_anywhere() {
-#if defined(__x86_64__) || defined(_M_X64)
-    return true;
-#else
-    return false;
-#endif
-}
-
 static void set_weight(ggml_tensor * w, int64_t i, float v) {
     switch (w->type) {
         case GGML_TYPE_F32:  ((float *)       w->data)[i] = v;                    break;
@@ -400,7 +390,7 @@ static void run_shape(ggml_type type, const shape & s, value_mode values) {
         }
     }
     for (int64_t n : STACK_COLS) {
-        for (int layout = 0; layout < (n > 1 || column_anywhere() ? 6 : 4); layout++) {
+        for (int layout = 0; layout < 6; layout++) {
             const bool one_weight = layout & 1;
             const bool apart      = layout & 2;
             const bool room       = layout & 4;

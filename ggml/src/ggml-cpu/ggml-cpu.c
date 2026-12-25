@@ -1478,11 +1478,14 @@ void ggml_compute_forward_mul_mat(
 
     const bool src1_cont = ggml_is_contiguous(src1);
 
+    // fork: a single column is contiguous wherever the next matrix's column is
+    const bool src1_cols = src1_cont || ne11 == 1;
+
 #if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
     // fork: by weight type
-    if (!params->use_ref && src1_cont && ggml_mul_mat_takes_sgemm(src0->type)) {
+    if (!params->use_ref && src1_cols && ggml_mul_mat_takes_sgemm(src0->type)) {
 #else
-    if (!params->use_ref && src1_cont) {
+    if (!params->use_ref && src1_cols) {
 #endif
         for (int64_t i13 = 0; i13 < ne13; i13++)
             for (int64_t i12 = 0; i12 < ne12; i12++)
