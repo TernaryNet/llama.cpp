@@ -1,7 +1,8 @@
 # model.ps1: T-Qwen4 on this machine with four builds of the programs, tokens a second in turns, and where the time goes
 #   ./base and ./next: two trees. base_msvc, next_msvc: with Visual Studio's own compiler as docs/build.md has it; next_noomp: the same without OpenMP;
-#   next_clang: with clang and LLVM's OpenMP, also from docs/build.md. Every build has the clock of bench/prof.patch, which GGML_FORK_PROF turns on
-param([int] $rounds = 3)
+#   next_clang: with clang and LLVM's OpenMP, also from docs/build.md; next_own: without OpenMP and with bench/own.patch (threads that wait read, and pause).
+#   Every build has the clock of bench/prof.patch, which GGML_FORK_PROF turns on
+param([string] $only = '', [int] $rounds = 3)
 $n = [int] $env:NUMBER_OF_PROCESSORS
 $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
 $os = Get-CimInstance Win32_OperatingSystem
@@ -16,7 +17,7 @@ $from = 'https://huggingface.co/TernaryNet/T-Qwen4-35B-A3B-GGUF/resolve/abeb088e
 $room = @{}; foreach ($d in $drives) { $room[$d.Name] = $d.Free/1GB - $(if ($PWD.Path.StartsWith("$($d.Name):")) { 4 } else { 1 }) }
 function drive([double] $gb) { $d = $room.Keys | Sort-Object { $room[$_] } -Descending | Select-Object -First 1; if ($room[$d] -lt $gb) { return $null }; $room[$d] -= $gb; New-Item -ItemType Directory -Force "$d`:\model" > $null; "$d`:\model" }
 $at = @{}
-foreach ($f in @('ple.gguf', 'T-Qwen4-35B-A3B-engram-IQ4_NL.gguf', 10.8), @('model.gguf', 'T-Qwen4-35B-A3B-8.9GB-00001-of-00002.gguf', 9.5)) {
+foreach ($f in @('ple.gguf', 'T-Qwen4-35B-A3B-8.9GB-00002-of-00002.gguf', 20.5), @('model.gguf', 'T-Qwen4-35B-A3B-8.9GB-00001-of-00002.gguf', 9.5)) {
     $d = drive $f[2]
     if (-not $d) { Write-Output '!! not enough room for the model'; exit 1 }
     $at[$f[0]] = @{ path = "$d\$($f[0])"; url = "$from/$($f[1])" }
@@ -24,7 +25,10 @@ foreach ($f in @('ple.gguf', 'T-Qwen4-35B-A3B-engram-IQ4_NL.gguf', 10.8), @('mod
 $t0 = Get-Date
 $get = foreach ($f in $at.Values) { Start-Process curl.exe -ArgumentList '-sSfL', '--retry', '3', '-o', $f.path, $f.url -NoNewWindow -PassThru }
 
-foreach ($t in 'base', 'next') {
+git -C next worktree add -q "$PWD/own" HEAD
+git -C own apply "$PWD/kit/bench/own.patch"
+if ($LASTEXITCODE -ne 0) { Write-Output '!! own.patch does not fit'; exit 1 }
+foreach ($t in 'base', 'next', 'own') {
     git -C $t apply "$PWD/kit/bench/prof.patch"
     if ($LASTEXITCODE -ne 0) { Write-Output "!! the clock does not fit $t"; exit 1 }
     $c = "$t/ggml/src/ggml-cpu/ggml-cpu.c"
@@ -37,10 +41,12 @@ $builds = [ordered] @{
     base_msvc  = @('-S', 'base')
     next_msvc  = @('-S', 'next')
     next_noomp = @('-S', 'next', '-DGGML_OPENMP=OFF')
+    next_own   = @('-S', 'own', '-DGGML_OPENMP=OFF')
     next_clang = @('-S', 'next', '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_TOOLCHAIN_FILE=$PWD/next/cmake/x64-windows-llvm.cmake", '-DGGML_OPENMP_FETCH=ON')
 }
+if ($only) { foreach ($b in @($builds.Keys)) { if ($only.Split(' ') -notcontains $b) { $builds.Remove($b) } } }
 $bench = @{}
-foreach ($b in $builds.Keys) {
+foreach ($b in @($builds.Keys)) {
     $s = Get-Date
     $a = $builds[$b]
     if ($b -eq 'next_clang') {
