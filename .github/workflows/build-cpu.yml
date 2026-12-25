@@ -86,6 +86,36 @@ jobs:
         shell: pwsh
         run: ./kit/bench/full.ps1 "${{ matrix.set.name }}"
 
+  speed_of:
+    if: ${{ inputs.script == 'speed_of' }}
+    name: products of ${{ matrix.set.name }} ${{ matrix.n }}
+    runs-on: windows-2025
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        set: ${{ fromJSON(inputs.trees) }}
+        n: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: kit
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.set.base }}
+          path: src
+          fetch-depth: 0
+      - name: Merge the ready pull requests
+        shell: bash
+        run: |
+          cd src
+          git config user.name scratch && git config user.email scratch@localhost
+          for p in ${{ matrix.set.pulls }}; do git fetch -q origin pull/$p/head && git merge -q --no-edit -m "with #$p" FETCH_HEAD || exit 1; done
+          git log --oneline -20 --first-parent
+      - name: Build and time
+        shell: pwsh
+        run: ./kit/bench/speed_of.ps1 "${{ matrix.set.types }}"
+
   cards:
     if: ${{ inputs.script == 'cards' }}
     name: ${{ matrix.set.name }}, ${{ matrix.kind }}
@@ -168,7 +198,7 @@ jobs:
         run: ./kit/bench/queue.ps1 ${{ matrix.tree }} ${{ matrix.build }}
 
   msvc:
-    if: ${{ inputs.script != 'full' && inputs.script != 'threads' && inputs.script != 'queue' && inputs.script != 'ready' && inputs.script != 'cards' && inputs.script != 'whole' }}
+    if: ${{ inputs.script != 'full' && inputs.script != 'threads' && inputs.script != 'queue' && inputs.script != 'ready' && inputs.script != 'cards' && inputs.script != 'whole' && inputs.script != 'speed_of' }}
     name: ${{ inputs.script }} ${{ matrix.n }}
     runs-on: windows-2025
     timeout-minutes: 120

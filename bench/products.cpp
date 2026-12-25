@@ -12,6 +12,10 @@
 #include <random>
 #include <vector>
 
+#if !defined(TYPES)
+#define TYPES GGML_TYPE_T3_2, GGML_TYPE_T3_3, GGML_TYPE_U27_1, GGML_TYPE_U81_1, GGML_TYPE_P5_1
+#endif
+
 int main(int argc, char ** argv) {
     const int n_threads = argc > 1 ? atoi(argv[1]) : 4;
     ggml_backend_t be = ggml_backend_cpu_init();
@@ -29,7 +33,7 @@ int main(int argc, char ** argv) {
         }
     }
     const int64_t K = 2048, M = 2048;
-    for (ggml_type type : { GGML_TYPE_T3_2, GGML_TYPE_T3_3, GGML_TYPE_U27_1, GGML_TYPE_U81_1, GGML_TYPE_P5_1 }) {
+    for (ggml_type type : { TYPES }) {
         ggml_init_params ip = { 16*ggml_tensor_overhead() + 2*ggml_graph_overhead(), nullptr, true };
         ggml_context * cw = ggml_init(ip);
         ggml_tensor * w = ggml_new_tensor_2d(cw, type, K, M);
