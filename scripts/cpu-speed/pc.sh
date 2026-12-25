@@ -48,6 +48,8 @@
 #      at a time (rollback.cpp) with f0 and f1; about 15 minutes, STEPS="F"
 #   J. T-NemoChonk-Nano (MODEL_N, 21 GB), repacked, a prompt of 512 tokens and 64 generated ones: n0, nc; about 10 minutes, STEPS="J"
 #   O. a model without GATED_DELTA_NET, Qwen3-4B in Q8_0, 64 generated tokens: d0, dc; about 5 minutes, STEPS="O"
+#   S. GATED_DELTA_NET by itself (delta.cpp) with dc: clock cycles for a row of the state and a token, near and far from the memory, with one thread and one a large core, bound to them, also with huge pages; and with a thread on
+#      every core; 1 minute, no model, STEPS="S"
 #   T. how many threads to take where there are two kinds of cores: T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones from one thread a large core to all hardware threads, alone on the machine and beside two
 #      programs that keep two processors busy: base and all, the threads waiting awake for each other (GOMP_SPINCOUNT=300000); about 10 minutes, STEPS="T"
 #   N. the number of threads that base and thr choose by themselves, and T-Qwen4 with it; about 5 minutes, STEPS="N"
@@ -164,6 +166,7 @@ has I && want="$want d0 dc"
 has F && want="$want f0 f1 fx"
 has J && want="$want n0 nc"
 has O && want="$want d0 dc"
+has S && want="$want dc"
 has G && want="$want bar own"
 has X && want="$want noomp bar own"
 has N && want="$want thr"
@@ -486,6 +489,14 @@ step_O() {
     for r in $(rounds 8); do for x in $(order "$r" d0 dc); do turn O "$r" "$x" "$TWO" "$MODEL_8" --repack 0 -p 0 -n 64 -r 1; done; done
     table O d0 dc
 }
+step_S() {
+    local b=$W/dc/build/bin
+    log ""; log "== S. GATED_DELTA_NET by itself (delta.cpp)"
+    g++ -std=c++17 -O2 -I"$W/dc/ggml/include" "$HERE/delta.cpp" -o "$W/delta" -L"$b" -lggml -lggml-cpu -lggml-base 2> "$OUT/logs/delta.log" || { bad "delta.cpp: $(grep -m 1 error "$OUT/logs/delta.log" | cut -c1-200)"; return; }
+    log "bound to processors $CPUS_HERE"; LD_LIBRARY_PATH=$b GOMP_SPINCOUNT=300000 timeout 200 taskset -c "$CPUS_HERE" "$W/delta" "1,$ONE" 2>&1 | tee -a "$T"
+    log "the same with huge pages"; LD_LIBRARY_PATH=$b GOMP_SPINCOUNT=300000 GLIBC_TUNABLES=glibc.malloc.hugetlb=1 timeout 200 taskset -c "$CPUS_HERE" "$W/delta" "1,$ONE" 2>&1 | tee -a "$T"
+    [ "$CORES" = "$ONE" ] || { log "not bound"; LD_LIBRARY_PATH=$b GOMP_SPINCOUNT=300000 timeout 200 "$W/delta" "$CORES" 2>&1 | tee -a "$T"; }
+}
 step_T() {
     local r x a b th
     th=$( { echo "$ONE"; seq $((ONE + 4)) 4 "$CORES"; echo "$CORES"; echo "$NP"; } | awk -v n="$NP" '$1 <= n' | sort -un | paste -sd,)
@@ -539,7 +550,7 @@ for s in $STEPS; do
     case $s in
         K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q|J|O) step_$s ;;
-        M) step_M ;;
+        M|S) step_$s ;;
         *) bad "no step $s" ;;
     esac
     log "-- step $s ended $(date -u +%T); $(uptime | sed 's/.*load/load/')"
