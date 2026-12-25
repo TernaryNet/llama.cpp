@@ -2,10 +2,21 @@
 
 // An experiment, not a feature: packed experts of a model file that is larger than the RAM, computed on the processor.
 // With GGML_EXPERTS_TIER_MIB=N the packed expert tensors are not loaded. When a product needs an expert that is not there, it
-// is read from the model file around Linux's file cache (O_DIRECT, several reads at a time), packed, and kept in one of the
-// slots of N MiB of large memory pages; the expert that was not used for the longest time gives its slot away. In answers the
-// experts that are there are computed while threads of their own read the missing ones; a long prompt waits for its reads.
-// Linux only. Included by repack-fork.cpp.
+// is read from the model file around Linux's file cache (O_DIRECT, several reads at a time), packed, and kept in N MiB of
+// large memory pages; the experts that were not used for the longest time give their room away. The experts that are there are
+// computed while threads of their own read the missing ones. Linux only. Included by repack-fork.cpp.
+//
+// Switches, for comparisons with one build:
+//   GGML_EXPERTS_TIER_ORDER=1   one order of last use for the experts of all tensors, which share blocks of memory (default)
+//                          =0   a fixed share of the memory for each size of expert, with an order of its own
+//   GGML_EXPERTS_TIER_EARLY=1   the choices for all products of a layer are computed before the first of them, so that all
+//                               parts of a missing expert are asked for at once: in src/llama-graph.cpp (default)
+//                          =0   each product's choice just before the product
+//   GGML_EXPERTS_TIER_PROMPT=1  a long prompt computes with what is there while the rest is read and packed (default)
+//                           =0  it waits for the reads of a product, then for the packing, and computes then
+//   GGML_EXPERTS_TIER_OVERLAP=0 answers wait for their reads as well
+//   GGML_EXPERTS_TIER_AHEAD=0   no requests for later products
+//   GGML_EXPERTS_TIER_IO=N, _CHUNK_KIB=N   threads that read, and the bytes of one read
 
 #include "ggml.h"
 #include "ggml-impl.h"
@@ -19,18 +30,23 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <fcntl.h>
-#include <immintrin.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
 
 extern "C" const struct ggml_cgraph * ggml_threadpool_graph(const struct ggml_threadpool * tp);
 
@@ -38,115 +54,115 @@ namespace ggml::cpu::experts_tier {
 
 using pack_fn = std::function<void(const uint8_t * src, uint8_t * dst, int64_t nrows)>;
 
-struct slot_info {
-    int32_t  tensor = -1;
-    int32_t  expert = -1;
-    int32_t  prev   = -1;
-    int32_t  next   = -1;
-    uint64_t round  = 0; // the last round of requests that needs it
-    bool     fresh  = false; // read ahead of its product, which has not asked yet
-    int32_t  coming = -1;    // the entry of T.coming while it is read and packed
-};
+static constexpr int     WAVE        = 32;   // experts that are read and packed in one go where a product waits for its reads
+static constexpr int     STAGES      = 48;   // experts that are read or packed at the same time otherwise
+static constexpr size_t  BLOCK       = 4096; // direct reads start and end at multiples of this
+static constexpr int64_t GROUP_ROWS  = 16;   // rows that are packed together
+static constexpr int64_t PACK_GROUPS = 8;    // groups that one thread packs at a time
 
-// the slots for experts of one size, in order of their last use
-struct pool {
-    size_t                 size  = 0; // one expert
-    uint64_t               total = 0; // all experts of this size
-    uint8_t *              base  = nullptr;
-    std::vector<slot_info> slots;
-    int32_t                head  = -1; // used last
-    int32_t                tail  = -1;
-    int32_t                n     = 0;  // slots in use
-    int32_t                scan  = -1; // where the search for a slot goes on in this round
-    uint64_t               scan_round = 0;
-
-    void unlink(int32_t s) {
-        slot_info & i = slots[s];
-        (i.prev >= 0 ? slots[i.prev].next : head) = i.next;
-        (i.next >= 0 ? slots[i.next].prev : tail) = i.prev;
-    }
-    void to_front(int32_t s) {
-        slots[s].prev = -1;
-        slots[s].next = head;
-        (head >= 0 ? slots[head].prev : tail) = s;
-        head = s;
-    }
-    void to_back(int32_t s) {
-        slots[s].next = -1;
-        slots[s].prev = tail;
-        (tail >= 0 ? slots[tail].next : head) = s;
-        tail = s;
-    }
-};
-
+// the experts of one tensor
 struct tensor_info {
-    int                  fd   = -1;
-    uint64_t             offs = 0; // of the tensor's data in the model file
-    size_t               size = 0; // one expert
-    size_t               row  = 0;
-    int64_t              rows = 0;
+    int                  fd        = -1;
+    uint64_t             offs      = 0; // of the tensor's data in the model file
+    size_t               size      = 0; // one expert
+    size_t               group     = 0; // GROUP_ROWS rows, packed or not
+    int64_t              groups    = 0; // of one expert
+    int64_t              n_expert  = 0;
     pack_fn              pack;
-    int                  ipool = -1;
-    std::vector<int32_t> slot;
+    int32_t              first     = 0; // its first expert in tier::entries
+    int                  istore    = 0;
+    int64_t              per_block = 0; // groups in one block of memory
+    int64_t              n_blocks  = 0; // blocks of one expert
+    std::vector<int32_t> blocks;        // [n_expert][n_blocks]
 };
 
-struct read_job { int fd; uint64_t offs; size_t size; uint8_t * dst; std::atomic<int> * left; };
-struct pack_job { const tensor_info * t; const uint8_t * src; uint8_t * dst; int64_t rows; };
-
-// an expert on its way into its slot
-struct arrival {
-    bool              busy = false;
-    int32_t           ipool = -1;
-    int32_t           slot  = -1;
-    uint8_t *         stage = nullptr;
-    pack_job          pack {};
-    int               n_pack = 0;
-    std::atomic<int>  reads_left { 0 };
-    std::atomic<int>  next_pack { 0 };
-    std::atomic<int>  packs_left { 0 };
+// one expert of one tensor
+struct entry {
+    int32_t  tensor = -1;
+    int32_t  prev   = -1;    // in the order of last use, if it is not away
+    int32_t  next   = -1;
+    uint64_t round  = 0;     // the last round of requests whose product needs it
+    uint64_t later  = 0;     // the last round that knew a later product which needs it
+    bool     fresh  = false; // read ahead of its product, which has not asked yet
 };
 
-// threads that only read
-struct reader {
-    std::mutex              m;
-    std::condition_variable cv;
-    std::vector<read_job>   jobs;
-    size_t                  next = 0;
+enum : int8_t { AWAY, COMING, THERE };
+
+// memory in blocks of one size, and the experts that are in it in the order of their last use
+struct store {
+    size_t               block = 0;
+    int64_t              n     = 0;
+    uint64_t             total = 0; // bytes of all experts that are kept here
+    uint8_t *            base  = nullptr;
+    std::vector<int32_t> free;
+    int32_t              head  = -1; // used last
+    int32_t              tail  = -1;
+    int32_t              scan  = -1; // where the search for room goes on in this round
+    uint64_t             scan_round = 0;
+    bool                 scan_later = false; // the experts of later products have to give their room away, too
+};
+
+// memory for one expert as it is in the file, between its reads and its packing
+struct stage {
+    uint8_t *        mem = nullptr;
+    int32_t          id  = -1;      // in tier::entries
+    const uint8_t *  src = nullptr; // where in mem it begins
+    std::atomic<int> reads_left { 0 };
+    std::atomic<int> packs_left { 0 };
+};
+
+struct read_job { int fd; uint64_t offs; size_t size; uint8_t * dst; stage * st; };
+struct pack_job { const tensor_info * t; const uint8_t * src; uint8_t * dst; int64_t rows; stage * st; };
+
+// the experts on their way: threads that only read bring them into stages, the computing threads pack them from there
+struct arrivals {
+    std::mutex               read_m;
+    std::condition_variable  read_cv;
+    std::deque<int32_t>      wanted;   // in tier::entries, in the order of the requests
+    std::vector<read_job>    reads;    // the pieces of the one that is read now
+    size_t                   next = 0;
+    std::vector<stage *>     empty;
     std::vector<std::thread> threads;
-};
 
-static constexpr int    WAVE   = 32;   // experts read and packed in one go for a long prompt
-static constexpr int    COMING = 48;   // experts on their way at the same time in answers
-static constexpr size_t BLOCK  = 4096; // direct reads start and end at multiples of this
-static constexpr int64_t PACK_ROWS = 128;
+    std::mutex               pack_m;
+    std::deque<pack_job>     packs;
+    std::atomic<int>         n_packs { 0 };
+    std::atomic<int>         n_coming { 0 }; // experts that were asked for and are not there yet
+
+    stage                    stages[STAGES];
+};
 
 struct tier {
     std::unordered_map<const void *, int32_t> index; // by the tensor's (never touched) place in its buffer
     std::vector<std::unique_ptr<tensor_info>> tensors;
     std::unordered_map<std::string, int>      files;
-    std::vector<pool>                         pools;
+    std::vector<entry>                        entries;
+    std::unique_ptr<std::atomic<int8_t>[]>    state; // of each entry
+    std::vector<store>                        stores;
     bool                                      ready = false;
 
     // one round of requests, prepared by the first thread
-    std::vector<std::pair<int32_t, int32_t>> todo; // tensor, expert
-    size_t                                   pos   = 0;
-    size_t                                   n_own = 0; // the first ones are for the product that starts now
-    std::vector<read_job>                    reads;
-    std::vector<pack_job>                    packs;
-    std::atomic<int>                         next_read { 0 };
-    std::atomic<int>                         next_pack { 0 };
-    uint8_t *                                staging      = nullptr;
-    size_t                                   staging_size = 0;
-    uint64_t                                 round        = 0;
+    std::vector<int32_t>  todo; // the missing ones, in tier::entries
+    size_t                pos   = 0;
+    size_t                n_own = 0; // the first ones are for the product that starts now
+    // where a product waits for its reads
+    std::vector<read_job> reads;
+    std::vector<pack_job> packs;
+    std::atomic<int>      next_read { 0 };
+    std::atomic<int>      next_pack { 0 };
+    uint8_t *             staging      = nullptr;
+    size_t                staging_size = 0;
+    uint64_t              round        = 0;
 
     int64_t mib        = 0;
     int     io_threads = 8;
     size_t  chunk      = 256*1024;
+    bool    one_order  = true;
     bool    ahead      = true;
     bool    overlap    = true;
+    bool    prompt     = true;
 
-    arrival coming[COMING];
-    reader  io;
+    arrivals arr;
 
     // statistics
     uint64_t hits = 0, misses = 0, bytes = 0, waves = 0;
@@ -160,6 +176,14 @@ inline tier & get() {
 
 inline double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+inline void relax() {
+#if defined(__x86_64__)
+    _mm_pause();
+#elif defined(__aarch64__)
+    __asm__ volatile("yield");
+#endif
 }
 
 inline int64_t env(const char * name, int64_t def) {
@@ -213,26 +237,20 @@ inline bool add(const ggml_tensor * t, const void * data, pack_fn pack) {
         }
         T.files[path] = fd;
     }
+    GGML_ASSERT(!T.ready && t->ne[1] % GROUP_ROWS == 0);
     auto info = std::make_unique<tensor_info>();
-    info->fd   = T.files[path];
-    info->offs = offs;
-    info->size = t->nb[2];
-    info->row  = t->nb[1];
-    info->rows = t->ne[1];
-    info->pack = std::move(pack);
-    info->slot.assign(t->ne[2], -1);
-    for (size_t i = 0; i < T.pools.size(); i++) {
-        if (T.pools[i].size == info->size) {
-            info->ipool = (int) i;
-        }
-    }
-    if (info->ipool < 0) {
-        info->ipool = (int) T.pools.size();
-        T.pools.emplace_back();
-        T.pools.back().size = info->size;
-    }
-    T.pools[info->ipool].total += t->ne[2]*info->size;
-    T.index[t->data] = (int32_t) T.tensors.size();
+    info->fd       = T.files[path];
+    info->offs     = offs;
+    info->size     = t->nb[2];
+    info->group    = GROUP_ROWS*t->nb[1];
+    info->groups   = t->ne[1]/GROUP_ROWS;
+    info->n_expert = t->ne[2];
+    info->pack     = std::move(pack);
+    info->first    = (int32_t) T.entries.size();
+    entry x;
+    x.tensor = (int32_t) T.tensors.size();
+    T.entries.insert(T.entries.end(), t->ne[2], x);
+    T.index[t->data] = x.tensor;
     T.tensors.push_back(std::move(info));
     return true;
 }
@@ -246,9 +264,10 @@ inline const tensor_info * find(const ggml_tensor * t) {
     return it == T.index.end() ? nullptr : T.tensors[it->second].get();
 }
 
-inline const uint8_t * where(const tensor_info * t, int64_t e) {
-    const pool & p = get().pools[t->ipool];
-    return p.base + t->slot[e]*p.size;
+// group g of expert e, which is there
+inline uint8_t * where(const tensor_info * t, int64_t e, int64_t g) {
+    const store & s = get().stores[t->istore];
+    return s.base + (size_t) t->blocks[e*t->n_blocks + g/t->per_block]*s.block + (size_t) (g % t->per_block)*t->group;
 }
 
 inline uint8_t * map_large(size_t size) {
@@ -270,43 +289,165 @@ inline void read_one(const read_job & r) {
         done += n;
     }
     GGML_ASSERT(done + BLOCK > r.size && "experts tier: read error");
-    if (r.left) {
-        r.left->fetch_sub(1, std::memory_order_release);
-    }
 }
 
-inline void reader_loop() {
-    reader & io = get().io;
+// the reads of one expert, from the aligned block in front of it to the one behind it
+inline uint64_t add_reads(std::vector<read_job> & jobs, const tensor_info & t, int64_t e, uint8_t * mem, stage * st, const uint8_t ** src) {
+    const uint64_t beg  = t.offs + e*t.size;
+    const uint64_t from = beg & ~(uint64_t) (BLOCK - 1);
+    const uint64_t to   = GGML_PAD(beg + t.size, BLOCK);
+    for (uint64_t o = from; o < to; o += get().chunk) {
+        jobs.push_back({ t.fd, o, (size_t) std::min<uint64_t>(get().chunk, to - o), mem + (o - from), st });
+    }
+    *src = mem + (beg - from);
+    return to - from;
+}
+
+// the pieces in which an expert is packed into its blocks
+template <typename V>
+int add_packs(V & packs, const tensor_info & t, int64_t e, const uint8_t * src, stage * st) {
+    int n_pieces = 0;
+    for (int64_t g = 0; g < t.groups; n_pieces++) {
+        const int64_t n = std::min(std::min(PACK_GROUPS, t.groups - g), t.per_block - g % t.per_block);
+        packs.push_back({ &t, src + g*t.group, where(&t, e, g), n*GROUP_ROWS, st });
+        g += n;
+    }
+    return n_pieces;
+}
+
+// a thread that only reads: the pieces of the wanted experts one after the other, each expert into an empty stage
+[[noreturn]] inline void reader_loop() {
+    tier & T = get();
+    arrivals & A = T.arr;
     for (;;) {
         read_job job;
         {
-            std::unique_lock<std::mutex> lock(io.m);
-            io.cv.wait(lock, [&] { return io.next < io.jobs.size(); });
-            job = io.jobs[io.next++];
-            if (io.next == io.jobs.size()) {
-                io.jobs.clear();
-                io.next = 0;
+            std::unique_lock<std::mutex> lock(A.read_m);
+            A.read_cv.wait(lock, [&] { return A.next < A.reads.size() || (!A.wanted.empty() && !A.empty.empty()); });
+            if (A.next == A.reads.size()) {
+                stage * st = A.empty.back();
+                A.empty.pop_back();
+                st->id = A.wanted.front();
+                A.wanted.pop_front();
+                const tensor_info & t = *T.tensors[T.entries[st->id].tensor];
+                A.reads.clear();
+                A.next = 0;
+                add_reads(A.reads, t, st->id - t.first, st->mem, st, &st->src);
+                st->reads_left.store((int) A.reads.size(), std::memory_order_relaxed);
+                A.read_cv.notify_all();
             }
+            job = A.reads[A.next++];
         }
         read_one(job);
+        stage * st = job.st;
+        if (st->reads_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            const tensor_info & t = *T.tensors[T.entries[st->id].tensor];
+            std::lock_guard<std::mutex> lock(A.pack_m);
+            st->packs_left.store(add_packs(A.packs, t, st->id - t.first, st->src, st), std::memory_order_relaxed);
+            A.n_packs.store((int) A.packs.size(), std::memory_order_relaxed);
+        }
     }
+}
+
+// a computing thread packs a piece of an expert that has been read, if there is one
+inline bool help() {
+    tier & T = get();
+    arrivals & A = T.arr;
+    if (A.n_packs.load(std::memory_order_relaxed) <= 0) {
+        return false;
+    }
+    pack_job k;
+    {
+        std::lock_guard<std::mutex> lock(A.pack_m);
+        if (A.packs.empty()) {
+            return false;
+        }
+        k = A.packs.front();
+        A.packs.pop_front();
+        A.n_packs.store((int) A.packs.size(), std::memory_order_relaxed);
+    }
+    k.t->pack(k.src, k.dst, k.rows);
+    if (k.st->packs_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        T.state[k.st->id].store(THERE, std::memory_order_release);
+        A.n_coming.fetch_sub(1, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(A.read_m);
+            A.empty.push_back(k.st);
+        }
+        A.read_cv.notify_one();
+    }
+    return true;
+}
+
+// Experts lie in whole blocks and groups of rows in one block. Of all sizes the one that needs the least memory for all experts
+// of these tensors, and of several such sizes the largest.
+inline size_t block_size(const std::vector<const tensor_info *> & tensors) {
+    std::map<std::pair<size_t, int64_t>, int64_t> kinds; // bytes of a group, groups of an expert: how many experts
+    size_t most = 0;
+    for (const tensor_info * t : tensors) {
+        kinds[{ t->group, t->groups }] += t->n_expert;
+        most = std::max(most, t->size);
+    }
+    size_t   best  = 0;
+    uint64_t least = 0;
+    for (size_t b = GGML_PAD(most/16, 64); b <= GGML_PAD(most, 64); b += 64) {
+        uint64_t need = 0;
+        bool     fits = true;
+        for (const auto & [kind, n] : kinds) {
+            const int64_t per = b/kind.first;
+            fits = fits && per > 0;
+            need += per > 0 ? (uint64_t) n*((kind.second + per - 1)/per)*b : 0;
+        }
+        if (fits && (best == 0 || need <= least)) {
+            best  = b;
+            least = need;
+        }
+    }
+    return best;
 }
 
 inline void start() {
     tier & T = get();
+    T.one_order  = env("GGML_EXPERTS_TIER_ORDER", 1) != 0;
+    T.io_threads = (int) env("GGML_EXPERTS_TIER_IO", 8);
+    T.chunk      = GGML_PAD(env("GGML_EXPERTS_TIER_CHUNK_KIB", 256)*1024, BLOCK);
+    T.ahead      = env("GGML_EXPERTS_TIER_AHEAD", 1) != 0;
+    T.overlap    = env("GGML_EXPERTS_TIER_OVERLAP", 1) != 0;
+    T.prompt     = env("GGML_EXPERTS_TIER_PROMPT", 1) != 0;
+
+    // which experts share their memory
+    std::map<size_t, std::vector<const tensor_info *>> shares;
     uint64_t total = 0;
     size_t   most  = 0;
-    for (const pool & p : T.pools) {
-        total += p.total;
-        most = std::max(most, p.size);
+    for (const auto & t : T.tensors) {
+        shares[T.one_order ? 0 : t->size].push_back(t.get());
+        total += t->n_expert*t->size;
+        most   = std::max(most, t->size);
     }
-    for (pool & p : T.pools) {
-        const uint64_t part = std::min<uint64_t>(p.total, (uint64_t) ((double) T.mib*1024*1024*p.total/total));
-        p.slots.resize(part/p.size);
-        p.base = map_large(p.slots.size()*p.size);
-        fprintf(stderr, "experts tier: %zu slots of %.2f MiB for %.1f GiB of experts\n", p.slots.size(), p.size/1048576.0, p.total/1073741824.0);
+    for (const auto & [size, tensors] : shares) {
+        store s;
+        s.block = block_size(tensors);
+        uint64_t with_waste = 0;
+        for (const tensor_info * info : tensors) {
+            tensor_info & t = *T.tensors[T.entries[info->first].tensor];
+            t.istore    = (int) T.stores.size();
+            t.per_block = s.block/t.group;
+            t.n_blocks  = (t.groups + t.per_block - 1)/t.per_block;
+            t.blocks.assign(t.n_expert*t.n_blocks, -1);
+            s.total    += t.n_expert*t.size;
+            with_waste += t.n_expert*t.n_blocks*s.block;
+        }
+        const uint64_t part = std::min<uint64_t>(with_waste, (uint64_t) ((double) T.mib*1024*1024*s.total/total));
+        s.n    = part/s.block;
+        s.base = map_large(s.n*s.block);
+        for (int64_t i = s.n - 1; i >= 0; i--) {
+            s.free.push_back((int32_t) i);
+        }
+        fprintf(stderr, "experts tier: %lld blocks of %.2f MiB for %.1f GiB of experts, %.1f %% of a full memory unused\n",
+                (long long) s.n, s.block/1048576.0, s.total/1073741824.0, 100.0*(with_waste - s.total)/with_waste);
+        T.stores.push_back(std::move(s));
     }
-    // take the memory now, with several threads: later every first use of a slot would wait for Linux
+    // take the memory now, with several threads: later every first use of a block would wait for Linux
     {
         const double t0 = now();
         std::vector<std::thread> th;
@@ -314,21 +455,21 @@ inline void start() {
         for (int i = 0; i < 8; i++) {
             th.emplace_back([&] {
                 const size_t step = 256u << 20;
-                for (size_t j; (j = next.fetch_add(1)) < 1u << 20;) {
-                    size_t at = j*step;
-                    for (pool & p : T.pools) {
-                        const size_t size = p.slots.size()*p.size;
+                for (;;) {
+                    size_t at = next.fetch_add(1)*step;
+                    size_t k  = 0;
+                    for (; k < T.stores.size(); k++) {
+                        const size_t size = T.stores[k].n*T.stores[k].block;
                         if (at < size) {
                             for (size_t o = at; o < std::min(size, at + step); o += 4096) {
-                                p.base[o] = 0;
+                                T.stores[k].base[o] = 0;
                             }
-                            at = 0;
                             break;
                         }
                         at -= GGML_PAD(size, step);
-                        if (&p == &T.pools.back()) {
-                            return;
-                        }
+                    }
+                    if (k == T.stores.size()) {
+                        return;
                     }
                 }
             });
@@ -339,35 +480,63 @@ inline void start() {
         fprintf(stderr, "experts tier: memory taken in %.1f s\n", now() - t0);
     }
     T.staging_size = GGML_PAD(most, BLOCK) + 2*BLOCK;
-    T.staging      = map_large((WAVE + COMING)*T.staging_size); // of its own for each way: they can meet in one product
-    for (int i = 0; i < COMING; i++) {
-        T.coming[i].stage = T.staging + (WAVE + i)*T.staging_size;
+    if (!T.overlap || !T.prompt) {
+        T.staging = map_large(WAVE*T.staging_size);
     }
-    T.io_threads   = (int) env("GGML_EXPERTS_TIER_IO", 8);
-    T.chunk        = GGML_PAD(env("GGML_EXPERTS_TIER_CHUNK_KIB", 256)*1024, BLOCK);
-    T.ahead        = env("GGML_EXPERTS_TIER_AHEAD", 1) != 0;
-    T.overlap      = env("GGML_EXPERTS_TIER_OVERLAP", 1) != 0;
-    if (T.overlap) {
-        for (int i = 0; i < T.io_threads; i++) {
-            T.io.threads.emplace_back(reader_loop);
-            T.io.threads.back().detach();
+    if (T.overlap || T.prompt) {
+        uint8_t * mem = map_large(STAGES*T.staging_size);
+        for (int i = 0; i < STAGES; i++) {
+            T.arr.stages[i].mem = mem + i*T.staging_size;
+            T.arr.empty.push_back(&T.arr.stages[i]);
         }
+        for (int i = 0; i < T.io_threads; i++) {
+            T.arr.threads.emplace_back(reader_loop);
+            T.arr.threads.back().detach();
+        }
+    }
+    T.state.reset(new std::atomic<int8_t>[T.entries.size()]);
+    for (size_t i = 0; i < T.entries.size(); i++) {
+        T.state[i].store(AWAY, std::memory_order_relaxed);
     }
     T.last_s = now();
     T.ready = true;
 }
 
-// all experts that `op` chooses: there, or to be read. own: for the product that starts now, else for a later one
+// the order of last use
+
+inline void unlink(store & s, int32_t id) {
+    std::vector<entry> & E = get().entries;
+    (E[id].prev >= 0 ? E[E[id].prev].next : s.head) = E[id].next;
+    (E[id].next >= 0 ? E[E[id].next].prev : s.tail) = E[id].prev;
+}
+
+inline void to_front(store & s, int32_t id) {
+    std::vector<entry> & E = get().entries;
+    E[id].prev = -1;
+    E[id].next = s.head;
+    (s.head >= 0 ? E[s.head].prev : s.tail) = id;
+    s.head = id;
+}
+
+inline void to_back(store & s, int32_t id) {
+    std::vector<entry> & E = get().entries;
+    E[id].next = -1;
+    E[id].prev = s.tail;
+    (s.tail >= 0 ? E[s.tail].next : s.head) = id;
+    s.tail = id;
+}
+
+// all experts that `op` chooses: here or on their way, or to be read. own: for the product that starts now, else for a later one
 inline void request(const ggml_tensor * op, bool batch, bool own) {
     tier & T = get();
     auto it = T.index.find(op->src[0]->data);
     if (it == T.index.end()) {
         return;
     }
-    tensor_info & t = *T.tensors[it->second];
-    pool & p = T.pools[t.ipool];
+    const tensor_info & t = *T.tensors[it->second];
+    store & s = T.stores[t.istore];
     const ggml_tensor * ids = op->src[2];
-    std::vector<bool> seen(t.slot.size());
+    std::vector<bool> seen(t.n_expert);
     for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
         for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
             const int32_t e = *(const int32_t *) ((const char *) ids->data + i1*ids->nb[1] + i0*ids->nb[0]);
@@ -375,152 +544,146 @@ inline void request(const ggml_tensor * op, bool batch, bool own) {
                 continue;
             }
             seen[e] = true;
-            const int32_t s = t.slot[e];
-            if (s < 0) {
+            const int32_t id = t.first + e;
+            entry & x = T.entries[id];
+            (own ? x.round : x.later) = T.round;
+            if (T.state[id].load(std::memory_order_acquire) == AWAY) {
                 T.misses++;
-                T.todo.emplace_back(it->second, e);
+                T.todo.push_back(id);
                 continue;
             }
             if (own) {
-                T.hits += !p.slots[s].fresh;
-                p.slots[s].fresh = false;
+                T.hits += !x.fresh;
+                x.fresh = false;
             }
-            p.slots[s].round = T.round;
             if (!batch) {
-                p.unlink(s);
-                p.to_front(s);
+                unlink(s, id);
+                to_front(s, id);
             }
         }
     }
 }
 
-// a slot for an expert; those of this round stay
-inline int32_t take(int32_t it, int32_t e, bool batch) {
+// Room for an expert that is away. What the product that starts now needs stays, and what is on its way; the experts of later
+// products give their room away for this product only. false: no room for an expert of a later product
+inline bool take(int32_t id, bool batch, bool own) {
     tier & T = get();
-    tensor_info & t = *T.tensors[it];
-    pool & p = T.pools[t.ipool];
-    int32_t s;
-    bool back = batch;
-    if (p.n < (int32_t) p.slots.size()) {
-        s = p.n++;
-        back = false;
-    } else {
-        s = p.scan_round == T.round ? p.scan : p.tail;
-        while (s >= 0 && (p.slots[s].round == T.round || p.slots[s].coming >= 0)) {
-            s = p.slots[s].prev;
-        }
-        GGML_ASSERT(s >= 0 && "experts tier: too small for one product");
-        p.scan       = p.slots[s].prev;
-        p.scan_round = T.round;
-        T.tensors[p.slots[s].tensor]->slot[p.slots[s].expert] = -1;
-        p.unlink(s);
+    entry & x = T.entries[id];
+    tensor_info & t = *T.tensors[x.tensor];
+    store & s = T.stores[t.istore];
+    if (s.scan_round != T.round) {
+        s.scan_round = T.round;
+        s.scan_later = false;
+        s.scan       = s.tail;
     }
-    p.slots[s].tensor = it;
-    p.slots[s].expert = e;
-    p.slots[s].round  = T.round;
-    p.slots[s].fresh  = T.pos >= T.n_own;
     // a long prompt needs nearly all experts of every layer: what it reads goes first, the ones that answers use stay
-    if (back) { p.to_back(s); } else { p.to_front(s); }
-    t.slot[e] = s;
-    return s;
-}
-
-inline int node_index(const ggml_cgraph * g, const ggml_tensor * t) {
-    for (int i = 0; i < g->n_nodes; i++) {
-        if (g->nodes[i] == t) {
-            return i;
+    const bool back = batch && (int64_t) s.free.size() < t.n_blocks;
+    while ((int64_t) s.free.size() < t.n_blocks) {
+        const bool coming = T.arr.n_coming.load(std::memory_order_acquire) > 0;
+        int32_t v = s.scan;
+        while (v >= 0 && (T.entries[v].round == T.round || (T.entries[v].later == T.round && !s.scan_later) ||
+                    T.state[v].load(std::memory_order_acquire) != THERE)) {
+            v = T.entries[v].prev;
         }
-    }
-    return -1; // computed before this graph
-}
-
-// the reads of one expert, from the aligned block in front of it to the one behind it
-inline uint64_t add_reads(std::vector<read_job> & jobs, const tensor_info & t, int32_t e, uint8_t * stage, std::atomic<int> * left, const uint8_t ** src) {
-    const uint64_t beg  = t.offs + e*t.size;
-    const uint64_t from = beg & ~(uint64_t) (BLOCK - 1);
-    const uint64_t to   = GGML_PAD(beg + t.size, BLOCK);
-    for (uint64_t o = from; o < to; o += get().chunk) {
-        jobs.push_back({ t.fd, o, (size_t) std::min<uint64_t>(get().chunk, to - o), stage + (o - from), left });
-    }
-    *src = stage + (beg - from);
-    return to - from;
-}
-
-// first thread: sends the reads for as many missing experts as there is room for; the rest stays in T.todo
-inline void send() {
-    tier & T = get();
-    std::vector<read_job> jobs;
-    int c = 0;
-    for (; T.pos < T.todo.size(); T.pos++) {
-        while (c < COMING && T.coming[c].busy) {
-            c++;
-        }
-        if (c == COMING) {
-            if (T.pos >= T.n_own) {
-                T.pos = T.todo.size(); // only the next products need them: they ask again
+        if (v < 0) {
+            if (!own) {
+                s.scan = -1;
+                return false;
             }
-            break;
+            if (s.scan_later) {
+                // the rest is on its way for products of a graph that was stopped: it can leave as soon as it is there
+                GGML_ASSERT(coming && "experts tier: too small for one product");
+                if (!help()) {
+                    relax();
+                }
+            }
+            s.scan_later = true;
+            s.scan       = s.tail;
+            continue;
         }
-        const auto [it, e] = T.todo[T.pos];
-        const tensor_info & t = *T.tensors[it];
-        arrival & a = T.coming[c];
-        a.busy  = true;
-        a.ipool = t.ipool;
-        a.slot  = take(it, e, false);
-        T.pools[t.ipool].slots[a.slot].coming = c;
-        const size_t before = jobs.size();
-        const uint8_t * src;
-        T.bytes += add_reads(jobs, t, e, a.stage, &a.reads_left, &src);
-        a.pack   = { &t, src, T.pools[t.ipool].base + a.slot*t.size, t.rows };
-        a.n_pack = (int) ((t.rows + PACK_ROWS - 1)/PACK_ROWS);
-        a.next_pack  = 0;
-        a.packs_left = a.n_pack;
-        a.reads_left = (int) (jobs.size() - before);
+        s.scan = T.entries[v].prev;
+        tensor_info & u = *T.tensors[T.entries[v].tensor];
+        for (int64_t k = u.n_blocks - 1; k >= 0; k--) {
+            int32_t & b = u.blocks[(v - u.first)*u.n_blocks + k];
+            s.free.push_back(b);
+            b = -1;
+        }
+        T.state[v].store(AWAY, std::memory_order_relaxed);
+        unlink(s, v);
     }
-    if (!jobs.empty()) {
+    for (int64_t k = 0; k < t.n_blocks; k++) {
+        t.blocks[(id - t.first)*t.n_blocks + k] = s.free.back();
+        s.free.pop_back();
+    }
+    T.state[id].store(COMING, std::memory_order_relaxed);
+    x.fresh = !own;
+    if (back) { to_back(s, id); } else { to_front(s, id); }
+    T.bytes += t.size;
+    return true;
+}
+
+// the products that come soon after `op` and whose experts are chosen by now
+template <typename F>
+void next_products(const ggml_cgraph * g, const ggml_tensor * op, F && f) {
+    static int last = 0; // where the search for `op` begins: behind the product before it
+    int i = last < g->n_nodes ? last : 0;
+    for (int n = 0; g->nodes[i] != op; n++) {
+        GGML_ASSERT(n < g->n_nodes);
+        i = i + 1 < g->n_nodes ? i + 1 : 0;
+    }
+    last = i;
+    const int end = std::min(g->n_nodes, i + 65);
+    for (int j = i + 1; j < end; j++) {
+        const ggml_tensor * n = g->nodes[j];
+        if (n->op == GGML_OP_MUL_MAT_ID && std::find(g->nodes + i, g->nodes + j, n->src[2]) == g->nodes + j) {
+            f(n); // nothing from `op` on computes the choice: it was computed before
+        }
+    }
+}
+
+// first thread: takes room for the missing experts and hands them to the threads that read
+inline void send(bool batch) {
+    tier & T = get();
+    size_t n = 0;
+    while (n < T.todo.size() && take(T.todo[n], batch, n < T.n_own)) {
+        n++; // later products for which there is no room ask again
+    }
+    if (n > 0) {
         T.waves++;
+        T.arr.n_coming.fetch_add((int) n, std::memory_order_relaxed);
         {
-            std::lock_guard<std::mutex> lock(T.io.m);
-            T.io.jobs.insert(T.io.jobs.end(), jobs.begin(), jobs.end());
+            std::lock_guard<std::mutex> lock(T.arr.read_m);
+            T.arr.wanted.insert(T.arr.wanted.end(), T.todo.begin(), T.todo.begin() + n);
         }
-        T.io.cv.notify_all();
+        T.arr.read_cv.notify_all();
     }
 }
 
-inline bool is_coming(const tensor_info * t, int64_t e) {
-    return get().pools[t->ipool].slots[t->slot[e]].coming >= 0;
+inline bool is_there(const tensor_info * t, int64_t e) {
+    return get().state[t->first + e].load(std::memory_order_acquire) == THERE;
 }
 
-// every thread: computes its part of the experts in `rest` as they arrive, and helps to pack them
+// every thread: computes its part of the experts in `rest` as they arrive, and helps to pack
 template <typename F>
 void finish(const ggml_compute_params * params, const tensor_info * t, std::vector<int64_t> & rest, F && compute) {
     tier & T = get();
-    pool & p = T.pools[t->ipool];
     double since = 0;
-    while (!rest.empty()) {
+    for (;;) {
         bool moved = false;
         for (size_t i = 0; i < rest.size();) {
-            arrival & a = T.coming[p.slots[t->slot[rest[i]]].coming];
-            if (a.reads_left.load(std::memory_order_acquire) == 0) {
-                while (a.next_pack.load(std::memory_order_relaxed) < a.n_pack) {
-                    const int j = a.next_pack.fetch_add(1);
-                    if (j < a.n_pack) {
-                        const int64_t r = j*PACK_ROWS;
-                        t->pack(a.pack.src + r*t->row, a.pack.dst + r*t->row, std::min(PACK_ROWS, a.pack.rows - r));
-                        a.packs_left.fetch_sub(1, std::memory_order_acq_rel);
-                        moved = true;
-                    }
-                }
-                if (a.packs_left.load(std::memory_order_acquire) == 0) {
-                    compute(rest[i]);
-                    rest[i] = rest.back();
-                    rest.pop_back();
-                    moved = true;
-                    continue;
-                }
+            if (is_there(t, rest[i])) {
+                compute(rest[i]);
+                rest[i] = rest.back();
+                rest.pop_back();
+                moved = true;
+            } else {
+                i++;
             }
-            i++;
         }
+        if (rest.empty()) {
+            break;
+        }
+        moved = help() || moved;
         if (params->ith == 0) {
             if (moved && since > 0) {
                 T.idle_s += now() - since;
@@ -530,15 +693,15 @@ void finish(const ggml_compute_params * params, const tensor_info * t, std::vect
             }
         }
         if (!moved) {
-            _mm_pause();
+            relax();
         }
     }
-    if (params->ith == 0 && since > 0) {
+    if (since > 0) {
         T.idle_s += now() - since;
     }
 }
 
-// called by all threads before the product `op`: afterwards its experts are in their slots, or on their way (is_coming)
+// called by all threads before the product `op`: afterwards its experts are there, or on their way
 inline void prepare(const ggml_compute_params * params, const ggml_tensor * op) {
     tier & T = get();
     const bool first = params->ith == 0;
@@ -550,46 +713,34 @@ inline void prepare(const ggml_compute_params * params, const ggml_tensor * op) 
         }
         t0 = now();
         T.round++;
-        // what was on its way for the last products has been used by all threads
-        for (arrival & a : T.coming) {
-            if (a.busy && a.packs_left.load() == 0) {
-                T.pools[a.ipool].slots[a.slot].coming = -1;
-                a.busy = false;
-            }
-        }
         T.todo.clear();
         T.pos = 0;
         request(op, batch, true);
         T.n_own = T.todo.size();
         if (T.ahead) {
-            // also the experts of the next products whose choice is known by now
-            const ggml_cgraph * g = ggml_threadpool_graph(params->threadpool);
-            const int i = node_index(g, op);
-            for (int j = i + 1; j < g->n_nodes && j <= i + 64; j++) {
-                const ggml_tensor * n = g->nodes[j];
-                if (n->op == GGML_OP_MUL_MAT_ID && node_index(g, n->src[2]) < i) {
-                    request(n, batch, false);
-                }
-            }
+            next_products(ggml_threadpool_graph(params->threadpool), op, [&](const ggml_tensor * n) { request(n, batch, false); });
         }
     }
-    if (first && !batch && T.overlap) {
-        send();
+    if (first && (batch ? T.prompt : T.overlap)) {
+        send(batch);
+        T.todo.clear();
     }
     for (;;) {
+        // where a product waits for its reads: in waves of so many experts
         if (first) {
             T.reads.clear();
             T.packs.clear();
             for (int w = 0; w < WAVE && T.pos < T.todo.size(); w++, T.pos++) {
-                const auto [it, e] = T.todo[T.pos];
-                const tensor_info & t = *T.tensors[it];
-                uint8_t * dst = T.pools[t.ipool].base + take(it, e, batch)*t.size;
-                const uint8_t * src;
-                const uint64_t n = add_reads(T.reads, t, e, T.staging + w*T.staging_size, nullptr, &src);
-                for (int64_t r = 0; r < t.rows; r += PACK_ROWS) {
-                    T.packs.push_back({ &t, src + r*t.row, dst + r*t.row, std::min(PACK_ROWS, t.rows - r) });
+                const int32_t id = T.todo[T.pos];
+                const tensor_info & t = *T.tensors[T.entries[id].tensor];
+                if (!take(id, batch, T.pos < T.n_own)) {
+                    T.pos = T.todo.size();
+                    break;
                 }
-                T.bytes += n;
+                const uint8_t * src;
+                add_reads(T.reads, t, id - t.first, T.staging + w*T.staging_size, nullptr, &src);
+                add_packs(T.packs, t, id - t.first, src, nullptr);
+                T.state[id].store(THERE, std::memory_order_relaxed); // nobody looks before the reads and the packing are done
             }
             T.waves += !T.reads.empty();
             T.next_read = 0;

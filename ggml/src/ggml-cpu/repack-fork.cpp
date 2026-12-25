@@ -951,7 +951,8 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         const int64_t g1 = ((params->ith + 1)*ngroup)/params->nth;
         std::vector<const act_chunk *> acols;
         std::vector<float *> outs;
-        auto compute = [&](int64_t e, const uint8_t * w) {
+        // group_at(g): the packed weights of the expert's group g
+        auto compute = [&](int64_t e, auto && group_at) {
             const int64_t cnt = counts[e];
             acols.resize(cnt);
             outs.resize(cnt);
@@ -962,32 +963,35 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                     acols[k] = act + ((id % ne11) + t*ne11)*nchunk;
                     outs[k]  = (float *) ((char *) dst->data + id*nb1 + t*nb2) + g*ROWS;
                 }
-                group_dot_n<NPARTS, FP16_SCALE>((int) cnt, w + g*ROWS*nb01, nsub, acols.data(), outs.data());
+                group_dot_n<NPARTS, FP16_SCALE>((int) cnt, group_at(g), nsub, acols.data(), outs.data());
             }
         };
 #if defined(__linux__)
         if (tier) {
-            // first what is there, then what is on its way
+            auto compute_there = [&](int64_t e) {
+                compute(e, [&](int64_t g) { return ggml::cpu::experts_tier::where(tier, e, g); });
+            };
+            // first what is there, then what is on its way; what has been read is packed in between, so that the next can be read
             std::vector<int64_t> rest;
             for (int64_t e = 0; e < n_as; e++) {
                 if (counts[e] == 0) {
                     continue;
                 }
-                if (ggml::cpu::experts_tier::is_coming(tier, e)) {
-                    rest.push_back(e);
+                if (ggml::cpu::experts_tier::is_there(tier, e)) {
+                    compute_there(e);
                 } else {
-                    compute(e, ggml::cpu::experts_tier::where(tier, e));
+                    rest.push_back(e);
+                }
+                while (ggml::cpu::experts_tier::help()) {
                 }
             }
-            ggml::cpu::experts_tier::finish(params, tier, rest, [&](int64_t e) {
-                compute(e, ggml::cpu::experts_tier::where(tier, e));
-            });
+            ggml::cpu::experts_tier::finish(params, tier, rest, compute_there);
             return;
         }
 #endif
         for (int64_t e = 0; e < n_as; e++) {
             if (counts[e] > 0 && g0 < g1) {
-                compute(e, (const uint8_t *) src0->data + e*nb02);
+                compute(e, [&](int64_t g) { return (const uint8_t *) src0->data + e*nb02 + g*ROWS*nb01; });
             }
         }
     }
