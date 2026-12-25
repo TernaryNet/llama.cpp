@@ -351,7 +351,7 @@ static bool same_as_among_more(ggml_type type, int64_t n) {
 #elif defined(__aarch64__)
     return n > 3 || (n > 1 && (type == GGML_TYPE_Q5_0 || ggml_cpu_has_matmul_int8()));
 #else
-    return n >= (type == GGML_TYPE_Q8_0 ? 8 : 3);
+    return n >= (type == GGML_TYPE_Q8_0 ? 4 : 3);
 #endif
 }
 

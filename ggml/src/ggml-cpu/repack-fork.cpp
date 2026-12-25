@@ -6022,8 +6022,9 @@ static bool is_grown(const struct ggml_tensor * cur) {
 // from memory, Q8_0 gets 0.84 with 4 columns and 1.29 with 8. Experts, 8 of 64 a token, with 8, 16 and 64 tokens: Q8_0 0.95, 1.31,
 // 2.61, Q5_0 1.06, 1.42, 3.22; without it Q8_0 0.73, 0.93, 1.62, Q5_0 1.00, 1.20, 2.82.
 // A model that takes its input in steps of some columns computes the last ones in another number, and should get the same bits for
-// them. Upstream's Q8_0 kernel for the matrix instruction takes rows and columns in pairs and adds as the kernels here do, so 2 and 4
-// columns can stay with it; the kernels for a single row and column add in another order
+// them: AVX2 alone starts at 4 columns for that, although it is faster only with more. Upstream's Q8_0 kernel for the matrix
+// instruction takes rows and columns in pairs and adds as the kernels here do, so 2 and 4 columns can stay with it; the kernels for a
+// single row and column add in another order
 static constexpr bool few_columns(ggml_type type, int64_t n) {
 #if defined(GGML_FORK_REPACK_512)
     GGML_UNUSED(type);
@@ -6032,10 +6033,8 @@ static constexpr bool few_columns(ggml_type type, int64_t n) {
     return type == GGML_TYPE_Q8_0 ? n < 3 || n == 4 : n < 2;
 #elif defined(GGML_FORK_REPACK_NEON)
     return n < (type == GGML_TYPE_Q8_0 ? 4 : 2);
-#elif defined(__AVXVNNI__)
-    return n < (type == GGML_TYPE_Q8_0 ? 4 : 3);
 #else
-    return n < (type == GGML_TYPE_Q8_0 ? 8 : 3);
+    return n < (type == GGML_TYPE_Q8_0 ? 4 : 3);
 #endif
 }
 static constexpr bool few_tokens(ggml_type type, int64_t n) {
