@@ -1463,6 +1463,7 @@ struct llama_model::impl {
 
     // model memory mapped files
     llama_mmaps mappings;
+    std::vector<std::string> mapping_paths;
 
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
@@ -2183,8 +2184,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     if (use_mmap_buffer) {
-        for (auto & mapping : ml.mappings) {
-            pimpl->mappings.emplace_back(std::move(mapping));
+        for (size_t idx = 0; idx < ml.mappings.size(); idx++) {
+            pimpl->mapping_paths.emplace_back(ml.files.at(idx)->path());
+            pimpl->mappings.emplace_back(std::move(ml.mappings[idx]));
         }
     }
 
@@ -2852,6 +2854,14 @@ const float * llama_model::tensor_split() const {
 uint32_t llama_model::n_gpu_layers() const {
     // note: plus 1 for the "output" layer
     return params.n_gpu_layers >= 0 ? params.n_gpu_layers : hparams.n_layer_all + 1;
+}
+
+std::vector<llama_model::mapping> llama_model::get_mappings() const {
+    std::vector<mapping> res;
+    for (size_t i = 0; i < pimpl->mappings.size(); i++) {
+        res.push_back({ pimpl->mapping_paths[i], pimpl->mappings[i]->addr(), pimpl->mappings[i]->size() });
+    }
+    return res;
 }
 
 llama_split_mode llama_model::split_mode() const {
