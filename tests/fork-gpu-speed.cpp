@@ -1,7 +1,8 @@
 // fork: how fast a GPU reads this fork's weight types. For measurements only, no test.
 //
 //   fork-gpu-speed                       chains of MUL_MAT at the shapes of a feed-forward layer, with the weights in the
-//                                        device's default buffer type and in its extra ones (repack), beside upstream's types
+//                                        device's default buffer type and in its extra ones (repack), beside upstream's types;
+//                                        then chains of MUL_MAT_ID at the shapes of T-Qwen4's experts
 //   fork-gpu-speed write <type> <file>   writes a llama model of random weights of that type (llama-bench reads it)
 //   fork-gpu-speed load <file>           the time to load that model, with and without the repack
 //
@@ -28,6 +29,10 @@
 
 static const int64_t N_EMBD = 2048;
 static const int64_t N_FF   = 6144;
+
+static const int64_t N_EXPERT = 256;
+static const int64_t N_USED   = 8;
+static const int64_t N_FF_EXP = 512;
 
 static double seconds() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -80,14 +85,17 @@ struct variant {
     std::vector<double>     ms;
 };
 
-// x -> up -> down -> up ...: each product waits for the one before, as in a model
-static bool prepare(ggml_backend_t backend, variant & v, int n_layers, int64_t n_cols) {
-    ggml_init_params params = { (size_t) 8*n_layers*ggml_tensor_overhead() + 2*ggml_graph_overhead(), nullptr, true };
+// x -> up -> down -> up ...: each product waits for the one before, as in a model. With experts: 8 of 256 for each column, and
+// their sum goes to the next layer
+static bool prepare(ggml_backend_t backend, variant & v, int n_layers, int64_t n_cols, bool experts) {
+    ggml_init_params params = { (size_t) 16*n_layers*ggml_tensor_overhead() + 2*ggml_graph_overhead(), nullptr, true };
     v.ctx.reset(ggml_init(params));
     std::vector<ggml_tensor *> w;
     for (int i = 0; i < n_layers; i++) {
-        w.push_back(ggml_new_tensor_2d(v.ctx.get(), v.type, N_EMBD, N_FF));
-        w.push_back(ggml_new_tensor_2d(v.ctx.get(), v.type, N_FF, N_EMBD));
+        const int64_t n_ff = experts ? N_FF_EXP : N_FF;
+        const int64_t n_as = experts ? N_EXPERT : 1;
+        w.push_back(ggml_new_tensor_3d(v.ctx.get(), v.type, N_EMBD, n_ff, n_as));
+        w.push_back(ggml_new_tensor_3d(v.ctx.get(), v.type, n_ff, N_EMBD, n_as));
     }
     v.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(v.ctx.get(), v.buft));
     if (!v.buf) {
@@ -97,12 +105,25 @@ static bool prepare(ggml_backend_t backend, variant & v, int n_layers, int64_t n
     ggml_backend_buffer_set_usage(v.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     v.ctx_graph.reset(ggml_init(params));
     ggml_tensor * x = ggml_new_tensor_2d(v.ctx_graph.get(), GGML_TYPE_F32, N_EMBD, n_cols);
+    ggml_tensor * ids = ggml_new_tensor_2d(v.ctx_graph.get(), GGML_TYPE_I32, N_USED, n_cols);
     ggml_tensor * y = x;
     for (ggml_tensor * t : w) {
-        y = ggml_mul_mat(v.ctx_graph.get(), t, y);
+        const bool up = t->ne[0] == N_EMBD;
+        if (!experts) {
+            y = ggml_mul_mat(v.ctx_graph.get(), t, y);
+        } else {
+            y = ggml_mul_mat_id(v.ctx_graph.get(), t, up ? ggml_reshape_3d(v.ctx_graph.get(), y, N_EMBD, 1, n_cols) : y, ids);
+        }
         if (!ggml_backend_supports_op(backend, y)) {
             printf("%-6s in %s: not supported\n", ggml_type_name(v.type), ggml_backend_buft_name(v.buft));
             return false;
+        }
+        if (experts && !up) {
+            ggml_tensor * sum = ggml_view_2d(v.ctx_graph.get(), y, N_EMBD, n_cols, y->nb[2], 0);
+            for (int64_t e = 1; e < N_USED; e++) {
+                sum = ggml_add(v.ctx_graph.get(), sum, ggml_view_2d(v.ctx_graph.get(), y, N_EMBD, n_cols, y->nb[2], e*y->nb[1]));
+            }
+            y = sum;
         }
         v.size += ggml_backend_buffer_get_alloc_size(v.buf.get(), t);
     }
@@ -120,24 +141,42 @@ static bool prepare(ggml_backend_t backend, variant & v, int n_layers, int64_t n
         f = value(rng);
     }
     ggml_backend_tensor_set(x, data.data(), 0, ggml_nbytes(x));
+    if (experts) {
+        std::vector<int32_t> all(N_EXPERT), used;
+        for (int64_t e = 0; e < N_EXPERT; e++) {
+            all[e] = (int32_t) e;
+        }
+        for (int64_t col = 0; col < n_cols; col++) {
+            std::shuffle(all.begin(), all.end(), rng);
+            used.insert(used.end(), all.begin(), all.begin() + N_USED);
+        }
+        ggml_backend_tensor_set(ids, used.data(), 0, ggml_nbytes(ids));
+    }
     return true;
 }
 
-static void compare(ggml_backend_t backend, const std::vector<ggml_backend_buffer_type_t> & extra, int n_layers, int64_t n_cols, int n_rounds) {
+static void compare(ggml_backend_t backend, const std::vector<ggml_backend_buffer_type_t> & extra, int n_layers, int64_t n_cols, int n_rounds, bool experts) {
     ggml_backend_buffer_type_t def = ggml_backend_get_default_buffer_type(backend);
     std::vector<variant> variants;
     auto add = [&](ggml_type type, ggml_backend_buffer_type_t buft) {
         variant v;
         v.type = type;
         v.buft = buft;
-        if (prepare(backend, v, n_layers, n_cols)) {
+        if (prepare(backend, v, n_layers, n_cols, experts)) {
             variants.push_back(std::move(v));
         }
     };
-    add(GGML_TYPE_U27_1, def);
-    for (ggml_backend_buffer_type_t buft : extra) {
-        add(GGML_TYPE_U27_1, buft);
-        add(GGML_TYPE_U81_1, buft);
+    if (experts) {
+        add(GGML_TYPE_T3_2, def);
+        add(GGML_TYPE_P5_1, def);
+    } else {
+        for (ggml_type type : { GGML_TYPE_T3_2, GGML_TYPE_P5_1, GGML_TYPE_U27_1, GGML_TYPE_U81_1 }) {
+            add(type, def);
+        }
+        for (ggml_backend_buffer_type_t buft : extra) {
+            add(GGML_TYPE_U27_1, buft);
+            add(GGML_TYPE_U81_1, buft);
+        }
     }
     add(GGML_TYPE_Q4_0, def);
     add(GGML_TYPE_Q4_K, def);
@@ -152,14 +191,16 @@ static void compare(ggml_backend_t backend, const std::vector<ggml_backend_buffe
             }
         }
     }
-    printf("\n%d column(s), %d products of %dx%d and %dx%d weights, %d rounds\n", (int) n_cols, 2*n_layers,
-            (int) N_EMBD, (int) N_FF, (int) N_FF, (int) N_EMBD, n_rounds);
+    const int n_ff = (int) (experts ? N_FF_EXP : N_FF);
+    printf("\n%d column(s), %d products of %dx%d and %dx%d weights%s, %d rounds\n", (int) n_cols, 2*n_layers,
+            (int) N_EMBD, n_ff, n_ff, (int) N_EMBD, experts ? ", 8 of 256 experts for a column" : "", n_rounds);
     printf("%-6s %-16s %9s %10s %10s %10s %14s %12s\n", "type", "buffer", "MB", "ms median", "ms min", "ms 90 %", "GB/s (median)", "ns/product");
     for (variant & v : variants) {
         std::sort(v.ms.begin(), v.ms.end());
         const double median = v.ms[v.ms.size()/2];
+        const double read = 1e-6*v.size*n_cols*(experts ? (double) N_USED/N_EXPERT : 1.0); // MB that the products use
         printf("%-6s %-16s %9.1f %10.3f %10.3f %10.3f %14.1f %12.0f\n", ggml_type_name(v.type), ggml_backend_buft_name(v.buft),
-                1e-6*v.size, median, v.ms.front(), v.ms[v.ms.size()*9/10], 1e-6*v.size/median*n_cols, 1e6*median/(2*n_layers));
+                1e-6*v.size, median, v.ms.front(), v.ms[v.ms.size()*9/10], read/median, 1e6*median/(2*n_layers));
     }
     fflush(stdout);
 }
@@ -263,8 +304,10 @@ int main(int argc, char ** argv) {
         extra.push_back(*buft);
     }
     const bool quick = getenv("FORK_GPU_SPEED_QUICK") != nullptr;
-    compare(backend.get(), extra, quick ? 2 : 32, 1,   quick ? 3 : 60);
-    compare(backend.get(), extra, quick ? 1 : 8,  8,   quick ? 3 : 40);
-    compare(backend.get(), extra, quick ? 1 : 8,  512, quick ? 2 : 20);
+    compare(backend.get(), extra, quick ? 2 : 32, 1,   quick ? 3 : 60, false);
+    compare(backend.get(), extra, quick ? 1 : 8,  8,   quick ? 3 : 40, false);
+    compare(backend.get(), extra, quick ? 1 : 8,  512, quick ? 2 : 20, false);
+    compare(backend.get(), extra, quick ? 1 : 3,  1,   quick ? 3 : 60, true);
+    compare(backend.get(), extra, quick ? 1 : 3,  512, quick ? 2 : 20, true);
     return 0;
 }

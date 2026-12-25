@@ -4,6 +4,9 @@
 #
 #   git clone --depth 1 -b <this branch> https://github.com/TernaryNet/llama.cpp && llama.cpp/scripts/fork-vulkan-card.sh
 #
+# With FORK_MODEL=<first file of T-Qwen4, 00001-of-00002> it also compares that model on the GPU with the CPU and measures it;
+# the second file is expected beside the first one.
+#
 # Everything it writes is in vulkan-sdk/, build-vulkan/ and results-vulkan/ of the clone. The results are text;
 # results-vulkan/summary.txt has a line for each step. The last line of the output starts with "vulkan: done".
 #
@@ -36,7 +39,7 @@ step() {
     steps=$((steps + 1))
     [ $code -eq 0 ] || failed=$((failed + 1))
     printf '%-4s %-28s exit %3d %5d s  %s\n' "$([ $code -eq 0 ] && echo OK || echo FAIL)" "$name" $code $((SECONDS - start)) \
-        "$(grep -E '^[0-9]+ checks|tests passed|^test-fork-decode|passed$' "$OUT/$name.txt" | tail -1 | sed 's/\x1b\[[0-9;]*m//g')" | tee -a "$OUT/summary.txt"
+        "$(grep -E '^[0-9]+ checks|tests passed|^OK: |^NOT AS EXPECTED' "$OUT/$name.txt" | tail -1 | sed 's/\x1b\[[0-9;]*m//g')" | tee -a "$OUT/summary.txt"
     return $code
 }
 finish() {
@@ -66,6 +69,14 @@ if [ -z "${FORK_SDK:-}" ]; then
     FORK_SDK=$PWD/vulkan-sdk
 fi
 
+# a container can have NVIDIA's driver without the file that names it to the Vulkan loader
+if ! vulkaninfo --summary 2> /dev/null | grep -q "PHYSICAL_DEVICE_TYPE_[A-Z]*_GPU" && ldconfig -p | grep -q libGLX_nvidia.so.0; then
+    mkdir -p vulkan-sdk
+    echo '{ "file_format_version": "1.0.1", "ICD": { "library_path": "libGLX_nvidia.so.0", "api_version": "1.4.0" } }' > vulkan-sdk/nvidia_icd.json
+    export VK_DRIVER_FILES=$PWD/vulkan-sdk/nvidia_icd.json
+    echo "named NVIDIA's driver to the loader"
+fi
+
 # names and versions, nothing that identifies the machine
 machine() {
     grep -m1 PRETTY_NAME /etc/os-release
@@ -93,7 +104,7 @@ configure() {
 export FORK_SDK
 step configure 300 configure || finish
 step build 3000 cmake --build build-vulkan -j "$JOBS" --target \
-    test-fork-decode test-fork-repack-gpu test-fork-repack-model test-backend-ops fork-gpu-speed llama-bench || finish
+    test-fork-decode test-fork-repack-gpu test-fork-repack-model test-backend-ops fork-gpu-speed fork-model-check llama-bench || finish
 
 # the ways that the backend can take on one card
 declare -A MODES=(
@@ -109,18 +120,58 @@ declare -A MODES=(
 # right?
 for mode in default float-vectors integer-vectors no-coopmat2 no-coopmat no-integer-dot no-fp16; do
     step "decode.$mode" 300 env ${MODES[$mode]} "$BIN/test-fork-decode"
+done
+
+# a whole model of T-Qwen4's kind, model <name> <file> <second file> <llama-bench options ...>: the most likely tokens of the CPU
+# and of the GPU, then the speed of a prompt and of an answer. repack: 1 with U27_1 and U81_1 repacked at load, 0 without
+model() {
+    local name=$1 file=$2 second=$3 mode repack
+    shift 3
+    step "$name.cpu" 900 "$BIN/fork-model-check" save "$OUT/$name.reference" "$file" "$second" || return
+    step "$name.compare.repack1" 600 "$BIN/fork-model-check" compare "$OUT/$name.reference" "$file" "$second"
+    for mode in default float-vectors integer-vectors no-coopmat2 no-coopmat; do
+        step "$name.compare.$mode" 600 env FORK_REPACK=0 ${MODES[$mode]} "$BIN/fork-model-check" compare "$OUT/$name.reference" "$file" "$second"
+        [ -z "$QUICK" ] || break
+    done
+    local run=("$BIN/llama-bench" -m "$file" --ple "$second" -ot per_layer_token_embd=CPU -ngl 99 -fa on)
+    # the two take turns three times
+    step "$name.bench.default" 900 "${run[@]}" "$@" --repack 0,1,0,1,0,1
+    if [ -z "$QUICK" ]; then
+        for mode in float-vectors integer-vectors no-coopmat2 no-coopmat; do
+            step "$name.bench.$mode" 900 env ${MODES[$mode]} "${run[@]}" "$@" --repack 0,1
+        done
+        # after 4096 tokens
+        step "$name.bench.depth" 900 "${run[@]}" -p 512 -n 64 -d 4096 -r 3 --repack 0
+    fi
+    for repack in 0 1; do
+        step "$name.ops_time.repack$repack" 300 env GGML_VK_PERF_LOGGER=1 "${run[@]}" -p 512 -n 4 -r 1 --no-warmup --repack $repack
+    done
+}
+bench=(-p 512 -n 128 -r 5)
+if [ -n "$QUICK" ]; then
+    bench=(-p 16 -n 2 -r 1)
+    export FORK_ANSWER=8
+fi
+step small.write 300 "$BIN/fork-model-check" write "$MODELS/small-00001-of-00002.gguf" "$MODELS/small-00002-of-00002.gguf"
+QUICK=1 model small "$MODELS/small-00001-of-00002.gguf" "$MODELS/small-00002-of-00002.gguf" -p 64 -n 8 -r 1
+if [ -n "${FORK_MODEL:-}" ]; then
+    model t-qwen4 "$FORK_MODEL" "${FORK_MODEL/00001-of-00002/00002-of-00002}" "${bench[@]}"
+fi
+
+for mode in default float-vectors integer-vectors no-coopmat2 no-coopmat no-integer-dot no-fp16; do
     step "repack-gpu.$mode" 300 env ${MODES[$mode]} "$BIN/test-fork-repack-gpu"
     # chosen by its number, one card is two devices to this test
     step "repack-model.$mode" 300 env GGML_VK_VISIBLE_DEVICES=0 ${MODES[$mode]} "$BIN/test-fork-repack-model"
 done
-step ops.get_rows 300 "$BIN/test-backend-ops" test -b Vulkan0 -o GET_ROWS
+for op in GET_ROWS CONCAT_GATHER0 ADD_ID; do
+    step "ops.$op" 300 "$BIN/test-backend-ops" test -b Vulkan0 -o $op
+done
 if [ -z "$QUICK" ]; then
-    step ops.mul_mat 900 "$BIN/test-backend-ops" test -b Vulkan0 -o MUL_MAT
-    # ids below 0 (pattern 5) are the business of another change
-    step ops.mul_mat_id 900 "$BIN/test-backend-ops" test -b Vulkan0 -o MUL_MAT_ID -p '^((?!pattern=5).)*$'
+    step ops.MUL_MAT 900 "$BIN/test-backend-ops" test -b Vulkan0 -o MUL_MAT
+    step ops.MUL_MAT_ID 900 "$BIN/test-backend-ops" test -b Vulkan0 -o MUL_MAT_ID
 else
-    step ops.mul_mat 900 "$BIN/test-backend-ops" test -b Vulkan0 -o MUL_MAT -p 'type_a=u27_1.*m=16,'
-    step ops.mul_mat_id 900 "$BIN/test-backend-ops" test -b Vulkan0 -o MUL_MAT_ID -p 'type_a=u27_1.*n=1,.*pattern=0'
+    step ops.MUL_MAT 900 "$BIN/test-backend-ops" test -b Vulkan0 -o MUL_MAT -p 'type_a=(u27_1|t3_2).*m=16,'
+    step ops.MUL_MAT_ID 900 "$BIN/test-backend-ops" test -b Vulkan0 -o MUL_MAT_ID -p 'type_a=(p5_1|t3_2).*n=1,.*pattern=(0|5)'
 fi
 
 # fast?
@@ -128,24 +179,22 @@ fi
 for mode in default float-vectors integer-vectors no-coopmat2 no-coopmat; do
     step "speed.$mode" 600 env ${MODES[$mode]} "$BIN/fork-gpu-speed"
 done
-bench=(-ngl 99 -p 512 -n 128 -r 5)
-[ -z "$QUICK" ] || bench=(-ngl 99 -p 16 -n 2 -r 1)
 for type in u27_1 q4_0 q8_0; do
     model=$MODELS/$type.gguf
     step "model.$type" 300 "$BIN/fork-gpu-speed" write $type "$model"
     if [ $type = u27_1 ]; then
         for mode in default float-vectors integer-vectors; do
             # the two take turns three times
-            step "bench.$type.$mode" 900 env ${MODES[$mode]} "$BIN/llama-bench" -m "$model" "${bench[@]}" --repack 0,1,0,1,0,1
+            step "bench.$type.$mode" 900 env ${MODES[$mode]} "$BIN/llama-bench" -m "$model" -ngl 99 "${bench[@]}" --repack 0,1,0,1,0,1
         done
         for repack in 0 1; do
             step "ops_time.$type.repack$repack" 300 env GGML_VK_PERF_LOGGER=1 "$BIN/llama-bench" -m "$model" -ngl 99 -p 512 -n 8 -r 1 --no-warmup --repack $repack
         done
         step "load.$type" 300 "$BIN/fork-gpu-speed" load "$model"
     else
-        step "bench.$type.default" 900 "$BIN/llama-bench" -m "$model" "${bench[@]}"
+        step "bench.$type.default" 900 "$BIN/llama-bench" -m "$model" -ngl 99 "${bench[@]}"
     fi
     rm -f "$model"
 done
-cat "$OUT"/speed.default.txt "$OUT"/bench.*.txt
+cat "$OUT"/speed.default.txt "$OUT"/bench.*.txt "$OUT"/*.bench.*.txt
 finish
