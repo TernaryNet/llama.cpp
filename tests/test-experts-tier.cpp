@@ -14,6 +14,7 @@
 #include "ggml-cpu.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -23,6 +24,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -62,10 +64,42 @@ static bool stop_after(void * data) {
     return left >= 0 && left-- == 0;
 }
 
-static bool is_on(const char * name) {
+static bool is_on(const char * name, bool def = true) {
     const char * e = getenv(name);
-    return !e || atoi(e) != 0;
+    return e ? atoi(e) != 0 : def;
 }
+
+typedef bool (*place_t)(const ggml_tensor * t, int * fd, uint64_t * offs, size_t * group);
+typedef bool (*read_t) (const ggml_tensor * t, size_t offs, size_t size, void * dst);
+
+// Others read experts out of the memory while the products run: they get the weights of the file, or the answer that not all of them are there
+struct other_reader {
+    read_t                           read;
+    std::vector<const ggml_tensor *> tensors;
+    std::vector<const uint8_t *>     data; // of each tensor in the file
+    std::mt19937                     rng { 99 };
+    int                              n_asked = 0, n_there = 0, n_bad = 0;
+
+    void one() {
+        const size_t        i     = rng() % tensors.size();
+        const ggml_tensor * t     = tensors[i];
+        const size_t        group = 16*t->nb[1], groups = ggml_nbytes(t)/group;
+        const size_t        first = rng() % groups;
+        const size_t        n     = 1 + rng() % std::min<size_t>(groups - first, rng() % 4 == 0 ? 2*t->nb[2]/group : 8);
+        std::vector<uint8_t> got(n*group);
+        n_asked++;
+        if (!read(t, first*group, n*group, got.data())) {
+            return;
+        }
+        n_there++;
+        // the same digits may have another code: compared as numbers
+        const int64_t count = (int64_t) n*16*t->ne[0];
+        std::vector<float> a(count), b(count);
+        ggml_get_type_traits(t->type)->to_float(data[i] + first*group, a.data(), count);
+        ggml_get_type_traits(t->type)->to_float(got.data(), b.data(), count);
+        n_bad += memcmp(a.data(), b.data(), count*sizeof(float)) != 0;
+    }
+};
 
 // what this program has read from files so far
 static unsigned long long bytes_read() {
@@ -179,6 +213,33 @@ static int run(const char * path, int mib, int graphs, int threads) {
 
     printf("%.0f MB of experts, %d MiB of memory for them, %d threads\n", end/1e6, mib, threads);
     fflush(stdout);
+
+    ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    const place_t place = (place_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_experts_place");
+    other_reader others;
+    others.read = (read_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_experts_read");
+    GGML_ASSERT(place && others.read);
+    for (int v = 0; v < 2; v++) {
+        for (size_t i = 0; i < P[v].size(); i++) {
+            for (int s = 0; s < 2; s++) {
+                const ggml_tensor * t = s ? P[v][i].hi : P[v][i].lo;
+                int      its_fd;
+                uint64_t its_offs;
+                size_t   group;
+                const bool in_file = place(t, &its_fd, &its_offs, &group);
+                if (in_file != (v == 1) || (in_file && (its_offs != offs[2*i + s] || group != 16*t->nb[1]))) {
+                    printf("FAIL: the place of tensor %zu.%d of side %d\n", i, s, v);
+                    return 1;
+                }
+                if (in_file) {
+                    others.tensors.push_back(t);
+                    others.data.push_back(file + offs[2*i + s]);
+                }
+            }
+        }
+    }
+    std::atomic<bool> over { false };
+    std::thread       beside;
     int    bad = 0, stopped = 0, left = -1;
     ggml_backend_cpu_set_abort_callback(backend, stop_after, &left);
     double secs[2] = {};
@@ -283,6 +344,22 @@ static int run(const char * path, int mib, int graphs, int threads) {
             ggml_backend_buffer_free(b);
             ggml_free(c);
         }
+        // now that there is a memory for experts: at times beside the products, at times only between them
+        if (r == 0 || r == graphs/2) {
+            beside = std::thread([&] {
+                while (!over) {
+                    others.one();
+                }
+            });
+        } else if (r == graphs/4) {
+            over = true;
+            beside.join();
+            over = false;
+        } else if (r > graphs/4 && r < graphs/2) {
+            for (int i = 0; i < 20; i++) {
+                others.one();
+            }
+        }
         // a wrong place in a map would give rows of zeros on both sides: not here
         double sum = 0;
         for (size_t i = 0; i + 4 <= out[0].size(); i += 4) {
@@ -296,9 +373,16 @@ static int run(const char * path, int mib, int graphs, int threads) {
             }
         }
     }
+    over = true;
+    beside.join();
     printf("%d of %d graphs differ, %d others were stopped; %.2f s in memory, %.2f s with reads\n", bad, graphs, stopped, secs[0], secs[1]);
+    printf("others read experts %d times, %d times out of the memory, %d times other weights\n", others.n_asked, others.n_there, others.n_bad);
+    if (others.n_bad > 0 || others.n_there < 20) {
+        printf("FAIL: %s\n", others.n_bad > 0 ? "others got wrong weights" : "others got next to nothing out of the memory");
+        bad++;
+    }
     printf("%.1f MB read for %d answers that go on with the experts of a prompt's last token\n", after_prompt/1e6, (graphs - 1)/7);
-    if (mib == 60 && (after_prompt < 1000000) != is_on("GGML_EXPERTS_TIER_QUESTION")) {
+    if (mib == 60 && (after_prompt < 1000000) != is_on("GGML_EXPERTS_TIER_QUESTION", false)) {
         // with room for the experts of the last 16 tokens
         printf("FAIL: that is %s\n", after_prompt < 1000000 ? "nothing, and it should not be: this check sees nothing" : "too much");
         bad++;
@@ -321,15 +405,15 @@ int main(int argc, char ** argv) {
     int bad = 0, n = 0;
     // memory for a third of the experts, for hardly more than those of one product, and for half
     const std::pair<const char *, int> ways[] = { { "", 40 }, { "ORDER", 40 }, { "EARLY", 40 }, { "PROMPT", 40 }, { "OVERLAP", 40 }, { "AHEAD", 40 },
-        { "SHARE", 40 }, { "QUESTION", 40 }, { "PACK", 40 }, { "ORDER EARLY PROMPT", 40 }, { "ORDER EARLY PROMPT SHARE QUESTION PACK", 40 },
-        { "", 5 }, { "PROMPT OVERLAP", 5 }, { "SHARE", 5 }, { "ORDER", 8 }, { "", 60 }, { "QUESTION", 60 } };
+        { "SHARE", 40 }, { "QUESTION=16", 40 }, { "PACK", 40 }, { "ORDER EARLY PROMPT", 40 }, { "ORDER EARLY PROMPT SHARE PACK", 40 },
+        { "", 5 }, { "PROMPT OVERLAP", 5 }, { "SHARE", 5 }, { "ORDER", 8 }, { "", 60 }, { "QUESTION=16", 60 } };
     for (const auto & [off, mib] : ways) {
         std::string command;
         std::istringstream words(off);
         for (std::string w; words >> w;) {
-            command += "GGML_EXPERTS_TIER_" + w + "=0 ";
+            command += "GGML_EXPERTS_TIER_" + w + (w.find('=') == std::string::npos ? "=0 " : " ");
         }
-        printf("off: %s\n", *off ? off : "nothing");
+        printf("off, or as said: %s\n", *off ? off : "nothing");
         fflush(stdout);
         command += std::string("'") + argv[0] + "' ./test-experts-tier.tmp " + std::to_string(mib) + " 210 4";
         bad += system(command.c_str()) != 0;

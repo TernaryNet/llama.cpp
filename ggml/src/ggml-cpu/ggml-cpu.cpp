@@ -774,6 +774,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     if (strcmp(name, "ggml_backend_cpu_experts_place") == 0) {
         return (void *)ggml_repack_fork_experts_place;
     }
+    if (strcmp(name, "ggml_backend_cpu_experts_read") == 0) {
+        return (void *)ggml_repack_fork_experts_read;
+    }
 
     // threadpool - TODO:  move to ggml-base
     if (strcmp(name, "ggml_threadpool_new") == 0) {

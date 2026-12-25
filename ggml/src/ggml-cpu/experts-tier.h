@@ -20,8 +20,9 @@
 //                               piece of an expert computes it at once, while it is in its cache (default)
 //                          =0   every thread has the same rows of every expert to compute
 //   GGML_EXPERTS_TIER_QUESTION=N  the experts of the last N tokens of a question or a prompt count as used, since the answer begins
-//                               with them (default 16). Not for parts of 2^k tokens, 128 or more: a longer prompt goes on after them
-//                          =0   the order of last use knows answers only
+//                               with them. Not for parts of 2^k tokens, 128 or more: a longer prompt goes on after them. It made
+//                               answers slower, by 2 % (T-DeepSeek with 32 and with 64 GB)
+//                          =0   the order of last use knows answers only (default)
 //   GGML_EXPERTS_TIER_PACK=1    rows are packed four at a time with vectors (default)
 //                         =0    one after the other
 //   GGML_EXPERTS_TIER_IO=N, _CHUNK_KIB=N   threads that read, and the bytes of one read
@@ -32,6 +33,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -81,6 +83,7 @@ struct tensor_info {
     int64_t              groups    = 0; // of one expert
     int64_t              n_expert  = 0;
     pack_fn              pack;
+    pack_fn              unpack;        // packed rows as they are in the file
     int32_t              first     = 0; // its first expert in tier::entries
     int                  istore    = 0;
     int64_t              per_block = 0; // groups in one block of memory
@@ -197,9 +200,13 @@ struct tier {
     bool    prompt     = true;
     bool    share      = true;
     bool    fast_pack  = true;
-    int64_t question   = 16;
+    int64_t question   = 0;
 
     arrivals arr;
+
+    // others read the experts that are there, while no product changes which ones that are
+    std::atomic<bool> changing { false };
+    std::atomic<int>  n_copying { 0 };
 
     // statistics
     uint64_t hits = 0, misses = 0, bytes = 0, waves = 0;
@@ -252,7 +259,7 @@ inline bool file_of(const void * data, std::string & path, uint64_t & offs) {
 }
 
 // the tensor is about to be packed from `data`: true if its experts are read later instead
-inline bool add(const ggml_tensor * t, const void * data, pack_fn pack) {
+inline bool add(const ggml_tensor * t, const void * data, pack_fn pack, pack_fn unpack) {
     tier & T = get();
     T.mib = env("GGML_EXPERTS_TIER_MIB", 0);
     if (T.mib <= 0 || t->ne[2] <= 1 || t->ne[3] != 1) {
@@ -283,6 +290,7 @@ inline bool add(const ggml_tensor * t, const void * data, pack_fn pack) {
     info->groups   = t->ne[1]/GROUP_ROWS;
     info->n_expert = t->ne[2];
     info->pack     = std::move(pack);
+    info->unpack   = std::move(unpack);
     info->first    = (int32_t) T.entries.size();
     entry x;
     x.tensor = (int32_t) T.tensors.size();
@@ -307,6 +315,27 @@ inline uint8_t * where(const tensor_info * t, int64_t e, int64_t g) {
     return s.base + (size_t) t->blocks[e*t->n_blocks + g/t->per_block]*s.block + (size_t) (g % t->per_block)*t->group;
 }
 
+// Bytes offs .. offs + size - 1 of the experts of a tensor, as they are in the file: whole groups of rows. false: not all of these
+// experts are there, or a product begins just now. dst == nullptr: only the question
+inline bool copy_out(const tensor_info & t, size_t offs, size_t size, uint8_t * dst) {
+    tier & T = get();
+    GGML_ASSERT(offs % t.size % t.group == 0 && size > 0 && size % t.group == 0 && t.size % t.group == 0);
+    T.n_copying.fetch_add(1);
+    bool res = !T.changing.load() && T.ready;
+    for (size_t e = offs/t.size; res && e <= (offs + size - 1)/t.size; e++) {
+        res = T.state[t.first + e].load(std::memory_order_acquire) == THERE;
+    }
+    for (size_t done = 0; res && dst != nullptr && done < size;) {
+        const int64_t e = (offs + done)/t.size;
+        const int64_t g = (offs + done)%t.size/t.group;
+        const int64_t n = std::min<int64_t>((size - done)/t.group, std::min(t.groups - g, t.per_block - g % t.per_block));
+        t.unpack(where(&t, e, g), dst + done, n*GROUP_ROWS);
+        done += n*t.group;
+    }
+    T.n_copying.fetch_sub(1);
+    return res;
+}
+
 inline uint8_t * map_large(size_t size) {
     const size_t large = 2u << 20;
     uint8_t * m = (uint8_t *) mmap(nullptr, size + large, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -320,10 +349,19 @@ inline void read_one(const read_job & r) {
     size_t done = 0;
     while (done < r.size) {
         const ssize_t n = pread(r.fd, r.dst + done, r.size - done, r.offs + done);
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
         if (n <= 0) {
             break; // the end of the file
         }
-        done += n;
+        // a direct read that gave less goes on at a multiple of BLOCK
+        const size_t next = (done + n)/BLOCK*BLOCK;
+        if (done + n >= r.size || next <= done) {
+            done += n;
+            break;
+        }
+        done = next;
     }
     GGML_ASSERT(done + BLOCK > r.size && "experts tier: read error");
 }
@@ -486,7 +524,7 @@ inline void start(int n_threads) {
     T.overlap    = env("GGML_EXPERTS_TIER_OVERLAP", 1) != 0;
     T.prompt     = env("GGML_EXPERTS_TIER_PROMPT", 1) != 0;
     T.share      = env("GGML_EXPERTS_TIER_SHARE", 1) != 0;
-    T.question   = env("GGML_EXPERTS_TIER_QUESTION", 16);
+    T.question   = env("GGML_EXPERTS_TIER_QUESTION", 0);
     T.fast_pack  = env("GGML_EXPERTS_TIER_PACK", 1) != 0;
 
     // which experts share their memory
@@ -918,6 +956,10 @@ inline void prepare(const ggml_compute_params * params, const ggml_tensor * op, 
             start(params->nth);
         }
         t0 = now();
+        T.changing.store(true);
+        while (T.n_copying.load() > 0) {
+            relax();
+        }
         T.round++;
         T.todo.clear();
         T.pos = 0;
@@ -958,6 +1000,7 @@ inline void prepare(const ggml_compute_params * params, const ggml_tensor * op, 
                 if (T.share) {
                     share_out(*t_op, columns);
                 }
+                T.changing.store(false);
             }
         }
         ggml_barrier(params->threadpool);
