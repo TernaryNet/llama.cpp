@@ -1,11 +1,11 @@
 # The live transcription of one second of sound: the encoder takes four frames at a time until the sound ends, and then the rest at once.
-# How many are left depends on when the end is announced: here after different times. For each session: the frames of each step, whether
-# the encoder's output has the bits of the first session with the same frames, and the text
+# How many are left depends on when the end is announced. For each session: the frames of each step, whether the encoder's output has the
+# bits of the first session, and the text
 import collections
 import hashlib
 import os
 import struct
-import time
+import subprocess
 
 import test_realtime as rt
 from utils import *
@@ -32,13 +32,19 @@ def test_pieces():
     pcm = make_pcm16()
     seen = collections.OrderedDict()
     first = None
-    for r in range(4):
-        for wait in [0, 0.02, 0.05, 0.08, 0.11, 0.14, 0.17, 0.2, 0.25, 0.3, 0.4, 0.6]:
+    busy = []
+    for r in range(12):
+        if r == 4:
+            # other programs on all processors: the messages arrive at other moments of the encoder's work
+            busy = [subprocess.Popen(["sh", "-c", "while :; do :; done"]) for _ in range(6)]
+        # the sound in so many pieces, sent at once: the end is announced while the encoder is still at the pieces before it, sooner or later
+        for n_chunks in [1, 7, 12, 20, 33, 60, 100]:
             open(DUMP, "wb").close()
+            size = len(pcm) // n_chunks // 2 * 2
             with rt.ws_connect("/v1/realtime") as ws:
                 rt.recv(ws)
-                rt.send_audio(ws, pcm)
-                time.sleep(wait)
+                for i in range(0, len(pcm), size):
+                    rt.send_audio(ws, pcm[i:i + size])
                 rt.send(ws, "input_audio_buffer.commit", final=True)
                 text = "".join(t for _, t in rt.get_transcripts(rt.recv_all(ws)))
             steps, rows = read_dump()
@@ -50,6 +56,8 @@ def test_pieces():
                 worst = max(worst, max(abs(p - q) for p, q in zip(a, b))/max(abs(p) for p in b))
             what = (len(rows), tuple(steps), text[-12:], hashlib.md5(text.encode()).hexdigest()[:8], len(differ), tuple(differ[:3]), "%.1e" % worst)
             seen[what] = seen.get(what, 0) + 1
+    for b in busy:
+        b.kill()
     for (n, steps, text, md5, n_differ, differ, worst), k in sorted(seen.items()):
         last = steps[-1]
         print("PIECES %d frames = %d x 4 + %d: %d times, text %s %r, frames with other bits than in the first session: %d %s, by %s of the largest"

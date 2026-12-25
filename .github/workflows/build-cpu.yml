@@ -1,5 +1,6 @@
 # A scratch branch: does the live transcription of the server's tests give the same text from one piece of sound and from several?
-# On hosted arm64 machines, with four versions of the CPU backend
+# On hosted arm64 machines, with four versions of the CPU backend: with and without FLASH_ATTN_EXT in one way for every batch, and with and
+# without upstream's even pieces for products that take two rows by two columns
 name: CI (cpu)
 run-name: "live transcription in pieces, four versions"
 
@@ -15,13 +16,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        name: [ qwen4, attention, products, both ]
+        name: [ qwen4, attention, attention-pairs, qwen4-pairs ]
         copy: [ 1, 2, 3 ]
         include:
-          - { name: qwen4,       base: 05390988c, more: "" }
-          - { name: attention,   base: 5007593b7, more: "" }
-          - { name: products,    base: 235278cdf, more: "" }
-          - { name: both,        base: 5007593b7, more: "235278cdf" }
+          - { name: qwen4,           base: 05390988c, pick: "" }
+          - { name: attention,       base: 5007593b7, pick: "" }
+          - { name: attention-pairs, base: 5007593b7, pick: "65c9b1582451bc2033101a7459b2263ff57fd407" }
+          - { name: qwen4-pairs,     base: 05390988c, pick: "65c9b1582451bc2033101a7459b2263ff57fd407" }
     name: ${{ matrix.name }} ${{ matrix.copy }}
 
     steps:
@@ -35,7 +36,8 @@ jobs:
           mkdir ../bench && cp bench/* ../bench/
           git config user.name scratch && git config user.email scratch@localhost
           git checkout -q --detach ${{ matrix.base }}
-          for m in ${{ matrix.more }}; do git merge -q --no-edit $m; done
+          # upstream's commit for the pairs of rows and columns
+          for m in ${{ matrix.pick }}; do git fetch -q https://github.com/ggml-org/llama.cpp $m && git cherry-pick -x $m; done
           git log --oneline -1
           lscpu | grep -i "model name\|^cpu(s)\|flags"
 
