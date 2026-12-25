@@ -905,6 +905,20 @@ static result stack_view_case(ggml_backend_buffer_type_t repack_buft, ggml_type 
     return res;
 }
 
+// a weight in four dimensions gets no more room than its bytes: a type that is repacked only into longer rows has no traits then
+static result weight_4d_case(ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K, bool refuse) {
+    result res;
+    ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * w = ggml_new_tensor_4d(ctx, type, K, 32, 1, 2);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, repack_buft);
+    res.ok = (w->extra == nullptr) == refuse;
+    res.nmse = res.ok ? 0.0 : INFINITY;
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return res;
+}
+
 // a view of a repacked weight in 3 dimensions (two of its 16-row groups as two matrices): its traits must be none
 // (refuse) or the weight's
 static result view3d_case(ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K, bool refuse) {
@@ -1386,6 +1400,8 @@ int main(int argc, char ** argv) {
             record("MUL_MAT view twice as wide as the rows, refused", view_case(backend, repack_buft, tc.type, tc.K, 0, 1, true, 2*tc.K));
             // a weight that grows in its repack has no rows nb[1] apart: a view of it only from its first row
             const bool grown = tc.type == GGML_TYPE_U27_1 || tc.type == GGML_TYPE_P5_4 || tc.type == GGML_TYPE_T3_7;
+            const bool longer = tc.type == GGML_TYPE_P5_4 || tc.type == GGML_TYPE_T3_7;
+            record(longer ? "a weight in 4 dimensions: no traits" : "a weight in 4 dimensions: traits", weight_4d_case(repack_buft, tc.type, tc.K, longer));
             record(grown ? "MUL_MAT view at row 16 refused" : "MUL_MAT view at row 16 accepted",
                    view_case(backend, repack_buft, tc.type, tc.K, 16, 1, grown));
             record(grown ? "view in 3 dimensions: no traits" : "view in 3 dimensions: traits", view3d_case(repack_buft, tc.type, tc.K, grown));
