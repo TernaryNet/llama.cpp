@@ -24,6 +24,7 @@ cd .. && bash tests/scripts/speed-tests/mac_host.sh work                        
 | `home_pc.sh` | builds a release with CUDA, downloads its model and runs the short list of `run_corners.py`: the card, experts in system memory, the processor alone |
 | `compare_upstream.sh` | our branch, upstream and an open pull request of upstream on one card with the same stock file: the K/V cache on the card and in system memory, 16, 8 and 4 bits; with a second argument also a branch that holds both |
 | `page_commands.py` | starts the calculator's own commands (`page_commands.json`) word for word on a PC that ran `home_pc.sh`: whether the server starts, its memory and its speeds |
+| `drive_pc.sh` | experts on the drive on one home PC, everything one after the other: the drive by itself, the switches of the branch `experts-tier-trial`, the release beside them, a change of topic, two passengers with T-Qwen4 |
 | `drive.py` | answers with a part of the experts on the drive: a second process holds memory, so that a PC with much of it plays a smaller one |
 | `experts_early.patch` | an experiment for that case, for the processor's code of a release: asks the drive for all chosen experts at once (`GGML_EXPERTS_EARLY=2`). With all threads asking it did not help: with 64 GB answers were 13 to 20 % slower |
 | `experts_tier.patch` | the other experiment: packed experts are read around Linux's file cache when they are needed and kept in slots of large memory pages (`GGML_EXPERTS_TIER_MIB=N`); `test_experts_tier.cpp` compares its products bit for bit with all experts in RAM |
