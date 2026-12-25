@@ -1,7 +1,8 @@
 // mix.cpp: the hyper-connection chain of T-Qwen4 (src/models/qwen4exp.cpp, build_hc_mix and build_hc_combine) by itself, without a model: RMS_NORM and MUL, the product with the low-rank weights, SILU, signs and
-// a Hadamard transform (the model's file has them for the second weights), the product that gives the gates, the gated sum of the four streams, and the block's output added to the streams. Needs mix.patch. Four
+// a Hadamard transform (the model's file has them for the second weights), the product that gives the gates, the gated sum of the four streams, and the block's output added to the streams. Needs mix.patch. Six
 // forms in turns, whether they give the same bits, and whether the step was taken:
-//   as it is; "step": the nodes from RMS_NORM to DSV4_HC_PRE in one step; "place": the streams' sums in the place of the old streams; both
+//   as it is; "two": the nodes from RMS_NORM to DSV4_HC_PRE in one step, all tokens up to the SILU, then all from there on; "one": the same step, a block of tokens after the other from the streams to the sums;
+//   "place": the streams' sums in the place of the old streams, alone and with either form of the step
 //   Build: g++ -std=c++17 -O2 -I<tree>/ggml/include mix.cpp -o mix -L<build>/bin -Wl,-rpath,<build>/bin -lggml -lggml-cpu -lggml-base
 //   Run:   ./mix <threads> [tokens (512)] [half-layers (8)] [rounds (24)]
 #include "ggml.h"
@@ -105,16 +106,16 @@ int main(int argc, char ** argv) {
     }
 
     const chain c[2] = { build(down, up, gam, x0, signs, turn, 0), build(down, up, gam, x0, signs, turn, 1) };
-    static const char * const NAME[] = { "as it is", "step", "place", "both" };
-    std::vector<double> t[4], ratio[4];
-    std::vector<float> y[4];
-    int steps[4] = {};
+    static const char * const NAME[] = { "as it is", "two", "one", "place", "place two", "place one" };
+    std::vector<double> t[6], ratio[6];
+    std::vector<float> y[6];
+    int steps[6] = {};
     for (int r = -1; r < R; r++) {
-        double took[4];
-        for (int i = 0; i < 4; i++) {
-            const int k = r % 2 ? 3 - i : i;
-            ggml_cpu_mix_step = k & 1;
-            const chain & g = c[k >> 1];
+        double took[6];
+        for (int i = 0; i < 6; i++) {
+            const int k = r % 2 ? 5 - i : i;
+            ggml_cpu_mix_step = k % 3;
+            const chain & g = c[k / 3];
             const int before = ggml_backend_cpu_n_fused(GGML_OP_DSV4_HC_PRE);
             const double a = now();
             ggml_backend_graph_compute(be, g.gf);
@@ -122,15 +123,15 @@ int main(int argc, char ** argv) {
             steps[k] = ggml_backend_cpu_n_fused(GGML_OP_DSV4_HC_PRE) - before;
             if (y[k].empty()) { y[k].assign((const float *) g.out->data, (const float *) g.out->data + ggml_nelements(g.out)); }
         }
-        for (int k = 0; k < 4 && r >= 0; k++) { t[k].push_back(took[k]); ratio[k].push_back(took[0]/took[k]); }
+        for (int k = 0; k < 6 && r >= 0; k++) { t[k].push_back(took[k]); ratio[k].push_back(took[0]/took[k]); }
     }
     printf("%d threads, %d tokens:", nth, T);
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < 6; k++) {
         std::sort(t[k].begin(), t[k].end());
         std::sort(ratio[k].begin(), ratio[k].end());
-        printf("  %s %.1f us a half-layer", NAME[k], 1e6*t[k][R/2]/L);
-        if (k > 0) { printf(" (times as fast: %.3f, quarters %.3f %.3f%s)", ratio[k][R/2], ratio[k][R/4], ratio[k][3*R/4], y[k] == y[0] ? "" : ", OTHER BITS"); }
+        printf("  %s %.0f", NAME[k], 1e6*t[k][R/2]/L);
+        if (k > 0) { printf(" (%.3f, %.3f %.3f%s)", ratio[k][R/2], ratio[k][R/4], ratio[k][3*R/4], y[k] == y[0] ? "" : ", OTHER BITS"); }
     }
-    printf("  steps taken %d %d %d %d of %d\n", steps[0], steps[1], steps[2], steps[3], L);
+    printf("  steps %d %d %d %d %d %d of %d\n", steps[0], steps[1], steps[2], steps[3], steps[4], steps[5], L);
     return 0;
 }

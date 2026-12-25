@@ -67,8 +67,8 @@
 #   NEXT. T-Qwen4 with qwen4 and with every pull request of its queue merged: a prompt of 512 tokens and 64 generated ones, repacked and with --no-repack, the same behind 4096 tokens, and where the time goes;
 #      about 20 minutes, STEPS="NEXT"
 #   IMG. a picture through T-Qwen4's vision encoder (BF16 weights, 0.9 GB more to fetch) on the processor, with qwen4 and with every pull request of its queue merged; about 4 minutes, STEPS="IMG"
-#   KL. what the whole queue does to T-Qwen4's answers: the probabilities of the next token over 16 pieces of 512 tokens (documentation, code in two languages, single lines in many), those of the merged queue against
-#      those of qwen4 (KL divergence), beside qwen4 with a batch of 128 tokens and the queue with --no-repack, which only add in another order; 2 GB of disk, about 5 minutes, STEPS="KL"
+#   KL. what the whole queue does to T-Qwen4's answers: the probabilities of the next token over 8 pieces of 512 tokens (documentation, code in two languages, single lines in many), those of the merged queue against
+#      those of qwen4 (KL divergence), beside qwen4 with itself token by token, whose sums run in another order; 1 GB of disk, about 10 minutes, STEPS="KL"
 #   SMP. what the choice of a token costs beside its computation: answers of llama-server with qwen4 as it is, with the candidates straight from the logits (topk.patch: upstream's open pull request 32458), and with
 #      the choice in the graph (-bs); T-Qwen4 has 248320 tokens to choose from. With a card: NGL=99 CMAKE_MORE="-DGGML_CUDA=ON"; about 5 minutes and one more build, STEPS="SMP"
 #   OLD. a processor without AVX2: T-Qwen4, repacked: 16 tokens of a prompt and 4 generated ones with base (minutes: there are no kernels for it) and with old, then old with 512 and 64 and one or two threads a core, and where its time
@@ -210,7 +210,7 @@ has R3 && want="$want gzp gyp"
 has OLD && want="$want old oldp"
 has LC && want="$want fa all"
 has NEXT && want="$want next nextp"
-has IMG && want="$want next"
+has IMG && want="$want next nextp"
 has KL && want="$want next"
 has SMP && want="$want topk"
 has MIX && want="$want mix"
@@ -263,8 +263,8 @@ turn() {
     case $x in *_flags*) e="GGML_BARRIER=1" ;; *_rounds*) e="GGML_BARRIER=2" ;; *_spin*) e="GOMP_SPINCOUNT=300000" ;; *_own*) e="GGML_BARRIER=4" ;; esac
     case $x in
         mix_step) e="GGML_MIX_STEP=1" ;;
-        mix_place) e="GGML_MIX_INPLACE=1" ;;
-        mix_both) e="GGML_MIX_STEP=1 GGML_MIX_INPLACE=1" ;;
+        mix_one) e="GGML_MIX_STEP=2" ;;
+        mix_both) e="GGML_MIX_STEP=2 GGML_MIX_INPLACE=1" ;;
         far_off)  e="GGML_AHEAD_L1=0 GGML_AHEAD_L2=0" ;;
         far_both) e="GGML_AHEAD_BOTH=1" ;;
         far_4k)   e="GGML_AHEAD_BOTH=1 GGML_AHEAD_L1=4096 GGML_AHEAD_L2=16384" ;;
@@ -592,7 +592,7 @@ step_OLD2() {
 }
 step_MIX() {
     local r x th c=""
-    log ""; log "== MIX. The hyper-connections of T-Qwen4 (four streams): the nodes from RMS_NORM to DSV4_HC_PRE in one step (step), DSV4_HC_POST in the place of the old streams (place), both"
+    log ""; log "== MIX. The hyper-connections of T-Qwen4 (four streams): the nodes from RMS_NORM to DSV4_HC_PRE in one step (step), the same a block of tokens after the other (one), that with DSV4_HC_POST in the place of the old streams (both)"
     { g++ -std=c++17 -O2 -I"$W/mix/ggml/include" "$HERE/mix.cpp" -o "$W/mix/mix_bench" -L"$W/mix/build/bin" -Wl,-rpath,"$W/mix/build/bin" -lggml -lggml-cpu -lggml-base -pthread; } 2> "$OUT/logs/mix_build.txt" || { bad "step MIX: $(grep -m 1 error "$OUT/logs/mix_build.txt")"; return; }
     log "the chain by itself"
     for th in $(echo "$TWO" | tr , ' '); do
@@ -605,12 +605,12 @@ step_MIX() {
         done
     done
     [ -n "$MODEL" ] || { log "no MODEL: the rest is left out"; return; }
-    # (two half-layers in each of the 40 layers)
+    # (two half-layers in each of the 40 layers; the last one works on the output tokens only, one of them)
     # shellcheck disable=SC2086
-    r=$(GGML_MIX_STEP=1 GGML_MIX_COUNT=1 LD_LIBRARY_PATH="$W/mix/build/bin" timeout 600 "$BENCH" -m "$MODEL" -ngl 0 -t "$ONE" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 0 -ub 512 -r 1 --no-warmup -o csv 2>&1 > /dev/null < /dev/null | awk '$1 == "MIX_STEPS" {print $2}')
-    log "a prompt of 512 tokens takes the step ${r:-?} times"; [ "${r:-0}" = 80 ] || bad "step MIX: the step is taken ${r:-?} times, not 80"
-    for r in $(rounds 4); do for x in $(order "$r" mix mix_step mix_place mix_both); do turn MIX "$r" "$x" "$TWO" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 32 -ub 512 -r 1; done; done
-    log "T-Qwen4, repacked, a prompt of 512 tokens, 32 generated ones: tokens a second"; table MIX mix mix_step mix_place mix_both
+    r=$(GGML_MIX_STEP=2 GGML_MIX_COUNT=1 LD_LIBRARY_PATH="$W/mix/build/bin" timeout 600 "$BENCH" -m "$MODEL" -ngl 0 -t "$ONE" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 0 -ub 512 -r 1 --no-warmup -o csv 2>&1 > /dev/null < /dev/null | awk '$1 == "MIX_STEPS" {print $2}')
+    log "a prompt of 512 tokens takes the step ${r:-?} times"; [ "${r:-0}" = 79 ] || bad "step MIX: the step is taken ${r:-?} times, not 79"
+    for r in $(rounds 4); do for x in $(order "$r" mix mix_step mix_one mix_both); do turn MIX "$r" "$x" "$TWO" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 32 -ub 512 -r 1; done; done
+    log "T-Qwen4, repacked, a prompt of 512 tokens, 32 generated ones: tokens a second"; table MIX mix mix_step mix_one mix_both
 }
 step_NEXT() {
     local r x
@@ -637,22 +637,25 @@ step_IMG() {
         late && return
         LD_LIBRARY_PATH="$W/$x/build/bin" timeout 600 "$W/base/build/bin/llama-mtmd-cli" -m "$MODEL" ${PLE:+--ple "$PLE"} --mmproj "$m" --image "$W/base/tools/mtmd/test-1.jpeg" -p "What is this?" -n 1 -c 8192 -t "$ONE" -ngl 0 \
             > "$OUT/logs/img_${x}_$r.txt" 2>&1 < /dev/null || bad "step IMG: $x, round $r: $(tail -n 1 "$OUT/logs/img_${x}_$r.txt" | cut -c1-200)"
-        ms=$(sed -n 's/.*image slice encoded in \([0-9]*\) ms.*/\1/p' "$OUT/logs/img_${x}_$r.txt" | head -n 1)
-        log "$x, round $r, $ONE threads: the encoder ${ms:-?} ms, its tokens in the model $(sed -n 's/.*image decoded .* in \([0-9]*\) ms.*/\1/p' "$OUT/logs/img_${x}_$r.txt" | paste -sd+) ms"
+        ms=$(sed -n 's/.*\(image slice encoded\|batch encoding done\) in \([0-9]*\) ms.*/\2/p' "$OUT/logs/img_${x}_$r.txt" | head -n 1)
+        log "$x, round $r, $ONE threads: the encoder ${ms:-?} ms"; [ -n "$ms" ] || bad "step IMG: no time in the output"
     done; done
+    GGML_FORK_PROF=1 LD_LIBRARY_PATH="$W/nextp/build/bin" timeout 600 "$W/base/build/bin/llama-mtmd-cli" -m "$MODEL" ${PLE:+--ple "$PLE"} --mmproj "$m" --image "$W/base/tools/mtmd/test-1.jpeg" -p "What is this?" -n 1 -c 8192 -t "$ONE" -ngl 0 \
+        > "$OUT/logs/img_prof.txt" 2>&1 < /dev/null || bad "step IMG: the profile"
+    log "where the time goes, encoder (the bf16 products and what belongs to them) and model together:"; grep "FORK_PROF op" "$OUT/logs/img_prof.txt" | head -n 24 | tr -s ' ' | cut -d' ' -f3- | tee -a "$T"
 }
 step_KL() {
     local x l b="$W/base/build/bin/llama-perplexity" f="$OUT/logs/kl_text.txt" k="$W/kl_base.bin"
-    log ""; log "== KL. T-Qwen4, the probabilities of the next token of the merged queue against those of qwen4, 4080 tokens"
+    log ""; log "== KL. T-Qwen4, the probabilities of the next token of the merged queue against those of qwen4, ${CHUNKS:-8} times 255 tokens"
     (cd "$W/base" && cat docs/t-qwen4.md && head -c 14000 src/llama-graph.cpp && head -c 9000 conversion/bert.py && cat models/ggml-vocab-bert-bge.gguf.inp && head -c 9000 tools/server/README.md) > "$f"
     # shellcheck disable=SC2086
-    set -- -m "$MODEL" ${PLE:+--ple "$PLE"} -ngl 0 -t "$ONE" -c 512 -b 512 --chunks 16
+    set -- -m "$MODEL" ${PLE:+--ple "$PLE"} -ngl 0 -t "$ONE" -c 512 -b 512 --chunks "${CHUNKS:-8}"
     LD_LIBRARY_PATH="$W/base/build/bin" timeout 900 "$b" "$@" -ub 512 -f "$f" --save-all-logits "$k" > "$OUT/logs/kl_base.txt" 2>&1 < /dev/null || { bad "step KL: base: $(tail -n 1 "$OUT/logs/kl_base.txt" | cut -c1-200)"; rm -f "$k"; return; }
-    for x in base next base_ub128 next_plain; do
-        l=""; case $x in *_ub128) l="-ub 128" ;; *_plain) l="--no-repack" ;; esac
+    for x in base next base_ub1; do
+        l=""; case $x in *_ub1) l="-ub 1" ;; esac
         # shellcheck disable=SC2086
         LD_LIBRARY_PATH="$W/${x%%_*}/build/bin" timeout 900 "$b" "$@" -ub 512 $l --kl-divergence --kl-divergence-base "$k" > "$OUT/logs/kl_$x.txt" 2>&1 < /dev/null || bad "step KL: $x: $(tail -n 1 "$OUT/logs/kl_$x.txt" | cut -c1-200)"
-        log "$x: $(grep -E '^(Mean|Median|99.0%|Maximum) +KLD|^Same top' "$OUT/logs/kl_$x.txt" | tr -s ' ' | paste -sd'|')"
+        log "$x: $(grep -E '^(Mean|Median|99.0%|Maximum) +KLD|^Same top|^Mean ln' "$OUT/logs/kl_$x.txt" | tr -s ' ' | paste -sd'|')"
     done
     rm -f "$k"
 }

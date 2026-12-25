@@ -30,7 +30,8 @@ def main():
             except OSError:
                 time.sleep(0.5)
         for i in range(n + 1):
-            body = {'prompt': PROMPT, 'n_predict': tokens if i else 16, 'ignore_eos': True, 'seed': 7, 'cache_prompt': False}
+            # (no ignore_eos: it is a logit bias, a sampler of its own before all others)
+            body = {'prompt': PROMPT, 'n_predict': tokens if i else 16, 'seed': 7, 'cache_prompt': False}
             r = urllib.request.Request(url + '/completion', json.dumps(body).encode(), {'Content-Type': 'application/json'})
             a = json.load(urllib.request.urlopen(r, timeout=900))
             if i:  # (the first one warms the server up)

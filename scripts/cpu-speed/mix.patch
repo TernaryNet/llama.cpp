@@ -51,7 +51,7 @@ index 90082d861..5227c26e2 100644
                  if (!ggml_gallocr_is_own(galloc, parent)) {
                      AT_PRINTF("not reusing parent %s for %s as %p is external\n", parent->name, node->name, parent->data);
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index c91c6fb67..26f37d0ec 100644
+index c91c6fb67..9d9d83e32 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -3089,6 +3089,10 @@ void ggml_threadpool_resume(struct ggml_threadpool * threadpool) {
@@ -117,7 +117,7 @@ index c91c6fb67..26f37d0ec 100644
              const char * env = getenv("GGML_CPU_DISABLE_FUSION");
              ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
          }
-+        ggml_cpu_mix_step = getenv("GGML_MIX_STEP") != NULL && atoi(getenv("GGML_MIX_STEP")) != 0; // trial
++        ggml_cpu_mix_step = getenv("GGML_MIX_STEP") != NULL ? atoi(getenv("GGML_MIX_STEP")) : 0; // trial
 +        if (getenv("GGML_MIX_COUNT") != NULL) { // trial: how many times the step was taken, at the end
 +            atexit(ggml_cpu_mix_count);
 +        }
@@ -194,7 +194,7 @@ index 72fe4ab4e..38191c3b2 100644
  void ggml_compute_forward_l2_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
  void ggml_compute_forward_out_prod(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cpu/repack-fork.cpp b/ggml/src/ggml-cpu/repack-fork.cpp
-index f009e89f5..48fe0b2c0 100644
+index f009e89f5..bc7cdbcbf 100644
 --- a/ggml/src/ggml-cpu/repack-fork.cpp
 +++ b/ggml/src/ggml-cpu/repack-fork.cpp
 @@ -4507,7 +4507,7 @@ class shares {
@@ -206,7 +206,7 @@ index f009e89f5..48fe0b2c0 100644
  class expert_traits : public ggml::cpu::repack::tensor_traits_base {
    public:
      // K floats converted for a product; kernels of the same kind read the same form
-@@ -5956,12 +5956,421 @@ class expert_block {
+@@ -5956,12 +5956,443 @@ class expert_block {
      }
  };
  
@@ -231,6 +231,7 @@ index f009e89f5..48fe0b2c0 100644
 +// mixed have the bits that the nodes give one by one.
 +//
 +// The threads divide the tokens, as in the nodes before and after the step, so that a thread finds its rows in its own caches.
++extern "C" int ggml_cpu_mix_step;
 +class stream_mix {
 +    static constexpr int64_t MIN_TOKENS = 8;                // of each thread: with fewer the step is no faster than the nodes
 +    static constexpr int64_t MIN_SHARE  = 16;               // of each thread for the gates: else some threads share theirs
@@ -396,6 +397,7 @@ index f009e89f5..48fe0b2c0 100644
 +        float     * scale;   // of the streams of each token
 +        act_chunk * act;     // the input of the product with w_up, a row a token
 +        uint8_t   * own;     // own_size bytes a thread: for the first pass, then for the second
++        size_t      tail;
 +        size_t      own_size;
 +        size_t      size;
 +    };
@@ -433,6 +435,8 @@ index f009e89f5..48fe0b2c0 100644
 +                              // of the second one: f and the gates
 +                              (FEW + n2)*S*PART*sizeof(float));
 +        m.own_size = GGML_PAD(m.own_size, 64);
++        m.tail     = m.own_size;
++        m.own_size += GGML_PAD(n1*S*sizeof(float), 64) + GGML_PAD(n1*act_stride(K)*sizeof(act_chunk), 64);
 +        m.own      = (uint8_t *) take(nth*m.own_size);
 +        m.size     = at - (uintptr_t) base;
 +        return m;
@@ -592,6 +596,24 @@ index f009e89f5..48fe0b2c0 100644
 +
 +        shares first(params, m.work[0]), second(params, m.work[1]);
 +        ggml_barrier(params->threadpool);
++        if (ggml_cpu_mix_step == 2) {
++            // trial: a thread takes a block of tokens from the streams to the sums
++            for (shares::piece p; (p = first.next((int) std::max<int64_t>(1, T/nth/PIECE))).t >= 0; ) {
++                const int64_t s0 = T*p.t/nth, s1 = T*(p.t + 1)/nth;
++                const int64_t t0 = s0 + (s1 - s0)*p.i/p.n, l = s0 + (s1 - s0)*(p.i + 1)/p.n - t0, nb = (l + COL_BLOCK - 1)/COL_BLOCK;
++                for (int64_t b = 0; b < nb; b++) {
++                    const int64_t tb = t0 + l*b/nb, n = l*(b + 1)/nb - l*b/nb;
++                    memory q = m;
++                    q.scale = (float *) (own + m.tail) - tb*S;
++                    q.act   = (act_chunk *) (own + m.tail + GGML_PAD(n*S*sizeof(float), 64)) - tb*act_stride(K);
++                    first_pass(q, own, &one, forward, tb, n);
++                    for (int64_t e = 0; e < E; e += PART) {
++                        second_pass(q, own, &one, forward, tb, n, e, std::min(PART, E - e));
++                    }
++                }
++            }
++            return n_nodes;
++        }
 +        for (shares::piece p; (p = first.next((int) std::max<int64_t>(1, T/nth/PIECE))).t >= 0; ) {
 +            const int64_t s0 = T*p.t/nth, s1 = T*(p.t + 1)/nth;
 +            const int64_t t0 = s0 + (s1 - s0)*p.i/p.n, l = s0 + (s1 - s0)*(p.i + 1)/p.n - t0, nb = (l + COL_BLOCK - 1)/COL_BLOCK;
