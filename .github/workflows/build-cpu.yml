@@ -144,6 +144,42 @@ jobs:
           ninja -C build $(ninja -C build -t targets all | grep -o '^ggml-cpu-[^/:]*: phony' | cut -d: -f1) ggml ggml-base > build.txt 2>&1 || { grep -m 40 'error\|FAILED' build.txt; exit 1; }
           CC_OF_TESTS=gcc-14 CXX_OF_TESTS=g++-14 bash kit/bench/variants.sh src build
 
+  crash:
+    if: ${{ inputs.script == 'crash' }}
+    name: ${{ matrix.set.name }}, ${{ matrix.build }} ${{ matrix.n }}
+    runs-on: windows-2025
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        set: ${{ fromJSON(inputs.trees) }}
+        build: ${{ fromJSON(inputs.builds) }}
+        n: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: kit
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.set.base }}
+          path: src
+          fetch-depth: 0
+      - name: Merge the ready pull requests
+        shell: bash
+        run: |
+          cd src
+          git config user.name scratch && git config user.email scratch@localhost
+          for p in ${{ matrix.set.pulls }}; do git fetch -q origin pull/$p/head && git merge -q --no-edit -m "with #$p" FETCH_HEAD || exit 1; done
+          if [ -n "${{ matrix.set.repairs }}" ]; then
+            git fetch -q origin 4b910edd0f8a851332acc8a360d08c953b2c8af9 && git cherry-pick FETCH_HEAD > /dev/null || exit 1
+            sed -i 's/__builtin_popcountll(r & \([im]\))/std::bitset<64>(r \& \1).count()/; s/^#include <array>/#include <array>\n#include <bitset>/' tests/test-backend-ops.cpp
+            git commit -q -am "without __builtin_popcountll" || true
+          fi
+          git log --oneline -8 --first-parent
+      - name: Build and run
+        shell: pwsh
+        run: ./kit/bench/crash.ps1 ${{ matrix.build }} 1
+
   cards:
     if: ${{ inputs.script == 'cards' }}
     name: ${{ matrix.set.name }}, ${{ matrix.kind }}
@@ -226,7 +262,7 @@ jobs:
         run: ./kit/bench/queue.ps1 ${{ matrix.tree }} ${{ matrix.build }}
 
   msvc:
-    if: ${{ inputs.script != 'full' && inputs.script != 'threads' && inputs.script != 'queue' && inputs.script != 'ready' && inputs.script != 'cards' && inputs.script != 'whole' && inputs.script != 'speed_of' && inputs.script != 'variants' }}
+    if: ${{ inputs.script != 'full' && inputs.script != 'threads' && inputs.script != 'queue' && inputs.script != 'ready' && inputs.script != 'cards' && inputs.script != 'whole' && inputs.script != 'speed_of' && inputs.script != 'variants' && inputs.script != 'crash' }}
     name: ${{ inputs.script }} ${{ matrix.n }}
     runs-on: windows-2025
     timeout-minutes: 120
