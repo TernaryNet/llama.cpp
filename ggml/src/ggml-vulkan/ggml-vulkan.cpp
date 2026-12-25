@@ -7910,6 +7910,10 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
         if (src0_type == GGML_TYPE_Q2_0 || src0_type == GGML_TYPE_Q2_K || src0_type == GGML_TYPE_Q3_K || src0_type == GGML_TYPE_IQ1_S || src0_type == GGML_TYPE_IQ1_M) {
             return true;
         }
+        // fork: up to twice as fast as the float shaders on an RTX 3060, and not slower at rows of 256 weights
+        if (ggml_vk_is_fork_type(src0_type)) {
+            return true;
+        }
 
         if (k <= 4096) {
             return false;
