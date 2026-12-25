@@ -40,6 +40,26 @@ export PATH=$PWD/hfv/bin:$PATH
 { nvidia-smi; nvidia-smi --query-gpu=name,memory.total,driver_version,pcie.link.gen.max,pcie.link.gen.gpumax,pcie.link.width.max,power.limit --format=csv; lscpu; free -g; df -h .; cmake --version; nvcc --version; } > out/logs/machine.txt 2>&1
 say "$(nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader), $(grep -m 1 'model name' /proc/cpuinfo | cut -d: -f2-), $(nproc) threads, $(free -g | awk 'NR == 2 {print $2}') GB"
 
+# Inkling keeps the experts of a layer in one stack, so the expert cache of llama.cpp takes them (docs/moe-cache.md). Real
+# text, since the cache lives from the habits of a text: whole layers on the card against a cache of the same size.
+expert_cache() {  # expert_cache TAG MODEL
+  local b="src/$1/build" model=$2 vram room k text
+  ninja -C "$b" llama-completion >> "out/logs/build_$1.txt" 2>&1 || { bad "llama-completion"; return; }
+  vram=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n 1); text=out/logs/prose.txt
+  room=$((vram - 905 - 3000)); [ $room -lt 6000 ] || room=6000  # what the experts may take beside the rest of the model
+  k=$((24 - room / 259)); [ $k -gt 0 ] || k=1
+  one() {  # one NAME OPTIONS
+    local name=$1 log; shift; log="out/logs/cache_${name//[^a-z0-9]/_}.txt"
+    timeout 600 "$b/bin/llama-completion" -m "$model" -ngl 999 -c 8192 -f $text -n 384 --ignore-eos -no-cnv --no-display-prompt --seed 7 "$@" > "$log" 2>&1 < /dev/null
+    say "expert cache, $name: $(grep -E ' eval time' "$log" | grep -oE '[0-9.]+ tokens per second' | tr '\n' ' ')"
+  }
+  one "none, $k layers in RAM" -ncmoe $k --no-host
+  one "all experts in RAM" -cmoe --no-host
+  one "$room MiB" -cmoe -lm none --moe-cache-mib $room
+  one "$((room / 2)) MiB" -cmoe -lm none --moe-cache-mib $((room / 2))
+  one "$room MiB, half of the misses on the processor" -cmoe -lm none --moe-cache-mib $room --moe-cache-cpu-share 0.5
+}
+
 for m; do
   read -r tag repo files first table gb more <<< "$(set -f; about "$m")"
   free=$(($(df --output=avail -B1000000000 . | tail -n 1))); have=$(($(du -sB1000000000 "models/$m" 2> /dev/null | cut -f1) + 0))
@@ -59,6 +79,7 @@ for m; do
   [ "$table" = - ] || more="$more --table models/$m/$table"
   # shellcheck disable=SC2086
   python3 "$HERE/run_corners.py" out --new "models/$m/$first" --id "$m" --tag "$tag" --tools bin --short $more --source "rented home PC" || bad "$m: not every test has a full result"
+  [ "$m" != inkling ] || expert_cache "$tag" "models/$m/$first"
   [ $# -eq 1 ] || rm -rf "models/${m:?}"
 done
 tar -czf results.tar.gz -C out measured.jsonl machines.json state.jsonl logs 2> /dev/null || bad "no results to pack"
