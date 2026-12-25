@@ -3706,6 +3706,59 @@ template <> struct plain_rows<GGML_TYPE_T3_3> {
     }
 };
 
+template <> struct plain_rows<GGML_TYPE_T3_4> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 2;
+    static constexpr size_t BYTES = sizeof(block_t3_4);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        constexpr size_t SB = ROWS + PART_BYTES;
+        uint8x16_t k[2];
+        unrolled<2>([&](auto half) FORK_INLINE {
+            constexpr int h = decltype(half)::value;
+            uint8x16_t v[4];
+            rows_halves(p + 8*h*rsz, rsz, v);  // k[0 .. 1], qh[0], qh[1]
+            k[h] = v[0];
+            vst1q_u8(sb + ROWS + 16*h,      v[1]);
+            vst1q_u8(sb + ROWS + 16*h + SB, v[2]);
+        });
+        vst1q_u8(sb,      vuzp1q_u8(k[0], k[1]));
+        vst1q_u8(sb + SB, vuzp2q_u8(k[0], k[1]));
+        for (int s = 0; s < 2; s++) {
+            pack_qs(p + offsetof(block_t3_4, qs) + 24*s, rsz, sb + s*SB + ROWS);
+        }
+    }
+};
+
+template <> struct plain_rows<GGML_TYPE_U9_2> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 2;
+    static constexpr size_t BYTES = sizeof(block_u9_2);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        constexpr size_t SB = ROWS + 2*PART_BYTES;
+        uint8x16_t k[2];
+        unrolled<2>([&](auto half) FORK_INLINE {
+            constexpr int h = decltype(half)::value;
+            const uint8_t * q = p + 8*h*rsz;
+            uint8x16_t v[4], w[4], x[4];
+            rows_halves(q, rsz, v);                                                         // k[0 .. 1], s[0].qha
+            rows_halves(q + offsetof(block_u9_2, s) + offsetof(block_u9_2_sub, qhb), rsz, w);  // s[0].qhb, s[1].qha
+            rows_halves(q + BYTES - 8, rsz, x);                                             // the last two: s[1].qhb
+            k[h] = v[0];
+            vst1q_u8(sb + ROWS + 16*h,                   v[1]);
+            vst1q_u8(sb + ROWS + 16*h + PART_BYTES,      w[0]);
+            vst1q_u8(sb + ROWS + 16*h + SB,              w[1]);
+            vst1q_u8(sb + ROWS + 16*h + SB + PART_BYTES, x[3]);
+        });
+        vst1q_u8(sb,      vuzp1q_u8(k[0], k[1]));
+        vst1q_u8(sb + SB, vuzp2q_u8(k[0], k[1]));
+        for (int s = 0; s < 2; s++) {
+            const uint8_t * q = p + offsetof(block_u9_2, s) + s*sizeof(block_u9_2_sub);
+            pack_qs(q + offsetof(block_u9_2_sub, qsa), rsz, sb + s*SB + ROWS);
+            pack_qs(q + offsetof(block_u9_2_sub, qsb), rsz, sb + s*SB + ROWS + PART_BYTES);
+        }
+    }
+};
+
 template <> struct plain_rows<GGML_TYPE_U27_1> {
     static constexpr bool   HAS   = true;
     static constexpr int    SUBS  = 1;
