@@ -274,7 +274,9 @@ struct graph {
         ggml_graph_compute(gf, &plan);
         // (as floats, whatever the type; the last one filled up with zeros)
         std::vector<float> res((ggml_nbytes(out) + sizeof(float) - 1)/sizeof(float), 0.0f);
-        memcpy(res.data(), out->data, ggml_nbytes(out));
+        if (!res.empty()) {
+            memcpy(res.data(), out->data, ggml_nbytes(out));
+        }
         if (dump_file) {
             fwrite(res.data(), sizeof(float), res.size(), dump_file);
         }

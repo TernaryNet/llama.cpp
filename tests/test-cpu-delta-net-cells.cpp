@@ -301,9 +301,9 @@ static void test(const shape & s, int f, const std::vector<int> & threads) {
     const std::vector<uint8_t> cells0((const uint8_t *) cells->data, (const uint8_t *) cells->data + ggml_nbytes(cells));
 
     const auto run = [&](int n_threads, bool as_output) {
-        memcpy(cells->data, cells0.data(), cells0.size());
+        std::copy(cells0.begin(), cells0.end(), (uint8_t *) cells->data);
         for (ggml_tensor * t : { res, seen, other, after }) {
-            if (t) {
+            if (t && ggml_nbytes(t) > 0) {
                 memset(t->data, 0xff, ggml_nbytes(t));
             }
         }
