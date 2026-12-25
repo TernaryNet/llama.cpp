@@ -25,6 +25,8 @@
 # Steps that are not among the usual ones
 #   U. T-Qwen4, repacked, a prompt of 2048 tokens taken 128, 256, 512 or 1024 at a time (-ub): base, all; about 10 minutes, STEPS="U"
 #   G. what the threads' waiting for each other costs, and threads on small cores: barrier.cpp, then generated tokens of T-Qwen4 with other barriers, free and bound to the large cores; about 10 minutes, STEPS="G H"
+#   W. T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones, one thread a large core: base and all, each as it is, with GOMP_SPINCOUNT=300000 ("spin": the threads wait awake for each other. GCC's OpenMP library
+#      lets them sleep at once on Intel's processors with two kinds of cores since version 14), bound to the large cores, and both; about 12 minutes, STEPS="W"
 #   H. T-Qwen4, repacked, a prompt of 512 tokens: the time of each operation with the large cores and with all of them: allp
 #   and where the time of a generated token goes (STEPS="M P L", about 20 minutes):
 #   M. memory.cpp: what the threads get out of memory, without a model
@@ -119,6 +121,7 @@ has Q && want="$want rows q8"
 has U && want="$want all"
 has P && want="$want prof far"
 has L && want="$want far"
+has W && want="$want all"
 has G && want="$want bar own"
 has H && want="$want allp"
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
@@ -148,7 +151,7 @@ turn() {
     late && return 0
     local e="GGML_AHEAD_NONE=0" b=""
     case $x in *_bound) b="taskset -c $CPUS_HERE" ;; *_mask) set -- "$@" -C "$MASK" --cpu-strict 1 ;; esac
-    case $x in *_flags*) e="GGML_BARRIER=1" ;; *_rounds*) e="GGML_BARRIER=2" ;; esac
+    case $x in *_flags*) e="GGML_BARRIER=1" ;; *_rounds*) e="GGML_BARRIER=2" ;; *_spin*) e="GOMP_SPINCOUNT=300000" ;; esac
     case $x in
         far_off)  e="GGML_AHEAD_L1=0 GGML_AHEAD_L2=0" ;;
         far_both) e="GGML_AHEAD_BOTH=1" ;;
@@ -255,6 +258,15 @@ step_G() {
     profile token_rounds_bound bar "GGML_BARRIER=2 taskset -c $CPUS_HERE" -t "$ONE" -p 0 -n 48
     profile token_own_bound own "GGML_BARRIER=0 taskset -c $CPUS_HERE" -t "$ONE" -p 0 -n 48
 }
+step_W() {
+    log ""; log "== W. T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones, $ONE threads, how they wait and where they run: tokens a second"
+    log "OpenMP here: $(OMP_DISPLAY_ENV=VERBOSE LD_LIBRARY_PATH="$W/base/build/bin" "$BENCH" --help 2>&1 | grep -E '_OPENMP|SPINCOUNT|WAIT_POLICY' | tr -s ' ' | tr '\n' ';')"
+    local names="base base_spin base_bound base_spin_bound all all_spin all_bound all_spin_bound" r x
+    # shellcheck disable=SC2086
+    for r in $(rounds 5); do for x in $(order "$r" $names); do turn W "$r" "$x" "$ONE" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
+    # shellcheck disable=SC2086
+    table W $names
+}
 step_H() {
     log ""; log "== H. T-Qwen4, repacked, a prompt of 512 tokens: the time of each operation"
     profile "prompt_large_cores_${ONE}_threads" allp "GGML_BARRIER=0 taskset -c $CPUS_HERE" -t "$ONE" -p 512 -n 0 -ub 512
@@ -282,7 +294,7 @@ for s in $STEPS; do
     late && break
     : > "$OUT/logs/turns_$s.txt"
     case $s in
-        K|B|C|D|P|L|U|G|H) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        K|B|C|D|P|L|U|G|H|W) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q) step_Q ;;
         M) step_M ;;
         *) bad "no step $s" ;;
