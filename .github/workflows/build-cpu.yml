@@ -139,7 +139,7 @@ jobs:
           path: src
       - name: Build and time
         shell: pwsh
-        run: ./kit/bench/${{ matrix.set.script }}.ps1
+        run: ./kit/bench/${{ matrix.set.script }}.ps1 "${{ inputs.only }}"
 
   model:
     if: ${{ inputs.script == 'model' }}

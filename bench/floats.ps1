@@ -1,6 +1,8 @@
 # floats.ps1: ./src with bench/floats.patch: products with float weights with other sizes of a job of the float driver (floats.cpp), which has to fit into the second-level cache: 512 KB on Zen 3, 1 MB on Zen 4 and 5, 2 MB on the Xeons
+param([string] $only = '')
 $n = [int] $env:NUMBER_OF_PROCESSORS
 $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+if ($only -and $cpu.Name -notmatch $only) { Write-Output "another processor: $($cpu.Name)"; exit 0 }
 Write-Output "processor: $($cpu.Name), $n hardware threads, second-level cache $($cpu.L2CacheSize) KB on $($cpu.NumberOfCores) cores"
 git -C src apply "$PWD/kit/bench/floats.patch"
 if ($LASTEXITCODE -ne 0) { Write-Output '!! the patch does not apply'; exit 1 }
