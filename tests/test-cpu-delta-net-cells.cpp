@@ -105,7 +105,7 @@ struct result {
 static void test(const shape & s, int f, const std::vector<int> & threads) {
     const int64_t D  = s.S*s.S*s.Hv;
     const int64_t G  = s.kda ? s.S : 1;
-    const int64_t nc = 3*s.B + 2 + s.S*(s.Hk + s.Hv)*(s.T + s.P)*s.B/D; // cells, with room for an input behind the target
+    const int64_t nc = 3*s.B + 2 + s.S*(s.Hk + s.Hv)*(s.T + s.P)*s.B/std::max<int64_t>(D, 1); // cells, with room for an input behind the target
     const size_t  F  = sizeof(float);
 
     const std::string name = std::string(form_name(f)) + ": S=" + std::to_string(s.S) + " Hk=" + std::to_string(s.Hk) + " Hv=" + std::to_string(s.Hv) +
@@ -317,6 +317,8 @@ static void test(const shape & s, int f, const std::vector<int> & threads) {
         ggml_cplan plan = ggml_graph_plan(gf, n_threads, nullptr);
         std::vector<uint8_t> work(plan.work_size, 0xff);
         plan.work_data = work.data();
+        // (one thread is planned where nothing is to be computed; in the graph of a model all threads come to every node)
+        plan.n_threads = n_threads;
         GGML_ASSERT(ggml_graph_compute(gf, &plan) == GGML_STATUS_SUCCESS);
         res->flags = flags;
 
@@ -340,15 +342,16 @@ static void test(const shape & s, int f, const std::vector<int> & threads) {
         }
     };
 
-    const result ref = run(1, true);
-    check(!ref.one_step, "the reference has no states in its result");
+    const bool   states = D*s.B > 0;
+    const result ref    = run(1, true);
+    check(!ref.one_step || !states, "the reference has no states in its result");
     for (int nth : threads) {
         const result r   = run(nth, false);
         const std::string th = " (" + std::to_string(nth) + " threads)";
         check(r.cells == ref.cells, "other cells" + th);
         check(r.seen  == ref.seen,  "other outputs" + th);
-        check(r.one_step == (f < FORM_FIRST_BROKEN && !fusion_off), (r.one_step ? "one step" : "not one step") + th);
-        n_step += r.one_step;
+        check(r.one_step == (f < FORM_FIRST_BROKEN && !fusion_off) || !states, (r.one_step ? "one step" : "not one step") + th);
+        n_step += r.one_step && states;
     }
 
     ggml_free(ctx);
@@ -383,6 +386,17 @@ int main() {
                 (f == FORM_PENDING && s.P == 0) || (f == FORM_SNAPSHOTS && s.P > 0)) {
                 continue;
             }
+            test(s, f, threads);
+        }
+    }
+    // no tokens; and no heads or no sequences, as for a device that takes a part of them and gets none
+    for (const shape & s : std::vector<shape>{
+            { 64, 2, 4, 0, 2, false, 0, false },
+            { 64, 2, 4, 0, 3, true,  2, false },
+            { 64, 0, 0, 3, 2, false, 0, false },
+            { 64, 0, 0, 3, 2, true,  2, true  },
+            { 64, 2, 4, 3, 0, false, 0, false } }) {
+        for (int f : { FORM_SAME, FORM_BEHIND, FORM_BEFORE, FORM_NO_READER }) {
             test(s, f, threads);
         }
     }
