@@ -64,6 +64,20 @@
 // sizes that are and are not a whole number of vectors of each width. A key that is hidden from a query must not touch
 // its output, whatever the key holds.
 //
+// TANH and SIGMOID of single-precision rows take a vector form where the build has one, so their last bits are the
+// build's. They must be within a few ulp of the exact functions (compared with double precision over the range where a
+// float can tell the result from its limit), have the exact value at zeros and infinities, keep a NaN, and give an
+// element the same bits wherever it is: rows of 1 to 70 elements, with and without elements between the rows, in
+// place, at every thread count.
+//
+// SWIGLU_CLAMP, min(a, l)/(1 + exp(-min(a, l)))*clamp(b, -l, l), takes the vector exp of SWIGLU too: within a few ulp of
+// the exact value, and the same bits for an element wherever it is, with the output beside the inputs and in the place of
+// either of them.
+//
+// ABS, SGN, NEG, STEP, RELU, SQR, SQRT, FLOOR, CEIL and TRUNC have one right value for every element. In the place of
+// their source they run through a loop of their own: rows of one element up to many vectors, in single and in half
+// precision, with the output beside the source and in its place.
+//
 // Two builds of the CPU backend can be compared with `--hashes` (a line per case with a hash of all its outputs:
 // the cases whose lines differ are the ones that changed; between a build with and one without a fused
 // multiply-add, or with another exp, those of the hyper-connection sums differ by the rule above) or `--dump <file>` (every output of every case).
@@ -182,6 +196,12 @@ static int limit_threads(int n) {
     return std::min(n, most);
 }
 static bool more_threads = false;
+
+// the largest distance of TANH and of SIGMOID from the exact value, in ulp
+static double unary_ulps[2] = { 0.0, 0.0 };
+
+// and that of SWIGLU_CLAMP
+static double swiglu_ulps = 0.0;
 
 struct graph {
     ggml_context * ctx;
@@ -1624,6 +1644,258 @@ static void test_flash_attn(int64_t D, int64_t H, int64_t Hkv, int64_t N, int64_
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// TANH, SIGMOID
+
+// rows of n0 elements of the values v, `gap` other elements between two rows
+static std::vector<float> run_unary(ggml_unary_op op, const std::vector<float> & v, int64_t n0, int64_t gap, bool inplace, int nth) {
+    const int64_t n1 = (int64_t) v.size()/n0;
+    std::vector<float> x((n0 + gap)*n1, 0.5f);
+    for (int64_t i1 = 0; i1 < n1; i1++) {
+        std::copy_n(v.begin() + i1*n0, n0, x.begin() + i1*(n0 + gap));
+    }
+    graph g(8*x.size());
+    ggml_tensor * xt = g.tensor(x, n0 + gap, n1);
+    if (gap > 0) {
+        xt = ggml_view_2d(g.ctx, xt, n0, n1, xt->nb[1], 0);
+    }
+    return g.run(inplace ? ggml_unary_inplace(g.ctx, xt, op) : ggml_unary(g.ctx, xt, op), nth);
+}
+
+// tanhf and expf of the C libraries are within this too
+static const double UNARY_ULPS = 5.0;
+
+static void test_unary(ggml_unary_op op) {
+    const bool        is_tanh = op == GGML_UNARY_OP_TANH;
+    const std::string name    = ggml_unary_op_name(op);
+    case_begin(name);
+
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float tiny = std::numeric_limits<float>::denorm_min();
+
+    // values whose result is exact
+    const std::vector<float> xs = { 0.0f, -0.0f, inf, -inf, 200.0f, -200.0f, 1e38f, -1e38f, tiny, -tiny, 1e-39f, -1e-39f };
+    const std::vector<float> ys = is_tanh ? std::vector<float>{ 0.0f, -0.0f, 1.0f, -1.0f, 1.0f, -1.0f, 1.0f, -1.0f, tiny, -tiny, 1e-39f, -1e-39f }
+                                          : std::vector<float>{ 0.5f,  0.5f, 1.0f,  0.0f, 1.0f,  0.0f, 1.0f,  0.0f, 0.5f,  0.5f,  0.5f,   0.5f   };
+    for (int64_t n0 : { 1, 2, 4, 12 }) {
+        check(same_bits(run_unary(op, xs, n0, 0, false, 1), ys), name + format(" exact values in rows of %lld", (long long) n0));
+    }
+
+    // every 1009th float of 2^-20 <= |x| < 128
+    std::vector<float> x;
+    for (uint32_t u = 0x35800000; u < 0x43000000; u += 1009) {
+        float a;
+        memcpy(&a, &u, sizeof(a));
+        x.push_back(a);
+        x.push_back(-a);
+    }
+    const std::vector<float> y = run_unary(op, x, (int64_t) x.size(), 0, false, 1);
+    double max_ulps = 0.0;
+    bool   ok       = y.size() == x.size();
+    for (size_t i = 0; i < y.size(); i++) {
+        if (!is_tanh && x[i] < -87.0f) {
+            // the exact value is below the normal floats, exp(-x) may overflow
+            ok = ok && y[i] >= 0.0f && y[i] < ldexpf(1.0f, -125);
+            continue;
+        }
+        const double want = is_tanh ? tanh((double) x[i]) : 1.0/(1.0 + exp(-(double) x[i]));
+        const double ulps = fabs((double) y[i] - want)/ldexp(1.0, ilogb(want) - 23);
+        max_ulps = std::max(max_ulps, ulps);
+        // (false for a NaN, which the maximum does not take)
+        ok = ok && ulps <= UNARY_ULPS;
+    }
+    check(ok, name + format(" is %.2f ulp from the exact value (the bound is %.0f)", max_ulps, UNARY_ULPS));
+    unary_ulps[is_tanh ? 0 : 1] = max_ulps;
+
+    // An element's bits do not depend on where it is: the reference are rows of one element.
+    // (values of a generator of its own: the cases after this one keep their inputs)
+    std::mt19937 r(op);
+    std::vector<float> v(1000);
+    for (auto & a : v) {
+        a = ldexpf((float) (int32_t) r(), -31 + (int) (r() % 8));
+    }
+    const std::vector<float> ref = run_unary(op, v, 1, 0, false, 1);
+    for (int64_t n0 = 1; n0 <= 70; n0++) {
+        const std::vector<float> want(ref.begin(), ref.begin() + n0*(1000/n0));
+        for (int nth : { 1, 2, 5 }) {
+            const int64_t gap = n0 % 3;
+            check(same_bits(run_unary(op, v, n0, 0, false, nth), want), name + format(" rows of %lld, threads=%d", (long long) n0, nth));
+            check(same_bits(run_unary(op, v, n0, gap, false, nth), want), name + format(" rows of %lld, %lld between, threads=%d", (long long) n0, (long long) gap, nth));
+            check(same_bits(run_unary(op, v, n0, 0, true, nth), want), name + format(" rows of %lld in place, threads=%d", (long long) n0, nth));
+        }
+    }
+
+    // a NaN stays one and its neighbours keep their bits
+    for (int64_t n0 : { 1, 3, 20, 40 }) {
+        for (int64_t at = 0; at < n0; at += 7) {
+            std::vector<float> w(v.begin(), v.begin() + n0);
+            w[at] = nan;
+            std::vector<float> got = run_unary(op, w, n0, 0, false, 1);
+            const bool is_nan = (int64_t) got.size() == n0 && std::isnan(got[at]);
+            if (is_nan) {
+                got[at] = ref[at];
+            }
+            check(is_nan && same_bits(got, std::vector<float>(ref.begin(), ref.begin() + n0)), name + format(" NaN at %lld of %lld", (long long) at, (long long) n0));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// SWIGLU_CLAMP
+
+// rows of n0 elements of the values a and b, `gap` other elements between two rows; the output beside the inputs (0) or in
+// the place of a (1) or b (2)
+static std::vector<float> run_swiglu_clamp(const std::vector<float> & a, const std::vector<float> & b, float limit, int64_t n0, int64_t gap, int place, int nth) {
+    const int64_t n1 = (int64_t) a.size()/n0;
+    graph g(16*(n0 + gap)*n1);
+    ggml_tensor * in[2];
+    for (int k = 0; k < 2; k++) {
+        const std::vector<float> & v = k == 0 ? a : b;
+        std::vector<float> x((n0 + gap)*n1, 0.5f);
+        for (int64_t i1 = 0; i1 < n1; i1++) {
+            std::copy_n(v.begin() + i1*n0, n0, x.begin() + i1*(n0 + gap));
+        }
+        in[k] = g.tensor(x, n0 + gap, n1);
+        if (gap > 0) {
+            in[k] = ggml_view_2d(g.ctx, in[k], n0, n1, in[k]->nb[1], 0);
+        }
+    }
+    ggml_tensor * out = ggml_swiglu_clamp(g.ctx, in[0], in[1], limit);
+    if (place != 0) {
+        // as the graph allocator does it
+        GGML_ASSERT(gap == 0);
+        out->data     = in[place - 1]->data;
+        out->view_src = in[place - 1];
+    }
+    return g.run(out, nth);
+}
+
+static void test_swiglu_clamp(float limit) {
+    const std::string name = format("SWIGLU_CLAMP limit=%g", (double) limit);
+    case_begin(name);
+
+    // every 1009th float of 2^-20 <= |a| < 128 against values of b on both sides of the limits
+    std::mt19937 r(7);
+    std::vector<float> a, b;
+    for (uint32_t u = 0x35800000; u < 0x43000000; u += 1009) {
+        float x;
+        memcpy(&x, &u, sizeof(x));
+        for (float v : { x, -x }) {
+            a.push_back(v);
+            b.push_back(limit*ldexpf((float) (int32_t) r(), -30));
+        }
+    }
+    const std::vector<float> y = run_swiglu_clamp(a, b, limit, (int64_t) a.size(), 0, 0, 1);
+    double max_ulps = 0.0;
+    bool   ok       = y.size() == a.size();
+    for (size_t i = 0; i < y.size(); i++) {
+        const double gate = std::min(a[i], limit), up = std::min(std::max(b[i], -limit), limit);
+        if (gate < -80.0) {
+            // the exact value comes near the end of the normal floats, exp(-gate) may overflow
+            ok = ok && fabsf(y[i]) <= ldexpf(limit, -108);
+            continue;
+        }
+        const double want = gate/(1.0 + exp(-gate))*up;
+        const double ulps = want == 0.0 ? (y[i] == 0.0f ? 0.0 : 1e9) : fabs((double) y[i] - want)/ldexp(1.0, ilogb(want) - 23);
+        max_ulps = std::max(max_ulps, ulps);
+        // (false for a NaN, which the maximum does not take)
+        ok = ok && ulps <= UNARY_ULPS;
+    }
+    check(ok, name + format(" is %.2f ulp from the exact value (the bound is %.0f)", max_ulps, UNARY_ULPS));
+    swiglu_ulps = std::max(swiglu_ulps, max_ulps);
+
+    // An element's bits do not depend on where it is: the reference are rows of one element. (Rows around the parts of
+    // 128 elements that the op works in too)
+    std::vector<float> va, vb;
+    for (int i = 0; i < 4000; i++) {
+        va.push_back(ldexpf((float) (int32_t) r(), -31 + (int) (r() % 6)));
+        vb.push_back(limit*ldexpf((float) (int32_t) r(), -30));
+    }
+    const std::vector<float> ref = run_swiglu_clamp(va, vb, limit, 1, 0, 0, 1);
+    std::vector<int64_t> sizes = { 100, 127, 128, 129, 200, 255, 256, 257, 300, 1000 };
+    for (int64_t n0 = 1; n0 <= 70; n0++) {
+        sizes.push_back(n0);
+    }
+    for (int64_t n0 : sizes) {
+        const std::vector<float> want(ref.begin(), ref.begin() + n0*(4000/n0));
+        for (int nth : { 1, 2, 5 }) {
+            for (int place : { 0, 1, 2 }) {
+                check(same_bits(run_swiglu_clamp(va, vb, limit, n0, 0, place, nth), want), name + format(" rows of %lld, place %d, threads=%d", (long long) n0, place, nth));
+            }
+            check(same_bits(run_swiglu_clamp(va, vb, limit, n0, 3, 0, nth), want), name + format(" rows of %lld, 3 between, threads=%d", (long long) n0, nth));
+        }
+    }
+}
+
+// functions of one element whose value is exact or rounded once
+struct plain_op {
+    const char * name;
+    ggml_tensor * (*fn)(ggml_context *, ggml_tensor *);
+    ggml_tensor * (*fn_inplace)(ggml_context *, ggml_tensor *);
+    float (*ref)(float);
+};
+
+static const plain_op PLAIN_OPS[] = {
+    { "ABS",   ggml_abs,   ggml_abs_inplace,   [](float x) { return fabsf(x); } },
+    { "SGN",   ggml_sgn,   ggml_sgn_inplace,   [](float x) { return x > 0.0f ? 1.0f : x < 0.0f ? -1.0f : 0.0f; } },
+    { "NEG",   ggml_neg,   ggml_neg_inplace,   [](float x) { return -x; } },
+    { "STEP",  ggml_step,  ggml_step_inplace,  [](float x) { return x > 0.0f ? 1.0f : 0.0f; } },
+    { "RELU",  ggml_relu,  ggml_relu_inplace,  [](float x) { return x > 0.0f ? x : 0.0f; } },
+    { "SQR",   ggml_sqr,   ggml_sqr_inplace,   [](float x) { return x*x; } },
+    { "SQRT",  ggml_sqrt,  ggml_sqrt_inplace,  [](float x) { return sqrtf(x); } },
+    { "FLOOR", ggml_floor, ggml_floor_inplace, [](float x) { return floorf(x); } },
+    { "CEIL",  ggml_ceil,  ggml_ceil_inplace,  [](float x) { return ceilf(x); } },
+    { "TRUNC", ggml_trunc, ggml_trunc_inplace, [](float x) { return truncf(x); } },
+};
+
+// five rows of n0 elements, the output beside the source and in its place
+static void test_plain(const plain_op & op, ggml_type type, int64_t n0) {
+    const std::string name = format("%s [%lld, 5] %s", op.name, (long long) n0, ggml_type_name(type));
+    case_begin(name);
+
+    const float  inf  = std::numeric_limits<float>::infinity();
+    const size_t size = ggml_type_size(type);
+
+    // the bytes of a value of the type
+    auto store = [&](void * p, int64_t i, float v) {
+        if (type == GGML_TYPE_F16) {
+            ((ggml_fp16_t *) p)[i] = ggml_fp32_to_fp16(v);
+        } else if (type == GGML_TYPE_BF16) {
+            ((ggml_bf16_t *) p)[i] = ggml_fp32_to_bf16(v);
+        } else {
+            ((float *) p)[i] = v;
+        }
+    };
+    auto load = [&](const void * p, int64_t i) {
+        return type == GGML_TYPE_F16 ? ggml_fp16_to_fp32(((const ggml_fp16_t *) p)[i]) : type == GGML_TYPE_BF16 ? ggml_bf16_to_fp32(((const ggml_bf16_t *) p)[i]) : ((const float *) p)[i];
+    };
+
+    // (values of a generator of its own: the cases after this one keep their inputs)
+    std::mt19937 r((uint32_t) n0);
+    const int64_t n = 5*n0;
+    std::vector<float> x((n*size + sizeof(float) - 1)/sizeof(float), 0.0f);
+    std::vector<float> want(x.size(), 0.0f);
+    for (int64_t i = 0; i < n; i++) {
+        const uint32_t u = r();
+        float v = u % 37 == 0 ? 0.0f : u % 37 == 1 ? -0.0f : u % 37 == 2 ? inf : u % 37 == 3 ? -inf : ldexpf((float) (int32_t) r(), -29);
+        // (the sign of the NaN of a negative one's root is the build's)
+        v = strcmp(op.name, "SQRT") == 0 ? fabsf(v) : v;
+        store(x.data(), i, v);
+        store(want.data(), i, op.ref(load(x.data(), i)));
+    }
+
+    for (bool inplace : { false, true }) {
+        for (int nth : { 1, 2, 5 }) {
+            graph g(8*x.size());
+            ggml_tensor * xt = ggml_new_tensor_2d(g.ctx, type, n0, 5);
+            memcpy(xt->data, x.data(), n*size);
+            const std::vector<float> got = g.run(inplace ? op.fn_inplace(g.ctx, xt) : op.fn(g.ctx, xt), nth);
+            check(same_bits(got, want), name + format(" inplace=%d threads=%d", inplace, nth));
+        }
+    }
+}
+
 int main(int argc, char ** argv) {
     ggml_time_init();
     ggml_log_set([](ggml_log_level, const char *, void *) {}, nullptr);
@@ -1675,6 +1947,16 @@ int main(int argc, char ** argv) {
     more_threads = true;
     test_ssm_conv(4, 19, 17, 2);
     more_threads = false;
+
+    test_unary(GGML_UNARY_OP_TANH);
+    test_unary(GGML_UNARY_OP_SIGMOID);
+    for (const plain_op & op : PLAIN_OPS) {
+        for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+            for (int64_t n0 : { 1, 3, 8, 17, 100, 2048 }) {
+                test_plain(op, type, n0);
+            }
+        }
+    }
 
     for (int mode = 0; mode < 4; mode++) {
         test_rms_norm(5, 1, 1, 1, mode);
@@ -1845,6 +2127,9 @@ int main(int argc, char ** argv) {
         }
     }
 
+    test_swiglu_clamp(10.0f);
+    test_swiglu_clamp(0.75f);
+
     case_end();
 
     if (dump_file) {
@@ -1856,6 +2141,7 @@ int main(int argc, char ** argv) {
 #if defined(__APPLE__)
         printf("DIV: at most %.2f ulp from the rounded quotient\n", div_ulps);
 #endif
+        printf("TANH: at most %.2f ulp from the exact value, SIGMOID: %.2f, SWIGLU_CLAMP: %.2f\n", unary_ulps[0], unary_ulps[1], swiglu_ulps);
     }
 
     if (n_fail == 0) {

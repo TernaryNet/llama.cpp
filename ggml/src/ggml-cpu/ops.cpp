@@ -3747,6 +3747,9 @@ static void ggml_compute_forward_swiglu_clamp_f32(const ggml_compute_params * pa
     const int ir0 = dr * ith;
     const int ir1 = MIN(ir0 + dr, nr);
 
+    constexpr int PART = 128;
+    float gate[PART], up[PART], out[PART];
+
     for (int i1 = ir0; i1 < ir1; i1++) {
         float * src0_p = (float *) (src0_d + i1 * src0_o);
         float * src1_p = (float *) (src1_d + i1 * src1_o);
@@ -3757,10 +3760,18 @@ static void ggml_compute_forward_swiglu_clamp_f32(const ggml_compute_params * pa
             src1_p += swapped ? 0 : nc;
         }
 
-        for (int k = 0; k < nc; k++) {
-            const float gate = std::min(src0_p[k], limit);
-            const float up   = std::clamp(src1_p[k], -limit, limit);
-            dst_p[k]         = gate / (1.f + expf(-gate)) * up;
+        // a few elements at a time: the limits, then SWIGLU's kernel. A last part is filled up to whole vectors, so that no
+        // element's bits depend on its place in the row
+        for (int k = 0; k < nc; k += PART) {
+            const int n = std::min(PART, nc - k);
+            for (int i = 0; i < n; i++) {
+                gate[i] = std::min(src0_p[k + i], limit);
+                up[i]   = std::clamp(src1_p[k + i], -limit, limit);
+            }
+            std::fill(gate + n, gate + PART, 0.0f);
+            std::fill(up + n, up + PART, 0.0f);
+            ggml_vec_swiglu_f32(PART, out, gate, up);
+            memcpy(dst_p + k, out, n*sizeof(float));
         }
 
 #ifndef NDEBUG
@@ -13427,73 +13438,6 @@ static inline void ggml_dsv4_hc_madd(const int64_t n, float * sum, const float *
 #endif
 }
 
-// The gate of the gated form, w[i] = 1 / (1 + exp(-g[i])) for n elements.
-// A build with a vector exp (ggml_v_expf: SVE, NEON on aarch64, AVX-512, AVX2 with FMA, SSE2) uses it, which is
-// several times faster than a call of expf an element and differs from it in the last bits; the others call expf.
-// A whole vector at a time, the last elements through a padded copy: an element's gate does not depend on where
-// it is in its row.
-#if defined(__ARM_FEATURE_SVE) && defined(__aarch64__)
-// predicated loads and stores: no padding is needed
-#elif defined(__ARM_NEON) && defined(__aarch64__)
-#define GGML_DSV4_HC_EXP_EPR 4
-static inline void ggml_dsv4_hc_sigmoid_vec(float * w, const float * g) {
-    const float32x4_t one = vdupq_n_f32(1.0f);
-    const float32x4_t e   = ggml_v_expf(vsubq_f32(vdupq_n_f32(0.0f), vld1q_f32(g)));
-    vst1q_f32(w, vdivq_f32(one, vaddq_f32(one, e)));
-}
-#elif defined(__AVX512F__) && defined(__AVX512DQ__)
-#define GGML_DSV4_HC_EXP_EPR 16
-static inline void ggml_dsv4_hc_sigmoid_vec(float * w, const float * g) {
-    const __m512 one = _mm512_set1_ps(1.0f);
-    const __m512 e   = ggml_v_expf(_mm512_sub_ps(_mm512_setzero_ps(), _mm512_loadu_ps(g)));
-    _mm512_storeu_ps(w, _mm512_div_ps(one, _mm512_add_ps(one, e)));
-}
-#elif defined(__AVX2__) && defined(__FMA__)
-#define GGML_DSV4_HC_EXP_EPR 8
-static inline void ggml_dsv4_hc_sigmoid_vec(float * w, const float * g) {
-    const __m256 one = _mm256_set1_ps(1.0f);
-    const __m256 e   = ggml_v_expf(_mm256_sub_ps(_mm256_setzero_ps(), _mm256_loadu_ps(g)));
-    _mm256_storeu_ps(w, _mm256_div_ps(one, _mm256_add_ps(one, e)));
-}
-#elif defined(__SSE2__)
-#define GGML_DSV4_HC_EXP_EPR 4
-static inline void ggml_dsv4_hc_sigmoid_vec(float * w, const float * g) {
-    const __m128 one = _mm_set1_ps(1.0f);
-    const __m128 e   = ggml_v_expf(_mm_sub_ps(_mm_setzero_ps(), _mm_loadu_ps(g)));
-    _mm_storeu_ps(w, _mm_div_ps(one, _mm_add_ps(one, e)));
-}
-#endif
-
-static inline void ggml_dsv4_hc_sigmoid(const int64_t n, float * w, const float * g) {
-#if defined(__ARM_FEATURE_SVE) && defined(__aarch64__)
-    for (int64_t i = 0; i < n; i += (int64_t) svcntw()) {
-        const svbool_t    pg = svwhilelt_b32_s64(i, n);
-        const svfloat32_t e  = ggml_v_expf(pg, svsubr_n_f32_x(pg, svld1_f32(pg, g + i), 0.0f));
-        svst1_f32(pg, w + i, svdivr_n_f32_x(pg, svadd_n_f32_x(pg, e, 1.0f), 1.0f));
-    }
-#elif defined(GGML_DSV4_HC_EXP_EPR)
-    int64_t i = 0;
-    for (; i + GGML_DSV4_HC_EXP_EPR <= n; i += GGML_DSV4_HC_EXP_EPR) {
-        ggml_dsv4_hc_sigmoid_vec(w + i, g + i);
-    }
-    if (i < n) {
-        float tg[GGML_DSV4_HC_EXP_EPR] = { 0.0f };
-        float tw[GGML_DSV4_HC_EXP_EPR];
-        for (int64_t l = 0; i + l < n; ++l) {
-            tg[l] = g[i + l];
-        }
-        ggml_dsv4_hc_sigmoid_vec(tw, tg);
-        for (int64_t l = 0; i + l < n; ++l) {
-            w[i + l] = tw[l];
-        }
-    }
-#else
-    for (int64_t i = 0; i < n; ++i) {
-        w[i] = 1.0f / (1.0f + expf(-g[i]));
-    }
-#endif
-}
-
 static void ggml_compute_forward_dsv4_hc_pre_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -13556,7 +13500,7 @@ static void ggml_compute_forward_dsv4_hc_pre_f32(
             const float * xr = ggml_dsv4_hc_row((const char *) x->data + i0*nbx0 + ih*nbx1 + it*nbx2, nbx0, n, xbuf);
             if (gated) {
                 const float * gr = ggml_dsv4_hc_row((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2, nbw0, n, gbuf);
-                ggml_dsv4_hc_sigmoid(n, wbuf, gr);
+                ggml_vec_sigmoid_f32((int) n, wbuf, gr);
                 ggml_dsv4_hc_madd(n, sum, xr, wbuf, 0.0f);
             } else {
                 const float wv = *(const float *) ((const char *) weights->data + ih*nbw0 + it*nbw1);
