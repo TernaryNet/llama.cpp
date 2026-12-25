@@ -23,10 +23,14 @@ mkdir -p "$OUT" "$MODELS"
 steps=0
 failed=0
 
-# step <name> <seconds> <command ...>: the output goes to <name>.txt
+# step <name> <seconds> <command or function ...>: the output goes to <name>.txt
 step() {
     local name=$1 limit=$2 start=$SECONDS code
     shift 2
+    if [ "$(type -t "$1")" = function ]; then
+        export -f "$1"
+        set -- bash -c "$1"
+    fi
     timeout "$limit" "$@" > "$OUT/$name.txt" 2>&1
     code=$?
     steps=$((steps + 1))
@@ -43,8 +47,9 @@ finish() {
 
 packages() {
     export DEBIAN_FRONTEND=noninteractive
+    # the X11 and GL libraries are for NVIDIA's Vulkan driver, which links to them
     apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates cmake curl g++ git libvulkan1 ninja-build vulkan-tools xz-utils
+        ca-certificates cmake curl g++ git libegl1 libgl1 libvulkan1 libx11-6 libxext6 ninja-build vulkan-tools xz-utils
 }
 sdk() {
     # glslc of the distribution is too old for some of the shaders
@@ -56,8 +61,8 @@ sdk() {
 }
 if [ -z "${FORK_SDK:-}" ]; then
     step packages 900 packages || finish
-    export -f sdk; export SDK_VERSION SDK_SHA256
-    step sdk 1200 bash -c sdk || finish
+    export SDK_VERSION SDK_SHA256
+    step sdk 2400 sdk || finish
     FORK_SDK=$PWD/vulkan-sdk
 fi
 
@@ -71,6 +76,13 @@ machine() {
 }
 machine > "$OUT/machine.txt" 2>&1
 cat "$OUT/machine.txt"
+# without a card every test below would skip
+device() {
+    vulkaninfo --summary | grep -E "deviceType += PHYSICAL_DEVICE_TYPE_[A-Z]+_GPU"
+}
+if [ -z "$QUICK" ]; then
+    step device 60 device || finish
+fi
 
 configure() {
     cmake -S . -B build-vulkan -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON -DLLAMA_BUILD_TESTS=ON \
@@ -78,8 +90,8 @@ configure() {
         -DVulkan_INCLUDE_DIR="$FORK_SDK/include" -DVulkan_LIBRARY="$(ldconfig -p | awk '/libvulkan.so.1 .*x86-64/ { print $NF; exit }')" \
         -DVulkan_GLSLC_EXECUTABLE="$FORK_SDK/bin/glslc" -DSPIRV-Headers_DIR="$FORK_SDK/share/cmake/SPIRV-Headers"
 }
-export -f configure; export FORK_SDK
-step configure 300 bash -c configure || finish
+export FORK_SDK
+step configure 300 configure || finish
 step build 3000 cmake --build build-vulkan -j "$JOBS" --target \
     test-fork-decode test-fork-repack-gpu test-fork-repack-model test-backend-ops fork-gpu-speed llama-bench || finish
 
