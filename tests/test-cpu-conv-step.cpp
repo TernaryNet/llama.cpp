@@ -21,6 +21,7 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 enum form {
@@ -392,7 +393,13 @@ int main() {
         }
     };
 
-    static const int threads[] = { 1, 2, 4, 5 };
+    // 1, 2, 4 and 5 threads in turn. More threads than cores wait for each other's turn at every node, which takes long: where
+    // there are not enough cores only every 16th of those graphs has them
+    const int n_cores = std::max(1, (int) std::thread::hardware_concurrency());
+    const auto threads_of = [&](const int i) {
+        static const int threads[] = { 1, 2, 4, 5 };
+        return threads[i % 4] <= n_cores || (i/4) % 16 == 0 ? threads[i % 4] : std::min(threads[i % 2], n_cores);
+    };
     int k = 0;
     for (int64_t n_ch : { 1, 15, 16, 17, 100, 1023, 1024, 1040, 2100 }) {
         for (int64_t n_t : { 8, 9, 10, 11, 16, 19, 35, 70 }) {
@@ -407,7 +414,7 @@ int main() {
                     // (with one channel these two are like the first form)
                     const bool usual = (n_ch == 1 && (f == DIAGONAL_VIEW || f == STATE_BY_TOKENS)) || (s.n_seq == 1 && f == SEQS_APART_ON_X);
                     const bool reshaped = !ends_with_conv(f) || (k/3) % 4 != 0;
-                    check(s, f, threads[k % 4], k % 3, (f < LATE_READER || usual) && reshaped ? YES : NO, reshaped);
+                    check(s, f, threads_of(k), k % 3, (f < LATE_READER || usual) && reshaped ? YES : NO, reshaped);
                 }
             }
         }
@@ -434,7 +441,7 @@ int main() {
                         const int64_t len_y = n_ch*n_t*s.n_seq;
                         const bool    apart = moved >= (side > 0 ? len_x : len_y);
                         const bool    same  = f != X_APART_MOVED && (f != SEQS_APART_MOVED || s.n_seq == 1);
-                        check(s, f, threads[(k/7) % 4], k % 3,
+                        check(s, f, threads_of(k/7), k % 3,
                             apart || (same && moved >= 24*n_ch) ? YES : !same || moved < 8*n_ch ? NO : EITHER, true, side*moved);
                     }
                 }
