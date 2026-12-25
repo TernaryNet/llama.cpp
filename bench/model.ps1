@@ -25,10 +25,14 @@ foreach ($f in @('ple.gguf', 'T-Qwen4-35B-A3B-8.9GB-00002-of-00002.gguf', 20.5),
 $t0 = Get-Date
 $get = foreach ($f in $at.Values) { Start-Process curl.exe -ArgumentList '-sSfL', '--retry', '3', '-o', $f.path, $f.url -NoNewWindow -PassThru }
 
-git -C next worktree add -q "$PWD/own" HEAD
-git -C own apply "$PWD/kit/bench/own.patch"
-if ($LASTEXITCODE -ne 0) { Write-Output '!! own.patch does not fit'; exit 1 }
-foreach ($t in 'base', 'next', 'own') {
+$trees = 'base', 'next'
+if (-not $only -or $only.Split(' ') -contains 'next_own') {
+    $trees += 'own'
+    git -C next worktree add -q "$PWD/own" HEAD
+    git -C own apply "$PWD/kit/bench/own.patch"
+    if ($LASTEXITCODE -ne 0) { Write-Output '!! own.patch does not fit'; exit 1 }
+}
+foreach ($t in $trees) {
     git -C $t apply "$PWD/kit/bench/prof.patch"
     if ($LASTEXITCODE -ne 0) { Write-Output "!! the clock does not fit $t"; exit 1 }
     $c = "$t/ggml/src/ggml-cpu/ggml-cpu.c"
