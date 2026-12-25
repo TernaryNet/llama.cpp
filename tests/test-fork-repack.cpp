@@ -29,7 +29,9 @@
 // Every tile of the digit forms (groups of 16 rows by columns) runs once in an exact case, and every scale code of T3_2
 // in an output of its own.
 // Q5_0 and Q8_0 are upstream's types: on x86 the fork's repack takes them too. Their blocks are 32 weights, so a row may end inside
-// its last sub-block, which is then filled up with zeros (K = 320); rows that would grow by more than a quarter are refused.
+// its last sub-block, which is then filled up with zeros (K = 320); rows that would grow by more than a quarter are refused. Plain
+// weights of these types take the repack's kernels only from a few columns on: from 8 on in every build. A build with AMX leaves
+// the Q8_0 weights that the repack takes to it.
 // Builds without the fork repack (neither AVX-512 VNNI, AVX2 + FMA + F16C nor aarch64 with dotprod) report SKIP.
 
 #include "ggml.h"
@@ -433,7 +435,7 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
         const std::vector<double> ref = reference(type, w, K, M, E, bv, ne11, ntok*opts.batch, n_used, iv, sv, mag);
         res.nmse = std::max(nmse_of(vr, ref, mag), nmse_of(vp, ref, mag));
         res.ok = (accepted || opts.direct) && canary_ok && res.nmse <= NMSE_TOL;
-        if (plain_rows(type) && M >= 16 && memcmp(vr.data(), vp.data(), vr.size()*sizeof(float)) != 0) {
+        if ((plain_rows(type) || (upstream_type(type) && ntok >= 8)) && M >= 16 && memcmp(vr.data(), vp.data(), vr.size()*sizeof(float)) != 0) {
             printf("  the plain weights' output has other bits than the repacked ones'\n");
             res.ok = false;
         }
@@ -556,6 +558,35 @@ static result refused_case(ggml_backend_t backend, ggml_backend_buffer_type_t re
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, repack_buft);
     const bool supported = ggml_backend_dev_supports_op(ggml_backend_get_device(backend), op);
     res.ok = w->extra == nullptr && !supported;
+    res.nmse = res.ok ? 0.0 : INFINITY;
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx_w);
+    ggml_free(ctx_i);
+    return res;
+}
+
+// whether the AMX buffer, where the build and the machine have one, takes a Q8_0 weight of K x 64 only if the repack does not
+static result amx_case(ggml_backend_t backend, int64_t K, bool repacked) {
+    result res;
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    auto fn = (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_get_extra_bufts");
+    ggml_backend_buffer_type_t amx = nullptr;
+    for (ggml_backend_buffer_type_t * b = fn ? fn(dev) : nullptr; b && *b; ++b) {
+        if (strcmp(ggml_backend_buft_name(*b), "AMX") == 0) {
+            amx = *b;
+        }
+    }
+    res.ok = true;
+    if (amx == nullptr) {
+        return res;
+    }
+    ggml_init_params ip = { 4*ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx_w = ggml_init(ip);
+    ggml_context * ctx_i = ggml_init(ip);
+    ggml_tensor * w  = ggml_new_tensor_2d(ctx_w, GGML_TYPE_Q8_0, K, 64);
+    ggml_tensor * op = ggml_mul_mat(ctx_i, w, ggml_new_tensor_2d(ctx_i, GGML_TYPE_F32, K, 2));
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, amx);
+    res.ok = ggml_backend_dev_supports_op(dev, op) == !repacked;
     res.nmse = res.ok ? 0.0 : INFINITY;
     ggml_backend_buffer_free(buf);
     ggml_free(ctx_w);
@@ -734,7 +765,7 @@ static result grouped_case(ggml_backend_t backend, ggml_backend_buffer_type_t re
         }
         res.nmse = std::max(nmse_of(vr, ref, mag), nmse_of(vp, ref, mag));
         res.ok = accepted && canary_ok && res.nmse <= NMSE_TOL;
-        if (plain_rows(type) && M >= 16 && memcmp(vr.data(), vp.data(), vr.size()*sizeof(float)) != 0) {
+        if ((plain_rows(type) || (upstream_type(type) && n >= 8)) && M >= 16 && memcmp(vr.data(), vp.data(), vr.size()*sizeof(float)) != 0) {
             printf("  the plain weights' output has other bits than the repacked ones'\n");
             res.ok = false;
         }
@@ -1349,6 +1380,10 @@ int main(int argc, char ** argv) {
             if (upstream_type(tc.type) && tc.K == 320) {
                 record("MUL_MAT view, a column prefix that is filled up", view_result_case(backend, repack_buft, tc.type, tc.K, 0, 64, 224, rng));
                 record("rows to fill up in 4 dimensions: no traits", filled_4d_case(repack_buft, tc.type, tc.K));
+            }
+            if (tc.type == GGML_TYPE_Q8_0 && tc.K == 128) {
+                record("Q8_0 rows of 1536 with AMX", amx_case(backend, 1536, true));
+                record("Q8_0 rows of 160 with AMX", amx_case(backend, 160, false));
             }
             if (upstream_type(tc.type) && tc.K == 128) {
                 for (int64_t K : {32, 64, 96, 160, 192, 288}) {

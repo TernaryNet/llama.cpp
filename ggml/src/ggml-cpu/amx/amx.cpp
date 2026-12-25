@@ -5,6 +5,7 @@
 #include "ggml-backend.h"
 #include "ggml-impl.h"
 #include "ggml-cpu.h"
+#include "repack-fork.h"  // fork
 #include "traits.h"
 
 #if defined(__linux__)
@@ -164,6 +165,13 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
         if (op->ne[0] % (TILE_N * 2)) {
             return false;
         }
+#ifdef GGML_USE_CPU_REPACK
+        // fork: the repack's Q8_0 kernels are faster than the tiles (1.15 to 1.36 times for a prompt, 1.04 to 1.15 for one token of an
+        // ordinary model on a Xeon 8581C) and give the same bits
+        if (src0->type == GGML_TYPE_Q8_0 && ggml_repack_fork_get_traits(src0) != nullptr) {
+            return false;
+        }
+#endif
         int alignment;
         switch (src0->type) {
             case GGML_TYPE_Q4_0:
