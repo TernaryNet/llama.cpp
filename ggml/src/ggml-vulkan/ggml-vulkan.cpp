@@ -1736,9 +1736,11 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
     return params;
 }
 
+static bool ggml_vk_fork_type_uses_cm1(const vk_device & device, ggml_type type);
+
 // CM2 uses narrow tiles for 5 <= N <= 32; CM1 uses them for 9 <= N <= 32.
-static uint32_t ggml_vk_mul_mat_vec_max_cols(const vk_device & device) {
-    return device->coopmat2 && !device->disable_narrow_mul_mat ? 4u : mul_mat_vec_max_cols;
+static uint32_t ggml_vk_mul_mat_vec_max_cols(const vk_device & device, ggml_type src0_type) {
+    return device->coopmat2 && !device->disable_narrow_mul_mat && !ggml_vk_fork_type_uses_cm1(device, src0_type) ? 4u : mul_mat_vec_max_cols;
 }
 
 static uint32_t ggml_vk_gated_delta_net_shmem_size(uint32_t v, bool coopmat2, bool replay = false) {
@@ -1900,6 +1902,18 @@ static bool ggml_vk_is_fork_type(ggml_type type) {
         default:
             return false;
     }
+}
+
+// fork: without decode vectors the coopmat2 shader decodes A one weight at a time, and a weight of this fork's types takes several
+// reads. Their products use the KHR matrices of the same device instead, where an invocation unpacks 32 weights at once.
+static bool ggml_vk_fork_type_uses_cm1(const vk_device & device, ggml_type type) {
+#if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+    return device->coopmat2 && !device->coopmat2_decode_vector && device->coopmat_support && ggml_vk_is_fork_type(type);
+#else
+    GGML_UNUSED(device);
+    GGML_UNUSED(type);
+    return false;
+#endif
 }
 
 static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type) {
@@ -2728,7 +2742,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
 
             // Intel coopmat1 pins the required subgroup size to each warptile's WARP element.
-            const bool pin_sg = pin_subgroup_to_warp || (!device->coopmat2 && tc.narrow_n_max != 0);
+            const bool pin_sg = pin_subgroup_to_warp || (tc.warptile.size() > WARP_SIZE_IDX && tc.narrow_n_max != 0);
             const uint32_t rsgs = pin_sg ? tc.warptile[WARP_SIZE_IDX] : required_subgroup_size;
             const bool     rfs  = require_full_subgroups || pin_sg;
 
@@ -2884,7 +2898,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #endif
         for (const auto type : non_lut_quant_types) {
             // regression in unified shader on Ampere
-            if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+            if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || ggml_vk_fork_type_uses_cm1(device, type)) {
                 continue;
             }
             auto& tc = ((type >= GGML_TYPE_Q2_K && type <= GGML_TYPE_Q6_K) || type == GGML_TYPE_TQ1_0 || type == GGML_TYPE_TQ2_0) ? tc_mmq_k : tc_mmq;
@@ -2933,7 +2947,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
 #endif
         for (const auto type : non_lut_quant_types) {
-            if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K) {
+            if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || ggml_vk_fork_type_uses_cm1(device, type)) {
                 continue;
             }
             spec_fn_t qs_id = [&, type](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_cm2_spec(wt, a, (uint32_t)type); };
@@ -3435,6 +3449,40 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #undef FOR_EACH_LUT_TYPE
 #undef FOR_EACH_LUT_TYPE_NONFP4
 #undef FOR_EACH_LUT_FP4_TYPE
+#if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+    // fork: KHR matrices for this fork's types on a coopmat2 device, with the tiles of a device without coopmat2
+    for (const ggml_type type : { FOR_EACH_FORK_TYPE(FORK_TYPE_ITEM) }) {
+        if (!ggml_vk_fork_type_uses_cm1(device, type)) {
+            continue;
+        }
+        const uint32_t tm = device->coopmat_m, tn = device->coopmat_n, tk = device->coopmat_k;
+        const std::vector<vk_tile_config> tc_fork = {
+            {{ subgroup_size_32, 32, 32, 32, s_warptile_wm_8, 32, 2, tm, tn, tk, subgroup_size_8 }, {32, 32, 1}, s_align},
+            {{ 128, 64, 64, 32, mm_warp_8, 32, 2, tm, tn, tk, mm_warp_8 }, {64, 64, 1}, m_align},
+            {{ 128, 128, 128, 32, mm_warp_8 * 2, 64, 2, tm, tn, tk, mm_warp_8 }, {128, 128, 1}, l_align},
+        };
+        spec_fn_t fork_spec = [&, type](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec_quant(wt, a, (uint32_t)type); };
+        auto fork_create = [&](ggml_type type_b, bool f16acc, bool is_id, const std::string& name, size_t len, const void* data) {
+            std::vector<vk_tile_config> tc;
+            for (const auto & config : filter_tc(tc_fork, type, is_id)) {
+                if (ggml_vk_matmul_shmem_support(device, config.warptile, is_id, type)) {
+                    tc.push_back(config);
+                }
+            }
+            add_narrow_n_cm1(tc, type, is_id);
+            const uint32_t pc_size = is_id ? sizeof(vk_mat_mat_id_push_constants) : sizeof(vk_mat_mat_push_constants);
+            create_mm_pipelines({type, type_b, is_id, f16acc}, tc, name, len, data, pc_size, is_id ? mul_mat_id_param_count : 3, fork_spec, false, true);
+        };
+        if (device->coopmat_acc_f16_support) {
+            fork_create(GGML_TYPE_F16, true,  false, "matmul_quant_f16_f16acc", matmul_quant_f16_f16acc_cm1_len, matmul_quant_f16_f16acc_cm1_data);
+            fork_create(GGML_TYPE_F16, true,  true,  "matmul_id_subgroup_quant_f16_f16acc", matmul_id_subgroup_quant_f16_f16acc_cm1_len, matmul_id_subgroup_quant_f16_f16acc_cm1_data);
+            fork_create(GGML_TYPE_F32, true,  true,  "matmul_id_subgroup_quant_f32_f16acc", matmul_id_subgroup_quant_f32_f16acc_cm1_len, matmul_id_subgroup_quant_f32_f16acc_cm1_data);
+        }
+        fork_create(GGML_TYPE_F16, false, false, "matmul_quant_f16", matmul_quant_f16_cm1_len, matmul_quant_f16_cm1_data);
+        fork_create(GGML_TYPE_F16, false, true,  "matmul_id_subgroup_quant_f16", matmul_id_subgroup_quant_f16_cm1_len, matmul_id_subgroup_quant_f16_cm1_data);
+        fork_create(GGML_TYPE_F32, false, true,  "matmul_id_subgroup_quant_f32", matmul_id_subgroup_quant_f32_cm1_len, matmul_id_subgroup_quant_f32_cm1_data);
+    }
+#endif
     // BF16 fallback for coopmat devices without bf16 coopmat support
     if ((device->coopmat2 || device->coopmat_support)
 #if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
@@ -8785,7 +8833,7 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx, true);
     // mul_mat_vec supports batching ne12*ne13 when ne11==1, or treating ne11 as the batch size (up to four)
     // when ne12 and ne13 are one.
-    } else if ((dst->ne[1] == 1 || (dst->ne[1] <= ggml_vk_mul_mat_vec_max_cols(ctx->device) && src1->ne[2] * src1->ne[3] == 1)) &&
+    } else if ((dst->ne[1] == 1 || (dst->ne[1] <= ggml_vk_mul_mat_vec_max_cols(ctx->device, src0->type) && src1->ne[2] * src1->ne[3] == 1)) &&
                (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || src0->type == GGML_TYPE_F8_E4M3 || ggml_is_quantized(src0->type))) {
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
         folded = ggml_vk_mat_vec_folds_weight_scale(dst->src[2]);
@@ -18984,7 +19032,7 @@ std::string vk_perf_logger::get_node_fusion_name(const ggml_tensor * node, const
         const uint64_t k     = node->src[1]->ne[0];
         const uint64_t batch = node->ne[2] * node->ne[3];
         std::string    name  = ggml_op_name(node->op);
-        if ((node->op == GGML_OP_MUL_MAT && n <= ggml_vk_mul_mat_vec_max_cols(device)) ||
+        if ((node->op == GGML_OP_MUL_MAT && n <= ggml_vk_mul_mat_vec_max_cols(device, node->src[0]->type)) ||
             (node->op == GGML_OP_MUL_MAT_ID && node->src[2]->ne[1] == 1)) {
             name += "_VEC";
         }
