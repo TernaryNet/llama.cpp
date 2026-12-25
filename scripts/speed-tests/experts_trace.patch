@@ -1,0 +1,45 @@
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index bbe34b7..2b1f581 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1950,6 +1950,29 @@ static void ggml_compute_forward_mul_mat_id(
+ 
+ /////////////////////////////////
+ 
++// An experiment, not a feature: GGML_EXPERTS_TRACE=<file> writes one line for every product of experts: the name of the stack, then the chosen
++// experts token by token, with " -" between two tokens. From such a file the hits of any cache of experts can be counted without the model.
++static void ggml_experts_trace(const struct ggml_tensor * dst) {
++    static FILE * f     = NULL;
++    static bool   asked = false;
++    if (!asked) {
++        const char * path = getenv("GGML_EXPERTS_TRACE");
++        f     = path ? fopen(path, "a") : NULL;
++        asked = true;
++    }
++    if (f == NULL) {
++        return;
++    }
++    const struct ggml_tensor * ids = dst->src[2];
++    fputs(dst->src[0]->name, f);
++    for (int64_t t = 0; t < ids->ne[1]; ++t) {
++        for (int64_t k = 0; k < ids->ne[0]; ++k) {
++            fprintf(f, k == 0 && t > 0 ? " - %d" : " %d", *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + k*ids->nb[0]));
++        }
++    }
++    fputc('\n', f);
++}
++
+ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {
+     GGML_ASSERT(params);
+ 
+@@ -1957,6 +1980,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
+         return;
+     }
+ 
++    if (params->ith == 0 && tensor->op == GGML_OP_MUL_MAT_ID) {
++        ggml_experts_trace(tensor);
++    }
++
+     // extra_buffer op?
+     if (ggml_cpu_extra_compute_forward(params, tensor)) {
+         if (tensor->op == GGML_OP_MUL_MAT) {

@@ -27,6 +27,7 @@ cd .. && bash tests/scripts/speed-tests/mac_host.sh work                        
 | `drive.py` | answers with a part of the experts on the drive: a second process holds memory, so that a PC with much of it plays a smaller one |
 | `experts_early.patch` | an experiment for that case, for the processor's code of a release: asks the drive for all chosen experts at once (`GGML_EXPERTS_EARLY=2`). With all threads asking it did not help: with 64 GB answers were 13 to 20 % slower |
 | `experts_tier.patch` | the other experiment: packed experts are read around Linux's file cache when they are needed and kept in slots of large memory pages (`GGML_EXPERTS_TIER_MIB=N`); `test_experts_tier.cpp` compares its products bit for bit with all experts in RAM |
+| `experts_trace.patch` | writes down which experts the model chooses, token by token (`GGML_EXPERTS_TRACE=FILE`): the hits of any cache can be counted from it without the model |
 | `cache_test.c` | how fast random pieces of the model's files arrive through the file cache and around it |
 | `fork_tests_mac.sh` | builds the branches one after the other and runs their own tests: CPU kernels, operators, model graphs |
 | `mac_host.sh` | builds each release with Metal, downloads its model and runs the list below; then a short chat with and without the draft model |

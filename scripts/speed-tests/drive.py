@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""drive.py WORK MODEL RUN --ram GB[,GB...] [--early N[,N...]] [--answers N] -- answers with a part of the experts on the drive.
+"""drive.py WORK MODEL RUN --ram GB[,GB...] [--early N[,N...]] [--answers N] [--mixed] -- answers with a part of the experts
+on the drive.
 
 A PC with much memory plays one with less: a second process holds the rest. RUN is a llama-server command as the calculator
 shows it: with --no-repack the experts stay in the mapped model file, with GGML_EXPERTS_TIER_MIB=N in front (experts_tier.patch)
 packed experts are read when they are needed. It is started in WORK/page/MODEL, where page_commands.py has put the links. For
 each answer: the speed, a checksum of the text, what came from the drive, the processor's time and the counters of Linux's
 memory system; at the end a prompt of about 4,000 tokens and the server's memory. --early sets GGML_EXPERTS_EARLY, the switch
-of experts_early.patch; without the patch it does nothing. One line of JSON for each answer.
+of experts_early.patch; without the patch it does nothing. --mixed asks six questions of different kinds instead, 300 tokens
+each. --ram 0: all the memory there is. One line of JSON for each answer.
 Python's standard library only."""
 
 import hashlib
@@ -37,6 +39,14 @@ QUESTIONS = [
     "Write a polite letter that declines an invitation.",
     "Why do we have leap years?",
     "Compare solar and wind power for a small village.",
+]
+MIXED = [
+    "What should I look out for when I visit Edinburgh for the first time? Please chat with me about it.",
+    "Erkläre mir bitte ausführlich, wie eine Wärmepumpe funktioniert und wann sie sich für ein altes Haus lohnt.",
+    "Write a Python class for a least-recently-used cache with get and put in constant time, and tests for it.",
+    "Find all real solutions of x^4 - 5x^2 + 4 = 0, then the area between the curve and the x axis from -1 to 1. Show every step.",
+    None,
+    "I have two rainy days in Edinburgh. Which museums and cafes would you choose, and why? Please chat with me about it.",
 ]
 COUNTERS = ("pgmajfault", "pgfault", "pgpgin", "workingset_refault_file", "pgsteal_direct", "pgsteal_kswapd", "allocstall_normal")
 
@@ -95,7 +105,7 @@ def measure(server, text, tokens):
     return t, {"read_gb": round(r1 - r0, 1), "programs_s": round(u1 - u0, 1), "linux_s": round(s1 - s0, 1), **{k: c1[k] - c0[k] for k in c1}}
 
 
-def one(work, model, run, early, answers, log_path):
+def one(work, model, run, early, questions, tokens, log_path):
     rows = []
     env = {**os.environ, "GGML_EXPERTS_EARLY": str(early)}
     with open(log_path, "w", encoding="utf-8") as log:
@@ -119,11 +129,11 @@ def one(work, model, run, early, answers, log_path):
                 if server.poll() is not None or time.time() - t0 > 900:
                     return [{"problem": "the server did not start"}]
             print(f"  ready after {time.time() - t0:.0f} s", flush=True)
-            for i, q in enumerate(QUESTIONS[:answers]):
-                t, more = measure(server, q, 192)
+            repo = os.path.dirname(os.path.dirname(HERE))
+            for i, q in enumerate(questions):
+                t, more = measure(server, q or page_commands.prose(repo, 12000, 40000), tokens)
                 rows.append({"answer": i + 1, "tokens": t["predicted_n"], "tps": round(t["predicted_per_second"], 2), "text": t["text"], **more})
                 print(json.dumps(rows[-1]), flush=True)
-            repo = os.path.dirname(os.path.dirname(HERE))
             t, more = measure(server, page_commands.prose(repo, 16000, 0), 16)
             rows.append({"prompt": t["prompt_n"], "tps": round(t["prompt_per_second"], 1), **more, "ram_mib": page_commands.ram_mib(server.pid)})
             print(json.dumps(rows[-1]), flush=True)
@@ -157,14 +167,17 @@ def main():
             if os.path.exists(ready):
                 os.unlink(ready)
             held = total - 0.98 * gb
-            holder = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--hold", f"{held:.1f}", ready])
+            if gb == 0:
+                held = 0
+            holder = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--hold", f"{max(held, 0.1):.1f}", ready])
             try:
                 while not os.path.exists(ready):
                     if holder.poll() is not None:
                         sys.exit("the memory could not be held")
                     time.sleep(1)
                 print(f"as a PC with {gb:.0f} GB, early {early}: {total:.0f} GB here, {held:.1f} held", flush=True)
-                rows = one(work, model, run, early, answers, os.path.join(results, f"drive_{gb:.0f}_{early}.log"))
+                asked, tokens = (MIXED, 300) if "--mixed" in sys.argv else (QUESTIONS[:answers], 192)
+                rows = one(work, model, run, early, asked, tokens, os.path.join(results, f"drive_{gb:.0f}_{early}.log"))
             finally:
                 holder.kill()
                 holder.wait()

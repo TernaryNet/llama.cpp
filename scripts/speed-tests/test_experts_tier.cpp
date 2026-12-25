@@ -45,7 +45,7 @@ int main(int argc, char ** argv) {
     printf("%.0f MB of experts, %d MiB of slots\n", at/1e6, mib);
     long bad = 0, all = 0; double secs[2] = {};
     for (int r = 0; r < rounds; r++) {
-        const int T = r % 5 == 4 ? 40 : 1 + r % 2;
+        const int T = r % 5 == 4 ? 40 : r % 5 == 3 ? 12 : 1 + r % 2; // answers, answers with drafted tokens, a prompt
         std::vector<int32_t> I[2]; std::vector<float> X(K*T);
         std::normal_distribution<float> nd; for (auto & x : X) x = nd(rng);
         std::vector<uint8_t> out[2];
