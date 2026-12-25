@@ -341,8 +341,9 @@ inline float * aligned(std::vector<float> & buf, size_t n) {
 template <class T, typename ROW, typename COL>
 void job(const char * a, size_t as, const char * x, size_t xs, int64_t k, int64_t m, int64_t n, char * d, size_t ds) {
     typedef typename T::X X;
-    constexpr bool WIDE_ROWS = !std::is_same<ROW, X>::value;
-    constexpr bool WIDE_COLS = !std::is_same<COL, X>::value;
+    // (static: MSVC takes others for variables in the lambda below)
+    static constexpr bool WIDE_ROWS = !std::is_same<ROW, X>::value;
+    static constexpr bool WIDE_COLS = !std::is_same<COL, X>::value;
 
     const int64_t tiles = (n + TILE - 1)/TILE;
     // Few columns stay in the first-level cache while the rows come by, four at a time. Of many a tile stays.
