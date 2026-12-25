@@ -135,7 +135,7 @@ def one(work, model, run, early, questions, tokens, log_path):
                 rows.append({"answer": i + 1, "tokens": t["predicted_n"], "tps": round(t["predicted_per_second"], 2), "text": t["text"], **more})
                 print(json.dumps(rows[-1]), flush=True)
             t, more = measure(server, page_commands.prose(repo, 16000, 0), 16)
-            rows.append({"prompt": t["prompt_n"], "tps": round(t["prompt_per_second"], 1), **more, "ram_mib": page_commands.ram_mib(server.pid)})
+            rows.append({"prompt": t["prompt_n"], "tps": round(t["prompt_per_second"], 1), "text": t["text"], **more, "ram_mib": page_commands.ram_mib(server.pid)})
             print(json.dumps(rows[-1]), flush=True)
             return rows
         finally:
