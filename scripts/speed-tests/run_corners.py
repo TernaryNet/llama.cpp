@@ -4,6 +4,7 @@
   python3 run_corners.py OUT --corners corners.json --on r3060 --tools BIN --models DIR
   python3 run_corners.py OUT --new MODEL.gguf [--table TABLE.gguf] --id NAME --tools BIN     the standard list, for a
                                                          model that was just built (see `standard` for what is in it)
+  python3 run_corners.py OUT --new MODEL.gguf --short [--cache-in-ram] ...    about ten minutes, for one more computer
   --list            print the commands and stop              --model NAME    corners of one model
   --minutes N       start no corner after N minutes          --only WORD     corners whose id contains WORD
   --text FILE       real text for the runs that need it (default: some of Python's own code and documentation)
@@ -749,9 +750,10 @@ def parts_of(path):
     return [path[: m.start()] + "-%05d-of-%s.gguf" % (i + 1, m[1]) for i in range(int(m[1]))] if m else [path]
 
 
-def standard(path, name, tag, table, vram):
+def standard(path, name, tag, table, vram, short=False, cache_in_ram=False):
     """The corners every new model gets: speed with the experts on the card and in RAM, both sets of processor kernels,
-    batch sizes, cache types, a long context, several users, and the use of the experts. About 40 minutes for 30 GB."""
+    batch sizes, cache types, a long context, several users, and the use of the experts. About 40 minutes for 30 GB.
+    `short` is for a computer that is new and a model that is not: the figures that say how fast the computer is."""
     tensors = [t for p in parts_of(path) for t in header(p)[1]]
     layer = collections.Counter()
     lookup = 0
@@ -785,6 +787,24 @@ def standard(path, name, tag, table, vram):
     def add(kind, args, row=None, tool="llama-bench", **more):
         out.append(dict({"id": "%s-%s" % (name, kind), "model": name, "tag": tag, "tool": tool, "args": args, "row": row or {}}, **more))
 
+    alone = "-m {model}%s -ngl 0 -dev none" % (" --ple {table}" if table else "")
+    if short:
+        if vram:
+            add("card", "%s %s%s -fa 1 -p 512 -n 64 -d 0,8192,32768 -r 3 -o jsonl" % (base, lone, pack), some)
+            add("card-q8_0", "%s %s%s -fa 1 -ctk q8_0 -ctv q8_0 -p 0 -n 64 -d 32768 -r 2 -o jsonl" % (base, lone, pack), some)
+            if cache_in_ram:
+                add("cache-in-ram", "%s %s%s -fa 1 -nkvo 1 -p 512 -n 64 -d 8192,32768 -r 2 -o jsonl" % (base, lone, pack), some)
+            if layer:
+                add("ram", "%s %s --no-host 1 -t {half},{threads} -p 512 -n 64 -r 3 -o jsonl" % (base, in_ram), {"experts": "ram", "kernels": "packed", "layers": 0})
+                add("plain", "%s %s --repack 0 -t {threads} -b 4096 -ub 512,2048 -p 4096 -n 64 -r 2 -o jsonl" % (base, in_ram), {"experts": "ram", "kernels": "plain", "layers": 0})
+                if not left:  # half of them, to see whether the two ends predict the middle
+                    some_left = sorted(layer)[: len(layer) // 2]
+                    half = '-ot "blk\\.(%s)\\.%s=CPU%s"' % ("|".join(map(str, some_left)), what, rest)
+                    add("half", "%s %s --no-host 1 -t {threads} -p 512 -n 64 -r 2 -o jsonl" % (base, half), {"experts": "ram", "kernels": "packed", "layers": len(layer) - len(some_left)})
+        add("processor", alone + " -t {half},{threads} -p 512 -n 64 -r 2 -o jsonl", {"kernels": "packed"})
+        add("processor-plain", alone + " --repack 0 -t {threads} -p 512 -n 32 -r 2 -o jsonl", {"kernels": "plain"})
+        add("processor-deep", alone + " -t {threads} -p 0 -n 32 -d 4096 -r 1 -o jsonl", {"kernels": "packed"})
+        return out
     if vram:
         add("speed", "%s %s%s -p 512,4096 -n 64 -d 0,4096 -r 3 -o jsonl" % (base, lone, pack), some)
         if layer:
@@ -801,7 +821,6 @@ def standard(path, name, tag, table, vram):
             batched = lone.replace(";", '" -ot "') + (" --no-host -t {threads}" if left else "")
             add("users", "%s %s -c 20480 -npp 512 -ntg 64 -npl 1,4,8,16 --output-format jsonl" % (base, batched), some, "llama-batched-bench")
     # the processor alone: these three give the calculator what a model needs outside its weights, and the plain kernels
-    alone = "-m {model}%s -ngl 0 -dev none" % (" --ple {table}" if table else "")
     add("processor", alone + " -t {half},{threads} -p 512 -n 64 -r 2 -o jsonl", {"kernels": "packed"})
     add("processor-plain", alone + " --repack 0 -t {threads} -p 512 -n 64 -r 2 -o jsonl", {"kernels": "plain"})
     add("processor-deep", alone + " -t {threads} -p 0 -n 32 -d 4096 -r 1 -o jsonl", {"kernels": "packed"})
@@ -844,6 +863,8 @@ def main():
     ap.add_argument("--text", action="append")
     ap.add_argument("--private")
     ap.add_argument("--source", default="own run")
+    ap.add_argument("--short", action="store_true")
+    ap.add_argument("--cache-in-ram", action="store_true", help="with --short: the build has the cache in system memory that the card reads in place")
     ap.add_argument("--list", action="store_true")
     o = ap.parse_args()
     if bool(o.corners) == bool(o.new):
@@ -865,7 +886,7 @@ def main():
     found = cards()
     if o.new:
         models = {o.id: {"file": os.path.abspath(o.new), "table": o.table and os.path.abspath(o.table)}}
-        todo = standard(models[o.id]["file"], o.id, o.tag, models[o.id]["table"], sum(c["MiB"] for c in found))
+        todo = standard(models[o.id]["file"], o.id, o.tag, models[o.id]["table"], sum(c["MiB"] for c in found), o.short, o.cache_in_ram)
     else:
         with open(o.corners, encoding="utf-8") as f:
             spec = json.load(f)
