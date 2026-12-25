@@ -790,7 +790,10 @@ def standard(path, name, tag, table, vram, short=False, cache_in_ram=False):
     alone = "-m {model}%s -ngl 0 -dev none" % (" --ple {table}" if table else "")
     if short:
         if vram:
-            add("card", "%s %s%s -fa 1 -p 512 -n 64 -d 0,8192,32768 -r 3 -o jsonl" % (base, lone, pack), some)
+            speed = "%s %s%s -fa 1 -p 512 -n 64 -d 0,8192,32768 -r 3 -o jsonl" % (base, lone, pack)
+            if apart:  # llama-bench takes the same random tokens each time: at first their rows of the table are on the drive
+                add("card-first", speed, dict(some, first=True))
+            add("card", speed, some)
             add("card-q8_0", "%s %s%s -fa 1 -ctk q8_0 -ctv q8_0 -p 0 -n 64 -d 32768 -r 2 -o jsonl" % (base, lone, pack), some)
             if cache_in_ram:
                 add("cache-in-ram", "%s %s%s -fa 1 -nkvo 1 -p 512 -n 64 -d 8192,32768 -r 2 -o jsonl" % (base, lone, pack), some)
