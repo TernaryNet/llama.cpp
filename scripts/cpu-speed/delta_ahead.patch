@@ -1,0 +1,108 @@
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 7a97ed04a..b3ef07d69 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -11696,6 +11696,29 @@ struct ggml_gated_delta_net_block {
+     float       * attn; // [n][S_v], with q
+ };
+ 
++// The keys, queries, values and outputs of the tokens behind a block. In the tensors the tokens of a head lie a multiple of a page
++// apart, so the processor does not fetch them by itself, and each would be waited for. They are asked for while the block is
++// computed, a few with every group of rows.
++struct ggml_gated_delta_net_next {
++    int64_t      n;      // tokens
++    const char * p[4];
++    size_t       nb[4];
++    size_t       len[4]; // bytes a token
++
++    void ask(int64_t group, int64_t n_groups) const {
++        for (int64_t c = 4*n*group/n_groups; c < 4*n*(group + 1)/n_groups; ++c) {
++            const char * a = p[c % 4] + c/4*nb[c % 4];
++            for (size_t o = 0; o < len[c % 4]; o += 64) {
++                if (c % 4 == 3) {
++                    __builtin_prefetch(a + o, 1, 2);
++                } else {
++                    __builtin_prefetch(a + o, 0, 2);
++                }
++            }
++        }
++    }
++};
++
+ // The decay of a row (read at src, written at row) and its delta for the token: (v - sum_i row[i]*k[i]) * beta.
+ // The vector operations of ggml_vec_scale_f32 (or ggml_vec_mul_f32) and ggml_vec_dot_f32, in their order.
+ template <bool KDA>
+@@ -11842,7 +11865,8 @@ static void ggml_gated_delta_net_tokens(
+         float       * s,
+         const ggml_gated_delta_net_block & b,
+         const float   scale,
+-        float       * rows) {
++        float       * rows,
++        const ggml_gated_delta_net_next & next) {
+     const int64_t n = b.n;
+ 
+     if (n == 1) {
+@@ -11860,6 +11884,10 @@ static void ggml_gated_delta_net_tokens(
+     for (int64_t j0 = 0; j0 < n_rows; j0 += GGML_GATED_DELTA_NET_ROWS) {
+         const int64_t nr = MIN((int64_t) GGML_GATED_DELTA_NET_ROWS, n_rows - j0);
+ 
++        if (next.n > 0) {
++            next.ask(j0/GGML_GATED_DELTA_NET_ROWS, (n_rows + GGML_GATED_DELTA_NET_ROWS - 1)/GGML_GATED_DELTA_NET_ROWS);
++        }
++
+         float delta[GGML_GATED_DELTA_NET_ROWS];
+ 
+         for (int64_t r = 0; r < nr; ++r) {
+@@ -11982,7 +12010,8 @@ static void ggml_gated_delta_net_run(
+         const bool    kda,
+         const float   scale,
+         float       * gate,
+-        float       * work) {
++        float       * work,
++        const int64_t n_next = 0) { // tokens behind these
+     const int64_t n_rows = ggml_gated_delta_net_rows(S_v, n_part, n_state, src, t0, n, s_in, kda);
+     n_state = n_rows;
+     if (n_rows < n_part) {
+@@ -12032,20 +12061,29 @@ static void ggml_gated_delta_net_run(
+         float       * attn = n > 1 || !src.q ? ba : src.attn + t0*src.na;
+ 
+         const ggml_gated_delta_net_block b = { n, bk, src.q ? bq : nullptr, bg, g0, v, beta, attn };
++
++        static const bool ahead = getenv("GDN_AHEAD") == nullptr || atoi(getenv("GDN_AHEAD")) != 0;
++        const int64_t t1 = t0 + n;
++        const ggml_gated_delta_net_next next = {
++            src.q && ahead ? MIN((int64_t) GGML_GATED_DELTA_NET_TOKENS, n_next) : 0,
++            { src.k + t1*src.nbk, src.q ? src.q + t1*src.nbq : nullptr, src.v + t1*src.nbv, src.q ? (const char *) (src.attn + t1*src.na) : nullptr },
++            { src.nbk, src.nbq, src.nbv, src.na*sizeof(float) },
++            { S_v*sizeof(float), S_v*sizeof(float), n_part*sizeof(float), n_part*sizeof(float) },
++        };
+         if (src.q) {
+             if (kda) {
+-                ggml_gated_delta_net_tokens<true,  true>(S_v, n_rows, s_in, s, b, scale, rows);
++                ggml_gated_delta_net_tokens<true,  true>(S_v, n_rows, s_in, s, b, scale, rows, next);
+             } else {
+-                ggml_gated_delta_net_tokens<false, true>(S_v, n_rows, s_in, s, b, scale, rows);
++                ggml_gated_delta_net_tokens<false, true>(S_v, n_rows, s_in, s, b, scale, rows, next);
+             }
+             for (int64_t t = 0; n > 1 && t < n; ++t) {
+                 memcpy(src.attn + (t0 + t)*src.na, ba + t*S_v, n_rows*sizeof(float));
+             }
+         } else {
+             if (kda) {
+-                ggml_gated_delta_net_tokens<true,  false>(S_v, n_rows, s_in, s, b, scale, rows);
++                ggml_gated_delta_net_tokens<true,  false>(S_v, n_rows, s_in, s, b, scale, rows, next);
+             } else {
+-                ggml_gated_delta_net_tokens<false, false>(S_v, n_rows, s_in, s, b, scale, rows);
++                ggml_gated_delta_net_tokens<false, false>(S_v, n_rows, s_in, s, b, scale, rows, next);
+             }
+         }
+         return;
+@@ -12231,7 +12269,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+             // a block of tokens; it ends with a token after which a snapshot is taken
+             const int64_t n = MIN(MIN((int64_t) GGML_GATED_DELTA_NET_TOKENS, n_tokens - t), MAX(t_snap, t) + 1 - t);
+ 
+-            ggml_gated_delta_net_run(S_v, n_part, n_state, tokens, t, n, s_cur, s_out, kda, scale, delta, block_work);
++            ggml_gated_delta_net_run(S_v, n_part, n_state, tokens, t, n, s_cur, s_out, kda, scale, delta, block_work, n_tokens - t - n);
+             s_cur = s_out;
+             t += n;
+ 

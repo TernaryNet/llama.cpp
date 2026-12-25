@@ -50,6 +50,8 @@
 #   O. a model without GATED_DELTA_NET, Qwen3-4B in Q8_0, 64 generated tokens: d0, dc; about 5 minutes, STEPS="O"
 #   S. GATED_DELTA_NET by itself (delta.cpp) with dc: clock cycles for a row of the state and a token, near and far from the memory, with one thread and one a large core, bound to them, also with huge pages; and with a thread on
 #      every core; 1 minute, no model, STEPS="S"
+#   A. the table of single matrices of step F alone, with more forms: requests for the beginnings of the next rows (fx_n256), 512 bytes ahead in the row (fx_a512), both (fx_a512n), one row at a time (fx_r1); 5 minutes, no model
+#   Z. T-Qwen4, repacked, a prompt of 512 tokens: the time of GATED_DELTA_NET in the model with and without requests for the inputs of the next tokens (dz: dc with prof.patch and delta_ahead.patch); 4 minutes, STEPS="Z"
 #   T. how many threads to take where there are two kinds of cores: T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones from one thread a large core to all hardware threads, alone on the machine and beside two
 #      programs that keep two processors busy: base and all, the threads waiting awake for each other (GOMP_SPINCOUNT=300000); about 10 minutes, STEPS="T"
 #   N. the number of threads that base and thr choose by themselves, and T-Qwen4 with it; about 5 minutes, STEPS="N"
@@ -135,6 +137,7 @@ tree() {  # <name>
         noomp) v=SHA_base ;;
         wait) v=SHA_base ps="barrier.patch" ;;
         fx)   v=SHA_f1 ps="column.patch" ;;
+        dz)   v=SHA_dc ps="delta_ahead.patch prof.patch" ;;
     esac
     local sha=${!v}
     [ -e "$W/$1/CMakeLists.txt" ] && return 0
@@ -167,6 +170,8 @@ has F && want="$want f0 f1 fx"
 has J && want="$want n0 nc"
 has O && want="$want d0 dc"
 has S && want="$want dc"
+has A && want="$want f0 f1 fx"
+has Z && want="$want dz"
 has G && want="$want bar own"
 has X && want="$want noomp bar own"
 has N && want="$want thr"
@@ -194,12 +199,19 @@ order() { python3 -c 'import sys
 r, n = int(sys.argv[1]), sys.argv[2:]
 n = n[r//2 % len(n):] + n[:r//2 % len(n)]
 print(*(n if r % 2 == 0 else n[::-1]))' "$@"; }
+# the environment of a form of fx
+form() {
+    case $1 in
+        fx_r1) echo "COLUMN_ROWS=1" ;; fx_r4) echo "COLUMN_ROWS=4" ;; fx_n256) echo "COLUMN_NEXT=256" ;; fx_a512) echo "COLUMN_AHEAD=512" ;; fx_a512n) echo "COLUMN_AHEAD=512 COLUMN_NEXT=512" ;;
+        *) echo "COLUMN_AHEAD=0" ;;
+    esac
+}
 # <step> <round> <name> <threads> <model> <llama-bench arguments>. The name's library is what stands before "_"
 turn() {
     local s=$1 r=$2 x=$3 th=$4 m=$5; shift 5
     late && return 0
     local e="GGML_AHEAD_NONE=0" b="" t=$BENCH
-    case $x in n0|nc) t=$BENCH_N ;; fx_r4) e="COLUMN_ROWS=4" ;; fx_a512) e="COLUMN_AHEAD=512" ;; fx_a1k) e="COLUMN_AHEAD=1024" ;; fx_r4a512) e="COLUMN_ROWS=4 COLUMN_AHEAD=512" ;; esac
+    case $x in n0|nc) t=$BENCH_N ;; fx_*) e=$(form "$x") ;; esac
     case $x in *_bound) b="taskset -c $CPUS_HERE" ;; *_mask) set -- "$@" -C "$MASK" --cpu-strict 1 ;; esac
     case $x in *_flags*) e="GGML_BARRIER=1" ;; *_rounds*) e="GGML_BARRIER=2" ;; *_spin*) e="GOMP_SPINCOUNT=300000" ;; *_own*) e="GGML_BARRIER=4" ;; esac
     case $x in
@@ -438,30 +450,46 @@ step_I() {
         [ "${PIPESTATUS[0]}" = 0 ] || bad "removed tokens leave a trace with $k, or: $(tail -n 1 "$OUT/logs/rollback_$k.log" | cut -c1-200)"
     done
 }
-step_F() {
-    local r x e k names="f0 f1 fx_r4 fx_a512 fx_a1k fx_r4a512" b=$W/f1/build/bin
-    log ""; log "== F. one column of float weights"
-    log "test-mul-mat-float: $(timeout 600 "$b/test-mul-mat-float" 2> /dev/null | tail -n 1)"
-    g++ -std=c++17 -O2 -I"$W/f1/ggml/include" "$HERE/column.cpp" -o "$W/column" -L"$b" -lggml -lggml-cpu -lggml-base 2> "$OUT/logs/column.log" || { bad "column.cpp: $(grep -m 1 error "$OUT/logs/column.log" | cut -c1-200)"; return; }
+# <names>: the time of single matrices by one column
+column_table() {
+    local r x b=$W/f1/build/bin
+    g++ -std=c++17 -O2 -I"$W/f1/ggml/include" "$HERE/column.cpp" -o "$W/column" -L"$b" -lggml -lggml-cpu -lggml-base 2> "$OUT/logs/column.log" || { bad "column.cpp: $(grep -m 1 error "$OUT/logs/column.log" | cut -c1-200)"; return 1; }
     : > "$OUT/logs/column.txt"
-    # shellcheck disable=SC2086
-    for r in $(rounds 5); do for x in $(order "$r" $names); do
+    for r in $(rounds 5); do for x in $(order "$r" "$@"); do
         late && continue
-        case $x in fx_r4) e="COLUMN_ROWS=4" ;; fx_a512) e="COLUMN_AHEAD=512" ;; fx_a1k) e="COLUMN_AHEAD=1024" ;; fx_r4a512) e="COLUMN_ROWS=4 COLUMN_AHEAD=512" ;; *) e="COLUMN_AHEAD=0" ;; esac
-        env $e LD_LIBRARY_PATH="$W/${x%%_*}/build/bin" timeout 280 "$W/column" "$(echo "1,$TWO" | tr ',' '\n' | sort -un | paste -sd,)" 2>> "$OUT/logs/column.log" | sed "s/^/$x /" >> "$OUT/logs/column.txt"
+        # shellcheck disable=SC2046
+        env $(form "$x") LD_LIBRARY_PATH="$W/${x%%_*}/build/bin" timeout 280 "$W/column" "$(echo "1,$TWO" | tr ',' '\n' | sort -un | paste -sd,)" 2>> "$OUT/logs/column.log" | sed "s/^/$x /" >> "$OUT/logs/column.txt"
     done; done
-    python3 - "$OUT/logs/column.txt" <<'PY' | tee -a "$T"
+    python3 - "$OUT/logs/column.txt" "$@" <<'PY' | tee -a "$T"
 import collections, sys
-v = collections.defaultdict(lambda: collections.defaultdict(list)); order = []
+v = collections.defaultdict(lambda: collections.defaultdict(list)); order = sys.argv[2:]
 for l in open(sys.argv[1]):
     n, ty, sh, x, th, t, s = l.split()
-    if n not in order: order.append(n)
     v[ty, sh, x, int(th)][n].append(float(t))
 print('%-30s %10s  ' % ('microseconds a matrix (least)', order[0]) + ' '.join('%9s' % n for n in order[1:]) + '   (times as fast)')
 for k, d in v.items(): print('%-5s %-10s %-6s %3d thr %9.2f  ' % (*k, min(d[order[0]])) + ' '.join('%9.3f' % (min(d[order[0]])/min(d[n])) if d[n] else '        -' for n in order[1:]))
 PY
+}
+step_A() {
+    log ""; log "== A. one column of float weights, single matrices, more forms"
+    column_table f0 f1 fx_n256 fx_a512 fx_a512n fx_r1
+}
+step_Z() {
+    local r a th
+    log ""; log "== Z. T-Qwen4, repacked, a prompt of 512 tokens: GATED_DELTA_NET in the model, without and with requests for the next tokens' inputs: microseconds a node, tokens a second"
+    for th in $(echo "$TWO" | tr ',' ' '); do for r in $(rounds 4); do for a in $(order "$r" 0 1); do
+        late && continue
+        GGML_FORK_PROF=1 GDN_AHEAD=$a GOMP_SPINCOUNT=300000 LD_LIBRARY_PATH="$W/dz/build/bin" timeout 280 "$BENCH" -m "$MODEL" -ngl 0 -t "$th" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 0 -ub 512 -r 2 -o csv > "$OUT/logs/z.csv" 2> "$OUT/logs/prof_z.$th.$a.$r.txt" < /dev/null || bad "step Z, $th threads"
+        log "$th threads, requests $a: $(grep "op GATED_DELTA_NET" "$OUT/logs/prof_z.$th.$a.$r.txt" | tr -s ' ' | cut -d' ' -f3-) | $(python3 -c 'import csv, sys; print(*["%.1f" % float(r["avg_ts"]) for r in csv.DictReader(open(sys.argv[1]))])' "$OUT/logs/z.csv") tokens a second"
+    done; done; done
+}
+step_F() {
+    local r x k names b=$W/f1/build/bin
+    log ""; log "== F. one column of float weights"
+    log "test-mul-mat-float: $(timeout 600 "$b/test-mul-mat-float" 2> /dev/null | tail -n 1)"
+    column_table f0 f1 fx_r4 fx_a512 fx_a512n || return
     log ""; log "T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones: tokens a second"
-    names="f0 f1 fx_a512"
+    names="f0 f1 fx_a512n"
     # shellcheck disable=SC2086
     for r in $(rounds 8); do for x in $(order "$r" $names); do turn F "$r" "$x" "$TWO" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
     # shellcheck disable=SC2086
@@ -548,9 +576,9 @@ for s in $STEPS; do
     late && break
     : > "$OUT/logs/turns_$s.txt"
     case $s in
-        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F|Z) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q|J|O) step_$s ;;
-        M|S) step_$s ;;
+        M|S|A) step_$s ;;
         *) bad "no step $s" ;;
     esac
     log "-- step $s ended $(date -u +%T); $(uptime | sed 's/.*load/load/')"
