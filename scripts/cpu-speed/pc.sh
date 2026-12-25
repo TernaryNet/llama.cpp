@@ -16,6 +16,7 @@
 #   ask    rows with ask.patch: every core asks for dense weights before it needs them, not only Intel's
 #   prof   base with prof.patch; far: rows with prof.patch and distance.patch: the time of each operation (GGML_FORK_PROF), the distances of the requests from the environment
 #   bar    rows with prof.patch and barrier.patch: the kind of barrier from the environment; own: rows with prof.patch, built without OpenMP; allp: all with prof.patch
+#   noomp  base, built without OpenMP: the threads are ggml's own
 # Steps:
 #   K. T-Qwen4, repacked: 48 generated tokens with 1 thread up to all hardware threads: rows, ask
 #   B. T-Qwen4, repacked: a prompt of 512 tokens and 64 generated ones; one thread a core and all hardware threads, and one for each large core where there are two kinds
@@ -26,7 +27,7 @@
 #   U. T-Qwen4, repacked, a prompt of 2048 tokens taken 128, 256, 512 or 1024 at a time (-ub): base, all; about 10 minutes, STEPS="U"
 #   G. what the threads' waiting for each other costs, and threads on small cores: barrier.cpp, then generated tokens of T-Qwen4 with other barriers, free and bound to the large cores; about 10 minutes, STEPS="G H"
 #   W. T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones, one thread a large core: base and all, each as it is, with GOMP_SPINCOUNT=300000 ("spin": the threads wait awake for each other. GCC's OpenMP library
-#      lets them sleep at once on Intel's processors with two kinds of cores since version 14), bound to the large cores, and both; about 12 minutes, STEPS="W"
+#      lets them sleep at once on Intel's processors with two kinds of cores since version 14), bound to the large cores, and both; base without OpenMP, free and bound; about 15 minutes, STEPS="W"
 #   H. T-Qwen4, repacked, a prompt of 512 tokens: the time of each operation with the large cores and with all of them: allp
 #   and where the time of a generated token goes (STEPS="M P L", about 20 minutes):
 #   M. memory.cpp: what the threads get out of memory, without a model
@@ -98,6 +99,7 @@ tree() {  # <name>
         bar)  v=SHA_rows ps="prof.patch barrier.patch" ;;
         own)  v=SHA_rows ps="prof.patch" ;;
         allp) v=SHA_all ps="prof.patch" ;;
+        noomp) v=SHA_base ;;
     esac
     local sha=${!v}
     [ -e "$W/$1/CMakeLists.txt" ] && return 0
@@ -106,7 +108,7 @@ tree() {  # <name>
 }
 build() {  # <name> <targets>
     local n=$1 f=""; shift
-    [ "$n" = own ] && f="-DGGML_OPENMP=OFF"
+    case $n in own|noomp) f="-DGGML_OPENMP=OFF" ;; esac
     # shellcheck disable=SC2086
     { cmake -S "$W/$n" -B "$W/$n/build" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_EXAMPLES=OFF $f ${CMAKE_MORE:-} && timeout 1200 cmake --build "$W/$n/build" -j "$NP" --target "$@"; } > "$OUT/logs/build_$n.log" 2>&1 ||
         { bad "build of $n: $(grep -m 1 'error' "$OUT/logs/build_$n.log" | cut -c1-200)"; return 1; }
@@ -121,7 +123,7 @@ has Q && want="$want rows q8"
 has U && want="$want all"
 has P && want="$want prof far"
 has L && want="$want far"
-has W && want="$want all"
+has W && want="$want all noomp"
 has G && want="$want bar own"
 has H && want="$want allp"
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
@@ -261,7 +263,7 @@ step_G() {
 step_W() {
     log ""; log "== W. T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones, $ONE threads, how they wait and where they run: tokens a second"
     log "OpenMP here: $(OMP_DISPLAY_ENV=VERBOSE LD_LIBRARY_PATH="$W/base/build/bin" "$BENCH" --help 2>&1 | grep -E '_OPENMP|SPINCOUNT|WAIT_POLICY' | tr -s ' ' | tr '\n' ';')"
-    local names="base base_spin base_bound base_spin_bound all all_spin all_bound all_spin_bound" r x
+    local names="base base_spin base_bound base_spin_bound noomp noomp_bound all all_spin all_bound all_spin_bound" r x
     # shellcheck disable=SC2086
     for r in $(rounds 5); do for x in $(order "$r" $names); do turn W "$r" "$x" "$ONE" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
     # shellcheck disable=SC2086
