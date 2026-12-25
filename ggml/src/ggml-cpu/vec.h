@@ -1856,7 +1856,35 @@ inline static void ggml_vec_sum_bf16_ggf(const int n, float * s, const ggml_bf16
 inline static void ggml_vec_max_f32(const int n, float * s, const float * x) {
 #ifndef GGML_USE_ACCELERATE
     float max = -INFINITY;
-    for (int i = 0; i < n; ++i) {
+    int i = 0;
+    // fork: several maxima side by side. In the last loop each comparison waits for the one before it
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    if (n >= 16) {
+        float32x4_t m0 = vld1q_f32(x), m1 = vld1q_f32(x + 4), m2 = vld1q_f32(x + 8), m3 = vld1q_f32(x + 12);
+        for (i = 16; i + 15 < n; i += 16) {
+            m0 = vmaxnmq_f32(m0, vld1q_f32(x + i));
+            m1 = vmaxnmq_f32(m1, vld1q_f32(x + i + 4));
+            m2 = vmaxnmq_f32(m2, vld1q_f32(x + i + 8));
+            m3 = vmaxnmq_f32(m3, vld1q_f32(x + i + 12));
+        }
+        max = vmaxnmvq_f32(vmaxnmq_f32(vmaxnmq_f32(m0, m1), vmaxnmq_f32(m2, m3)));
+    }
+#else
+    if (n >= 32) {
+        // (the compiler turns the inner loop into vectors)
+        float m[32];
+        memcpy(m, x, sizeof(m));
+        for (i = 32; i + 31 < n; i += 32) {
+            for (int k = 0; k < 32; ++k) {
+                m[k] = MAX(m[k], x[i + k]);
+            }
+        }
+        for (int k = 0; k < 32; ++k) {
+            max = MAX(max, m[k]);
+        }
+    }
+#endif
+    for (; i < n; ++i) {
         max = MAX(max, x[i]);
     }
     *s = max;
