@@ -30,6 +30,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "cpu-threads.h"
 
 #include <algorithm>
 #include <cmath>
@@ -345,7 +346,8 @@ static void test_expert_stacks(tester & t, const stacks_case & c, const std::vec
         return g;
     };
 
-    for (int nth : threads) {
+    for (int wanted : threads) {
+        const int nth = limit_threads(wanted);
         ggml_backend_cpu_set_n_threads(t.backend, nth);
         const std::string name = what + ", " + std::to_string(nth) + " threads";
         ggml_context * ctx_g = ggml_init(ip);
@@ -1090,7 +1092,8 @@ static void test_expert_block(tester & t, const moe_case & c, const std::vector<
         return;
     }
     ggml_init_params ip = { 1024*ggml_tensor_overhead() + 4*ggml_graph_overhead(), nullptr, true };
-    for (int nth : threads) {
+    for (int wanted : threads) {
+        const int nth = limit_threads(wanted);
         ggml_backend_cpu_set_n_threads(t.backend, nth);
         const std::string name = c.name() + ", " + std::to_string(nth) + " threads";
         ggml_context * ctx = ggml_init(ip);
@@ -1160,7 +1163,7 @@ static void test_expert_block(tester & t, const moe_case & c, const std::vector<
 
         // a callback that asks for a node of each part gets them, and so does one that asks for the last node before the output:
         // the scheduler computes the graph up to it first
-        for (int pass = 0; pass < (c.form == MOE_MODEL && nth == threads.back() ? 2 : 0); pass++) {
+        for (int pass = 0; pass < (c.form == MOE_MODEL && wanted == threads.back() ? 2 : 0); pass++) {
             moe_nodes  s = layer.build(ctx, false);
             seen_nodes see;
             if (pass == 0) {

@@ -33,6 +33,7 @@
 
 #include "ggml.h"
 #include "ggml-cpu.h"
+#include "cpu-threads.h"
 
 #include <cmath>
 #include <cstdarg>
@@ -256,7 +257,7 @@ static std::vector<float> compute(const tensors & t, int n_threads) {
     for (size_t i = 0; i < n; i++) {
         ((float *) t.out->data)[i] = NAN;
     }
-    ggml_cplan plan = ggml_graph_plan(t.gf, n_threads, nullptr);
+    ggml_cplan plan = ggml_graph_plan(t.gf, limit_threads(n_threads), nullptr);
     std::vector<uint8_t> work(plan.work_size + 64);
     plan.work_data = work.data();
     ggml_graph_compute(t.gf, &plan);

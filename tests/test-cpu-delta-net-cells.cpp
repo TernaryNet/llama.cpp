@@ -16,6 +16,7 @@
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "cpu-threads.h"
 
 #include <algorithm>
 #include <cmath>
@@ -345,7 +346,8 @@ static void test(const shape & s, int f, const std::vector<int> & threads) {
     const bool   states = D*s.B > 0;
     const result ref    = run(1, true);
     check(!ref.one_step || !states, "the reference has no states in its result");
-    for (int nth : threads) {
+    for (int wanted : threads) {
+        const int nth = limit_threads(wanted);
         const result r   = run(nth, false);
         const std::string th = " (" + std::to_string(nth) + " threads)";
         check(r.cells == ref.cells, "other cells" + th);
