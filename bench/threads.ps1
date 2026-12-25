@@ -18,7 +18,14 @@ int main() {
 $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
 cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" && cl /nologo /EHsc /std:c++17 classes.cpp && classes.exe"
 # clang, as the ready-made programs have it
-cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" && cmake -S src -B b -G `"Ninja Multi-Config`" -D CMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF && cmake --build b --config Release --target llama-bench -j 4" | Select-Object -Last 6
+choco install llvm --version=22.1.8 -y | Select-Object -Last 1
+@"
+call "$vs\VC\Auxiliary\Build\vcvars64.bat"
+set "PATH=C:\Program Files\LLVM\bin;%PATH%"
+cmake -S src -B b -G "Ninja Multi-Config" -D CMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DLLAMA_CURL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF || exit /b 1
+cmake --build b --config Release --target llama-bench -j 4 || exit /b 1
+"@ | Set-Content build.cmd
+cmd /c build.cmd | Select-Object -Last 6
 if ($LASTEXITCODE -ne 0) { exit 1 }
 Write-Output "== $tree"
 & (Get-ChildItem -Recurse b -Filter llama-bench.exe | Select-Object -First 1).FullName --help | Select-String "threads <n>"
