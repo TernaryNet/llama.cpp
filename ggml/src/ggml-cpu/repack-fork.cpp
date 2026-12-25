@@ -4022,10 +4022,19 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         }
     }
 
-    // the last group of a weight, of nrow < 16 rows: a repacked one is whole, padded with zero rows
-    static void last_group_dot(int nc, int64_t nrow, const uint8_t * w, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out,
-                               uint8_t * scratch) {
+    // the last group of a weight, number g, of nrow < 16 rows: a repacked one is whole, padded with zero rows. Plain rows take the
+    // ones before them to make it whole, since a row has the same result in every place of a group; only a weight of less than 16
+    // rows needs a copy with zero rows
+    static void last_group_dot(int nc, int64_t g, int64_t nrow, const uint8_t * w, size_t gbytes, int64_t nsub, const act_chunk * const * act,
+                               float * const * out, uint8_t * scratch) {
         if constexpr (PLAIN) {
+            if (g > 0) {
+                groups_dot(nc, 1, w - (ROWS - nrow)*(gbytes/ROWS), gbytes, nsub, act, out, nullptr, false, scratch);
+                for (int j = 0; j < nc; j++) {
+                    memmove(out[j], out[j] + ROWS - nrow, nrow*sizeof(float));
+                }
+                return;
+            }
             const size_t rsz = nsub/plain_rows<TYPE>::SUBS*plain_rows<TYPE>::BYTES;
             uint8_t * rows = scratch + nsub*SB_BYTES;
             for (int64_t r = 0; r < nrow; r++) {
@@ -4035,6 +4044,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
             pack_rows<TYPE>(rows, rsz, nsub, SB_BYTES, scratch);
             w = scratch;
         } else {
+            GGML_UNUSED(g);
             GGML_UNUSED(nrow);
             GGML_UNUSED(gbytes);
             GGML_UNUSED(scratch);
@@ -4340,7 +4350,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
             }
             if (gw < g1) {
                 const int64_t rem = group_outs(dst, i12, gw, outs, tail, part.c0);
-                last_group_dot((int) nc, ne01 - gw*ROWS, w + gw*gbytes, gbytes, nsub, acols.data(), outs.data(), scratch);
+                last_group_dot((int) nc, gw, ne01 - gw*ROWS, w + gw*gbytes, gbytes, nsub, acols.data(), outs.data(), scratch);
                 if (rem) {
                     flush_tail(dst, i12, gw, rem, tail, part.c0);
                 }
@@ -4515,7 +4525,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                     outs[k] += (gw - g0)*ROWS;
                 }
                 const int64_t rem = slot_tail(ne01, gw, outs, real, tail);
-                last_group_dot((int) cnt, ne01 - gw*ROWS, w + gw*gbytes, gbytes, nsub, acols.data(), outs.data(), scratch);
+                last_group_dot((int) cnt, gw, ne01 - gw*ROWS, w + gw*gbytes, gbytes, nsub, acols.data(), outs.data(), scratch);
                 if (rem) {
                     slot_tail_flush(rem, real, tail);
                 }
