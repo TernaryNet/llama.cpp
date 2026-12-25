@@ -216,8 +216,21 @@ static int cpu_count_math_cpus(int n_cpu) {
 #endif // __x86_64__ && __linux__
 
 #if defined(_WIN32) && (_WIN32_WINNT >= 0x0601) && !defined(__MINGW64__)
+#if defined(_M_X64) || defined(_M_IX86)
+#include <intrin.h>
+#endif
+
 // fork: the number of large cores, 0 where all cores are alike (Windows then gives them all the same class) or it is not known
 static int32_t win_count_large_cores() {
+#if defined(_M_X64) || defined(_M_IX86)
+    // AMD's compact cores (Zen 4c, Zen 5c) do as much a cycle as the others, at a lower clock: all cores count there,
+    // whatever class Windows gives them
+    int id[4] = {};
+    __cpuid(id, 0);
+    if (id[1] == 0x68747541) { // "Auth" of "AuthenticAMD"
+        return 0;
+    }
+#endif
     DWORD size = 0;
     if (GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &size) || GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
         return 0;
