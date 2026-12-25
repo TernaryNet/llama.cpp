@@ -39,7 +39,7 @@ static constexpr int     MAX_TAPS   = 4;
 static constexpr int     TILE       = 4;    // tokens side by side
 static constexpr int64_t BLOCK      = 1024; // channels whose tokens are worked off together
 static constexpr int64_t UNIT       = 16;   // a thread's channels start at a multiple of it: whole vectors in every build
-static constexpr int64_t MIN_TOKENS = 8;    // with fewer the nodes one by one are as fast, or faster
+static constexpr int64_t MIN_TOKENS = 8;    // with fewer, or in smaller chunks, the nodes one by one may be as fast
 static constexpr int     MAX_NODES  = 64;   // nodes after the CONCAT among which its SSM_CONV is looked for
 
 static inline const float * at(const float * p, const size_t bytes) { return (const float *) ((const char *) p + bytes); }
@@ -51,17 +51,19 @@ static inline float       * at(float * p, const size_t bytes)       { return (fl
 // A thread takes a range of the channels and goes through the tokens from the last one to the first. An output may lie where the
 // input of its own token lay then: the outputs still to come need earlier tokens only. No thread writes what another one reads.
 //
+// An output that lies on the inputs of other tokens is computed in chunks of tokens, and the threads meet after each: see
+// output_fits().
+//
 
 // one sequence; distances in bytes
 struct conv_args {
-    int64_t       n_t;    // tokens
     const float * cat;    // {taps - 1 + n_t, channels}: the first taps - 1 columns
     size_t        cat_nb; // to the next channel
     const float * x;      // {channels, n_t}
     size_t        x_nb;   // to the next token
     const float * w;      // {taps, channels}
     size_t        w_nb;   // to the next channel
-    float       * y;      // {channels, n_t}: x itself with the same distance of the tokens, or memory apart from x
+    float       * y;      // {channels, n_t}: x itself with the same distance of the tokens, or apart from all that is read
     size_t        y_nb;   // to the next token
     bool          silu;
 };
@@ -119,18 +121,20 @@ static void conv_tile(const int64_t n, const float * const * x, const float * co
     }
 }
 
-// n channels from c0 on, at most a block
+// n channels from c0 on, at most a block, of the tokens t0 .. t1
 template <int NC>
-static void conv_channels(const conv_args & a, const int64_t c0, const int64_t n) {
+static void conv_channels(const conv_args & a, const int64_t c0, const int64_t n, const int64_t t0, const int64_t t1) {
     // the taps and the state of these channels turned round: a row a tap, a row a token before the first
     alignas(64) float taps[NC][BLOCK];
     alignas(64) float past[NC - 1][BLOCK];
     for (int64_t c = 0; c < n; ++c) {
-        const float * w = at(a.w,   (c0 + c)*a.w_nb);
-        const float * h = at(a.cat, (c0 + c)*a.cat_nb);
+        const float * w = at(a.w, (c0 + c)*a.w_nb);
         for (int k = 0; k < NC; ++k) {
             taps[k][c] = w[k];
         }
+    }
+    for (int64_t c = 0; c < n && t0 < NC - 1; ++c) {
+        const float * h = at(a.cat, (c0 + c)*a.cat_nb);
         for (int k = 0; k < NC - 1; ++k) {
             past[k][c] = h[k];
         }
@@ -140,8 +144,8 @@ static void conv_channels(const conv_args & a, const int64_t c0, const int64_t n
         w[k] = taps[k];
     }
 
-    for (int64_t t = a.n_t; t > 0; ) {
-        const int nt = (int) std::min<int64_t>(TILE, t);
+    for (int64_t t = t1; t > t0; ) {
+        const int nt = (int) std::min<int64_t>(TILE, t - t0);
         t -= nt;
         // the inputs of the tokens t - (NC - 1) to t + nt - 1
         const float * x[NC - 1 + TILE];
@@ -182,8 +186,11 @@ static void conv_share(const int64_t n_ch, const int ith, const int nth, int64_t
 struct conv_step {
     const ggml_tensor * cat;
     const ggml_tensor * conv;
-    const ggml_tensor * y;      // conv or the SILU of it
-    int                 i_conv; // the node conv
+    float *             y;       // where the output goes: the place of conv or, if the step has the SILU too, of that
+    int                 i_conv;  // the node conv
+    int                 n_nodes; // nodes from conv on that the step does: one, or those up to the SILU
+    int64_t             chunk;   // tokens (of all sequences, one after the other) that the threads compute before they meet
+    bool                up;      // the first chunk first, else the last one
 };
 
 static bool overlap(const ggml_tensor * a, const ggml_tensor * b) {
@@ -210,13 +217,34 @@ static bool in_last_columns(const ggml_tensor * view, const ggml_tensor * cat, c
     return first >= cat->ne[0] - n && first + view->ne[0] <= cat->ne[0];
 }
 
-// whether the output may be written to y while x, the state in cat and w are read
-static bool output_fits(const ggml_tensor * y, const ggml_tensor * cat, const ggml_tensor * x, const ggml_tensor * w) {
-    if (y->type != GGML_TYPE_F32 || y->nb[0] != sizeof(float) || overlap(y, cat) || overlap(y, w)) {
+// whether the output may go to the place of y, conv or the SILU of it, while x, the state in cat and w are read, and in which chunks
+static bool output_fits(conv_step & s, const ggml_tensor * y) {
+    const ggml_tensor * x = s.cat->src[1];
+    if (!ggml_is_contiguous(y) || overlap(y, s.cat) || overlap(y, s.conv->src[1])) {
         return false;
     }
-    const bool on_x = y->data == x->data && y->nb[1] == x->nb[0] && (y->ne[2] == 1 || y->nb[2] == x->nb[2]);
-    return on_x || !overlap(y, x);
+    s.y     = (float *) y->data;
+    s.chunk = s.conv->ne[1]*s.conv->ne[2];
+    s.up    = false;
+    // (the outputs of all tokens lie one after the other)
+    const int64_t row  = s.conv->nb[1];
+    const bool    same = (int64_t) x->nb[0] == row && (x->ne[2] == 1 || x->nb[2] == s.conv->nb[2]);
+    if (!overlap(y, x) || (y->data == x->data && same)) {
+        return true;
+    }
+
+    // The memory of x is free after the CONCAT, and what is free next to it joins it: y may begin some tokens before x, or after
+    // it. With d whole tokens between them the output of token t lies on the inputs of t - d - 1 and t - d in the first case, on
+    // those of t + d and t + d + 1 in the second. The outputs of a chunk that is short enough are on no input that the chunk
+    // reads. They are on none that is still to be read if the first tokens come first in the one case, the last in the other.
+    if (!same) {
+        return false;
+    }
+    const int64_t diff = (const char *) y->data - (const char *) x->data;
+    s.up    = diff < 0;
+    s.chunk = s.up ? -diff/row - s.cat->src[0]->ne[0] : diff/row;
+    s.chunk -= s.chunk % TILE;
+    return s.chunk >= MIN_TOKENS;
 }
 
 // the step that the CONCAT at node i begins
@@ -275,14 +303,22 @@ static bool find_step(const ggml_cgraph * cgraph, const int i, conv_step & s) {
     s.conv   = conv;
     s.i_conv = j;
 
-    const ggml_tensor * next = j + 1 < cgraph->n_nodes ? cgraph->nodes[j + 1] : nullptr;
-    if (next && next->op == GGML_OP_UNARY && ggml_get_unary_op(next) == GGML_UNARY_OP_SILU && next->src[0] == conv && is_computed(next) &&
-        ggml_node_has_n_uses(cgraph, j, 1) && output_fits(next, cat, x, w)) {
-        s.y = next;
-        return true;
+    // the SILU of conv, or of a RESHAPE of it, if nobody else reads what is between
+    if (ggml_node_has_n_uses(cgraph, j, 1)) {
+        const ggml_tensor * sum = conv;
+        int                 i1  = j + 1;
+        if (i1 < cgraph->n_nodes && cgraph->nodes[i1]->op == GGML_OP_RESHAPE && cgraph->nodes[i1]->src[0] == conv &&
+            !(cgraph->nodes[i1]->flags & GGML_TENSOR_FLAG_OUTPUT) && ggml_node_get_use_count(cgraph, i1) == 1) {
+            sum = cgraph->nodes[i1++];
+        }
+        const ggml_tensor * y = i1 < cgraph->n_nodes ? cgraph->nodes[i1] : nullptr;
+        if (y && y->op == GGML_OP_UNARY && ggml_get_unary_op(y) == GGML_UNARY_OP_SILU && y->src[0] == sum && is_computed(y) && output_fits(s, y)) {
+            s.n_nodes = i1 + 1 - j;
+            return true;
+        }
     }
-    s.y = conv;
-    return output_fits(conv, cat, x, w);
+    s.n_nodes = 1;
+    return output_fits(s, conv);
 }
 
 // in the place of the CONCAT: the columns that the rest of the step and the views read
@@ -310,35 +346,49 @@ static void forward_concat(const ggml_compute_params * params, const conv_step &
     }
 }
 
-// in the place of SSM_CONV and, if y is not its output, of the SILU
-static void forward_conv(const ggml_compute_params * params, const conv_step & s) {
+// the tokens t0 .. t1 of sequence q, the channels c0 .. c1
+static void conv_tokens(const conv_step & s, const int64_t q, const int64_t t0, const int64_t t1, const int64_t c0, const int64_t c1) {
     const ggml_tensor * cat = s.cat;
     const ggml_tensor * x   = cat->src[1];
     const ggml_tensor * w   = s.conv->src[1];
 
+    const conv_args a = {
+        /*.cat    =*/ at((const float *) cat->data, q*cat->nb[2]),
+        /*.cat_nb =*/ cat->nb[1],
+        /*.x      =*/ at((const float *) x->data, q*x->nb[2]),
+        /*.x_nb   =*/ x->nb[0],
+        /*.w      =*/ (const float *) w->data,
+        /*.w_nb   =*/ w->nb[1],
+        /*.y      =*/ at(s.y, q*s.conv->nb[2]),
+        /*.y_nb   =*/ s.conv->nb[1],
+        /*.silu   =*/ s.n_nodes > 1,
+    };
+    for (int64_t c = c0; c < c1; c += BLOCK) {
+        const int64_t n = std::min(BLOCK, c1 - c);
+        switch (w->ne[0]) {
+            case 2: conv_channels<2>(a, c, n, t0, t1); break;
+            case 3: conv_channels<3>(a, c, n, t0, t1); break;
+            case 4: conv_channels<4>(a, c, n, t0, t1); break;
+            default: GGML_ABORT("fatal error");
+        }
+    }
+}
+
+// in the place of SSM_CONV and of the other nodes of the step
+static void forward_conv(const ggml_compute_params * params, const conv_step & s) {
+    const int64_t n_t   = s.conv->ne[1];
+    const int64_t n_all = s.conv->ne[2]*n_t;
+
     int64_t c0, c1;
-    conv_share(cat->ne[1], params->ith, params->nth, c0, c1);
-    for (int64_t q = 0; q < cat->ne[2]; ++q) {
-        const conv_args a = {
-            /*.n_t    =*/ x->ne[0],
-            /*.cat    =*/ at((const float *) cat->data, q*cat->nb[2]),
-            /*.cat_nb =*/ cat->nb[1],
-            /*.x      =*/ at((const float *) x->data, q*x->nb[2]),
-            /*.x_nb   =*/ x->nb[0],
-            /*.w      =*/ (const float *) w->data,
-            /*.w_nb   =*/ w->nb[1],
-            /*.y      =*/ at((float *) s.y->data, q*s.y->nb[2]),
-            /*.y_nb   =*/ s.y->nb[1],
-            /*.silu   =*/ s.y != s.conv,
-        };
-        for (int64_t c = c0; c < c1; c += BLOCK) {
-            const int64_t n = std::min(BLOCK, c1 - c);
-            switch (w->ne[0]) {
-                case 2: conv_channels<2>(a, c, n); break;
-                case 3: conv_channels<3>(a, c, n); break;
-                case 4: conv_channels<4>(a, c, n); break;
-                default: GGML_ABORT("fatal error");
-            }
+    conv_share(s.cat->ne[1], params->ith, params->nth, c0, c1);
+    for (int64_t done = 0; done < n_all; done += s.chunk) {
+        if (done > 0) {
+            ggml_barrier(params->threadpool);
+        }
+        const int64_t first = s.up ? done : std::max<int64_t>(0, n_all - done - s.chunk);
+        const int64_t last  = s.up ? std::min(n_all, done + s.chunk) : n_all - done;
+        for (int64_t q = first/n_t; q*n_t < last; ++q) {
+            conv_tokens(s, q, std::max<int64_t>(0, first - q*n_t), std::min(n_t, last - q*n_t), c0, c1);
         }
     }
 }
@@ -360,7 +410,7 @@ int ggml_compute_forward_conv_step(const ggml_compute_params * params, const ggm
                     return 0;
                 }
                 forward_conv(params, s);
-                return s.y == s.conv ? 1 : 2;
+                return s.n_nodes;
             }
         }
     }

@@ -35,8 +35,13 @@ enum form {
     CONV_ACROSS_X,     // the output of SSM_CONV, which nobody reads but SILU, lies partly on the input
     OTHER_ACTIVATION,
     RESHAPED,          // a RESHAPE between SSM_CONV and SILU
+    RESHAPED_ON_X,     // ... and all outputs in the place of the input
+    RESHAPE_READ_TWICE, // SILU and another node read that RESHAPE
+    RESHAPE_IS_OUTPUT,
     OTHER_SILU,        // the SILU of another tensor comes first
+    OTHER_RESHAPED,    // ... with a RESHAPE before it
     SILU_NOT_SELECTED, // the SILU is not to be computed
+    SILU_ON_TAPS,      // the output of SILU lies in the place of the taps
     X_APART,           // the tokens of the input have room between them
     // the library computes the nodes of the rest one by one. The first would do in one step as well, the others would not:
     LATE_READER,       // the last columns of the CONCAT are read once more after SSM_CONV
@@ -49,20 +54,30 @@ enum form {
     CAT_WRITTEN,       // a node writes into the CONCAT
     NO_SILU_ACROSS_X,  // the output of SSM_CONV is the end and lies partly on the input
     NO_SILU_ON_X_APART, // the output of SSM_CONV is the end, has no room between the tokens and lies on an input that has
+    SEQS_APART_ON_X,   // all outputs lie on an input with room between its sequences (with one sequence this is SILU_ON_X)
     DIAGONAL_VIEW,     // a view that begins in the last columns and leaves them
     X_BY_CHANNELS,     // the tokens of a channel are side by side in the input
     STATE_BY_TOKENS,   // the channels of a token are side by side in the state
     LONGER_STATE,      // a column more than SSM_CONV needs
     NO_CONV,           // no SSM_CONV after the CONCAT, whose last columns are the only ones that are read
     N_FORMS,
+    // checked with many distances: all outputs begin some values before or after the input and lie on a part of it
+    SILU_MOVED = N_FORMS,
+    NO_SILU_MOVED,
+    RESHAPED_MOVED,
+    X_APART_MOVED,     // ... of an input with room between its tokens
+    SEQS_APART_MOVED,  // ... of an input with room between its sequences
+    N_FORMS_ALL,
 };
 
-static const char * form_names[N_FORMS] = {
+static const char * form_names[N_FORMS_ALL] = {
     "SILU", "SILU on x", "SILU in place", "no SILU", "no SILU on x", "SSM_CONV read twice", "SSM_CONV an output", "SILU on CONCAT",
-    "SILU across x", "SSM_CONV across x", "GELU", "RESHAPE before SILU", "another SILU first", "SILU not selected", "x with room between tokens",
+    "SILU across x", "SSM_CONV across x", "GELU", "RESHAPE before SILU", "RESHAPE before SILU on x", "RESHAPE read twice", "RESHAPE an output",
+    "another SILU first", "another RESHAPE and SILU first", "SILU not selected", "SILU on the taps", "x with room between tokens",
     "last columns read later", "x written", "x written in place", "CONCAT read", "CONCAT read later", "view of one more column", "view of rows",
-    "CONCAT written", "no SILU across x", "no SILU on x with room between tokens", "diagonal view", "x by channels", "state by tokens", "longer state",
-    "no SSM_CONV",
+    "CONCAT written", "no SILU across x", "no SILU on x with room between tokens", "SILU on x with room between sequences", "diagonal view", "x by channels", "state by tokens", "longer state",
+    "no SSM_CONV", "SILU moved", "no SILU moved", "RESHAPE before SILU moved", "SILU moved, x with room between tokens",
+    "SILU moved, x with room between sequences",
 };
 
 struct shape {
@@ -134,17 +149,22 @@ static std::vector<uint8_t> bytes(const ggml_tensor * t) {
     return std::vector<uint8_t>((const uint8_t *) t->data, (const uint8_t *) t->data + ggml_nbytes(t));
 }
 
-static outcome run(const shape & s, const form f, const bool step, const int n_threads, const int n_between) {
+// moved: how many values the outputs of the forms ..._MOVED begin after the input (before it if negative)
+static outcome run(const shape & s, const form f, const bool step, const int n_threads, const int n_between, const int64_t moved) {
     graph g(1234 + 7*f + 31*(uint32_t) s.n_ch + (uint32_t) s.n_t);
     ggml_context * ctx = g.ctx;
     const int64_t n = s.taps - 1;
 
     // (across x: with room for an output that begins one row after it)
     const bool    across = f == SILU_ACROSS_X || f == CONV_ACROSS_X || f == NO_SILU_ACROSS_X;
-    const int64_t row    = s.n_ch + (f == X_APART || f == NO_SILU_ON_X_APART ? 7 : 0);
-    ggml_tensor * x_mem = g.input(row*(s.n_t*s.n_seq + across));
-    ggml_tensor * x     = ggml_view_3d(ctx, x_mem, s.n_ch, s.n_t, s.n_seq, row*sizeof(float), row*s.n_t*sizeof(float), 0);
-    ggml_tensor * w     = g.input(s.taps - (f == LONGER_STATE), s.n_ch);
+    const int64_t row    = s.n_ch + (f == X_APART || f == NO_SILU_ON_X_APART || f == X_APART_MOVED ? 7 : 0);
+    const int64_t seq    = s.n_t + (f == SEQS_APART_ON_X || f == SEQS_APART_MOVED ? 2 : 0);
+    ggml_tensor * x_mem = g.input(row*(seq*s.n_seq + across) + std::abs(moved));
+    ggml_tensor * x     = ggml_view_3d(ctx, x_mem, s.n_ch, s.n_t, s.n_seq, row*sizeof(float), row*seq*sizeof(float),
+                                       std::max<int64_t>(0, -moved)*sizeof(float));
+    // (on the taps: with room for the output behind them)
+    ggml_tensor * w     = f == SILU_ON_TAPS ? ggml_view_2d(ctx, g.input(s.n_ch*(s.taps + s.n_t*s.n_seq)), s.taps, s.n_ch, s.taps*sizeof(float), 0) :
+                                              g.input(s.taps - (f == LONGER_STATE), s.n_ch);
     ggml_tensor * cache = g.input(n*s.n_ch*s.n_seq);
     ggml_tensor * other = g.input(s.n_ch);
 
@@ -173,27 +193,45 @@ static outcome run(const shape & s, const form f, const bool step, const int n_t
     switch (f) {
         case SILU_ON_X:
         case NO_SILU_ON_X:
+        case RESHAPED_ON_X:
+        case SEQS_APART_ON_X:
         case NO_SILU_ON_X_APART: graph::on(conv, x->data); break;
         case CONV_ACROSS_X:
         case NO_SILU_ACROSS_X: graph::on(conv, (float *) x->data + s.n_ch); break;
+        case SILU_MOVED:
+        case RESHAPED_MOVED:
+        case X_APART_MOVED:
+        case SEQS_APART_MOVED:
+        case NO_SILU_MOVED: graph::on(conv, (float *) x->data + moved); break;
         default:            g.own(conv); break;
     }
 
     ggml_tensor * y = conv;
+    ggml_tensor * r = ggml_reshape_2d(ctx, conv, s.n_ch, ggml_nelements(conv)/s.n_ch); // (for the forms that have it)
     switch (f) {
         case NO_SILU:
         case NO_SILU_ON_X:
         case NO_SILU_ON_X_APART:
-        case NO_SILU_ACROSS_X: break;
+        case NO_SILU_ACROSS_X:
+        case NO_SILU_MOVED:    break;
         case OTHER_ACTIVATION: y = g.own(ggml_gelu(ctx, conv)); break;
         case NO_CONV:          y = g.own(ggml_silu(ctx, other)); break;
-        case RESHAPED:         y = g.own(ggml_silu(ctx, ggml_reshape_2d(ctx, conv, s.n_ch, s.n_t*s.n_seq))); break;
+        case RESHAPED:
+        case RESHAPE_READ_TWICE:
+        case RESHAPE_IS_OUTPUT: y = g.own(ggml_silu(ctx, r)); break;
+        case RESHAPED_ON_X:
+        case RESHAPED_MOVED:   y = graph::on(ggml_silu(ctx, r), conv->data); break;
         default:               y = ggml_silu(ctx, conv); break;
     }
     if (y->data == nullptr) {
         switch (f) {
             case SILU_ON_X:
+            case SEQS_APART_ON_X:
+            case SILU_MOVED:
+            case X_APART_MOVED:
+            case SEQS_APART_MOVED:
             case SILU_ON_CONV:  graph::on(y, conv->data); break;
+            case SILU_ON_TAPS:  graph::on(y, w->data); break;
             case SILU_ON_CAT:   graph::on(y, cat->data); break;
             case SILU_ACROSS_X: graph::on(y, (float *) x->data + s.n_ch); break;
             default:            g.own(y); break;
@@ -203,6 +241,8 @@ static outcome run(const shape & s, const form f, const bool step, const int n_t
     switch (f) {
         case CONV_READ_TWICE:    extra(after, g.own(ggml_scale(ctx, conv, 2.0f))); break;
         case CONV_IS_OUTPUT:     ggml_set_output(conv); outs.push_back(conv); break;
+        case RESHAPE_READ_TWICE: extra(after, g.own(ggml_scale(ctx, r, 2.0f))); break;
+        case RESHAPE_IS_OUTPUT:  r->flags |= GGML_TENSOR_FLAG_OUTPUT; outs.push_back(conv); break; // (ggml_set_output would mark conv as well)
         case LATE_READER:        extra(after, g.own(ggml_scale(ctx, last, 2.0f))); break;
         case X_WRITTEN:          extra(before, graph::on(ggml_scale(ctx, other, 2.0f), (float *) x->data + s.n_ch*(s.n_t - 5))); outs.pop_back(); break;
         case X_WRITTEN_IN_PLACE: extra(before, ggml_scale_inplace(ctx, x, 2.0f)); outs.pop_back(); break;
@@ -221,8 +261,9 @@ static outcome run(const shape & s, const form f, const bool step, const int n_t
             extra(before, g.own(ggml_scale(ctx, ggml_view_2d(ctx, cat, 1, std::min(s.n_ch, n + 2), cat->nb[1] - sizeof(float),
                                                              (s.n_t + n - 1)*sizeof(float)), 2.0f)));
             break;
-        case OTHER_SILU: {
-            ggml_tensor * t = g.own(ggml_silu(ctx, other));
+        case OTHER_SILU:
+        case OTHER_RESHAPED: {
+            ggml_tensor * t = g.own(ggml_silu(ctx, f == OTHER_SILU ? other : ggml_reshape_2d(ctx, other, 1, s.n_ch)));
             outs.push_back(t);
             before.push_back(conv);
             before.push_back(t);
@@ -288,15 +329,16 @@ int main() {
     }
 
     int n_run = 0, n_step = 0, n_fail = 0;
-    const auto check = [&](const shape & s, const form f, const int n_threads, const int n_between, const bool expected) {
-        const outcome a = run(s, f, true,  n_threads, n_between);
-        const outcome b = run(s, f, false, n_threads, n_between);
+    enum { NO, YES, EITHER };
+    const auto check = [&](const shape & s, const form f, const int n_threads, const int n_between, const int expected, const int64_t moved = 0) {
+        const outcome a = run(s, f, true,  n_threads, n_between, moved);
+        const outcome b = run(s, f, false, n_threads, n_between, moved);
         const char * bad = nullptr;
         if (b.taken != outcome::NODES && b.taken != outcome::UNKNOWN) {
             bad = "the reference took the step";
         } else if (a.taken == outcome::MIXED) {
             bad = "some of the columns between are written";
-        } else if (a.taken != outcome::UNKNOWN && (a.taken == outcome::STEP) != (has_step && expected)) {
+        } else if (a.taken != outcome::UNKNOWN && (a.taken == outcome::STEP) != (has_step && expected == YES) && !(has_step && expected == EITHER)) {
             bad = a.taken == outcome::STEP ? "the step was taken" : "the step was not taken";
         }
         for (size_t i = 0; i < a.outs.size() && !bad; i++) {
@@ -308,8 +350,8 @@ int main() {
         n_step += a.taken == outcome::STEP;
         if (bad) {
             n_fail++;
-            printf("FAIL: %s, %d channels, %d tokens, %d taps, %d sequences, %d threads, %d nodes between: %s\n", form_names[f],
-                (int) s.n_ch, (int) s.n_t, (int) s.taps, (int) s.n_seq, n_threads, n_between, bad);
+            printf("FAIL: %s by %d, %d channels, %d tokens, %d taps, %d sequences, %d threads, %d nodes between: %s\n", form_names[f],
+                (int) moved, (int) s.n_ch, (int) s.n_t, (int) s.taps, (int) s.n_seq, n_threads, n_between, bad);
         }
     };
 
@@ -326,20 +368,49 @@ int main() {
                     }
                     const shape s = { n_ch, n_t, taps, 1 + (k/5) % 2 };
                     // (with one channel these two are like the first form)
-                    const bool usual = n_ch == 1 && (f == DIAGONAL_VIEW || f == STATE_BY_TOKENS);
-                    check(s, f, threads[k % 4], k % 3, f < LATE_READER || usual);
+                    const bool usual = (n_ch == 1 && (f == DIAGONAL_VIEW || f == STATE_BY_TOKENS)) || (s.n_seq == 1 && f == SEQS_APART_ON_X);
+                    check(s, f, threads[k % 4], k % 3, f < LATE_READER || usual ? YES : NO);
+                }
+            }
+        }
+    }
+    // Outputs that lie on inputs of other tokens, a number of whole tokens and some channels away. The step is there from some
+    // distance on. How far that is is the library's choice: the test wants it for 24 tokens, and not for fewer than 8.
+    for (int64_t n_ch : { 1, 16, 45, 1040, 2100 }) {
+        for (int64_t n_t : { 17, 40, 75, 130 }) {
+            for (int64_t tokens : { 0, 1, 2, 7, 8, 9, 10, 11, 12, 15, 17, 18, 19, 23, 24, 37, 39, 41, 62, 74, 80, 129, 131, 200 }) {
+                for (int64_t channels : { (int64_t) 0, (int64_t) 1, n_ch/2, n_ch - 1 }) {
+                    for (int side : { -1, 1 }) {
+                        const shape s = { n_ch, n_t, 2 + k % 3, 1 + (k/3) % 2 };
+                        const int64_t moved = tokens*n_ch + channels;
+                        k++;
+                        if (moved == 0 || (n_ch > 1000 && k % 5 != 0)) {
+                            continue;
+                        }
+                        static const form forms[] = { NO_SILU_MOVED, SILU_MOVED, RESHAPED_MOVED, SILU_MOVED, X_APART_MOVED, SEQS_APART_MOVED };
+                        const form f = forms[(k/2) % 6];
+                        // values from the first one of the input to the last one, and of the output
+                        const int64_t row   = n_ch + (f == X_APART_MOVED ? 7 : 0);
+                        const int64_t seq   = n_t + (f == SEQS_APART_MOVED ? 2 : 0);
+                        const int64_t len_x = row*(seq*(s.n_seq - 1) + n_t - 1) + n_ch;
+                        const int64_t len_y = n_ch*n_t*s.n_seq;
+                        const bool    apart = moved >= (side > 0 ? len_x : len_y);
+                        const bool    same  = f != X_APART_MOVED && (f != SEQS_APART_MOVED || s.n_seq == 1);
+                        check(s, f, threads[(k/7) % 4], k % 3,
+                            apart || (same && moved >= 24*n_ch) ? YES : !same || moved < 8*n_ch ? NO : EITHER, side*moved);
+                    }
                 }
             }
         }
     }
     // shapes that take the usual way: too few tokens, more taps, SSM_CONV too far away
     for (int64_t n_t : { 1, 2, 3, 7 }) {
-        check({ 100, n_t, 4, 1 }, SILU, 2, 0, false);
-        check({ 100, n_t, 2, 2 }, SILU_ON_X, 4, 1, false);
+        check({ 100, n_t, 4, 1 }, SILU, 2, 0, NO);
+        check({ 100, n_t, 2, 2 }, SILU_ON_X, 4, 1, NO);
     }
-    check({ 100, 40, 5, 1 }, SILU, 2, 0, false);
-    check({ 100, 40, 1 + 4, 2 }, SILU_ON_X, 4, 0, false);
-    check({ 100, 40, 4, 1 }, SILU, 2, 100, false);
+    check({ 100, 40, 5, 1 }, SILU, 2, 0, NO);
+    check({ 100, 40, 1 + 4, 2 }, SILU_ON_X, 4, 0, NO);
+    check({ 100, 40, 4, 1 }, SILU, 2, 100, NO);
 
     printf("%s: %d graphs, %d of them with the convolution in one step%s\n", n_fail ? "FAILED" : "OK", n_run, n_step,
         has_step ? "" : " (it is not in this build, or switched off)");
