@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         name: [ qwen4, attention, products, both ]
-        copy: [ 1, 2, 3, 4 ]
+        copy: [ 1, 2, 3 ]
         include:
           - { name: qwen4,       base: 05390988c, more: "" }
           - { name: attention,   base: 5007593b7, more: "" }
@@ -42,8 +42,16 @@ jobs:
       - name: Build
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq build-essential cmake libssl-dev > /dev/null
+          # the encoder's output of every step, one behind the other
+          sed -i 's/fopen(dump_path, "wb")/fopen(dump_path, "ab")/' tools/mtmd/mtmd-subcontext.cpp && git diff --stat
           cmake -B build -DGGML_SCHED_NO_REALLOC=ON > /dev/null
-          cmake --build build --config Release -j $(nproc) --target llama-server > build.log || { tail -n 30 build.log; exit 1; }
+          cmake --build build --config Release -j $(nproc) --target llama-server test-cpu-ops-exact > build.log || { tail -n 30 build.log; exit 1; }
+
+      - name: The operations' own test in this build
+        run: |
+          build/bin/test-cpu-ops-exact > ops.txt 2>&1 || true
+          grep -m 40 "FAIL" ops.txt || true
+          tail -n 3 ops.txt
 
       - uses: actions/setup-python@v6
         with:
@@ -55,8 +63,3 @@ jobs:
           cp ../bench/test_pieces.py tools/server/tests/unit/
           cd tools/server/tests
           python -m pytest -s -q unit/test_pieces.py 2>&1 | grep "^PIECES\|passed\|failed\|Error"
-
-      - name: The test itself, 6 times
-        run: |
-          cd tools/server/tests
-          for i in $(seq 6); do python -m pytest -q "unit/test_realtime.py::test_live_asr_chunked_audio" 2>&1 | tail -n 1; done
