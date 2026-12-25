@@ -68,9 +68,11 @@ def cores_to_use():
         if key not in seen:
             seen.add(key)
             use.append(c)
+    # A container that may use a share of the time: with as many threads as that share, the system stops all of them for a
+    # part of each tenth of a second. The driver of a card needs some of the share too.
     quota = text_of("/sys/fs/cgroup/cpu.max").split()
     if len(quota) == 2 and quota[0] != "max":
-        use = use[: max(1, int(float(quota[0]) / float(quota[1]) + 0.5))]
+        use = use[: max(1, int(float(quota[0]) / float(quota[1]) - 0.7))]
     return use
 
 
@@ -281,6 +283,9 @@ def facts(use, a_model, log):
     limit = text_of("/sys/fs/cgroup/memory.max").strip()
     ram = int(kb[1]) * 1024 if kb else int(output_of("sysctl", "-n", "hw.memsize") or 0)
     e["ramGB"] = round((min(ram, int(limit)) if limit.isdigit() else ram) / 2**30, 1)
+    quota = text_of("/sys/fs/cgroup/cpu.max").split()
+    if len(quota) == 2 and quota[0] != "max":
+        e["cpuShare"] = round(float(quota[0]) / float(quota[1]), 2)
     if "microsoft" in text_of("/proc/version").lower():
         e["os"] = "windows, wsl2"
     try:
