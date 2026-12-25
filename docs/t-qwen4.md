@@ -126,7 +126,9 @@ state stay on the GPU:
 
 A token attends to the 2,048 cells that the index picks and to the few newest ones, so a decode
 step reads about 47 MB at any context length. The cache takes 20 KiB of system memory for each
-token of context, 5 GiB at the size above. This memory is pinned: the system cannot page it out.
+token of context, 5 GiB at the size above. This memory is pinned: the system cannot page it out. If
+the system refuses to pin that much, the server says so and leaves the attention to the CPU, which
+is slower.
 `--cache-type-k` and `--cache-type-v` make it smaller. Prompts read the whole cache once for each
 batch, so they lose more speed than decoding does.
 

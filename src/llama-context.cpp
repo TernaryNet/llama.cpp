@@ -542,7 +542,18 @@ llama_context::llama_context(
             /*.no_alloc  =*/ model.no_alloc(),
         };
 
-        memory.reset(model.create_memory(params_mem, cparams));
+        if (cparams.kv_direct) {
+            // the system may refuse to pin that much memory (e.g. WSL2 limits it)
+            try {
+                memory.reset(model.create_memory(params_mem, cparams));
+            } catch (const std::exception & err) {
+                LLAMA_LOG_WARN("%s: %s, trying again in pageable memory: the CPU computes the attention, which is slower\n", __func__, err.what());
+                cparams.kv_direct = false;
+            }
+        }
+        if (!memory) {
+            memory.reset(model.create_memory(params_mem, cparams));
+        }
     }
 
     // init backends
