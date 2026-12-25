@@ -250,6 +250,15 @@ static void fill_weights(ggml_tensor * w, std::mt19937 & rng) {
     if (type == GGML_TYPE_P5_1)                             { scale_at = {38}; }
     if (type == GGML_TYPE_Q6_K)                             { scale_at = {208}; }
     if (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_0)   { scale_at = {0}; }
+    if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_IQ4_NL) { scale_at = {0}; }
+    if (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K)   { scale_at = {0, 2}; }
+    if (type == GGML_TYPE_Q2_K)                             { scale_at = {80, 82}; }
+    if (type == GGML_TYPE_MXFP4) {
+        // a block starts with the exponent e of its scale 2^(e - 128)
+        for (size_t off = 0; off < data.size(); off += ggml_type_size(type)) {
+            data[off] = (uint8_t) (118 + rng()%6);
+        }
+    }
 #if defined(BENCH_HAS_U27_2)
     if (type == GGML_TYPE_U27_2)                            { scale_at = {80}; }
 #endif
@@ -461,7 +470,12 @@ static void run_products() {
         { GGML_TYPE_F16,   2048,   256,   0, 0, { 512, 64, 8, 1 } },
         // BF16 and F32 matrices of the sizes of a model's projections
         { GGML_TYPE_BF16,  5632,   128,   0, 0, { 512, 8, 1 } },
-        { GGML_TYPE_BF16,  5120,   512,   0, 0, { 512, 1 } },
+        { GGML_TYPE_BF16,  5120,   512,   0, 0, { 512, 13, 12, 8, 6, 4, 3, 2, 1 } },
+        { GGML_TYPE_BF16,  2048,   256,   0, 0, { 12, 8, 6, 4, 3, 2, 1 } },
+        // a number of rows that is no multiple of four
+        { GGML_TYPE_BF16,  2048,    66,   0, 0, { 12, 4, 2, 1 } },
+        { GGML_TYPE_F16,   2048,    66,   0, 0, { 12, 4, 2, 1 } },
+        { GGML_TYPE_BF16,  2048, 65536,   0, 0, { 8, 4, 2, 1 }, "mem" },
         { GGML_TYPE_F32,   2048,   256,   0, 0, { 512, 8, 3, 2, 1 } },
         { GGML_TYPE_F32,    256,    64,   0, 0, { 512, 1 } },
         // rows 7168 and 3584 wide, a head of many rows at one token, and expert blocks with 16 experts a token at
@@ -518,6 +532,16 @@ static void run_products() {
         // rows 128 and 7168 wide
         { GGML_TYPE_BF16,   128, 12288,   0, 0, { 512, 1 } },
         { GGML_TYPE_F32,   7168,   896,   0, 0, { 512, 1 } },
+        // experts of the types that the project's own repack has kernels for, 8 of 128 a token: 32, 4, 1, .5 and .06 tokens an expert
+        { GGML_TYPE_Q4_K,  2048,   768, 128, 8, { 512, 64, 16, 8, 1 } },
+        { GGML_TYPE_Q4_K,   768,  2048, 128, 8, { 512, 64, 16, 8, 1 } },
+        { GGML_TYPE_Q4_0,  2048,   768, 128, 8, { 512, 64, 16, 8, 1 } },
+        { GGML_TYPE_IQ4_NL, 2048,  768, 128, 8, { 512, 64, 16, 8, 1 } },
+        { GGML_TYPE_Q2_K,  2048,   768, 128, 8, { 512, 64, 16, 8, 1 } },
+        { GGML_TYPE_Q5_K,  2048,   768, 128, 8, { 512, 64, 16, 8, 1 } },
+        { GGML_TYPE_Q6_K,  2048,   768, 128, 8, { 512, 64, 16, 8, 1 } },
+        { GGML_TYPE_MXFP4, 2880,  2880,  32, 4, { 512, 64, 16, 8, 1 } },
+        { GGML_TYPE_Q4_K,  2048,  2048,   0, 0, { 512, 8, 4, 1 } },
         // two types with a scale for every 32 weights: a matrix, experts, and rows that end inside 128 weights
         { GGML_TYPE_Q8_0,  2048,  2048,   0, 0, { 512, 64, 8, 4, 3, 2, 1 } },
         { GGML_TYPE_Q5_0,  2048,  2048,   0, 0, { 512, 64, 8, 4, 3, 2, 1 } },
