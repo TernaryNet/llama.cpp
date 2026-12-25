@@ -582,18 +582,18 @@ step_OLD2() {
     LONGEST=280
 }
 step_MIX() {
-    local r x th a c=""
-    log ""; log "== MIX. The hyper-connections of T-Qwen4 (four streams): the product that gives the gates and the gated sum in one step, the streams' sums in the place of the old ones, both"
+    local r x th c=""
+    log ""; log "== MIX. The hyper-connections of T-Qwen4 (four streams): the nodes from RMS_NORM to DSV4_HC_PRE in one step (step), DSV4_HC_POST in the place of the old streams (place), both"
     { g++ -std=c++17 -O2 -I"$W/mix/ggml/include" "$HERE/mix.cpp" -o "$W/mix/mix_bench" -L"$W/mix/build/bin" -Wl,-rpath,"$W/mix/build/bin" -lggml -lggml-cpu -lggml-base -pthread; } 2> "$OUT/logs/mix_build.txt" || { bad "step MIX: $(grep -m 1 error "$OUT/logs/mix_build.txt")"; return; }
     log "the chain by itself"
     for th in $(echo "$TWO" | tr , ' '); do
         c=""; [ "$th" -le "$(echo "$CPUS_HERE" | tr , '\n' | wc -l)" ] && c="taskset -c $CPUS_HERE"
-        for a in 4 8; do for x in 512 128; do
+        for x in 512 128 1024 512; do
             late && return
-            r=$(GGML_MIX_AHEAD=$a timeout 200 $c "$W/mix/mix_bench" "$th" $x 8 24 2> /dev/null) || bad "step MIX: the chain"
+            r=$(timeout 200 $c "$W/mix/mix_bench" "$th" $x 8 24 2> /dev/null) || bad "step MIX: the chain"
             case "$r" in *OTHER*) bad "step MIX: other bits" ;; esac
-            log "$a ahead: $r"
-        done; done
+            log "$r"
+        done
     done
     [ -n "$MODEL" ] || { log "no MODEL: the rest is left out"; return; }
     for r in $(rounds 4); do for x in $(order "$r" mix mix_step mix_place mix_both); do turn MIX "$r" "$x" "$TWO" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 32 -ub 512 -r 1; done; done

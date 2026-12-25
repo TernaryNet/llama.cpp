@@ -1,6 +1,6 @@
 // mix.cpp: the hyper-connection chain of T-Qwen4 (src/models/qwen4exp.cpp, build_hc_mix and build_hc_combine) by itself, without a model: RMS_NORM and MUL, the product with the low-rank weights, SILU, the product that
 // gives the gates, the gated sum of the four streams, and the block's output added to the streams. Needs mix.patch. Four forms in turns, and whether they give the same bits:
-//   as it is; "step": the gates' product and the gated sum in one step; "place": the streams' sums in the place of the old streams; both
+//   as it is; "step": the nodes from RMS_NORM to DSV4_HC_PRE in one step; "place": the streams' sums in the place of the old streams; both
 //   Build: g++ -std=c++17 -O2 -I<tree>/ggml/include mix.cpp -o mix -L<build>/bin -Wl,-rpath,<build>/bin -lggml -lggml-cpu -lggml-base
 //   Run:   ./mix <threads> [tokens (512)] [half-layers (8)] [rounds (24)]
 #include "ggml.h"

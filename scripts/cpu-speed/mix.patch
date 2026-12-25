@@ -37,32 +37,43 @@ index 90082d861..5227c26e2 100644
                  if (!ggml_gallocr_is_own(galloc, parent)) {
                      AT_PRINTF("not reusing parent %s for %s as %p is external\n", parent->name, node->name, parent->data);
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index c91c6fb67..afac54fcd 100644
+index c91c6fb67..012ef108a 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
 @@ -3089,6 +3089,7 @@ void ggml_threadpool_resume(struct ggml_threadpool * threadpool) {
  }
  
  static bool ggml_cpu_disable_fusion; // see ggml_cpu_try_fuse_ops
-+__attribute__((visibility("default"))) int ggml_cpu_mix_step = 0;
++__attribute__((visibility("default"))) int ggml_cpu_mix_step = 0; // trial
  static bool ggml_cpu_fuse_experts;   // fork
  
  // fork: with the argument fused
-@@ -3470,6 +3471,13 @@ static int ggml_cpu_try_fuse_ops(
+@@ -3345,6 +3346,9 @@ struct ggml_cplan ggml_graph_plan_ext(
+         if (fused && node->op == GGML_OP_MUL_MAT_ID && !ggml_cpu_disable_fusion && ggml_cpu_fuse_experts) {
+             cur = MAX(cur, ggml_cpu_extra_fused_size(n_threads, cgraph, i));
          }
-     }
++        if (fused && node->op == GGML_OP_RMS_NORM && node->ne[2] > 1 && !ggml_cpu_disable_fusion) {
++            cur = MAX(cur, ggml_cpu_extra_fused_size(n_threads, cgraph, i));
++        }
  
-+    if (node->op == GGML_OP_MUL_MAT && ggml_cpu_mix_step) {
+         work_size = MAX(work_size, cur);
+     }
+@@ -3451,6 +3455,14 @@ static int ggml_cpu_try_fuse_ops(
+ 
+     struct ggml_tensor * node = cgraph->nodes[node_n];
+ 
++    if (node->op == GGML_OP_RMS_NORM && node->ne[2] > 1 && ggml_cpu_mix_step) {
++        // fork: the mix of the hyper-connections in one step
 +        const int n_fused = ggml_cpu_extra_fused_compute(params, cgraph, node_n, ggml_compute_forward);
 +        if (n_fused > 0) {
 +            return n_fused;
 +        }
 +    }
 +
-     if (node->op == GGML_OP_MUL_MAT_ID && ggml_cpu_fuse_experts) {
-         // fork: the experts of a layer in one step
-         const int n_fused = ggml_cpu_extra_fused_compute(params, cgraph, node_n, ggml_compute_forward);
-@@ -4335,6 +4343,7 @@ void ggml_cpu_init(void) {
+     if (node->op == GGML_OP_RMS_NORM) {
+         // RMS_NORM + MUL fusion
+         const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
+@@ -4335,6 +4347,7 @@ void ggml_cpu_init(void) {
              const char * env = getenv("GGML_CPU_DISABLE_FUSION");
              ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
          }
@@ -71,10 +82,31 @@ index c91c6fb67..afac54fcd 100644
          {
              const char * env = getenv("GGML_CPU_FUSE_EXPERTS"); // fork
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 748f31be0..0708b3cdc 100644
+index 748f31be0..58a312b27 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -14556,8 +14556,14 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
+@@ -4392,6 +4392,10 @@ static float ggml_rms_norm_mean(const int64_t ne, const float * x) {
+     return sum/ne;
+ }
+ 
++float ggml_rms_norm_scale(const int64_t ne, const float * x, const float eps) {
++    return 1.0f/sqrtf(ggml_rms_norm_mean(ne, x) + eps);
++}
++
+ // fusion kinds that can be combined with the rms_norm computation in a single pass.
+ // extend this enum when adding new fused variants (e.g. FUSE_ADD, FUSE_MUL_ADD, ...).
+ enum ggml_rms_norm_fuse_op {
+@@ -4442,8 +4446,7 @@ static void ggml_compute_forward_rms_norm_f32(
+         const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+         float       * y = (float *) ((char *) dst->data  + i01*nb1  + i02*nb2  + i03*nb3);
+ 
+-        const float mean  = ggml_rms_norm_mean(ne00, x);
+-        const float scale = 1.0f/sqrtf(mean + eps);
++        const float scale = ggml_rms_norm_scale(ne00, x, eps);
+ 
+         // if you hit this, likely you got an inf somewhere earlier
+         assert(scale > 0.0f);
+@@ -14556,8 +14559,14 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
          } else {
              const float * rr = ggml_dsv4_hc_row((const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2, nbr0, n, rbuf);
              ggml_dsv4_hc_mul(n, prod, xr, pv);
@@ -91,113 +123,459 @@ index 748f31be0..0708b3cdc 100644
              }
          }
  
+diff --git a/ggml/src/ggml-cpu/ops.h b/ggml/src/ggml-cpu/ops.h
+index 72fe4ab4e..38191c3b2 100644
+--- a/ggml/src/ggml-cpu/ops.h
++++ b/ggml/src/ggml-cpu/ops.h
+@@ -77,6 +77,8 @@ void ggml_compute_forward_norm(const struct ggml_compute_params * params, struct
+ void ggml_compute_forward_rms_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_rms_norm_mul_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_rms_norm, struct ggml_tensor * dst_mul);
+ void ggml_compute_forward_rms_norm_back(const struct ggml_compute_params * params, struct ggml_tensor * dst);
++// fork: the factor of a row in RMS_NORM, 1/sqrt(the mean of its squares + eps)
++float ggml_rms_norm_scale(int64_t ne, const float * x, float eps);
+ void ggml_compute_forward_group_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_l2_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+ void ggml_compute_forward_out_prod(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cpu/repack-fork.cpp b/ggml/src/ggml-cpu/repack-fork.cpp
-index f009e89f5..4db985bb0 100644
+index f009e89f5..f3a0bc172 100644
 --- a/ggml/src/ggml-cpu/repack-fork.cpp
 +++ b/ggml/src/ggml-cpu/repack-fork.cpp
-@@ -50,6 +50,8 @@
- #include "traits.h"
- #include "repack.h"
- #include "repack-fork.h"
-+#include "vec.h"
-+#include <cstdlib>
- 
- #include <cstddef>
- #include <cstdint>
-@@ -4524,6 +4526,7 @@ class expert_traits : public ggml::cpu::repack::tensor_traits_base {
- // Products with repacked weights or, with the TYPE of its rows, with a plain one: there each thread copies the 16 rows of a group
- // into a scratch, as the repack would have stored them, before it computes with them. A copy costs about a third of one column's
- // product, and the thread asks for the next rows in the meantime
-+static const int g_ahead = getenv("GGML_MIX_AHEAD") ? atoi(getenv("GGML_MIX_AHEAD")) : 4;
- template <int NPARTS, int SCALE, ggml_type TYPE = GGML_TYPE_COUNT>
- class tensor_traits : public expert_traits {
-     static constexpr bool   PLAIN    = TYPE != GGML_TYPE_COUNT;
-@@ -4920,6 +4923,88 @@ class tensor_traits : public expert_traits {
-         return act;
+@@ -4507,7 +4507,7 @@ class shares {
      }
+ };
  
-+    int fused_compute(ggml_compute_params * params, const struct ggml_cgraph * cgraph, int node_n, ggml_cpu_forward_t forward) override {
-+        return cgraph->nodes[node_n]->op == GGML_OP_MUL_MAT ? fused_gated(params, cgraph, node_n) : expert_traits::fused_compute(params, cgraph, node_n, forward);
+-// what the step for the experts of a layer (expert_block) needs of the kernels of a stack
++// what the steps (expert_block, stream_mix) need of the kernels of a weight
+ class expert_traits : public ggml::cpu::repack::tensor_traits_base {
+   public:
+     // K floats converted for a product; kernels of the same kind read the same form
+@@ -5956,12 +5956,395 @@ class expert_block {
+     }
+ };
+ 
++// ----------------------------------------------------------------------------------------------------------------------
++
++// The mix of the hyper-connections in one step: the nodes of llama_model_qwen4exp::graph::build_hc_mix, in which the S streams
++// of a token, E floats each, become one. In a graph they are
++//
++//     f     = MUL(RMS_NORM(x), gamma)                  {E, S, T}
++//     low   = SCALE(MUL_MAT(w_down, RESHAPE(f)))       {rows of w_down, T}
++//     gate  = MUL_MAT(w_up, SILU(VIEW(low)))           {E S, T}
++//     mixed = DSV4_HC_PRE(RESHAPE(f), RESHAPE(gate))   {E, T}, an element's sum over the streams of f/(1 + exp(-gate))
++//
++// with both weights in the fork's repack. One by one, the nodes write f and gate, each as large as the streams, tens of MB for
++// the tokens of a prompt, and the next nodes read them once or twice. In one step they are never written:
++//   A thread takes its tokens in blocks. A stream is normed into a buffer and converted for the product with w_down; the block's
++//   product, scaled, is low, which other nodes may read; and its SILU is converted for the product with w_up.
++//   Then the gates of all streams for some elements and a block of tokens, the same elements of f, once more from x and the
++//   scales of the first pass, and the sums.
++// SCALE, SILU and the sums are computed by the functions of their nodes, a part of the rows at a time. low and mixed have the
++// bits that the nodes give one by one.
++//
++// The threads divide the tokens, as in the nodes before and after the step, so that a thread finds its rows in its own caches.
++class stream_mix {
++    static constexpr int64_t MIN_TOKENS = 8;                // of each thread: with fewer the step is no faster than the nodes
++    static constexpr int64_t MIN_SHARE  = 16;               // of each thread for the gates: else some threads share theirs
++    static constexpr int64_t PIECE      = 32;               // of a piece of the first pass
++    static constexpr int64_t PART       = GROUP_BLOCK*ROWS; // elements of a stream at a time
++    static constexpr int64_t FEW        = 8;                // tokens whose sums are computed at a time
++    static constexpr int64_t AHEAD      = 2;                // tokens
++
++    const ggml_tensor * x;
++    const ggml_tensor * norm;
++    const ggml_tensor * gamma;
++    const ggml_tensor * down;
++    const ggml_tensor * low;
++    const ggml_tensor * silu;
++    const ggml_tensor * up;
++    const ggml_tensor * mixed;
++    int64_t             E, S, T;
++    int64_t             R, K;     // rows of w_down, inputs of w_up
++    int                 n_nodes;  // nodes after the first, 0: they are no such step
++
++    static const expert_traits * kern(const ggml_tensor * op) {
++        return static_cast<const expert_traits *>(static_cast<const ggml::cpu::tensor_traits *>(op->src[0]->extra));
 +    }
 +
-+    // trial: the product that gives the gates of DSV4_HC_PRE, and the gated sum of the streams, block by block
-+    int fused_gated(ggml_compute_params * params, const struct ggml_cgraph * cgraph, int node_n) {
-+        if (PLAIN || node_n + 2 >= cgraph->n_nodes) {
++    // a product of a matrix that the kernels here take with one of floats {k, t}
++    static bool takes(const ggml_tensor * op, int64_t k, int64_t t) {
++        const ggml_tensor * w = op->src[0];
++        const ggml_tensor * y = op->src[1];
++        const ggml::cpu::tensor_traits * traits = ggml_repack_fork_get_traits(w);
++        return traits != nullptr && w->extra == (const void *) traits && ggml_nrows(w) == w->ne[1] && w->ne[0] == k && k % SUB == 0 &&
++               y->type == GGML_TYPE_F32 && y->ne[0] == k && y->ne[1] == t && ggml_nrows(y) == t;
++    }
++
++    static bool overlap(const ggml_tensor * a, const ggml_tensor * b) {
++        const char * pa = (const char *) a->data;
++        const char * pb = (const char *) b->data;
++        return pa < pb + ggml_nbytes(b) && pb < pa + ggml_nbytes(a);
++    }
++
++    int match(const ggml_cgraph * cgraph, const int node_n) {
++        // the nodes that compute something
++        static constexpr ggml_op OPS[] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_PRE };
++        static constexpr int     N_OPS = sizeof(OPS)/sizeof(OPS[0]);
++        const ggml_tensor * op[N_OPS];
++        int last = node_n - 1;
++        for (int k = 0; k < N_OPS; ) {
++            if (++last >= cgraph->n_nodes || last > node_n + 3*N_OPS) {
++                return 0;
++            }
++            const ggml_tensor * t = cgraph->nodes[last];
++            if (ggml_op_is_empty(t->op)) {
++                continue;
++            }
++            if (t->op != OPS[k] || t->type != GGML_TYPE_F32 || !(t->flags & GGML_TENSOR_FLAG_COMPUTE)) {
++                return 0;
++            }
++            op[k++] = t;
++        }
++        const ggml_tensor * f = op[1];
++        norm  = op[0];
++        down  = op[2];
++        low   = op[3];
++        silu  = op[4];
++        up    = op[5];
++        mixed = op[6];
++        x     = norm->src[0];
++        gamma = f->src[f->src[0] == norm ? 1 : 0];
++
++        // what each of them reads
++        auto source = [](const ggml_tensor * t) {
++            while (t->op == GGML_OP_RESHAPE) {
++                t = t->src[0];
++            }
++            return t;
++        };
++        const ggml_tensor * part = silu->src[0];
++        if ((f->src[0] != norm && f->src[1] != norm) || source(down->src[1]) != f || low->src[0] != down || part->op != GGML_OP_VIEW ||
++            part->src[0] != low || source(up->src[1]) != silu || source(mixed->src[0]) != f || source(mixed->src[1]) != up) {
 +            return 0;
 +        }
-+        const ggml_tensor * gate = cgraph->nodes[node_n], * shape = cgraph->nodes[node_n + 1];
-+        ggml_tensor * pre = cgraph->nodes[node_n + 2];
-+        if (shape->op != GGML_OP_RESHAPE || shape->src[0] != gate || pre->op != GGML_OP_DSV4_HC_PRE || pre->src[1] != shape || ggml_get_op_params_i32(pre, 1) == 0) {
++
++        E = x->ne[0];
++        S = x->ne[1];
++        T = x->ne[2];
++        R = down->ne[0];
++        K = up->src[0]->ne[0];
++        if (T < MIN_TOKENS || x->ne[3] != 1 || x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || E % QK8_0 != 0 || E % ROWS != 0) {
 +            return 0;
 +        }
-+        const ggml_tensor * w = gate->src[0], * lo = gate->src[1], * x = pre->src[0];
-+        static constexpr int64_t EB = GROUP_BLOCK*ROWS;
-+        const int64_t E = pre->ne[0], HC = x->ne[1], T = pre->ne[1];
-+        if (E % EB != 0 || T < 8 || w->ne[1] != E*HC) {
++        // (R: any number of rows, a repacked weight has whole groups)
++        if (!ggml_are_same_shape(f, x) || !takes(down, E*S, T) || !takes(up, K, T) || up->ne[0] != E*S ||
++            gamma->type != GGML_TYPE_F32 || gamma->nb[0] != sizeof(float) || gamma->ne[0] != E || (gamma->ne[1] != S && gamma->ne[1] != 1) ||
++            ggml_nrows(gamma) != gamma->ne[1]) {
 +            return 0;
 +        }
-+        const float scale = ggml_get_op_params_f32(pre, 0);
-+        act_chunk * act = convert_src1(params, lo, [](int64_t) { return true; });
-+        const int64_t K = lo->ne[0], nsub = subs(K);
-+        const size_t gbytes = group_bytes(w);
-+        shares work(params, act + ggml_nrows(lo)*act_stride(K));
++        // whole rows of low, and the first part of each
++        if (ggml_get_op_params_f32(low, 1) != 0.0f || !ggml_is_contiguous(low) || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU ||
++            part->ne[0] != K || part->ne[1] != T || ggml_nrows(part) != T || part->nb[0] != sizeof(float) || part->nb[1] != low->nb[1] ||
++            part->view_offs < low->view_offs || part->view_offs + K*sizeof(float) > low->view_offs + R*sizeof(float)) {
++            return 0;
++        }
++        for (int s = 0; s < 2; s++) {
++            const ggml_tensor * y = mixed->src[s];
++            if (y->ne[0] != E || y->ne[1] != S || y->ne[2] != T || y->ne[3] != 1) {
++                return 0;
++            }
++        }
++        if (ggml_get_op_params_i32(mixed, 1) == 0 || mixed->nb[0] != sizeof(float)) {
++            return 0;
++        }
++
++        // No other node reads what is not written: all but low and mixed, and the views of it
++        const ggml_tensor * gone[3*N_OPS + 1];
++        int n_gone = 0;
++        for (int i = node_n; i < last; i++) {
++            const ggml_tensor * t = cgraph->nodes[i];
++            if (t == low || (ggml_op_is_empty(t->op) && std::find(gone, gone + n_gone, t->src[0]) == gone + n_gone)) {
++                continue;
++            }
++            int uses = 0;
++            for (int j = i + 1; j <= last; j++) {
++                for (int s = 0; s < GGML_MAX_SRC; s++) {
++                    uses += cgraph->nodes[j]->src[s] == t;
++                }
++            }
++            if (ggml_node_get_use_count(cgraph, i) != uses || (t->flags & GGML_TENSOR_FLAG_OUTPUT)) {
++                return 0;
++            }
++            gone[n_gone++] = t;
++        }
++
++        // the streams and gamma are read to the end, later than by their nodes: not in memory that the step has written by then
++        if (overlap(x, low) || overlap(x, mixed) || overlap(gamma, low) || overlap(gamma, mixed)) {
++            return 0;
++        }
++#if defined(GGML_FORK_REPACK_SME)
++        // the products take the SME path
++        if (T >= SME_MIN && sme_ok()) {
++            return 0;
++        }
++#endif
++        return last - node_n;
++    }
++
++    // the parts of the work buffer
++    struct memory {
++        void      * work[2]; // the threads' shares of the two passes
++        float     * scale;   // of the streams of each token
++        act_chunk * act;     // the input of the product with w_up, a row a token
++        uint8_t   * own;     // own_size bytes a thread: for the first pass, then for the second
++        size_t      own_size;
++        size_t      size;
++    };
++
++    // The threads for the gates: each group of nth/n_col threads has the same tokens, and each thread of it a part of the elements
++    int64_t groups_of_threads(int nth) const {
++        int64_t n_col = 1;
++        for (int64_t n = 2; n <= nth; n++) {
++            if (nth % n == 0 && T/n >= MIN_SHARE) {
++                n_col = n;
++            }
++        }
++        return n_col;
++    }
++
++    int64_t groups_down() const { return (R + ROWS - 1)/ROWS; }
++
++    memory place(int nth, void * base) const {
++        memory m;
++        uintptr_t at = GGML_PAD((uintptr_t) base, 64);
++        auto take = [&](size_t n) {
++            const uintptr_t p = at;
++            at += GGML_PAD(n, 64);
++            return (void *) p;
++        };
++        for (void * & work : m.work) {
++            work = take(shares::size(nth) + 128);
++        }
++        m.scale = (float *) take(T*S*sizeof(float));
++        m.act   = (act_chunk *) take(T*act_stride(K)*sizeof(act_chunk));
++        // a block of the first pass: its activations, a stream, the outputs of the product, their SILU
++        const int64_t n_col = groups_of_threads(nth);
++        const int64_t n1 = std::min<int64_t>(COL_BLOCK, (T + nth - 1)/nth), n2 = std::min<int64_t>(COL_BLOCK, (T + n_col - 1)/n_col);
++        m.own_size = std::max(GGML_PAD(n1*act_stride(E*S)*sizeof(act_chunk), 64) + (GGML_PAD(E, 16) + n1*(groups_down()*ROWS + GGML_PAD(K, 16)))*sizeof(float),
++                              // of the second one: f and the gates
++                              (FEW + n2)*S*PART*sizeof(float));
++        m.own_size = GGML_PAD(m.own_size, 64);
++        m.own      = (uint8_t *) take(nth*m.own_size);
++        m.size     = at - (uintptr_t) base;
++        return m;
++    }
++
++    const float * stream(int64_t t, int64_t s) const { return (const float *) ((const char *) x->data + s*x->nb[1] + t*x->nb[2]); }
++    const float * factor(int64_t s) const { return (const float *) ((const char *) gamma->data + (gamma->ne[1] == 1 ? 0 : s)*gamma->nb[1]); }
++
++    // a part of a stream times its scale and gamma, as RMS_NORM and MUL give it
++    static void normed(int64_t n, float * GGML_RESTRICT y, const float * GGML_RESTRICT v, float scale, const float * GGML_RESTRICT g) {
++        for (int64_t i = 0; i < n; i++) {
++            y[i] = v[i]*scale*g[i];
++        }
++    }
++
++    // a row that is read soon
++    static void fetch(const float * p, int64_t n) {
++        for (int64_t i = 0; i < n; i += 16) {
++#if defined(__x86_64__) || defined(_M_X64)
++            _mm_prefetch((const char *) (p + i), _MM_HINT_T0);
++#else
++            __builtin_prefetch(p + i);
++#endif
++        }
++    }
++
++    // rows of a node: n of them, from memory at data
++    static ggml_tensor rows_of(const ggml_tensor * t, void * data, int64_t ne0, int64_t n, size_t nb1) {
++        ggml_tensor r = *t;
++        r.ne[0] = ne0;
++        r.ne[1] = n;
++        r.ne[2] = r.ne[3] = 1;
++        r.nb[1] = nb1;
++        r.nb[2] = r.nb[3] = n*nb1;
++        r.data  = data;
++        return r;
++    }
++
++    // the tokens t0 .. t0 + n - 1 up to the input of the product with w_up
++    void first_pass(const memory & m, uint8_t * own, ggml_compute_params * one, ggml_cpu_forward_t forward, int64_t t0, int64_t n) const {
++        const int64_t stride = act_stride(E*S), ng = groups_down();
++        act_chunk * act = (act_chunk *) own;
++        float     * row = (float *) (own + GGML_PAD(n*stride*sizeof(act_chunk), 64));
++        float     * out = row + GGML_PAD(E, 16);
++        float     * y   = out + n*ng*ROWS;
++
++        float eps;
++        memcpy(&eps, norm->op_params, sizeof(float));
++        const act_chunk * acts[COL_BLOCK] = {};
++        float           * outs[COL_BLOCK] = {};
++        for (int64_t j = 0; j < n; j++) {
++            acts[j] = act + j*stride;
++            outs[j] = out + j*ng*ROWS;
++            for (int64_t s = 0; s < S; s++) {
++                const float * v = stream(t0 + j, s);
++                const float   f = ggml_rms_norm_scale(E, v, eps);
++                m.scale[(t0 + j)*S + s] = f;
++                normed(E, row, v, f, factor(s));
++                kern(down)->to_act(row, act + j*stride + s*E/QK8_0, E);
++            }
++        }
++        kern(down)->dot(down->src[0], 0, 0, ng, (int) n, acts, outs, nullptr);
++
++        // the scaled rows, in their place, and the SILU of a part of each
++        char * l = (char *) low->data + t0*low->nb[1];
++        for (int64_t j = 0; j < n; j++) {
++            memcpy(l + j*low->nb[1], outs[j], R*sizeof(float));
++        }
++        ggml_tensor scaled = rows_of(low, l, R, n, low->nb[1]), from = scaled;
++        scaled.src[0] = &from;
++        forward(one, &scaled);
++        const ggml_tensor * part = silu->src[0];
++        ggml_tensor in = rows_of(part, l + (part->view_offs - low->view_offs), K, n, low->nb[1]);
++        ggml_tensor si = rows_of(silu, y, K, n, K*sizeof(float));
++        si.src[0] = &in;
++        forward(one, &si);
++        for (int64_t j = 0; j < n; j++) {
++            kern(up)->to_act(y + j*K, m.act + (t0 + j)*act_stride(K), K);
++        }
++    }
++
++    // elements e0 .. e0 + ne - 1 of the sums of tokens t0 .. t0 + n - 1
++    void second_pass(const memory & m, uint8_t * own, ggml_compute_params * one, ggml_cpu_forward_t forward, int64_t t0, int64_t n, int64_t e0, int64_t ne) const {
++        float * f = (float *) own;
++        float * g = f + FEW*S*PART;
++        const act_chunk * acts[COL_BLOCK] = {};
++        float           * outs[COL_BLOCK] = {};
++        const expert_traits * k = kern(up);
++        const ggml_tensor   * w = up->src[0];
++        for (int64_t s = 0; s < S; s++) {
++            for (int64_t j = 0; j < n; j++) {
++                acts[j] = m.act + (t0 + j)*act_stride(K);
++                outs[j] = g + (j*S + s)*PART;
++            }
++            k->dot(w, 0, (s*E + e0)/ROWS, (s*E + e0 + ne)/ROWS, (int) n, acts, outs, s + 1 < S ? k->group_at(w, 0, ((s + 1)*E + e0)/ROWS) : nullptr);
++        }
++        // the sums of a few tokens at a time, whose f stays in the first cache
++        ggml_tensor a = *mixed->src[0], b = *mixed->src[1];
++        for (int64_t j0 = 0, l; j0 < n; j0 += l) {
++            l = std::min(FEW, n - j0);
++            for (int64_t j = j0; j < j0 + l; j++) {
++                for (int64_t s = 0; s < S; s++) {
++                    if (j + AHEAD < n) {
++                        fetch(stream(t0 + j + AHEAD, s) + e0, ne);
++                    }
++                    normed(ne, f + ((j - j0)*S + s)*PART, stream(t0 + j, s) + e0, m.scale[(t0 + j)*S + s], factor(s) + e0);
++                }
++            }
++            for (ggml_tensor * t : { &a, &b }) {
++                t->ne[0] = ne;
++                t->ne[2] = l;
++                t->nb[0] = sizeof(float);
++                t->nb[1] = PART*sizeof(float);
++                t->nb[2] = S*t->nb[1];
++                t->nb[3] = l*t->nb[2];
++            }
++            a.data = f;
++            b.data = g + j0*S*PART;
++            ggml_tensor sums = rows_of(mixed, (float *) ((char *) mixed->data + (t0 + j0)*mixed->nb[1]) + e0, ne, l, mixed->nb[1]);
++            sums.src[0] = &a;
++            sums.src[1] = &b;
++            forward(one, &sums);
++        }
++    }
++
++  public:
++    stream_mix(const ggml_cgraph * cgraph, int node_n) { n_nodes = match(cgraph, node_n); }
++
++    size_t work_size(int nth) const { return n_nodes > 0 && T >= MIN_TOKENS*nth ? place(nth, nullptr).size + 64 : 0; }
++
++    // the number of nodes after the first that are done
++    int compute(ggml_compute_params * params, ggml_cpu_forward_t forward) const {
++        const int ith = params->ith, nth = params->nth;
++        if (n_nodes == 0 || T < MIN_TOKENS*nth) {
++            return 0;
++        }
++        const memory m = place(nth, params->wdata);
++        if (m.size > params->wsize) {
++            return 0;
++        }
++        ggml_compute_params one = *params;
++        one.ith   = 0;
++        one.nth   = 1;
++        one.wdata = nullptr;
++        one.wsize = 0;
++        uint8_t * own = m.own + ith*m.own_size;
++
++        shares first(params, m.work[0]), second(params, m.work[1]);
++        ggml_barrier(params->threadpool);
++        for (shares::piece p; (p = first.next((int) std::max<int64_t>(1, T/nth/PIECE))).t >= 0; ) {
++            const int64_t s0 = T*p.t/nth, s1 = T*(p.t + 1)/nth;
++            const int64_t t0 = s0 + (s1 - s0)*p.i/p.n, l = s0 + (s1 - s0)*(p.i + 1)/p.n - t0, nb = (l + COL_BLOCK - 1)/COL_BLOCK;
++            for (int64_t b = 0; b < nb; b++) {
++                first_pass(m, own, &one, forward, t0 + l*b/nb, l*(b + 1)/nb - l*b/nb);
++            }
++        }
 +        ggml_barrier(params->threadpool);
 +
-+        const division div(E/EB, T, params->nth);
-+        const int nrow = (int) ((div.ngroup*div.nc + div.nth - 1)/div.nth), ncol = (int) ((T + div.nc - 1)/div.nc);
-+        const int cols = (ncol + COL_BLOCK - 1)/COL_BLOCK;
-+        const bool ask = asks_ahead(gbytes/nsub, T);
-+        const act_chunk * acols[COL_BLOCK];
-+        float * outs[COL_BLOCK];
-+        alignas(64) float sum[COL_BLOCK][EB];
-+        alignas(64) float g  [COL_BLOCK][EB];
-+        for (shares::piece p; (p = work.next(nrow*cols)).t >= 0; ) {
-+            const auto part = div.of(p.t);
-+            const int nk = p.n > 1 ? cols : 1, nr = p.n/nk, kb = p.i % nk, r = p.i/nk;
-+            const int64_t c0 = part.c0 + kb*(part.c1 - part.c0)/nk, c1 = part.c0 + (kb + 1)*(part.c1 - part.c0)/nk;
-+            for (int64_t b = part.g0 + r*(part.g1 - part.g0)/nr; b < part.g0 + (r + 1)*(part.g1 - part.g0)/nr; b++) {
-+                for (int64_t c = c0, n; c < c1; c += n) {
-+                    n = std::min<int64_t>(COL_BLOCK, c1 - c);
-+                    for (int64_t j = 0; j < n; j++) {
-+                        acols[j] = act + (c + j)*act_stride(K);
-+                        outs[j]  = g[j];
-+                    }
-+                    memset(sum, 0, n*sizeof(sum[0]));
-+                    for (int64_t s = 0; s < HC; s++) {
-+                        const uint8_t * grp = (const uint8_t *) w->data + ((s*E + b*EB)/ROWS)*gbytes;
-+                        groups_dot((int) n, GROUP_BLOCK, grp, gbytes, nsub, acols, outs, s + 1 < HC ? grp + E/ROWS*gbytes : nullptr, ask && c == c0, nullptr, 0);
-+                        for (int64_t j = 0; j < n; j++) {
-+                            const float * xr = (const float *) ((const char *) x->data + (c + j)*x->nb[2] + s*x->nb[1]) + b*EB;
-+                            if (g_ahead > 0 && j + g_ahead < n) {
-+                                const char * q = (const char *) xr + g_ahead*x->nb[2];
-+                                for (int l = 0; l < (int) (EB*sizeof(float)); l += 64) {
-+                                    __builtin_prefetch(q + l, 0, 3);
-+                                }
-+                            }
-+                            ggml_vec_sigmoid_f32((int) EB, g[j], g[j]);
-+                            for (int64_t i = 0; i < EB; i++) {
-+                                sum[j][i] = __builtin_fmaf(xr[i], g[j][i], sum[j][i]);
-+                            }
-+                        }
-+                    }
-+                    for (int64_t j = 0; j < n; j++) {
-+                        float * d = (float *) ((char *) pre->data + (c + j)*pre->nb[1]) + b*EB;
-+                        if (g_ahead > 0 && j + g_ahead < n) {
-+                            const char * q = (const char *) d + g_ahead*pre->nb[1];
-+                            for (int l = 0; l < (int) (EB*sizeof(float)); l += 64) {
-+                                __builtin_prefetch(q + l, 1, 3);
-+                            }
-+                        }
-+                        for (int64_t i = 0; i < EB; i++) {
-+                            d[i] = scale*sum[j][i];
-+                        }
-+                    }
++        // pieces of a share: a block of tokens and a part of the elements
++        const int64_t n_col = groups_of_threads(nth), n_row = nth/n_col, n_part = (E + PART - 1)/PART;
++        const int64_t blocks = ((T + n_col - 1)/n_col + COL_BLOCK - 1)/COL_BLOCK, parts = (n_part + n_row - 1)/n_row;
++        for (shares::piece p; (p = second.next((int) (blocks*parts))).t >= 0; ) {
++            const int64_t c = p.t/n_row, r = p.t % n_row;
++            const int64_t s0 = T*c/n_col, l = T*(c + 1)/n_col - s0, q0 = n_part*r/n_row, nq = n_part*(r + 1)/n_row - q0;
++            for (int64_t i = p.n > 1 ? p.i : 0; i < (p.n > 1 ? p.i + 1 : blocks*parts); i++) {
++                const int64_t b = i/parts, q = i % parts;
++                const int64_t t0 = s0 + l*b/blocks, n = s0 + l*(b + 1)/blocks - t0;
++                for (int64_t k = q0 + nq*q/parts; k < q0 + nq*(q + 1)/parts && n > 0; k++) {
++                    second_pass(m, own, &one, forward, t0, n, k*PART, std::min(PART, E - k*PART));
 +                }
 +            }
 +        }
-+        return 2;
++        return n_nodes;
 +    }
++};
 +
-     void forward_mul_mat(ggml_compute_params * params, ggml_tensor * op) {
-         const ggml_tensor * src0 = op->src[0];
-         const ggml_tensor * src1 = op->src[1];
+ size_t expert_traits::fused_size(int n_threads, const struct ggml_cgraph * cgraph, int node_n) {
+-    return expert_block(cgraph, node_n).work_size(n_threads);
++    return cgraph->nodes[node_n]->op == GGML_OP_RMS_NORM ? stream_mix(cgraph, node_n).work_size(n_threads) : expert_block(cgraph, node_n).work_size(n_threads);
+ }
+ 
+ int expert_traits::fused_compute(ggml_compute_params * params, const struct ggml_cgraph * cgraph, int node_n, ggml_cpu_forward_t forward) {
+-    return expert_block(cgraph, node_n).compute(params, forward);
++    return cgraph->nodes[node_n]->op == GGML_OP_RMS_NORM ? stream_mix(cgraph, node_n).compute(params, forward) : expert_block(cgraph, node_n).compute(params, forward);
+ }
+ 
+ // Whether Q8_0 is repacked: where there is vpdpbusd. With AVX2 alone one column of repacked weights that come from memory takes up to
+diff --git a/ggml/src/ggml-cpu/traits.cpp b/ggml/src/ggml-cpu/traits.cpp
+index 6a509a864..54185fdae 100644
+--- a/ggml/src/ggml-cpu/traits.cpp
++++ b/ggml/src/ggml-cpu/traits.cpp
+@@ -64,12 +64,25 @@ bool ggml_cpu_extra_keeps_skipped(const struct ggml_tensor * op) {
+     return !tensor_traits || tensor_traits->keeps_skipped();
+ }
+ 
++// fork: the traits of the first weight of a step that begins with this node: its own, or behind an RMS_NORM that of a product
++static ggml::cpu::tensor_traits * ggml_cpu_extra_step_traits(const struct ggml_cgraph * cgraph, int node_n) {
++    if (cgraph->nodes[node_n]->op != GGML_OP_RMS_NORM) {
++        return ggml_cpu_extra_traits(cgraph->nodes[node_n]);
++    }
++    for (int i = node_n + 1; i < cgraph->n_nodes && i < node_n + 6; i++) {
++        if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT) {
++            return ggml_cpu_extra_traits(cgraph->nodes[i]);
++        }
++    }
++    return nullptr;
++}
++
+ size_t ggml_cpu_extra_fused_size(int n_threads, const struct ggml_cgraph * cgraph, int node_n) {
+-    auto tensor_traits = ggml_cpu_extra_traits(cgraph->nodes[node_n]);
++    auto tensor_traits = ggml_cpu_extra_step_traits(cgraph, node_n);
+     return tensor_traits ? tensor_traits->fused_size(n_threads, cgraph, node_n) : 0;
+ }
+ 
+ int ggml_cpu_extra_fused_compute(struct ggml_compute_params * params, const struct ggml_cgraph * cgraph, int node_n, ggml_cpu_forward_t forward) {
+-    auto tensor_traits = ggml_cpu_extra_traits(cgraph->nodes[node_n]);
++    auto tensor_traits = ggml_cpu_extra_step_traits(cgraph, node_n);
+     return tensor_traits ? tensor_traits->fused_compute(params, cgraph, node_n, forward) : 0;
+ }
