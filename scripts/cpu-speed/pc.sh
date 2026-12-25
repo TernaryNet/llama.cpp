@@ -14,12 +14,17 @@
 #   all    cpu-fuse-expert-block ded779658: every kernel branch that waits, but for the weights that are not repacked
 #   q8     cpu-repack-q8-q5 4e575c48e: rows, and Q8_0 and Q5_0 weights with the repack's kernels
 #   ask    rows with ask.patch: every core asks for dense weights before it needs them, not only Intel's
+#   prof   base with prof.patch; far: rows with prof.patch and distance.patch: the time of each operation (GGML_FORK_PROF), the distances of the requests from the environment
 # Steps:
 #   K. T-Qwen4, repacked: 48 generated tokens with 1 thread up to all hardware threads: rows, ask
 #   B. T-Qwen4, repacked: a prompt of 512 tokens and 64 generated ones; one thread a core and all hardware threads, and one for each large core where there are two kinds
 #   C. T-Qwen4 with --no-repack: a prompt of 128 tokens and 32 generated ones: base, rows
 #   D. T-Qwen4, repacked: rows and all, with 1 thread up to all hardware threads
 #   Q. an ordinary model, Qwen3-4B, in Q8_0 and in Q5_0: base, q8 repacked, q8 with --no-repack
+# Steps that are not among the usual ones: where the time of a generated token goes (STEPS="M P L", about 20 minutes)
+#   M. memory.cpp: what the threads get out of memory, without a model
+#   P. T-Qwen4, repacked, generated tokens: the time of each operation, one thread a large core and one thread: prof, far
+#   L. T-Qwen4, repacked, generated tokens, one thread a large core: far with other distances of its requests, with huge pages, and bound to the large cores
 set -u
 REPO=${REPO:-https://github.com/TernaryNet/llama.cpp}
 SHA_base=05390988ca02784af6a4b252f19313c97701fc9d
@@ -46,7 +51,7 @@ for f in "$MODEL" "$PLE" "$MODEL_8" "$MODEL_5"; do [ -z "$f" ] || [ -r "$f" ] ||
 for c in git cmake g++ python3 curl; do command -v $c > /dev/null || { bad "no $c"; finish; }; done
 NP=${NP:-$(nproc)}
 # the cores that this process may use, and how many of them are large ones where a processor has two kinds (0: all are alike)
-read -r CORES_HERE LARGE_HERE < <(CPU_CORE=${CPU_CORE:-/sys/devices/cpu_core/cpus} python3 -c 'import os, subprocess
+read -r CORES_HERE LARGE_HERE CPUS_HERE < <(CPU_CORE=${CPU_CORE:-/sys/devices/cpu_core/cpus} python3 -c 'import os, subprocess
 def cpus(t):
     r = set()
     for p in filter(None, t.split(",")):
@@ -59,11 +64,15 @@ for l in subprocess.run(["lscpu", "-p=CPU,CORE,SOCKET"], capture_output=True, te
     if not l.startswith("#"): c, *k = l.split(","); core[int(c)] = tuple(k)
 mine = set(os.sched_getaffinity(0)) & set(core)
 n, m = len({core[c] for c in mine}), len({core[c] for c in mine & large})
-print(n or 1, m if m < n else 0)')
+# the first hardware thread of each large core, of each core if all are alike
+first = {}
+for c in sorted(mine & large if 0 < m < n else mine): first.setdefault(core[c], c)
+print(n or 1, m if m < n else 0, ",".join(map(str, sorted(first.values()))) or 0)')
 CORES=${CORES:-$CORES_HERE}; [ "$CORES" -gt "$NP" ] && CORES=$NP
 LARGE=${LARGE:-$LARGE_HERE}; [ "$LARGE" -ge "$CORES" ] && LARGE=0
 # the numbers of threads: the large cores if there are two kinds, all cores, all hardware threads
 TWO=$( { [ "$LARGE" -gt 0 ] && echo "$LARGE"; echo "$CORES"; echo "$NP"; } | sort -un | paste -sd,)
+ONE=${TWO%%,*}
 log "== cpu_speed_pc $(date -u +%FT%TZ): $NP hardware threads on $CORES cores$([ "$LARGE" -gt 0 ] && echo ", $LARGE of them large"); steps $STEPS; model ${MODEL##*/}"
 lscpu | grep -E 'Model name|L1d|L2|L3|MHz' | tr -s ' ' | tee -a "$T"
 for f in avx2 fma f16c avx_vnni avx512f avx512_vnni; do printf '%s %s  ' $f "$(grep -m1 -c -w $f /proc/cpuinfo || true)"; done | tee -a "$T"; log ""
@@ -73,10 +82,12 @@ for f in avx2 fma f16c avx_vnni avx512f avx512_vnni; do printf '%s %s  ' $f "$(g
 log ""; log "== trees and builds"
 [ -d "$W/repo" ] || git init -q "$W/repo"
 tree() {  # <name>
-    local v=SHA_$1; [ "$1" = ask ] && v=SHA_rows; local sha=${!v}
+    local v=SHA_$1 ps="" p
+    case $1 in ask) v=SHA_rows ps="ask.patch" ;; far) v=SHA_rows ps="prof.patch distance.patch" ;; prof) v=SHA_base ps="prof.patch" ;; esac
+    local sha=${!v}
     [ -e "$W/$1/CMakeLists.txt" ] && return 0
     { git -C "$W/repo" fetch -q --depth 1 "$REPO" "$sha" && git -C "$W/repo" worktree add -q --detach "$W/$1" "$sha"; } 2>> "$OUT/logs/trees.txt" || { bad "no tree $1: $(tail -n 1 "$OUT/logs/trees.txt")"; return 1; }
-    [ "$1" != ask ] || git -C "$W/$1" apply "$HERE/ask.patch" 2>> "$OUT/logs/trees.txt" || { bad "ask.patch does not apply"; rm -f "$W/$1/CMakeLists.txt"; return 1; }
+    for p in $ps; do git -C "$W/$1" apply "$HERE/$p" 2>> "$OUT/logs/trees.txt" || { bad "$p does not apply"; rm -f "$W/$1/CMakeLists.txt"; return 1; }; done
 }
 build() {  # <name> <targets>
     local n=$1; shift
@@ -91,6 +102,8 @@ has B && want="$want rows share block all"
 has C && want="$want rows"
 has D && want="$want rows all"
 has Q && want="$want rows q8"
+has P && want="$want prof far"
+has L && want="$want far"
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
     tree $n || finish
     if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench || finish; elif [ $n = base ]; then build base ggml || finish; else build $n ggml test-fork-repack || finish; fi
@@ -116,7 +129,17 @@ print(*(n if r % 2 == 0 else n[::-1]))' "$@"; }
 turn() {
     local s=$1 r=$2 x=$3 th=$4 m=$5; shift 5
     late && return 0
-    LD_LIBRARY_PATH="$W/${x%%_*}/build/bin" timeout 280 "$BENCH" -m "$m" -ngl 0 -t "$th" "$@" -o csv 2> "$OUT/logs/last_$s.err" < /dev/null | python3 -c 'import csv, sys
+    local e="GGML_AHEAD_NONE=0"
+    case $x in
+        far_off)  e="GGML_AHEAD_L1=0 GGML_AHEAD_L2=0" ;;
+        far_both) e="GGML_AHEAD_BOTH=1" ;;
+        far_4k)   e="GGML_AHEAD_BOTH=1 GGML_AHEAD_L1=4096 GGML_AHEAD_L2=16384" ;;
+        far_8k)   e="GGML_AHEAD_BOTH=1 GGML_AHEAD_L1=8192 GGML_AHEAD_L2=32768" ;;
+        far_huge) e="GLIBC_TUNABLES=glibc.malloc.hugetlb=1" ;;
+        far_bound) e="taskset -c $CPUS_HERE" ;;
+    esac
+    # shellcheck disable=SC2086
+    LD_LIBRARY_PATH="$W/${x%%_*}/build/bin" timeout 280 env $e "$BENCH" -m "$m" -ngl 0 -t "$th" "$@" -o csv 2> "$OUT/logs/last_$s.err" < /dev/null | python3 -c 'import csv, sys
 for r in csv.DictReader(sys.stdin): print(sys.argv[1], sys.argv[2], r["n_threads"], "prompt" if int(r["n_prompt"]) else "token", r["avg_ts"])' "$x" "$r" >> "$OUT/logs/turns_$s.txt"
     [ "${PIPESTATUS[0]}" = 0 ] || bad "step $s: $x, round $r: $(tail -n 1 "$OUT/logs/last_$s.err" | cut -c1-200)"
 }
@@ -172,12 +195,39 @@ step_Q() {
         table Q base q8 q8_plain; cp "$OUT/logs/turns_Q.txt" "$OUT/logs/turns_Q_$q.txt"
     done
 }
+step_M() {
+    log ""; log "== M. memory (memory.cpp)"
+    g++ -O2 -march=native -pthread "$HERE/memory.cpp" -o "$W/memory" 2> "$OUT/logs/memory.txt" || { bad "memory.cpp: $(grep -m 1 error "$OUT/logs/memory.txt")"; return; }
+    log "bound to processors $CPUS_HERE"
+    timeout 280 "$W/memory" "$( { echo 1; echo 2; echo 4; echo "$ONE"; } | awk -v n="$ONE" '$1 <= n' | sort -un | paste -sd,)" "$CPUS_HERE" | tee -a "$T"
+    log "not bound"
+    timeout 280 "$W/memory" "$TWO" | tee -a "$T"
+}
+step_P() {
+    local x th
+    log ""; log "== P. T-Qwen4, repacked, 48 generated tokens: the time of each operation (thread 0's clock: a node and the wait behind it)"
+    for th in "$ONE" 1; do for x in prof far; do
+        late && continue
+        GGML_FORK_PROF=1 LD_LIBRARY_PATH="$W/$x/build/bin" timeout 280 "$BENCH" -m "$MODEL" -ngl 0 -t "$th" ${PLE:+--ple "$PLE"} --repack 1 -p 0 -n 48 -r 1 -o csv > /dev/null 2> "$OUT/logs/prof_$x.$th.txt" < /dev/null || bad "step P: $x, $th threads"
+        log "$x, $th threads"; grep "FORK_PROF [0-9]" "$OUT/logs/prof_$x.$th.txt" | tee -a "$T"
+        grep "FORK_PROF op" "$OUT/logs/prof_$x.$th.txt" | head -n 24 | cut -c1-120 | tee -a "$T"; grep "FORK_PROF w" "$OUT/logs/prof_$x.$th.txt" | head -n 14 | cut -c1-160 | tee -a "$T"
+    done; done
+}
+step_L() {
+    log ""; log "== L. T-Qwen4, repacked, 48 generated tokens, $ONE threads, requests at other distances: tokens a second"
+    local names="far far_off far_both far_4k far_8k far_huge far_bound" r x
+    # shellcheck disable=SC2086
+    for r in $(rounds 5); do for x in $(order "$r" $names); do turn L "$r" "$x" "$ONE" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 0 -n 48 -r 1; done; done
+    # shellcheck disable=SC2086
+    table L $names
+}
 for s in $STEPS; do
     late && break
     : > "$OUT/logs/turns_$s.txt"
     case $s in
-        K|B|C|D) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        K|B|C|D|P|L) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q) step_Q ;;
+        M) step_M ;;
         *) bad "no step $s" ;;
     esac
     log "-- step $s ended $(date -u +%T); $(uptime | sed 's/.*load/load/')"

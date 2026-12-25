@@ -1,0 +1,38 @@
+--- a/ggml/src/ggml-cpu/repack-fork.cpp
++++ b/ggml/src/ggml-cpu/repack-fork.cpp
+@@ -53,6 +53,7 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdlib>
+ #include <algorithm>
+ #include <cstring>
+ #include <thread>
+@@ -611,8 +612,14 @@
+ // vectors the dense 27-level types), then for what they read AHEAD_L2 bytes later, into L2. Measured on a Golden Cove server
+ // core, one to eight threads, 0.5 GB of weights: 2 to 8 KB are equally good for AHEAD_L1, and with the two requests in the
+ // other order the pair is slower than the near one alone.
+-static constexpr int64_t AHEAD_L1 = 2048;
+-static constexpr int64_t AHEAD_L2 = 8192;
++// (for a measurement: the distances from the environment, 0: no request)
++static int64_t ahead_env(const char * name, int64_t usual) {
++    const char * s = getenv(name);
++    return s != nullptr ? atoll(s) : usual;
++}
++static const int64_t AHEAD_L1 = ahead_env("GGML_AHEAD_L1", 2048);
++static const int64_t AHEAD_L2 = ahead_env("GGML_AHEAD_L2", 8192);
++static const bool    AHEAD_BOTH = ahead_env("GGML_AHEAD_BOTH", 0) != 0;  // the far request for every type
+ 
+ static bool cpu_is_intel() {
+     static const bool intel = [] {
+@@ -713,8 +720,8 @@
+             (L2 ? p2 : p1) = p < o.next.end ? p : nullptr;
+             return;
+         }
+-        p1 = o.after(o.l1, sb, i, s);
+-        p2 = L2 ? o.after(o.l2, sb, i, s) : nullptr;
++        p1 = AHEAD_L1 != 0 ? o.after(o.l1, sb, i, s) : nullptr;
++        p2 = (L2 || AHEAD_BOTH) && AHEAD_L2 != 0 ? o.after(o.l2, sb, i, s) : nullptr;
+     }
+ 
+     static constexpr int  LINES    = (int) ((SB_BYTES + 63)/64);
