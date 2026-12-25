@@ -79,6 +79,9 @@ FORK_X2 void fork256_in_reg(fork_i256 & v) {
 }
 #undef FORK_X2
 
+// some compilers have these two as macros
+#undef _mm256_extracti128_si256
+#undef _mm256_permute2f128_ps
 #define __m256i                        fork_i256
 #define __m256                         fork_f256
 #define _mm256_and_si256               fork256_and_si128
