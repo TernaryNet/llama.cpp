@@ -313,6 +313,63 @@ static bool same_bits(ggml_type type, int64_t rows, int64_t columns) {
     return plain_rows(type) && rows >= 16 && (columns < 32 || !ggml_cpu_has_sme());
 }
 
+// whether n columns of a product with plain weights get the same bits as among more of them. Not a few columns of upstream's types,
+// which the kernels for a single row and column take: these add in another order. Upstream's Q8_0 kernel of the matrix instruction for
+// two rows and two columns adds as the repack's do
+static bool same_as_among_more(ggml_type type, int64_t n) {
+    if (!upstream_type(type)) {
+        return plain_rows(type);
+    }
+#if defined(__APPLE__)
+    return n > 3 || (type == GGML_TYPE_Q8_0 ? n == 2 && ggml_cpu_has_matmul_int8() : n > 1);
+#elif defined(__aarch64__)
+    return n > 3 || (n > 1 && (type == GGML_TYPE_Q5_0 || ggml_cpu_has_matmul_int8()));
+#else
+    return n >= (type == GGML_TYPE_Q8_0 ? 8 : 3);
+#endif
+}
+
+// the first n columns of nine alone, for every such n, against all nine
+static result columns_case(ggml_backend_t backend, ggml_type type, int64_t K, std::mt19937 & rng) {
+    result res;
+    const int64_t M = 48, N = 9;
+    ggml_init_params ip = { 32*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_context * ctx_g = ggml_init(ip);
+    ggml_tensor * w = ggml_new_tensor_2d(ctx, type, K, M);
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    std::vector<uint8_t> wd(ggml_nbytes(w));
+    fill_weights(wd, type, 0, rng);
+    memcpy(w->data, wd.data(), wd.size());
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (int64_t i = 0; i < ggml_nelements(x); i++) {
+        ((float *) x->data)[i] = nd(rng);
+    }
+    ggml_cgraph * gf = ggml_new_graph(ctx_g);
+    std::vector<ggml_tensor *> outs;
+    for (int64_t n = 1; n <= N; n++) {
+        if (n == N || same_as_among_more(type, n)) {
+            outs.push_back(ggml_mul_mat(ctx_g, w, ggml_view_2d(ctx_g, x, K, n, x->nb[1], 0)));
+            ggml_build_forward_expand(gf, outs.back());
+        }
+    }
+    ggml_backend_buffer_t buf_g = ggml_backend_alloc_ctx_tensors(ctx_g, backend);
+    ggml_backend_graph_compute(backend, gf);
+    res.ok = true;
+    for (ggml_tensor * out : outs) {
+        if (memcmp(out->data, outs.back()->data, ggml_nbytes(out)) != 0) {
+            printf("  %d columns have other bits than among %d\n", (int) out->ne[1], (int) N);
+            res.ok = false;
+        }
+    }
+    ggml_backend_buffer_free(buf_g);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx_g);
+    ggml_free(ctx);
+    return res;
+}
+
 // whether this build repacks the fork types (a weight of the type in the repack buffer gets traits). Of 10 rows: upstream's own
 // repack takes a Q8_0 whose rows are a multiple of 4
 static bool has_fork_repack(ggml_backend_buffer_type_t repack_buft, ggml_type type = GGML_TYPE_U27_1) {
@@ -1326,6 +1383,10 @@ int main(int argc, char ** argv) {
                        run_case(backend, repack_buft, tc.type, tc.K, 48, 6, 4, 2, 9, false, rng, o));
             }
             ggml_backend_cpu_set_n_threads(backend, 4);
+        }
+        for (int nth = 1; nth <= 4 && fork_repack; nth += 3) {
+            ggml_backend_cpu_set_n_threads(backend, nth);
+            record(("plain weights, fewer columns, " + std::to_string(nth) + " threads").c_str(), columns_case(backend, tc.type, tc.K, rng));
         }
         // plain weights in forms of their own, where the build has the kernels
         for (int f = 0; f < PLAIN_FORMS && has_fork_repack(repack_buft); f++) {

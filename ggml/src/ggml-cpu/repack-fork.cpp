@@ -4988,35 +4988,38 @@ static bool is_grown(const struct ggml_tensor * cur) {
     return grown_bytes(t->type) > 0 && t->ne[3] == 1 && row_fits(t->type, t->ne[0]) && (t->ne[2] == 1 || t->ne[1] % ROWS == 0);
 }
 
-// The least number of columns, and of tokens for experts, from which on plain Q8_0 and Q5_0 rows are copied: fewer are faster with the
-// kernels that take one row after the other. Times faster on a Golden Cove server core with 2, 3, 4 and 8 columns: Q8_0 0.98, 1.29,
+// The numbers of columns, and of tokens for experts, for which plain Q8_0 and Q5_0 rows are not copied: with so few the kernels that
+// take one row after the other are faster. Times faster on a Golden Cove server core with 2, 3, 4 and 8 columns: Q8_0 0.98, 1.29,
 // 1.54, 2.26 with AVX-512, 0.71, 0.98, 1.21, 1.77 with AVX-VNNI, 0.63, 0.83, 0.92, 1.17 with AVX2; Q5_0 from three on at least 1.46.
 // On Arm with the matrix instruction (the lowest of Neoverse N2 and V3): Q8_0 0.79, 1.41, 1.24, 1.70, Q5_0 1.26, 1.64, 2.16, 3.28;
 // without it (Apple M1): Q8_0 0.61, 0.73, 1.01, 1.25, Q5_0 1.45, 1.91, 2.30, 3.21. Where 48 threads (Neoverse V2) read a large weight
-// from memory, Q8_0 gets 0.84 with 4 columns and 1.29 with 8, so it starts above 4. Experts, 8 of 64 a token, with 8, 16 and 64
-// tokens: Q8_0 0.95, 1.31, 2.61, Q5_0 1.06, 1.42, 3.22; without it Q8_0 0.73, 0.93, 1.62, Q5_0 1.00, 1.20, 2.82
-static constexpr int64_t plain_columns(ggml_type type) {
+// from memory, Q8_0 gets 0.84 with 4 columns and 1.29 with 8. Experts, 8 of 64 a token, with 8, 16 and 64 tokens: Q8_0 0.95, 1.31,
+// 2.61, Q5_0 1.06, 1.42, 3.22; without it Q8_0 0.73, 0.93, 1.62, Q5_0 1.00, 1.20, 2.82.
+// A model that takes its input in steps of some columns computes the last ones in another number, and should get the same bits for
+// them. Upstream's Q8_0 kernel for the matrix instruction takes rows and columns in pairs and adds as the kernels here do, so 2 and 4
+// columns can stay with it; the kernels for a single row and column add in another order
+static constexpr bool few_columns(ggml_type type, int64_t n) {
 #if defined(GGML_FORK_REPACK_512)
     GGML_UNUSED(type);
-    return 3;
+    return n < 3;
 #elif defined(GGML_FORK_REPACK_MMLA)
-    return type == GGML_TYPE_Q8_0 ? 5 : 2;
+    return type == GGML_TYPE_Q8_0 ? n < 3 || n == 4 : n < 2;
 #elif defined(GGML_FORK_REPACK_NEON)
-    return type == GGML_TYPE_Q8_0 ? 8 : 2;
+    return n < (type == GGML_TYPE_Q8_0 ? 4 : 2);
 #elif defined(__AVXVNNI__)
-    return type == GGML_TYPE_Q8_0 ? 4 : 3;
+    return n < (type == GGML_TYPE_Q8_0 ? 4 : 3);
 #else
-    return type == GGML_TYPE_Q8_0 ? 8 : 3;
+    return n < (type == GGML_TYPE_Q8_0 ? 8 : 3);
 #endif
 }
-static constexpr int64_t plain_tokens(ggml_type type) {
+static constexpr bool few_tokens(ggml_type type, int64_t n) {
 #if defined(GGML_FORK_REPACK_MMLA)
-    return type == GGML_TYPE_Q8_0 ? 16 : 8;
+    return n < (type == GGML_TYPE_Q8_0 ? 16 : 8);
 #elif defined(GGML_FORK_REPACK_NEON)
-    return type == GGML_TYPE_Q8_0 ? 64 : 16;
+    return n < (type == GGML_TYPE_Q8_0 ? 64 : 16);
 #else
     GGML_UNUSED(type);
-    return 8;
+    return n < 8;
 #endif
 }
 
@@ -5029,7 +5032,7 @@ static ggml::cpu::tensor_traits * plain_product(const struct ggml_tensor * op) {
         return nullptr;
     }
     if (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q5_0) {
-        const bool few = op->op == GGML_OP_MUL_MAT_ID ? op->src[2]->ne[1] < plain_tokens(w->type) : x->ne[1] < plain_columns(w->type);
+        const bool few = op->op == GGML_OP_MUL_MAT_ID ? few_tokens(w->type, op->src[2]->ne[1]) : few_columns(w->type, x->ne[1]);
         if (few || !row_fits(w->type, w->ne[0])) {
             return nullptr;
         }
