@@ -1,0 +1,43 @@
+# Experts on the drive: an experiment
+
+For models whose experts do not fit in RAM. Not a feature, not for use, and not to be merged: a branch on top of a release of
+T-DeepSeek-V4.1-Flash that tries out what a real version should do. Linux only.
+
+A mapped model file that is larger than the RAM is read through Linux's file cache, page by page, and the pages that the next
+token needs are often the ones that just had to leave. Here the experts that the processor computes are not loaded at all. When a
+product needs one that is not there, threads that do nothing else read it around the file cache, the computing threads pack it, and
+it stays in a fixed amount of memory until others were used more recently.
+
+    GGML_EXPERTS_TIER_MIB=21000 ./build/bin/llama-server -m MODEL ...    # for a PC with 32 GB; 52000 with 64 GB
+
+The rest of the command is the usual one with experts in system memory. The file has to be mapped (the default), and the options
+must allow packed weights: `--no-host`, no `--no-repack`. The first two answers fill the memory.
+
+| variable | 1, the default | 0 |
+|---|---|---|
+| `GGML_EXPERTS_TIER_ORDER` | one order of last use for the experts of all tensors, which share blocks of memory | a fixed share of the memory for each size of expert |
+| `GGML_EXPERTS_TIER_EARLY` | the experts of all three products of a layer are looked up before the first one, so that all parts of a missing expert are asked for at once | each product looks up its own just before it starts |
+| `GGML_EXPERTS_TIER_PROMPT` | a long prompt computes with what is there while the rest is read and packed | it waits for the reads of a product, then for the packing, and computes then |
+| `GGML_EXPERTS_TIER_OVERLAP` | the same for answers | answers wait for their reads |
+| `GGML_EXPERTS_TIER_AHEAD` | the experts of later products are asked for as soon as they are known | only those of the product that starts |
+
+`GGML_EXPERTS_TIER_IO=N` is the number of threads that read (8), `GGML_EXPERTS_TIER_CHUNK_KIB=N` the size of one read (256).
+
+| file | |
+|---|---|
+| `compare.py` | the switches against each other on one PC with the model: speeds of answers and of a long prompt, GB read, and whether the texts are the same. It uses `scripts/speed-tests/drive.py` of the branch `speed-tests` |
+| `arrive.cpp` | how long it takes until one, three or nine missing parts of an expert are there, by the size of the reads and by who waits for them; needs a large file on the drive and no model |
+| `../../tests/test-experts-tier.cpp` | the products of toy layers with experts from a file against the same with all experts in memory, bit for bit |
+
+```bash
+git clone --depth 1 -b experts-tier-trial https://github.com/TernaryNet/llama.cpp trial
+git clone --depth 1 -b speed-tests https://github.com/TernaryNet/llama.cpp tests
+cmake -S trial -B trial/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON
+ninja -C trial/build llama-server test-experts-tier && trial/build/bin/test-experts-tier
+
+# the server is started in WORK/page/deepseek, which holds links to trial/build and to the model's files
+python3 trial/scripts/experts-tier/compare.py tests/scripts/speed-tests/drive.py WORK deepseek \
+  "./build/bin/llama-server -m T-DeepSeek-V4.1-Flash-1214-00001-of-00005.gguf ..." 32:21000 64:52000
+
+g++ -O2 -std=c++17 -pthread trial/scripts/experts-tier/arrive.cpp -o arrive && ./arrive MODEL_FILE
+```
