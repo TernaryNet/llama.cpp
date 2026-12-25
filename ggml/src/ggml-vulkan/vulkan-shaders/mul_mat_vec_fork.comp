@@ -11,7 +11,7 @@
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 void compute_outputs(const uint first_row, const uint num_rows) {
-    const uint tid = gl_LocalInvocationID.x;
+    const uint tid = ROW_TID;
 
     uint a_offset, b_offset, d_offset;
     get_offsets(a_offset, b_offset, d_offset);
@@ -24,7 +24,7 @@ void compute_outputs(const uint first_row, const uint num_rows) {
     }
 
     // a row is a whole number of blocks
-    for (uint col = 32 * tid; col < p.ncols; col += 32 * gl_WorkGroupSize.x) {
+    for (uint col = 32 * tid; col < p.ncols; col += 32 * ROW_LANES) {
         const uint c = (col % QUANT_K) / 32;
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
             const uint ib = a_offset + ((first_row + n) * p.ncols + col) / QUANT_K;
@@ -50,7 +50,7 @@ void compute_outputs(const uint first_row, const uint num_rows) {
 }
 
 void main() {
-    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+    const uint first_row = NUM_ROWS * ROW_SET;
 
     // do NUM_ROWS at a time, unless there aren't enough remaining rows
     if (first_row + NUM_ROWS <= p.stride_d) {
