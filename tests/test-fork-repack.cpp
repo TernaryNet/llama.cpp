@@ -207,7 +207,8 @@ static const char * plain_form_names[PLAIN_FORMS] = {
     "experts, BF16 activations", "experts of 40 rows", "a stack of one expert, 17 rows", "a view of a stack, experts of 40 rows",
 };
 
-static result plain_form_case(ggml_backend_t backend, ggml_type type, int64_t K, plain_form form, std::mt19937 & rng) {
+// cols: of the MUL_MATs; a MUL_MAT_ID has one a slot
+static result plain_form_case(ggml_backend_t backend, ggml_type type, int64_t K, plain_form form, int64_t cols, std::mt19937 & rng) {
     result res;
     ggml_init_params ip = { 16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
     ggml_context * ctx = ggml_init(ip);
@@ -219,7 +220,7 @@ static result plain_form_case(ggml_backend_t backend, ggml_type type, int64_t K,
     // the view leaves out the first expert, and the first 8 rows of the others
     ggml_tensor * w = id ? ggml_new_tensor_3d(ctx, type, K, form == PLAIN_ID_VIEW ? M + 8 : M, form == PLAIN_ID_VIEW ? E + 1 : E) :
                            ggml_new_tensor_4d(ctx, type, K, form == PLAIN_EVERY_2ND ? 2*M : form == PLAIN_MIDDLE ? M + 8 : M, form == PLAIN_W_4D ? 2 : 1, form == PLAIN_W_4D ? 2 : 1);
-    ggml_tensor * x = ggml_new_tensor_4d(ctx, form == PLAIN_BF16 || form == PLAIN_ID_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, K, id ? 1 : 3,
+    ggml_tensor * x = ggml_new_tensor_4d(ctx, form == PLAIN_BF16 || form == PLAIN_ID_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, K, id ? 1 : cols,
                                          id ? 4 : form == PLAIN_X_4D || form == PLAIN_W_4D ? 2 : 1, form == PLAIN_X_4D || form == PLAIN_W_4D ? 2 : 1);
     ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 4);
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
@@ -242,7 +243,7 @@ static result plain_form_case(ggml_backend_t backend, ggml_type type, int64_t K,
                       form == PLAIN_MIDDLE    ? ggml_view_2d(ctx_g, w, K, M, w->nb[1], 4*w->nb[1]) :
                       form == PLAIN_PREFIX    ? ggml_view_2d(ctx_g, w, ggml_blck_size(type), M, w->nb[1], 0) :
                       form == PLAIN_ID_VIEW   ? ggml_view_3d(ctx_g, w, K, M, E, w->nb[1], w->nb[2], w->nb[2] + 8*w->nb[1]) : w;
-    ggml_tensor * b = form == PLAIN_PREFIX    ? ggml_view_2d(ctx_g, x, ggml_blck_size(type), 3, x->nb[1], 0) : x;
+    ggml_tensor * b = form == PLAIN_PREFIX    ? ggml_view_2d(ctx_g, x, ggml_blck_size(type), cols, x->nb[1], 0) : x;
     ggml_tensor * out = id ? ggml_mul_mat_id(ctx_g, a, b, ids) : ggml_mul_mat(ctx_g, a, b);
     ggml_cgraph * gf = ggml_new_graph(ctx_g);
     ggml_build_forward_expand(gf, out);
@@ -1245,8 +1246,14 @@ int main(int argc, char ** argv) {
         for (int f = 0; f < PLAIN_FORMS && has_fork_repack(repack_buft); f++) {
             for (int nth : {1, 4}) {
                 ggml_backend_cpu_set_n_threads(backend, nth);
-                record((std::string("plain weights, ") + plain_form_names[f] + ", " + std::to_string(nth) + " threads").c_str(),
-                       plain_form_case(backend, tc.type, tc.K, (plain_form) f, rng));
+                for (int64_t cols : {3, 1}) {
+                    if (f >= PLAIN_ID_BF16 && cols > 1) {
+                        continue;
+                    }
+                    record((std::string("plain weights, ") + plain_form_names[f] + ", " + std::to_string(cols) + (cols > 1 ? " columns, " : " column, ") +
+                            std::to_string(nth) + " threads").c_str(),
+                           plain_form_case(backend, tc.type, tc.K, (plain_form) f, cols, rng));
+                }
             }
             ggml_backend_cpu_set_n_threads(backend, 4);
         }
