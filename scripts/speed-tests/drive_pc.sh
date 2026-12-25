@@ -3,12 +3,13 @@
 #
 #   RAM:MIB  the memory that the PC is to have, in GB, and how much of it the experts get, for example "32:21000" or
 #            "64:52000 32:21000"
-#   PART     in this order when none is named: arrive, compare, base, topics, guess, maps, kernels
+#   PART     in this order when none is named: arrive, compare, prompts, base, topics, guess, maps, kernels
 #   WORK     a directory on the SSD with 270 GB of room
 #
 # T-DeepSeek-V4.1-Flash with the switches of the branch experts-tier-trial, an experiment (scripts/experts-tier/README.md there).
 #   arrive   how long the missing parts of an expert take to arrive from this drive, without a model
-#   compare  the switches against each other
+#   compare  the switches against each other, or only the sets in COMPARE_SETS, for example "share"
+#   prompts  one answer and a long prompt in parts of 4,096 tokens, which the card computes: the sets in PROMPT_SETS ("mapped,guess,ram")
 #   base     the same questions with the release: experts in the mapped file
 #   topics   six questions of different kinds, 300 tokens each: the first answer after a change of topic
 #   guess    how many missing experts of a layer the router names one layer earlier; no speeds
@@ -18,7 +19,7 @@
 # goes on after a failure. Results are in WORK/out_page, and in WORK/results.tar.gz at the end.
 set -uo pipefail
 [ $# -ge 2 ] || { echo 'usage: drive_pc.sh WORK "RAM:MIB..." [PART...]' >&2; exit 2; }
-HERE=$(cd "$(dirname "$0")" && pwd); W=$1; read -ra SIZES <<< "$2"; shift 2; [ $# -gt 0 ] || set -- arrive compare base topics guess maps kernels
+HERE=$(cd "$(dirname "$0")" && pwd); W=$1; read -ra SIZES <<< "$2"; shift 2; [ $# -gt 0 ] || set -- arrive compare prompts base topics guess maps kernels
 mkdir -p "$W/out_page/logs" "$W/models" "$W/page/deepseek" "$W/page/qwen4" && cd "$W" || exit 2
 W=$PWD; T0=$(date +%s); BAD=0; L=out_page/logs
 say() { echo "[$((($(date +%s) - T0) / 60)) min] $*" | tee -a $L/host.txt; }
@@ -84,10 +85,14 @@ if want arrive; then
   g++ -O2 -std=c++17 -pthread trial/scripts/experts-tier/arrive.cpp -o arrive 2> $L/arrive_build.txt && timeout 900 ./arrive models/deepseek/$M > out_page/arrive.txt 2>&1 && say "arrive: $(wc -l < out_page/arrive.txt) lines" || bad "arrive"
   gcc -O2 -march=native -pthread "$HERE/cache_test.c" -o cache_test 2> $L/cache_build.txt && ./cache_test 8 "$cores" 3,0 models/deepseek/T-DeepSeek-*-0000[123]-*.gguf > out_page/cache_test.txt 2>&1 && say "$(head -n 1 out_page/cache_test.txt)" || bad "cache_test"
 fi
-if want compare; then
-  python3 trial/scripts/experts-tier/compare.py "$HERE/drive.py" "$W" deepseek "$RUN --no-host --no-warmup" "${SIZES[@]}" > out_page/compare.txt 2>&1 || bad "compare"
-  sed -n '/^[0-9]* GB, /,$p' out_page/compare.txt | while IFS= read -r l; do [ -z "$l" ] || say "$l"; done
-fi
+sets() {  # sets NAME COMMAND OPTIONS: the switches of the branch with this command, for all sizes; its table goes to the log
+  local n=$1 c=$2; shift 2
+  python3 trial/scripts/experts-tier/compare.py "$HERE/drive.py" "$W" deepseek "$c --no-host --no-warmup" "${SIZES[@]}" "$@" > "out_page/$n.txt" 2>&1 || bad "$n"
+  mkdir -p "$L/$n" && mv out_page/tier_*.log "$L/$n/" 2> /dev/null
+  sed -n '/^[0-9]* GB, /,$p' "out_page/$n.txt" | while IFS= read -r l; do [ -z "$l" ] || say "$l"; done
+}
+want compare && sets compare "$RUN" ${COMPARE_SETS:+--sets "$COMPARE_SETS"}
+want prompts && sets prompts "${RUN/-b 2048 -ub 2048/-b 4096 -ub 4096}" --answers 1 --sets "${PROMPT_SETS:-mapped,guess,ram}"
 base() {  # base NAME VARIABLES OPTIONS: drive.py's own options
   local n=$1 v=$2; shift 2
   timeout 3000 python3 "$HERE/drive.py" "$W" deepseek "$v" "$@" > "out_page/$n.txt" 2>&1 || bad "$n"
