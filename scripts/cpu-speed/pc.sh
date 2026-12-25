@@ -24,6 +24,7 @@
 #          (its rows at a time and its requests ahead of time from the environment)
 #   n0     cpu-kernels-nemochonk-all c7f781846, for T-NemoChonk-Nano; nc: cpu-delta-net-cells-nemochonk d5d42db67, n0 with what dc has more than d0
 #   thr    qwen4-default-threads 488031763: the number of threads that the programs choose by themselves
+#   old    cpu-no-avx2 b41d843a3: all, and the packed types' kernels in builds without AVX2
 #   gz     base, and denormal numbers count as zero in GATED_DELTA_NET (denormals.patch); allz: all with the same
 # Steps:
 #   K. T-Qwen4, repacked: 48 generated tokens with 1 thread up to all hardware threads: rows, ask
@@ -57,6 +58,10 @@
 #   R. T-Qwen4, repacked: base, gz, all, allz with a prompt of 512 tokens and 64 generated ones, and with prompts of ordinary text (prompt.cpp); and which operations meet denormal numbers at all, in a prompt and in generated
 #      tokens (allp); about 15 minutes, STEPS="R"
 #   R2. T-Qwen4, repacked, a prompt of 4096 tokens, and generated tokens behind one of that length: allz, and ally (denormal numbers count as zero in the attention, too: attention.patch); about 5 minutes, STEPS="R2"
+#   R3. ordinary text of 4096 tokens and 64 single tokens behind it, T-Qwen4 and an ordinary model (Qwen3-4B, 2048 tokens): the attention's denormal numbers as they are (gzp) and as zero (gyp), with the time of FLASH_ATTN_EXT;
+#      about 10 minutes, STEPS="R3"
+#   OLD. a processor without AVX2: T-Qwen4, repacked: 16 tokens of a prompt and 4 generated ones with base (minutes: there are no kernels for it) and with old, then old with 512 and 64 and one or two threads a core, and where its time
+#      goes; about 15 minutes, STEPS="OLD"
 #   T. how many threads to take where there are two kinds of cores: T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones from one thread a large core to all hardware threads, alone on the machine and beside two
 #      programs that keep two processors busy: base and all, the threads waiting awake for each other (GOMP_SPINCOUNT=300000); about 10 minutes, STEPS="T"
 #   N. the number of threads that base and thr choose by themselves, and T-Qwen4 with it; about 5 minutes, STEPS="N"
@@ -74,6 +79,7 @@ SHA_block=51589542f5aefb954258bfeb0f76c9147f4a5e50
 SHA_all=ded7796581e40260c7506dbc4fcd5b266abdcbaf
 SHA_q8=4e575c48ed5049df9506e1c85fa5f25cdb75c727
 SHA_thr=488031763379e4dad7dfa3c8ab41a2c9db2b262b
+SHA_old=b41d843a359fa2e297172276cf467d74b43f6a76
 SHA_d0=e080f41c663ade27c406ffb65e19f8057ef53319
 SHA_dp=0643878b3b879b2c1d1293b270c6aca330d0c20f
 SHA_dc=91d3716c0e039555566e395db5f7cb7fb44a133c
@@ -147,6 +153,9 @@ tree() {  # <name>
         gz)   v=SHA_base ps="denormals.patch" ;;
         allz) v=SHA_all ps="denormals.patch" ;;
         ally) v=SHA_all ps="denormals.patch attention.patch" ;;
+        gzp)  v=SHA_base ps="denormals.patch prof.patch" ;;
+        oldp) v=SHA_old ps="prof.patch" ;;
+        gyp)  v=SHA_base ps="denormals.patch attention.patch prof.patch" ;;
     esac
     # shellcheck disable=SC2086
     make_tree "$1" "$REPO" "${!v}" $ps
@@ -181,6 +190,8 @@ has A && want="$want f0 f1 fx"
 has Z && want="$want dz"
 has R && want="$want gz all allz allp"
 has R2 && want="$want allz ally"
+has R3 && want="$want gzp gyp"
+has OLD && want="$want old oldp"
 has G && want="$want bar own"
 has X && want="$want noomp bar own"
 has N && want="$want thr"
@@ -188,7 +199,7 @@ has Y && want="$want wait noomp"
 has H && want="$want allp"
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
     tree $n || finish
-    if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench $(has R && echo llama-results) || finish; elif [ $n = base ]; then build base ggml || finish; elif [ $n = thr ]; then build thr llama-bench || finish; elif [ $n = dc ] && has I; then build dc ggml test-fork-repack test-cpu-delta-net-cells llama-server llama-results || finish; elif [ $n = f1 ]; then build f1 ggml test-fork-repack test-mul-mat-float llama-results || finish; elif [ $n = n0 ] && [ -z "$FAKE_BENCH" ]; then build n0 ggml test-fork-repack llama-bench || finish; else build $n ggml test-fork-repack || finish; fi
+    if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench $({ has R || has R3; } && echo llama-results) || finish; elif [ $n = base ]; then build base ggml || finish; elif [ $n = thr ]; then build thr llama-bench || finish; elif [ $n = dc ] && has I; then build dc ggml test-fork-repack test-cpu-delta-net-cells llama-server llama-results || finish; elif [ $n = f1 ]; then build f1 ggml test-fork-repack test-mul-mat-float llama-results || finish; elif [ $n = n0 ] && [ -z "$FAKE_BENCH" ]; then build n0 ggml test-fork-repack llama-bench || finish; else build $n ggml test-fork-repack || finish; fi
 done
 BENCH=${FAKE_BENCH:-$W/base/build/bin/llama-bench} BENCH_N=${FAKE_BENCH:-$W/n0/build/bin/llama-bench}
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
@@ -198,6 +209,10 @@ for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
     b=$BENCH; case $n in n0|nc) b=$BENCH_N ;; esac
     [ -n "$FAKE_BENCH" ] || case "$(LD_LIBRARY_PATH="$W/$n/build/bin" ldd "$b" 2>&1)" in *"$W/$n/build/bin/libggml-cpu.so"*) ;; *) bad "llama-bench does not load the library of $n" ;; esac
 done
+if has R3 && [ -z "$MODEL_8" ] && [ -z "$FAKE_BENCH" ]; then
+    MODEL_8=$W/Qwen3-4B-Q8_0.gguf
+    [ -s "$MODEL_8" ] || timeout 900 curl -sfL -o "$MODEL_8" "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/bc640142c66e1fdd12af0bd68f40445458f3869b/Qwen3-4B-Q8_0.gguf" || { bad "no Qwen3-4B-Q8_0.gguf"; rm -f "$MODEL_8"; }
+fi
 if { has Q || has O; } && [ -z "$MODEL_8" ]; then
     for q in Q8_0 Q5_0; do [ -s "$W/Qwen3-4B-$q.gguf" ] || timeout 900 curl -sfL -o "$W/Qwen3-4B-$q.gguf" "https://huggingface.co/Qwen/Qwen3-4B-GGUF/resolve/bc640142c66e1fdd12af0bd68f40445458f3869b/Qwen3-4B-$q.gguf" || { bad "no Qwen3-4B-$q.gguf"; rm -f "$W/Qwen3-4B-$q.gguf"; }; done
     MODEL_8=$W/Qwen3-4B-Q8_0.gguf MODEL_5=$W/Qwen3-4B-Q5_0.gguf
@@ -522,6 +537,40 @@ step_R2() {
     table R2p allz ally
     table R2t allz ally
 }
+step_R3() {
+    local r x m len n
+    log ""; log "== R3. ordinary text: a long prompt and 64 single tokens behind it, denormal numbers in FLASH_ATTN_EXT as they are (gzp) and as zero (gyp)"
+    [ -z "$FAKE_BENCH" ] || return 0
+    cat "$W/base/README.md" "$W/base/CONTRIBUTING.md" "$W/base/tools/server/README.md" | head -c 40000 > "$OUT/logs/text_long.txt"
+    g++ -std=c++17 -O2 -Wno-deprecated-declarations -I"$W/base/include" -I"$W/base/ggml/include" -I"$W/base/common" -I"$W/base/vendor" "$HERE/prompt.cpp" -o "$W/prompt" -L"$W/base/build/bin" -Wl,-rpath,"$W/base/build/bin" -lllama-common -lllama -lggml -lggml-base 2> "$OUT/logs/prompt_build.log" ||
+        { bad "prompt.cpp: $(grep -m 1 error "$OUT/logs/prompt_build.log" | cut -c1-200)"; return; }
+    for m in ${R3_MODELS:-T-Qwen4 Qwen3-4B}; do
+        case $m in T-Qwen4) len=4096; set -- "$MODEL" ${PLE:+--ple "$PLE"} ;; Qwen3-4B) len=2048; set -- "$MODEL_8" ;; *) len=2048; set -- "$m" ;; esac
+        [ -s "$1" ] || { log "no file for $m"; continue; }
+        # the first round without single tokens, so that the time of the operation in the prompt is known by itself
+        for r in 0 1 2 3; do for x in $(order "$r" gzp gyp); do
+            late && continue
+            n=$([ "$r" = 0 ] && echo 0 || echo 64)
+            LENGTH=$len PIECES=1 ROUNDS=1 SINGLE=$n GGML_FORK_PROF=1 LD_LIBRARY_PATH="$W/$x/build/bin" timeout 280 "$W/prompt" -m "$@" -ngl 0 -t "$ONE" -tb "$ONE" -f "$OUT/logs/text_long.txt" -o none 2> "$OUT/logs/r3_${m##*/}_$x.$r.txt" < /dev/null > "$OUT/logs/r3_out.txt" || bad "step R3: $m with $x: $(tail -n 1 "$OUT/logs/r3_${m##*/}_$x.$r.txt" | cut -c1-200)"
+            log "${m##*/} $x, $len tokens and $n single ones: $(tr '\n' ' ' < "$OUT/logs/r3_out.txt")| $(grep "op FLASH_ATTN_EXT" "$OUT/logs/r3_${m##*/}_$x.$r.txt" | tr -s ' ' | cut -d' ' -f3-) | $(grep "denormal numbers in thread 0: FLASH" "$OUT/logs/r3_${m##*/}_$x.$r.txt" | tr -s ' ' | cut -d' ' -f9-)"
+        done; done
+    done
+}
+step_OLD() {
+    local r x th
+    log ""; log "== OLD. T-Qwen4, repacked, on a processor without AVX2: tokens a second"
+    grep -m1 -q -w avx2 /proc/cpuinfo && log "(this processor has AVX2: base takes its kernels)"
+    LONGEST=600
+    for x in base old; do turn OLDs 0 "$x" "$CORES" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 16 -n 4 -ub 512 -r 1 --no-warmup; done
+    table OLDs base old
+    for r in $(rounds 3); do turn OLD "$r" old "$TWO" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done
+    table OLD old
+    for x in "-p 512 -n 0" "-p 0 -n 32"; do
+        # shellcheck disable=SC2086
+        GGML_FORK_PROF=1 LD_LIBRARY_PATH="$W/oldp/build/bin" timeout 600 "$BENCH" -m "$MODEL" -ngl 0 -t "$CORES" ${PLE:+--ple "$PLE"} --repack 1 $x -ub 512 -r 1 -o csv 2> "$OUT/logs/old_${x// /_}.txt" > /dev/null < /dev/null || bad "step OLD, profile with $x"
+        log "where the time goes, $x:"; grep "FORK_PROF op" "$OUT/logs/old_${x// /_}.txt" | head -n 16 | tr -s ' ' | cut -d' ' -f3- | tee -a "$T"
+    done
+}
 step_Z() {
     local th r f l=$W/dz/build/bin
     log ""; log "== Z. T-Qwen4, repacked, a prompt of 512 tokens: where the time of GATED_DELTA_NET goes in the model"
@@ -637,7 +686,7 @@ for s in $STEPS; do
     late && break
     : > "$OUT/logs/turns_$s.txt"
     case $s in
-        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F|Z|R|R2) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F|Z|R|R2|R3|OLD) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q|J|O) step_$s ;;
         M|S|A) step_$s ;;
         *) bad "no step $s" ;;
