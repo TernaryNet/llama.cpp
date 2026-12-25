@@ -4992,14 +4992,15 @@ static bool is_grown(const struct ggml_tensor * cur) {
 // kernels that take one row after the other. Times faster on a Golden Cove server core with 2, 3, 4 and 8 columns: Q8_0 0.98, 1.29,
 // 1.54, 2.26 with AVX-512, 0.71, 0.98, 1.21, 1.77 with AVX-VNNI, 0.63, 0.83, 0.92, 1.17 with AVX2; Q5_0 from three on at least 1.46.
 // On Arm with the matrix instruction (the lowest of Neoverse N2 and V3): Q8_0 0.79, 1.41, 1.24, 1.70, Q5_0 1.26, 1.64, 2.16, 3.28;
-// without it (Apple M1): Q8_0 0.61, 0.73, 1.01, 1.25, Q5_0 1.45, 1.91, 2.30, 3.21. Experts, 8 of 64 a token, with 8, 16 and 64 tokens:
-// Q8_0 0.95, 1.31, 2.61, Q5_0 1.06, 1.42, 3.22; without it Q8_0 0.73, 0.93, 1.62, Q5_0 1.00, 1.20, 2.82
+// without it (Apple M1): Q8_0 0.61, 0.73, 1.01, 1.25, Q5_0 1.45, 1.91, 2.30, 3.21. Where 48 threads (Neoverse V2) read a large weight
+// from memory, Q8_0 gets 0.84 with 4 columns and 1.29 with 8, so it starts above 4. Experts, 8 of 64 a token, with 8, 16 and 64
+// tokens: Q8_0 0.95, 1.31, 2.61, Q5_0 1.06, 1.42, 3.22; without it Q8_0 0.73, 0.93, 1.62, Q5_0 1.00, 1.20, 2.82
 static constexpr int64_t plain_columns(ggml_type type) {
 #if defined(GGML_FORK_REPACK_512)
     GGML_UNUSED(type);
     return 3;
 #elif defined(GGML_FORK_REPACK_MMLA)
-    return type == GGML_TYPE_Q8_0 ? 3 : 2;
+    return type == GGML_TYPE_Q8_0 ? 5 : 2;
 #elif defined(GGML_FORK_REPACK_NEON)
     return type == GGML_TYPE_Q8_0 ? 8 : 2;
 #elif defined(__AVXVNNI__)
