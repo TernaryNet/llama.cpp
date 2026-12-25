@@ -1,0 +1,15 @@
+The lighthouse stood on the last rock before the open sea. Every evening the keeper climbed the two hundred and twelve steps, wiped the salt from the panes and lit the lamp. One night in October he found a bottle between the stones, and in it a letter that somebody had written forty years before.
+
+```python
+def merge(a, b):
+    out, i, j = [], 0, 0
+    while i < len(a) and j < len(b):
+        if a[i] <= b[j]:
+            out.append(a[i]); i += 1
+        else:
+            out.append(b[j]); j += 1
+    return out + a[i:] + b[j:]
+```
+
+太阳光看起来是白色的，其实由许多种颜色组成。蓝光的波长短，更容易被空气分子散射，所以天空是蓝色的。日落时光线穿过更厚的大气层，蓝光大多散射掉了，剩下的是红色和橙色。
+Маяк стоял на последней скале перед открытым морем. Каждый вечер смотритель поднимался по ступеням и зажигал лампу.

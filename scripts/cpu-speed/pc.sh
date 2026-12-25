@@ -18,6 +18,8 @@
 #   bar    rows with prof.patch and barrier.patch: the kind of barrier from the environment; own: rows with prof.patch, built without OpenMP; allp: all with prof.patch
 #   noomp  base, built without OpenMP: the threads are ggml's own
 #   wait   base with barrier.patch
+#   d0     qwen4 with the two branches that change GATED_DELTA_NET already (e080f41c6); dp: cpu-delta-net-parts 0643878b3, the threads share out the rows of a head; dc: cpu-delta-net-cells 91d3716c0, dp, and the new states
+#          go straight into the memory cells
 #   thr    qwen4-default-threads 488031763: the number of threads that the programs choose by themselves
 # Steps:
 #   K. T-Qwen4, repacked: 48 generated tokens with 1 thread up to all hardware threads: rows, ask
@@ -36,6 +38,9 @@
 #      half the processors only, as in many containers (with systemd and the right to set that limit), and the processor time after an answer (with the server that draft.sh has built); about 25 minutes, STEPS="Y"
 #   V. how the threads wait, T-Qwen4, repacked: base as it is, with GOMP_SPINCOUNT=300000 ("spin"), and built without OpenMP (noomp): one thread a large core and one a hardware thread, alone and beside two programs that keep
 #      two processors busy, then twice as many threads as processors; a run that takes more than 100 seconds is stopped and has no figure; about 25 minutes, STEPS="V"
+#   E. T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones: d0, dp, dc; about 10 minutes, STEPS="E"
+#   I. the same bits: d0 and dc with T-Qwen4, the logits of a text in batches of 512 and of 1, talks with a server that drafts, throws drafts away, saves its state and reads it back (session.py), and tokens that are decoded
+#      and removed again (rollback.cpp); about 10 minutes and 1 GB of disk, STEPS="I"
 #   T. how many threads to take where there are two kinds of cores: T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones from one thread a large core to all hardware threads, alone on the machine and beside two
 #      programs that keep two processors busy: base and all, the threads waiting awake for each other (GOMP_SPINCOUNT=300000); about 10 minutes, STEPS="T"
 #   N. the number of threads that base and thr choose by themselves, and T-Qwen4 with it; about 5 minutes, STEPS="N"
@@ -53,6 +58,9 @@ SHA_block=51589542f5aefb954258bfeb0f76c9147f4a5e50
 SHA_all=ded7796581e40260c7506dbc4fcd5b266abdcbaf
 SHA_q8=4e575c48ed5049df9506e1c85fa5f25cdb75c727
 SHA_thr=488031763379e4dad7dfa3c8ab41a2c9db2b262b
+SHA_d0=e080f41c663ade27c406ffb65e19f8057ef53319
+SHA_dp=0643878b3b879b2c1d1293b270c6aca330d0c20f
+SHA_dc=91d3716c0e039555566e395db5f7cb7fb44a133c
 HERE=$(cd "$(dirname "$0")" && pwd)
 if [ -z "${STEPS:-}" ]; then STEPS="K B C Q D"; ! grep -q GenuineIntel /proc/cpuinfo || STEPS="B C D Q"; fi
 MODEL=${MODEL:-} PLE=${PLE:-} MODEL_8=${MODEL_8:-} MODEL_5=${MODEL_5:-} QUICK=${QUICK:-0} FAKE_BENCH=${FAKE_BENCH:-}
@@ -139,6 +147,8 @@ has L && want="$want far"
 has W && want="$want all noomp"
 has T && want="$want all"
 has V && want="$want noomp"
+has E && want="$want d0 dp dc"
+has I && want="$want d0 dc"
 has G && want="$want bar own"
 has X && want="$want noomp bar own"
 has N && want="$want thr"
@@ -146,7 +156,7 @@ has Y && want="$want wait noomp"
 has H && want="$want allp"
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
     tree $n || finish
-    if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench || finish; elif [ $n = base ]; then build base ggml || finish; elif [ $n = thr ]; then build thr llama-bench || finish; else build $n ggml test-fork-repack || finish; fi
+    if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench || finish; elif [ $n = base ]; then build base ggml || finish; elif [ $n = thr ]; then build thr llama-bench || finish; elif [ $n = dc ] && has I; then build dc ggml test-fork-repack test-cpu-delta-net-cells llama-server llama-results || finish; else build $n ggml test-fork-repack || finish; fi
 done
 BENCH=${FAKE_BENCH:-$W/base/build/bin/llama-bench}
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
@@ -372,6 +382,42 @@ step_V() {
     table V3 $names
     LONGEST=280
 }
+step_E() {
+    local r x
+    log ""; log "== E. T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones, GATED_DELTA_NET: tokens a second"
+    for r in $(rounds 8); do for x in $(order "$r" d0 dp dc); do turn E "$r" "$x" "$TWO" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
+    table E d0 dp dc
+}
+step_I() {
+    local ub k f=$HERE/text.txt b=$W/dc/build/bin
+    log ""; log "== I. the same bits, d0 and dc"
+    log "test-cpu-delta-net-cells: $("$b/test-cpu-delta-net-cells" 2> /dev/null | tail -n 1)"
+    for ub in 512 1; do
+        for k in d0 dc; do
+            LD_LIBRARY_PATH="$W/$k/build/bin" timeout 600 "$b/llama-results" -m "$MODEL" ${PLE:+--ple "$PLE"} -ngl 0 -t "$ONE" -tb "$ONE" -c 1024 -b 512 -ub $ub -f "$f" -o "$W/logits_$k" > "$OUT/logs/results_$k.$ub.log" 2>&1 < /dev/null || bad "llama-results, $k, -ub $ub: $(tail -n 1 "$OUT/logs/results_$k.$ub.log" | cut -c1-200)"
+        done
+        if cmp "$W/logits_d0" "$W/logits_dc"; then log "logits in batches of $ub: the same $(stat -c %s "$W/logits_dc") bytes"; else bad "the logits in batches of $ub differ"; fi
+        rm -f "$W/logits_d0" "$W/logits_dc"
+    done
+    mkdir -p "$W/states"
+    for k in d0 dc off; do
+        # off: dc without its fusions
+        GGML_CPU_DISABLE_FUSION=$([ $k = off ] && echo 1 || echo 0) LD_LIBRARY_PATH="$W/$([ $k = d0 ] && echo d0 || echo dc)/build/bin" python3 -B "$HERE/session.py" "$b/llama-server" 18092 "$OUT/logs/session_$k.json" "$W/states" -- \
+            -m "$MODEL" ${PLE:+--ple "$PLE"} -ngl 0 -t "$ONE" -tb "$ONE" -c 4096 --spec-type draft-mtp --spec-draft-n-max 2 2>&1 | tee -a "$T"
+        [ "${PIPESTATUS[0]}" = 0 ] || bad "session with $k"
+    done
+    for k in dc off; do
+        log "d0 and $k:"; python3 -B "$HERE/session.py" --compare "$OUT/logs/session_d0.json" "$OUT/logs/session_$k.json" 2>&1 | tee -a "$T"
+        [ "${PIPESTATUS[0]}" = 0 ] || bad "d0 and $k do not give the same talks"
+    done
+    g++ -std=c++17 -O2 -Wno-deprecated-declarations -I"$W/dc/include" -I"$W/dc/ggml/include" -I"$W/dc/common" -I"$W/dc/vendor" "$HERE/rollback.cpp" -o "$W/rollback" -L"$b" -Wl,-rpath,"$b" -lllama-common -lllama -lggml -lggml-base 2> "$OUT/logs/rollback_build.log" ||
+        { bad "rollback.cpp: $(grep -m 1 error "$OUT/logs/rollback_build.log" | cut -c1-200)"; return; }
+    for k in d0 dc; do
+        log "removed tokens, $k"
+        LD_LIBRARY_PATH="$W/$k/build/bin" timeout 900 "$W/rollback" -m "$MODEL" ${PLE:+--ple "$PLE"} -ngl 0 -t "$ONE" -tb "$ONE" -f "$f" -o none 2> "$OUT/logs/rollback_$k.log" < /dev/null | tee -a "$T"
+        [ "${PIPESTATUS[0]}" = 0 ] || bad "removed tokens leave a trace with $k, or: $(tail -n 1 "$OUT/logs/rollback_$k.log" | cut -c1-200)"
+    done
+}
 step_T() {
     local r x a b th
     th=$( { echo "$ONE"; seq $((ONE + 4)) 4 "$CORES"; echo "$CORES"; echo "$NP"; } | awk -v n="$NP" '$1 <= n' | sort -un | paste -sd,)
@@ -423,7 +469,7 @@ for s in $STEPS; do
     late && break
     : > "$OUT/logs/turns_$s.txt"
     case $s in
-        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q) step_Q ;;
         M) step_M ;;
         *) bad "no step $s" ;;
