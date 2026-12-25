@@ -76,6 +76,12 @@ def cores_to_use():
     return use
 
 
+def two_kinds():
+    """A processor with large and small cores. Since GCC 14, OpenMP's library lets the threads sleep at every barrier there,
+    thousands of times for a token; with GOMP_SPINCOUNT they wait awake, as on all other processors."""
+    return LINUX and bool(text_of("/sys/devices/cpu_core/cpus").strip()) and bool(text_of("/sys/devices/cpu_atom/cpus").strip())
+
+
 def processor():
     """(name without the maker's, family as in the estimator's hardware.json)"""
     if not LINUX:
@@ -520,7 +526,7 @@ class Runner:
         self.out, self.who, self.hidden, self.source, self.tools = out, who, hidden, source, tools
         os.makedirs(os.path.join(out, "logs"), exist_ok=True)
         self.path = os.path.join(out, "measured.jsonl")
-        self.child = None
+        self.child, self.awake = None, two_kinds()
         self.mend(self.path)
         self.mend(os.path.join(out, "state.jsonl"))
         self.keys = {self.key(json.loads(x)) for x in text_of(self.path).splitlines()}
@@ -574,6 +580,8 @@ class Runner:
         elif r.get("experts") or not on_card:
             out["cpu"], out["threads"] = self.who["id"], threads
         out["machine"] = self.who["id"]
+        if self.awake and "cpu" in out:
+            out["awake"] = True
         if r.get("ub") == 512:
             r.pop("ub")
         commit = r.pop("commit", "")
@@ -621,7 +629,8 @@ class Runner:
             with open(log + ".out", "wb") as fo, open(log + ".err", "wb") as fe:
                 fo.write((self.clean(shlex.join(cmd)) + "\n").encode())
                 memory = CardMemory(self.who["cards"]) if self.who["card"] else None
-                p = self.child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+                env = dict(os.environ, GOMP_SPINCOUNT=os.environ.get("GOMP_SPINCOUNT", "300000")) if self.awake else None
+                p = self.child = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, env=env)
                 if ssd:
                     threading.Thread(target=watch, daemon=True).start()
                 late = [False]
