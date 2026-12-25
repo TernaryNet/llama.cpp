@@ -12779,6 +12779,23 @@ static void ggml_gated_delta_net_tokens(
 }
 #endif // GGML_GATED_DELTA_NET_BLOCKS
 
+// fork: While one of these is alive, numbers below 1.2e-38 (denormal numbers) count as zero in this thread, on x86-64.
+// The gate of a head that forgets quickly, exp(-A*softplus(x)) with an A of up to 16, can be 1e-30 and less, and its products
+// with the state are denormal then. A vector with such a number costs an Intel core 120 clock cycles in place of half a one, so
+// that head takes several times as long as the others, and all threads wait for it. The products are added to numbers of
+// ordinary size, where zero gives the same sum; a state that nothing is added to ends at zero a little earlier.
+struct ggml_denormals_as_zero {
+#if defined(__x86_64__) || defined(_M_X64)
+    const unsigned int csr = _mm_getcsr();
+    ggml_denormals_as_zero()  { _mm_setcsr(csr | 0x8040); }  // flush to zero (results) and denormals are zero (operands): every 64-bit processor has both
+    ~ggml_denormals_as_zero() { _mm_setcsr(csr); }
+#else
+    ggml_denormals_as_zero() {}
+#endif
+    ggml_denormals_as_zero(const ggml_denormals_as_zero &) = delete;
+    ggml_denormals_as_zero & operator=(const ggml_denormals_as_zero &) = delete;
+};
+
 // Where the tokens of a head are: token t at the pointer plus t times the stride.
 struct ggml_gated_delta_net_src {
     const char * k;    size_t nbk;
@@ -12916,6 +12933,8 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     GGML_TENSOR_LOCALS(size_t,  nbb, src_beta, nb);
 
     const bool kda = (neg0 == S_v);
+
+    const ggml_denormals_as_zero quick;
 
     // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
     const int64_t K = ggml_get_op_params_i32(dst, 0);
