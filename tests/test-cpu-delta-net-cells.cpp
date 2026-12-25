@@ -8,7 +8,6 @@
 // memory of the result holds a pattern; where the pattern is still there behind the outputs, the step was taken. It must have been,
 // except
 //   - with GGML_CPU_DISABLE_FUSION=1 (never then, and everything must be right all the same)
-//   - with tokens to replay
 //   - in the forms from FORM_FIRST_BROKEN on: each breaks one condition
 // The cells around the target must keep their bytes. The numbers of threads give every kind of share: some heads, one head, and parts
 // of one.
@@ -348,7 +347,7 @@ static void test(const shape & s, int f, const std::vector<int> & threads) {
         const std::string th = " (" + std::to_string(nth) + " threads)";
         check(r.cells == ref.cells, "other cells" + th);
         check(r.seen  == ref.seen,  "other outputs" + th);
-        check(r.one_step == (f < FORM_FIRST_BROKEN && s.P == 0 && !fusion_off), (r.one_step ? "one step" : "not one step") + th);
+        check(r.one_step == (f < FORM_FIRST_BROKEN && !fusion_off), (r.one_step ? "one step" : "not one step") + th);
         n_step += r.one_step;
     }
 
