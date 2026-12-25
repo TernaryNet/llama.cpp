@@ -88,10 +88,10 @@ def main():
     if speed:
         kinds = ("prompt", "answer", "text", "text answer")
         print("\ntokens per second without timers, each round")
-        print(f"{'way':16s}" + "".join(f"{k:>27s}" for k in kinds))
+        print(f"{'way':20s}" + "".join(f"{k:>27s}" for k in kinds))
         order = ["before", "step1.rows", "step2.unpack", "step3.tiles", "default"]
         for way in sorted(speed, key=lambda w: (order.index(w) if w in order else len(order), w)):
-            print(f"{way:16s}" + "".join(f"{' / '.join(f'{v:.1f}' for v in speed[way][k]):>27s}" for k in kinds))
+            print(f"{way:20s}" + "".join(f"{' / '.join(f'{v:.1f}' for v in speed[way][k]):>27s}" for k in kinds))
     # one run with several lengths of the prompt, or sizes of the batch: columns.<way>.<round>.txt, batch.<way>.<round>.txt
     for kind, head in (("columns", "test"), ("batch", "n_ubatch")):
         seen = collections.defaultdict(lambda: collections.defaultdict(list))
@@ -150,7 +150,7 @@ def main():
             for line in text.splitlines():
                 m = re.match(r"ggml_vulkan: pipeline stats for (.+):$", line)
                 shader = m[1] if m else shader
-                m = re.match(r"ggml_vulkan: +Register Count: (\d+)", line)
+                m = re.match(r"ggml_vulkan: +(?:Register Count|VGPRs): (\d+)", line)
                 if m:
                     found[shader].add(int(m[1]))
             if found:

@@ -107,7 +107,7 @@ ways[s11.direct]="GGML_VK_FORK_DIRECT=1"
 all=${ways[s11.direct]}
 for name in "${!ways[@]}"; do echo "$name ${ways[$name]}"; done | sort | tee "$OUT/steps.txt"
 
-bench=("$BIN/llama-bench" -m "$model" --ple "$second" -ot per_layer_token_embd=CPU -ngl 99 -fa on)
+bench=("$BIN/llama-bench" -m "$model" --ple "$second" -ot per_layer_token_embd=CPU -ngl 99 -fa on --repack 0)
 # llama-bench reads random tokens, fork-model-check a text
 speed() {
     local line name length text

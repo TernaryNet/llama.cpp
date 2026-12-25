@@ -123,7 +123,7 @@ declare -A ways=(
     [step4.merges]="$packed $new"
     [step5.direct]="$packed $new GGML_VK_FORK_DIRECT=1"
 )
-bench=("$BIN/llama-bench" -m "$model" --ple "$second" -ot per_layer_token_embd=CPU -ngl 99 -fa on -r 5)
+bench=("$BIN/llama-bench" -m "$model" --ple "$second" -ot per_layer_token_embd=CPU -ngl 99 -fa on --repack 0 -r 5)
 speed() {
     for w in before step1.rows step2.wide step3.experts step4.merges step5.direct; do
         step "text.$w.$1" 120 env ${ways[$w]} "$BIN/fork-model-check" speed "$model" "$second"

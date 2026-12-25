@@ -49,9 +49,9 @@ finish() {
 
 packages() {
     export DEBIAN_FRONTEND=noninteractive
-    # the X11 and GL libraries are for NVIDIA's Vulkan driver, which links to them
+    # the X11 and GL libraries are for NVIDIA's Vulkan driver, which links to them; Mesa's has AMD's and Intel's cards
     apt-get update && apt-get install -y --no-install-recommends \
-        ca-certificates cmake curl g++ git libegl1 libgl1 libvulkan1 libx11-6 libxext6 ninja-build python3 vulkan-tools xz-utils
+        ca-certificates cmake curl g++ git libegl1 libgl1 libvulkan1 libx11-6 libxext6 mesa-vulkan-drivers ninja-build python3 vulkan-tools xz-utils
 }
 sdk() {
     # glslc of the distribution is too old for some of the shaders
@@ -104,7 +104,7 @@ export FORK_SDK
 step configure 300 configure || finish
 step build 3000 cmake --build build-vulkan -j "$JOBS" --target \
     test-fork-decode test-backend-ops fork-gpu-speed fork-model-check llama-bench || finish
-# scripts/fork-vulkan-steps.sh wants only the programs
+# the scripts beside this one want only the programs
 [ -z "${FORK_ONLY_SETUP:-}" ] || finish
 
 model=${FORK_MODEL:-$PWD/build-vulkan/small-00001-of-00002.gguf}
@@ -272,7 +272,7 @@ declare -A ways=(
     [fast-prompt]="$fastest_prompt"
     [fast-answer]="$fastest_answer"
 )
-bench=("$BIN/llama-bench" -m "$model" --ple "$second" -ot per_layer_token_embd=CPU -ngl 99 -fa on)
+bench=("$BIN/llama-bench" -m "$model" --ple "$second" -ot per_layer_token_embd=CPU -ngl 99 -fa on --repack 0)
 prompt=(-p 512 -n 0 -r 5) answer=(-p 0 -n 128 -r 5)
 if [ -n "$QUICK" ]; then
     prompt=(-p 64 -n 0 -r 1) answer=(-p 0 -n 2 -r 1)

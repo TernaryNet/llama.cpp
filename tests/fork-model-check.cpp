@@ -5,7 +5,7 @@
 //   fork-model-check save <reference> <model> [<second file>]    the CPU reads a few prompts and answers each one, always with
 //                                                                the most likely token (96 of them, or FORK_ANSWER)
 //   fork-model-check compare <reference> <model> [<second file>] the GPU reads the same tokens in the same batches, then
-//                                                                answers on its own
+//                                                                answers on its own. FORK_REPACK=1: with the weights repacked
 //   fork-model-check speed <model> [<second file>]               the time that the GPU takes to read the first 512 tokens of
 //                                                                the longest prompt (FORK_PROMPT) and to answer (FORK_ANSWER)
 //   fork-model-check experts <model> [<second file>]             how many columns the experts get in such a prompt, and in one
@@ -119,7 +119,7 @@ struct session {
         mparams.tensor_buft_overrides = overrides;
         mparams.n_gpu_layers          = gpu ? 99 : 0;
         // the CPU reads the weights from the file as they are, which takes no memory of its own
-        mparams.use_extra_bufts       = false;
+        mparams.use_extra_bufts       = gpu && setting("FORK_REPACK", 0) != 0;
         if (!gpu) {
             mparams.devices = &no_device;
         }
