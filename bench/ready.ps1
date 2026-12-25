@@ -1,10 +1,11 @@
 # ready.ps1 <build>: ./src (a branch with its ready pull requests merged) with MSVC's own compiler: the server and the tests, native or for a kind of processor
 param([string] $build)
-$tests = 'test-fork-repack', 'test-fork-vec-dot', 'test-inkling-fuse', 'test-inkling-cpu-ops', 'test-cpu-ops-exact', 'test-cpu-fusion', 'test-mul-mat-float', 'test-cpu-conv-step', 'test-cpu-delta-net-cells', 'test-llama-archs', 'test-arg-parser', 'test-backend-ops'
+$tests = 'test-fork-repack', 'test-fork-vec-dot', 'test-inkling-fuse', 'test-inkling-cpu-ops', 'test-cpu-ops-exact', 'test-cpu-fusion', 'test-mul-mat-float', 'test-cpu-conv-step', 'test-cpu-delta-net-cells', 'test-llama-archs', 'test-arg-parser', 'test-barrier', 'test-backend-ops'
 $tests = @($tests | Where-Object { Test-Path "src/tests/$_.cpp" })
-$on = @{ native = ''; avx512 = 'SSE42 AVX AVX2 FMA F16C BMI2 AVX512 AVX512_VBMI AVX512_VNNI'; avxvnni = 'SSE42 AVX AVX2 FMA F16C BMI2 AVX_VNNI'; avx2 = 'SSE42 AVX AVX2 FMA F16C BMI2'; avx = 'SSE42 AVX'; sse42 = 'SSE42' }[$build]
-$f = @("-DGGML_NATIVE=$(if ($build -eq 'native') { 'ON' } else { 'OFF' })")
-if ($build -ne 'native') { foreach ($x in 'SSE42', 'AVX', 'AVX2', 'FMA', 'F16C', 'BMI2', 'AVX512', 'AVX512_VBMI', 'AVX512_VNNI', 'AVX_VNNI') { $f += "-DGGML_$x=$(if ($on.Split(' ') -contains $x) { 'ON' } else { 'OFF' })" } }
+$on = @{ native = ''; noomp = ''; avx512 = 'SSE42 AVX AVX2 FMA F16C BMI2 AVX512 AVX512_VBMI AVX512_VNNI'; avxvnni = 'SSE42 AVX AVX2 FMA F16C BMI2 AVX_VNNI'; avx2 = 'SSE42 AVX AVX2 FMA F16C BMI2'; avx = 'SSE42 AVX'; sse42 = 'SSE42' }[$build]
+$own = $build -in 'native', 'noomp'
+$f = @("-DGGML_NATIVE=$(if ($own) { 'ON' } else { 'OFF' })", "-DGGML_OPENMP=$(if ($build -eq 'noomp') { 'OFF' } else { 'ON' })")
+if (-not $own) { foreach ($x in 'SSE42', 'AVX', 'AVX2', 'FMA', 'F16C', 'BMI2', 'AVX512', 'AVX512_VBMI', 'AVX512_VNNI', 'AVX_VNNI') { $f += "-DGGML_$x=$(if ($on.Split(' ') -contains $x) { 'ON' } else { 'OFF' })" } }
 $n = [int] $env:NUMBER_OF_PROCESSORS
 $p = (Get-CimInstance Win32_Processor).Name.Trim()
 Write-Output "$(git -C src log -1 --format='%h %s'), $build, $p, $n hardware threads"
