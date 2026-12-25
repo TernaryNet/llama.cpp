@@ -2819,6 +2819,8 @@ static void test_flash_attn_empty(bool f16, bool rows, int64_t H, int64_t Hkv, i
         check(g.run(out, nth).size() == (size_t) (D*H*N*B), format("flash_attn %s%s heads=%d/%d tokens=%d cells=%d streams=%d threads=%d: an empty node",
                 ggml_type_name(type), rows ? " kv_rows" : "", (int) H, (int) Hkv, (int) N, (int) NKV, (int) B, nth));
     }
+}
+
 // The weights of the softmax one by one: every score, a multiple of 1/512, and every difference of two of them is exact on every
 // build (one element of a row, times powers of two), the values are rows of zeros with a single one, and each output is the sum of
 // a few weights. The largest score comes late, so that the sums before it are scaled, and some scores are below any that counts.
