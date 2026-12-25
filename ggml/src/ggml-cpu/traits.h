@@ -11,6 +11,8 @@ extern "C" {
 // return true if op part of extra "accelerator"
 bool ggml_cpu_extra_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op);
 bool ggml_cpu_extra_work_size(int n_threads, const struct ggml_tensor * op, size_t * size);
+// fork: whether the kernel of this MUL_MAT_ID, "accelerator" or plain, honours ggml_compute_params::keep_skipped
+bool ggml_cpu_extra_keeps_skipped(const struct ggml_tensor * op);
 
 #ifdef __cplusplus
 }
@@ -22,6 +24,8 @@ class tensor_traits {
     virtual ~tensor_traits();
     virtual bool work_size(int n_threads, const struct ggml_tensor * op, size_t & size)        = 0;
     virtual bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) = 0;
+    // fork: whether its MUL_MAT_ID honours ggml_compute_params::keep_skipped
+    virtual bool keeps_skipped() const { return false; }
 };
 
 class extra_buffer_type {
