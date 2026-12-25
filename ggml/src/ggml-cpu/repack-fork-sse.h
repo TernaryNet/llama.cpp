@@ -30,12 +30,36 @@ FORK_X2_I(sad_epu8)
 FORK_X2_I(shuffle_epi8)
 FORK_X2_I(unpacklo_epi16)
 FORK_X2_I(unpackhi_epi16)
+FORK_X2_I(unpacklo_epi32)
+FORK_X2_I(unpackhi_epi32)
+FORK_X2_I(unpacklo_epi64)
+FORK_X2_I(unpackhi_epi64)
 FORK_X2_I(cmpeq_epi8)
+FORK_X2_I(andnot_si128)
+FORK_X2_I(sign_epi8)
+FORK_X2_I(mulhi_epu16)
+FORK_X2_I(packus_epi32)
 #undef FORK_X2_I
+FORK_X2 fork_i256 fork256_abs_epi8(fork_i256 a) { return { _mm_abs_epi8(a.lo), _mm_abs_epi8(a.hi) }; }
 FORK_X2 fork_i256 fork256_slli_epi16(fork_i256 a, int n) { return { _mm_slli_epi16(a.lo, n), _mm_slli_epi16(a.hi, n) }; }
 FORK_X2 fork_i256 fork256_srli_epi16(fork_i256 a, int n) { return { _mm_srli_epi16(a.lo, n), _mm_srli_epi16(a.hi, n) }; }
+FORK_X2 fork_i256 fork256_slli_epi32(fork_i256 a, int n) { return { _mm_slli_epi32(a.lo, n), _mm_slli_epi32(a.hi, n) }; }
+FORK_X2 fork_i256 fork256_srli_epi32(fork_i256 a, int n) { return { _mm_srli_epi32(a.lo, n), _mm_srli_epi32(a.hi, n) }; }
+FORK_X2 fork_i256 fork256_sll_epi32(fork_i256 a, __m128i n) { return { _mm_sll_epi32(a.lo, n), _mm_sll_epi32(a.hi, n) }; }
+FORK_X2 fork_i256 fork256_srl_epi32(fork_i256 a, __m128i n) { return { _mm_srl_epi32(a.lo, n), _mm_srl_epi32(a.hi, n) }; }
 // a count for each half, not for each 64-bit number: all that the section asks for
 FORK_X2 fork_i256 fork256_srlv_epi64(fork_i256 a, fork_i256 n) { return { _mm_srl_epi64(a.lo, n.lo), _mm_srl_epi64(a.hi, n.hi) }; }
+
+template <int K> FORK_X2 fork_i256 fork256_blend_epi16(fork_i256 a, fork_i256 b) { return { _mm_blend_epi16(a.lo, b.lo, K), _mm_blend_epi16(a.hi, b.hi, K) }; }
+template <int K> FORK_X2 fork_i256 fork256_permute2x128_si256(fork_i256 a, fork_i256 b) {
+    static_assert(K == 0x20 || K == 0x31, "no other is used");
+    return K == 0x20 ? fork_i256{ a.lo, b.lo } : fork_i256{ a.hi, b.hi };
+}
+template <int K> FORK_X2 fork_i256 fork256_permute4x64_epi64(fork_i256 a) {
+    static_assert(K == 0xD8, "no other is used");
+    return { _mm_unpacklo_epi64(a.lo, a.hi), _mm_unpackhi_epi64(a.lo, a.hi) };
+}
+FORK_X2 int32_t   fork256_movemask_epi8(fork_i256 a) { return (int32_t) ((uint32_t) _mm_movemask_epi8(a.lo) | (uint32_t) _mm_movemask_epi8(a.hi) << 16); }
 
 FORK_X2 fork_i256 fork256_both(__m128i x) { return { x, x }; }
 FORK_X2 fork_i256 fork256_loadu2_m128i(const __m128i * hi, const __m128i * lo) { return { _mm_loadu_si128(lo), _mm_loadu_si128(hi) }; }
@@ -52,6 +76,7 @@ FORK_X2 fork_f256 fork256_setr_ps(float a, float b, float c, float d, float e, f
 FORK_X2 fork_f256 fork256_load_ps(const float * p) { return { _mm_load_ps(p), _mm_load_ps(p + 4) }; }
 FORK_X2 void      fork256_store_ps(float * p, fork_f256 a) { _mm_store_ps(p, a.lo); _mm_store_ps(p + 4, a.hi); }
 FORK_X2 void      fork256_storeu_ps(float * p, fork_f256 a) { _mm_storeu_ps(p, a.lo); _mm_storeu_ps(p + 4, a.hi); }
+FORK_X2 fork_f256 fork256_mul_ps(fork_f256 a, fork_f256 b) { return { _mm_mul_ps(a.lo, b.lo), _mm_mul_ps(a.hi, b.hi) }; }
 FORK_X2 fork_f256 fork256_sub_ps(fork_f256 a, fork_f256 b) { return { _mm_sub_ps(a.lo, b.lo), _mm_sub_ps(a.hi, b.hi) }; }
 FORK_X2 fork_f256 fork256_castsi256_ps(fork_i256 a) { return { _mm_castsi128_ps(a.lo), _mm_castsi128_ps(a.hi) }; }
 FORK_X2 fork_f256 fork256_permute2f128_ps(fork_f256 a, fork_f256 b, int k) { return k == 0x20 ? fork_f256{ a.lo, b.lo } : fork_f256{ a.hi, b.hi }; }  // 0x20 and 0x31 only
@@ -82,6 +107,11 @@ FORK_X2 void fork256_in_reg(fork_i256 & v) {
 // some compilers have these two as macros
 #undef _mm256_extracti128_si256
 #undef _mm256_permute2f128_ps
+#undef _mm256_permute2x128_si256
+#undef _mm256_permute4x64_epi64
+#undef _mm256_blend_epi16
+#undef _mm256_slli_epi32
+#undef _mm256_srli_epi32
 #define __m256i                        fork_i256
 #define __m256                         fork_f256
 #define _mm256_and_si256               fork256_and_si128
@@ -96,7 +126,24 @@ FORK_X2 void fork256_in_reg(fork_i256 & v) {
 #define _mm256_shuffle_epi8            fork256_shuffle_epi8
 #define _mm256_unpacklo_epi16          fork256_unpacklo_epi16
 #define _mm256_unpackhi_epi16          fork256_unpackhi_epi16
+#define _mm256_unpacklo_epi32          fork256_unpacklo_epi32
+#define _mm256_unpackhi_epi32          fork256_unpackhi_epi32
+#define _mm256_unpacklo_epi64          fork256_unpacklo_epi64
+#define _mm256_unpackhi_epi64          fork256_unpackhi_epi64
 #define _mm256_cmpeq_epi8              fork256_cmpeq_epi8
+#define _mm256_andnot_si256            fork256_andnot_si128
+#define _mm256_sign_epi8               fork256_sign_epi8
+#define _mm256_mulhi_epu16             fork256_mulhi_epu16
+#define _mm256_packus_epi32            fork256_packus_epi32
+#define _mm256_abs_epi8                fork256_abs_epi8
+#define _mm256_slli_epi32              fork256_slli_epi32
+#define _mm256_srli_epi32              fork256_srli_epi32
+#define _mm256_sll_epi32               fork256_sll_epi32
+#define _mm256_srl_epi32               fork256_srl_epi32
+#define _mm256_movemask_epi8           fork256_movemask_epi8
+#define _mm256_blend_epi16(a, b, k)        fork256_blend_epi16<k>(a, b)
+#define _mm256_permute2x128_si256(a, b, k) fork256_permute2x128_si256<k>(a, b)
+#define _mm256_permute4x64_epi64(a, k)     fork256_permute4x64_epi64<k>(a)
 #define _mm256_slli_epi16              fork256_slli_epi16
 #define _mm256_srli_epi16              fork256_srli_epi16
 #define _mm256_srlv_epi64              fork256_srlv_epi64
@@ -120,6 +167,7 @@ FORK_X2 void fork256_in_reg(fork_i256 & v) {
 #define _mm256_load_ps                 fork256_load_ps
 #define _mm256_store_ps                fork256_store_ps
 #define _mm256_storeu_ps               fork256_storeu_ps
+#define _mm256_mul_ps                  fork256_mul_ps
 #define _mm256_sub_ps                  fork256_sub_ps
 #define _mm256_fmadd_ps                fork256_fmadd_ps
 #define _mm256_permute2f128_ps         fork256_permute2f128_ps
