@@ -3459,7 +3459,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #undef FOR_EACH_LUT_TYPE_NONFP4
 #undef FOR_EACH_LUT_FP4_TYPE
 #if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
-    // fork: KHR matrices for this fork's types on a coopmat2 device, with the tiles of a device without coopmat2
+    // fork: KHR matrices for this fork's types on a coopmat2 device: MUL_MAT with the tiles of a device without coopmat2
     for (const ggml_type type : { FOR_EACH_FORK_TYPE(FORK_TYPE_ITEM) }) {
         if (!ggml_vk_fork_type_uses_cm1(device, type)) {
             continue;
@@ -3473,10 +3473,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         // MUL_MAT takes the smallest tile that holds all columns. For more than 128 of them there is a wide one, which unpacks the weights
         // once for 256 columns; where that leaves most cores without work, the one of 64 x 64 stays, as for other types.
         const vk_tile_config wide = {{ 128, 128, 256, 32, mm_warp_8 * 2, 128, 2, tm, tn, tk, mm_warp_8 }, {128, 256, 1}, l_align};
+        // MUL_MAT_ID: an expert has few columns. An invocation unpacks a chunk of a row, so that 128 rows keep all of them busy, and with
+        // 64 weights a step a row needs half as many steps. The first tile is for up to 256 columns an expert, the mean of a stack.
+        const std::vector<vk_tile_config> tc_fork_id = {
+            {{ 256, 128, 32, 64, mm_warp_8, 16, 2, tm, tn, tk, mm_warp_8 }, {128, 32, 1}, m_align, 0, 256},
+            {{ 256, 128, 64, 64, mm_warp_8, 32, 2, tm, tn, tk, mm_warp_8 }, {128, 64, 1}, m_align},
+        };
+        const bool id_tiles = ggml_vk_matmul_shmem_support(device, tc_fork_id[0].warptile, true, type);
         spec_fn_t fork_spec = [&, type](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec_quant(wt, a, (uint32_t)type); };
         auto fork_create = [&](ggml_type type_b, bool f16acc, bool is_id, const std::string& name, size_t len, const void* data) {
             std::vector<vk_tile_config> tc;
-            for (const auto & config : filter_tc(tc_fork, type, is_id)) {
+            for (const auto & config : filter_tc(is_id && id_tiles ? tc_fork_id : tc_fork, type, is_id)) {
                 if (ggml_vk_matmul_shmem_support(device, config.warptile, is_id, type)) {
                     tc.push_back(config);
                 }
@@ -3556,6 +3563,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         device->matmul_id_tile_selector = [](uint32_t /*m*/, uint32_t n, uint32_t /*k*/, uint32_t /*shader_core_count*/,
                                              const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
             if (configs.size() <= 1) return 0;
+            for (uint32_t i = 0; i < configs.size(); ++i) {
+                if (n <= configs[i].n_max) return i;
+            }
             uint32_t last = (uint32_t)configs.size() - 1;
             if (configs.size() == 2) {
                 uint32_t crossover = configs[0].unaligned->wg_denoms[1];
@@ -9053,10 +9063,13 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                                                   y_decode_vector_staging || y_needs_k_padding);
     const bool qy_needs_dequant = y_needs_reformat;
 
-    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, nei1, true));
+    // fork: the tiles of this fork's types with KHR matrices on a coopmat2 device go by the mean number of columns of an expert
+    const uint32_t n_tile = !qx_needs_dequant && ggml_vk_fork_type_uses_cm1(ctx->device, src0->type) ? CEIL_DIV(nei0 * nei1, n_as) : nei1;
+
+    const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, n_tile, true));
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8;
 
-    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, nei1, aligned, true);
+    vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, n_tile, aligned, true);
 
     const uint32_t bn = pipeline->wg_denoms[1];
     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);

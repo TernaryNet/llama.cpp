@@ -15433,6 +15433,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 2, 2, false, 33, n, 512));
         }
     }
+    // more than 256 columns an expert, for which a backend may take larger tiles
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_P5_1, GGML_TYPE_F32, 2, 2, false, 130, 300, 512));
 
     // as is a view whose experts are strided by more rows than it uses
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F32, GGML_TYPE_F32, 4, 2, false, 8,  1, 64, 64));
