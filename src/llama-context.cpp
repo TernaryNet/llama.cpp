@@ -608,12 +608,14 @@ llama_context::llama_context(
             const bool mapped = moe_cache_reader::env("LLAMA_EXPERTS_DIRECT_IO", 0) != 0;
             experts_min_tokens = moe_cache_reader::env("GGML_EXPERTS_TIER_DEVICE", 0);
             llama_experts_place_t place_fn = nullptr;
+            llama_experts_read_t  read_fn  = nullptr;
             if (experts_min_tokens > 0 && backend_cpu != nullptr) {
-                place_fn = (llama_experts_place_t) ggml_backend_reg_get_proc_address(
-                        ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu)), "ggml_backend_cpu_experts_place");
+                ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
+                place_fn = (llama_experts_place_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_experts_place");
+                read_fn  = (llama_experts_read_t)  ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_experts_read");
             }
             if (mapped || place_fn != nullptr) {
-                experts_reader.reset(new moe_cache_reader(model, place_fn, mapped));
+                experts_reader.reset(new moe_cache_reader(model, place_fn, read_fn, mapped));
             }
         }
 
@@ -3262,8 +3264,9 @@ static void mark_experts(const ggml_tensor * ids, const int32_t * data, std::vec
     }
 }
 
-// the experts that are used, consecutive ones together, and a bit extra to ensure there are no NaNs in the padding of the last expert
-static std::vector<moe_cache_reader::range> expert_ranges(const std::vector<bool> & used, size_t expert_size) {
+// the experts that are used, consecutive ones together, and a bit extra to ensure there are no NaNs in the padding of the last expert.
+// others: experts that are uploaded apart from these
+static std::vector<moe_cache_reader::range> expert_ranges(const std::vector<bool> & used, size_t expert_size, const std::vector<bool> & others = {}) {
     std::vector<moe_cache_reader::range> res;
     const size_t n_expert = used.size();
     for (size_t first = 0; first < n_expert; first++) {
@@ -3272,7 +3275,8 @@ static std::vector<moe_cache_reader::range> expert_ranges(const std::vector<bool
             while (end < n_expert && used[end]) {
                 end++;
             }
-            res.push_back({ first*expert_size, (end - first)*expert_size + (end < n_expert ? std::min<size_t>(expert_size, 512) : 0) });
+            const bool pad = end < n_expert && (others.empty() || !others[end]);
+            res.push_back({ first*expert_size, (end - first)*expert_size, pad ? std::min(expert_size, moe_cache_reader::max_pad) : 0 });
             first = end;
         }
     }
@@ -3316,11 +3320,16 @@ void llama_context::guess_experts(ggml_backend_t backend, const ggml_tensor * no
     if (!experts_reader->find(it->w, at) || ggml_backend_sched_get_tensor_backend(sched.get(), const_cast<ggml_tensor *>(it->node)) != backend) {
         return;
     }
-    const size_t n = std::min<size_t>(it->w->ne[2], stage->slots.size()*experts_reader->slot_size/it->w->nb[2]);
-    if (n > 0) {
-        std::vector<bool> first(it->w->ne[2]);
-        std::fill_n(first.begin(), n, true);
-        experts_reader->announce(backend, *stage, it->node, at, expert_ranges(first, it->w->nb[2]), n*it->w->nb[2]);
+    size_t n = stage->rings[moe_cache_reader::DRIVE].slots.size()*experts_reader->slot_size/at.expert;
+    std::vector<bool> first(it->w->ne[2]);
+    for (size_t i = 0; i < first.size() && n > 0; i++) {
+        if (!experts_reader->in_ram(at, i*at.expert)) {
+            first[i] = true;
+            n--;
+        }
+    }
+    if (std::find(first.begin(), first.end(), true) != first.end()) {
+        experts_reader->announce(backend, *stage, it->node, at, expert_ranges(first, at.expert), first);
     }
 }
 
@@ -3362,7 +3371,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     if (stage != nullptr) {
         ggml_backend_synchronize(backend);
         lctx->experts_reader->synced(backend);
-        if (lctx->experts_reader->is_next(node) && lctx->experts_reader->products.front().guessed == 0) {
+        if (lctx->experts_reader->is_next(node) && lctx->experts_reader->products.front().guessed.empty()) {
             lctx->experts_reader->n_ahead++;
             lctx->guess_experts(backend, node);
             lctx->experts_reader->upload(backend, *stage, dst);
@@ -3398,15 +3407,17 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         if (lctx->experts_reader->is_next(node)) {
             // begun on suspicion: only the experts that were not among the guessed ones are missing
             GGML_ASSERT(lctx->experts_reader->products.size() == 1);
-            const size_t guessed = lctx->experts_reader->products.front().guessed;
+            std::vector<bool> guessed;
+            std::swap(guessed, lctx->experts_reader->products.front().guessed);
             std::vector<bool> missing = st.used;
-            for (size_t i = 0; i < guessed/expert_size; i++) {
-                lctx->experts_reader->n_vain += missing[i] ? 0 : expert_size;
-                missing[i] = false;
+            for (size_t i = 0; i < guessed.size(); i++) {
+                if (guessed[i]) {
+                    lctx->experts_reader->n_guessed += expert_size;
+                    lctx->experts_reader->n_vain    += missing[i] ? 0 : expert_size;
+                    missing[i] = false;
+                }
             }
-            lctx->experts_reader->n_guessed += guessed;
-            lctx->experts_reader->products.front().guessed = 0;
-            lctx->experts_reader->add(backend, *stage, at, expert_ranges(missing, expert_size));
+            lctx->experts_reader->add(backend, *stage, at, expert_ranges(missing, expert_size, guessed));
         } else {
             lctx->experts_reader->drop();
             lctx->experts_reader->announce(backend, *stage, node, at, expert_ranges(st.used, expert_size));
