@@ -2,7 +2,8 @@
 
 fork-vulkan-read.py <results> best <group> <stage> ...  the variables of the fastest way of these stages; the group is experts, dense
                                                         (products of a prompt), vectors (products of one column) or all
-fork-vulkan-read.py <results> table                     all ways: milliseconds of a graph by group, and the registers of the shaders
+fork-vulkan-read.py <results> table                     the speed of each step without timers; then all ways: milliseconds of a graph
+                                                        by group, and the registers of the shaders
 """
 import collections
 import pathlib
@@ -66,6 +67,25 @@ def main():
         assert seen, f"no graph of the stages {sys.argv[4:]}"
         print(min(seen)[1])
         return
+    # the speed without timers: llama-bench reads random tokens, fork-model-check a text
+    speed = collections.defaultdict(lambda: collections.defaultdict(list))
+    for path in sorted(folder.glob("bench.*.*.*.txt")) + sorted(folder.glob("text.*.*.txt")):
+        text = path.read_text(errors="replace")
+        kind, way = path.name.split(".", 1)
+        if kind == "bench":
+            kind, way = way.split(".", 1)
+            values = re.findall(r"\| +(?:pp|tg)\d+ \| +([0-9.]+) ± [0-9.]+ \|", text)
+            speed[way.rsplit(".", 2)[0]][kind] += [float(v) for v in values]
+        else:
+            for what, value in re.findall(r"^speed, a (prompt|token).*?\(([0-9.]+) tokens/s\)", text, flags=re.M):
+                speed[way.rsplit(".", 2)[0]][{"prompt": "text", "token": "text answer"}[what]].append(float(value))
+    if speed:
+        kinds = ("prompt", "answer", "text", "text answer")
+        print("\ntokens per second without timers, each round")
+        print(f"{'way':16s}" + "".join(f"{k:>20s}" for k in kinds))
+        order = ["before", "step1.rows", "step2.unpack", "step3.tiles", "default"]
+        for way in sorted(speed, key=lambda w: (order.index(w) if w in order else len(order), w)):
+            print(f"{way:16s}" + "".join(f"{' / '.join(f'{v:.1f}' for v in speed[way][k]):>20s}" for k in kinds))
     stages = collections.defaultdict(list)
     for path in sorted(folder.glob("way.*.txt")):
         _, stage, name = path.name[:-len(".txt")].split(".", 2)

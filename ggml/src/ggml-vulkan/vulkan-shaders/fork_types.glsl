@@ -36,6 +36,8 @@ void fork_signed_chunk(const uint sum[8], const uint offset, out int32_t q[8]) {
 // measurement only: 0: a digit at a time; 1: prefixes of the digits, merged with masks; 2: merged as byte vectors;
 // 99: wrong on purpose, to see that the number arrives
 layout (constant_id = 100) const uint FORK_DECODE = 0;
+// measurement only: 0: a skipped slot is multiplied with expert 0, and the result dropped (one column)
+layout (constant_id = 103) const uint FORK_SKIP = 1;
 // The upper bytes of the 16-bit lanes: e has the lanes 0, 2, o the lanes 1, 3
 uint fork_merge(const uint e, const uint o) {
     if (FORK_DECODE == 99) {

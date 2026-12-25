@@ -17,7 +17,7 @@ void compute_outputs(const uint first_row, const uint num_rows) {
     get_offsets(a_offset, b_offset, d_offset);
 
 #ifdef MUL_MAT_ID
-    if (expert_skip) {
+    if (expert_skip && FORK_SKIP != 0) {
         // nothing to multiply
         zero_rows(d_offset, first_row, num_rows, tid);
         return;

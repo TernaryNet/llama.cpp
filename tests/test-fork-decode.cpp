@@ -56,8 +56,9 @@ static std::vector<uint8_t> make_blocks(const fork_type & ft) {
             block[p] = (uint8_t) (b + 37*p);
         }
         for (size_t s = 0; s < ft.half_scales.size(); s++) {
-            // another scale in each of a block's halves; the step over b is odd, so that each value meets several scales
-            const uint16_t h = scales[(b/256 + 3*b + 5*s) % 8];
+            // another scale in each of a block's halves; the step over b is odd, so that each value meets several scales; not 0 in the
+            // last block, so that a copy of the weights that ends too early shows
+            const uint16_t h = scales[(1 + b/256 + 3*b + 5*s) % 8];
             memcpy(block + ft.half_scales[s], &h, sizeof(h));
         }
     }

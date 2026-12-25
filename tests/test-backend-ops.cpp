@@ -6025,7 +6025,7 @@ struct test_hadamard_input : public test_case {
     const bool    reuse;
     const bool    signs_node;
     const bool    inplace; // the MUL in place and the input read again: no fusion
-    const int     silu;    // 1: the input goes through a SILU first; 2: and something else reads its result
+    const int     silu;    // 1: the input goes through a SILU first; 2: and something else reads its result; 3: a GELU instead
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -6079,7 +6079,7 @@ struct test_hadamard_input : public test_case {
         ggml_tensor * had = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rot_n, rot_n);
         ggml_set_name(had, "had");
         if (silu > 0) {
-            x = ggml_silu(ctx, x);
+            x = silu == 3 ? ggml_gelu(ctx, x) : ggml_silu(ctx, x);
         }
         ggml_tensor * m   = inplace ? ggml_mul_inplace(ctx, x, signs) : ggml_mul(ctx, x, signs);
         ggml_tensor * rot = ggml_mul_mat(ctx, had, ggml_reshape_2d(ctx, m, rot_n, n * n_tok / rot_n));
@@ -13469,6 +13469,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_hadamard_input(1024, 2048, 3, false, false, false, 1));
     test_cases.emplace_back(new test_hadamard_input(256, 512, 3, false, false, false, 2)); // the SILU read twice: fusion without it
     test_cases.emplace_back(new test_hadamard_input(256, 512, 3, true, false, false, 1));
+    test_cases.emplace_back(new test_hadamard_input(256, 512, 3, false, false, false, 3)); // another function: fusion without it
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U27_1, 128, 32, false, true, 256));
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_F32, 128, 32, false, true, 4096));
     test_cases.emplace_back(new test_qwen4_conv_step(4, 8192, true));
@@ -15779,6 +15780,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_U27_2, GGML_TYPE_F32, 207360, n, 2048, {1, 1}, {1, 1}));
         }
     }
+    // more columns than one tile of a matrix shader: a backend may unpack the weights of such a product first. Rows of an odd number of
+    // blocks (K = 384), and two matrices, each with two batches
+    for (ggml_type type_a : {GGML_TYPE_U27_1, GGML_TYPE_U81_1, GGML_TYPE_P5_1}) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 260, 129, 2048, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_U27_1, GGML_TYPE_F32, 1027, 128, 384, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_U27_1, GGML_TYPE_F32,  130, 200, 512, {2, 1}, {2, 1}));
     // few rows and long ones: a GPU with many cores splits the product along K
     for (ggml_type type_a : {GGML_TYPE_U27_1, GGML_TYPE_U81_1, GGML_TYPE_P5_1, GGML_TYPE_T3_2}) {
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 260, 129, 4096, {1, 1}, {1, 1}));

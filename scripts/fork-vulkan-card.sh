@@ -192,8 +192,9 @@ done
 
 # one column
 way answer default 32 $answers A=1
-rules=short,zeros,idtiles,split,gate,signs,rows
-for v in ROWS=2 ROWS=4 DECODE=1 DECODE=2 OFF={short,gate,signs,rows,subgroup}; do
+small=gate,signs,rows
+rules=short,skip,subgroup,zeros,idtiles,split,$small
+for v in ROWS=2 ROWS=4 DECODE=1 DECODE=2 OFF={short,skip,subgroup,gate,signs,rows}; do
     [ -z "$QUICK" ] || [ $v = ROWS=2 ] || continue
     way answer $v 32 $answers GGML_VK_FORK_$v
 done
@@ -232,14 +233,19 @@ if [ -z "$QUICK" ]; then
 fi
 
 # ---------------------------------------------------------------------------------------------------------------------------
-# the speed without timers: as in the pull request before these changes, with their defaults, and with the fastest ways of a prompt
-# and of an answer
+# the speed without timers, step by step: as in the pull request before these changes; with the rules for one column; also with
+# dense products unpacked first; also with the zeros, tiles and parts of the experts; and with the merges of small operations, which is
+# the default. Then the default without the parts along K, and the fastest ways of a prompt and of an answer
 fastest_prompt=$(best all paths)
 fastest_answer=$(best vectors answer)
 echo "fastest way: prompt $fastest_prompt, answer $fastest_answer" | tee -a "$OUT/summary.txt"
 declare -A ways=(
     [before]="$before"
+    [step1.rows]="GGML_VK_FORK_OFF=zeros,idtiles,split,$small GGML_VK_FORK_UNPACK=0"
+    [step2.unpack]="GGML_VK_FORK_OFF=zeros,idtiles,split,$small"
+    [step3.tiles]="GGML_VK_FORK_OFF=$small"
     [default]=""
+    [no-split]="GGML_VK_FORK_OFF=split"
     [khr]="$khr"
     [fast-prompt]="$fastest_prompt"
     [fast-answer]="$fastest_answer"
@@ -251,10 +257,11 @@ if [ -n "$QUICK" ]; then
     export FORK_ANSWER=8
 fi
 for round in 1 2; do
-    for w in before default ${khr:+khr} fast-prompt fast-answer; do
+    for w in before step1.rows step2.unpack step3.tiles default no-split ${khr:+khr} fast-prompt fast-answer; do
         step "text.$w.$round" 300 env ${ways[$w]} "$BIN/fork-model-check" speed "$model" "$second"
         [ $w = fast-answer ] || step "bench.prompt.$w.$round" 300 env ${ways[$w]} "${bench[@]}" "${prompt[@]}"
-        [ $w = fast-prompt ] || [ $w = khr ] || step "bench.answer.$w.$round" 300 env ${ways[$w]} "${bench[@]}" "${answer[@]}"
+        case $w in fast-prompt|khr|no-split) continue ;; esac
+        step "bench.answer.$w.$round" 300 env ${ways[$w]} "${bench[@]}" "${answer[@]}"
     done
 done
 if [ -z "$QUICK" ]; then
@@ -287,7 +294,7 @@ for m in default fast-prompt fast-answer float-vectors integer-vectors no-decode
     step "decode.$m" 300 env ${modes[$m]} "$BIN/test-fork-decode"
 done
 for m in default fast-prompt fast-answer ${khr:+no-decode-vector.packed}; do
-    case $m in default) columns="1|16|17|33|64|129|257" ;; fast-answer) columns=1 ;; *) columns="16|17|33|64|129|257" ;; esac
+    case $m in default) columns="1|16|17|33|64|128|129|200|257" ;; fast-answer) columns=1 ;; *) columns="16|17|33|64|128|129|200|257" ;; esac
     [ -z "$QUICK" ] || [ $m = fast-answer ] || columns=17
     for op in MUL_MAT MUL_MAT_ID; do
         step "ops.$op.$m" 900 env ${modes[$m]} "$BIN/test-backend-ops" test -b Vulkan0 -o $op \

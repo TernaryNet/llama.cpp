@@ -621,7 +621,8 @@ static void ggml_vk_init_iq_grids(vk_device & device) {
 }
 
 // measurement only: the switches of this branch, each read once
-//   GGML_VK_FORK_OFF=<name>,<name>...  rules left out: short, zeros, idtiles, split, gate, signs, rows; subgroup (a row stays in one, NVIDIA)
+//   GGML_VK_FORK_OFF=<name>,<name>...  rules left out: short, skip (no work for a skipped slot), subgroup (a row stays in one, NVIDIA),
+//                                      zeros, idtiles, split, gate, signs, rows
 //   GGML_VK_FORK_DECODE=<n>            the form of the unpacking (fork_types.glsl)
 //   GGML_VK_FORK_LOAD_B=1              a step of a tile loads the matrices of B once
 //   GGML_VK_FORK_HALF=<n>              how the tiles get halves from the codes (mul_mm_funcs.glsl)
@@ -805,8 +806,9 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
     // measurement only: ignored by a shader without a constant of this number
     static const uint32_t fork_constants[] = {
         ggml_vk_fork_number("GGML_VK_FORK_DECODE", 0), ggml_vk_fork_number("GGML_VK_FORK_LOAD_B", 0), ggml_vk_fork_number("GGML_VK_FORK_HALF", 0),
+        ggml_vk_fork_off("skip") ? 0u : 1u,
     };
-    for (uint32_t i = 0; i < 3; i++) {
+    for (uint32_t i = 0; i < 4; i++) {
         specialization_constants.push_back(fork_constants[i]);
         specialization_entries.push_back({ 100 + i, (uint32_t) ((n_constants + i) * sizeof(uint32_t)), sizeof(uint32_t) });
     }

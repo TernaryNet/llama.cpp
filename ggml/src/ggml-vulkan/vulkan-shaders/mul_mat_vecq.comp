@@ -108,7 +108,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     b_offset /= QUANT_K_Q8_1;
 
 #if defined(MUL_MAT_ID) && defined(FORK_CODES)
-    if (expert_skip) {
+    if (expert_skip && FORK_SKIP != 0) {
         // fork: nothing to multiply
         zero_rows(d_offset, first_row, num_rows, tid);
         return;
