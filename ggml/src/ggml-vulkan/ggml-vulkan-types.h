@@ -660,6 +660,14 @@ static constexpr std::initializer_list<ggml_op> fwht_sums_signs_pattern { GGML_O
 // fork: a product times a constant
 static constexpr std::initializer_list<ggml_op> mul_mat_scale_pattern { GGML_OP_MUL_MAT, GGML_OP_SCALE };
 
+// fork: a depthwise convolution along the rows of a matrix, as a product of its windows with the kernels
+static constexpr std::initializer_list<ggml_op> conv_dw_pattern { GGML_OP_IM2COL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+
+static constexpr std::initializer_list<std::array<int, 3>> conv_dw_edges {
+    { 1, 0, 0 }, // reshape->src[0] == im2col
+    { 2, 1, 1 }, // mul_mat->src[1] == reshape
+};
+
 // fork: values of an F32 table as I32 (the rows of the experts in a stack)
 static constexpr std::initializer_list<ggml_op> get_rows_i32_pattern { GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_CPY };
 
@@ -968,6 +976,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_get_rows[GGML_TYPE_COUNT];
     vk_pipeline pipeline_get_rows_f32[GGML_TYPE_COUNT];
     vk_pipeline pipeline_get_rows_f32_i32; // fork
+    vk_pipeline pipeline_get_values_f32_i32; // fork
     vk_pipeline pipeline_get_rows_back_f32;
     vk_pipeline pipeline_acc_f32;
     vk_pipeline pipeline_set_f32;
@@ -1147,6 +1156,7 @@ struct vk_device_struct {
     std::map<vk_conv3d_pipeline_state, vk_pipeline> pipeline_conv3d_f32[CONV_SHAPE_COUNT];
     std::map<vk_conv3d_pipeline_state, vk_pipeline> pipeline_conv3d_f16_f32[CONV_SHAPE_COUNT];
     vk_pipeline pipeline_conv2d_dw_whcn_f32, pipeline_conv2d_dw_whcn_f16_f32;
+    vk_pipeline pipeline_conv2d_dw_whcn_bf16_f32; // fork
     vk_pipeline pipeline_conv2d_dw_cwhn_f32, pipeline_conv2d_dw_cwhn_f16_f32;
 
     std::map<vk_fa_pipeline_state, vk_pipeline> pipeline_flash_attn_f32_f16;
@@ -1500,6 +1510,7 @@ struct ggml_backend_vk_context {
     // fork
     bool fused_fwht_signs {};
     bool fused_get_rows_i32 {};
+    bool fused_conv_dw {};
     bool fused_expert_stacks {};
     bool fused_sum_slots {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
