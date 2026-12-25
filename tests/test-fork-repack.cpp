@@ -10,12 +10,12 @@
 // MUL_MAT also takes a weight in groups: a stack of matrices (3-D) against b's matrices, one matrix of the weight for
 // each of b's or for several in a row, b's columns in memory order or not (a permuted view, as a model builds it).
 // An expert stack (3-D) whose row count is not a multiple of 16 must be refused by the repack buffer. A 2-D weight with
-// such a row count (40, 24, 7) is repacked with its last group padded by zero rows: its products must be right on every
-// path (one column, several, the SME path's 33 and more: at one thread the padded group too), repacked in place and
-// next to a neighbour, and so must those on a view of all of it or of its first 32 rows. A view of a repacked weight
-// that does not start on a group of 16 rows, has another row stride (twice the weight's, or 0) or is wider than the
-// weight's rows must be refused; views that keep the weight's rows (a row range from a group, a column prefix) must
-// give the plain product. A view the
+// such a row count (40, 24, 7), a stack of one expert too, is repacked with its last group padded by zero rows: its
+// products must be right on every path (one column, several, the SME path's 33 and more: at one thread the padded group
+// too), repacked in place and next to a neighbour, and so must those on a view of all of it or of its first 32 rows. A
+// view of a repacked weight that does not start on a group of 16 rows, has another row stride (twice the weight's, or
+// 0) or is wider than the weight's rows must be refused; views that keep the weight's rows (a row range from a group, a
+// column prefix) must give the plain product. A view the
 // repack refuses must not run on the plain kernel, which would read repacked bytes: `test-fork-repack --refused-view`
 // runs this program again to compute one on the CPU backend directly, and passes when that run aborts.
 // A U27_1 grows in its repack (U27_2's groups, 82 bytes a block instead of 80), in two dimensions or as a stack of
@@ -142,7 +142,6 @@ struct case_opts {
     int  rerun = 0;     // compute the repacked product this many more times: its output must repeat bit for bit
     bool inplace = false;   // repack from the weight's own bytes (copied raw into the repack buffer first)
     bool neighbour = false; // a second weight allocated just before, repacked after the weight under test
-    bool direct = false;    // the device may refuse the op (no graph places it), but computed directly it must be right
     bool view = false;      // grouped_case: the weight through a view of the stack without each matrix's last 16 rows
     int64_t batch = 1;      // MUL_MAT: this many matrices of ntok columns
 };
@@ -450,7 +449,7 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
         std::vector<double> mag;
         const std::vector<double> ref = reference(type, w, K, M, E, bv, ne11, ntok*opts.batch, n_used, iv, sv, mag);
         res.nmse = std::max(nmse_of(vr, ref, mag), nmse_of(vp, ref, mag));
-        res.ok = (accepted || opts.direct) && canary_ok && res.nmse <= NMSE_TOL;
+        res.ok = accepted && canary_ok && res.nmse <= NMSE_TOL;
         if (same_bits(type, M, E ? ntok*n_used : ntok) && memcmp(vr.data(), vp.data(), vr.size()*sizeof(float)) != 0) {
             printf("  the plain weights' output has other bits than the repacked ones'\n");
             res.ok = false;
@@ -465,7 +464,7 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
                 }
             }
         }
-        if (!accepted && !opts.direct) {
+        if (!accepted) {
             printf("  the CPU device refuses the op on the repacked weight\n");
         }
         // the same inputs give the same bits (the SME builds split the groups between the SME and NEON paths)
@@ -1407,18 +1406,18 @@ int main(int argc, char ** argv) {
                 o.neighbour = true;
                 record("MUL_MAT M=40 n=4 neighbour", run_case(backend, repack_buft, tc.type, tc.K, 40, 0, 0, 0, 4, false, rng, o));
             }
-            // MUL_MAT_ID on a one-expert stack padded to whole groups (the stack is two-dimensional, so the device
-            // refuses the op and no graph places it; computed directly on the CPU backend it must be right), at 4
-            // threads and at one (the SME path on SME builds)
-            case_opts od;
-            od.direct = true;
+            // MUL_MAT_ID on a stack of one expert: a weight in two dimensions, so its last group is padded and a U27_1
+            // grown, which the device takes as it takes a stack of several; at 4 threads and at one (the SME path on SME
+            // builds). Of 4 slots at most one has the expert, as in a layer that keeps one expert in a second type
             for (int nth : {4, 1}) {
                 set_threads(backend, nth);
-                for (int64_t M : {40, 7}) {
+                for (int64_t M : {48, 40, 7}) {
                     for (int64_t ntok : {5, 40}) {
-                        record(("MUL_MAT_ID E=1 M=" + std::to_string(M) + " tok=" + std::to_string(ntok) + " " +
-                                std::to_string(nth) + " threads").c_str(),
-                               run_case(backend, repack_buft, tc.type, tc.K, M, 1, 1, 1, ntok, false, rng, od));
+                        const std::string what = " M=" + std::to_string(M) + " tok=" + std::to_string(ntok) + " " + std::to_string(nth) + " threads";
+                        record(("MUL_MAT_ID E=1" + what).c_str(),
+                               run_case(backend, repack_buft, tc.type, tc.K, M, 1, 1, 1, ntok, false, rng));
+                        record(("MUL_MAT_ID E=1, 4 slots, scaled" + what).c_str(),
+                               run_case(backend, repack_buft, tc.type, tc.K, M, 1, 4, ntok == 5 ? 4 : 1, ntok, true, rng));
                     }
                 }
             }
