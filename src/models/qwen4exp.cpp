@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cmath>
+#include <cstdlib>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -642,6 +644,27 @@ ggml_tensor * llama_model_qwen4exp::graph::build_head(ggml_tensor * cur) const {
     return ggml_concat_gather0(ctx0, hi, lo, model.output_inv_perm);
 }
 
+// Whether the draft head takes its logits from output_hi alone. The rows of output_lo are -INFINITY then: their tokens, the rarer
+// ones, are not drafted. The target's graph has all rows, and it checks every draft. output_lo is most of what a drafted token
+// reads (265 of 336 MB of T-Qwen4's output matrix): from host memory that costs more than the drafts that are lost, from a
+// device's own memory less. LLAMA_SPEC_MTP_SHORT_HEAD=0 or 1 decides instead.
+// The answer is the same for every graph of a context: a weight stays in its buffer.
+static bool mtp_output_hi_alone(const llama_model & model) {
+    if (model.output_hi == nullptr) {
+        return false;
+    }
+    if (const char * set = getenv("LLAMA_SPEC_MTP_SHORT_HEAD")) {
+        return atoi(set) != 0;
+    }
+    if (model.output_lo->buffer == nullptr) {
+        return false;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(model.output_lo->buffer);
+    // (a weight that the CPU has repacked lies in host memory, but its buffer is not a host buffer)
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    return ggml_backend_buft_is_host(buft) || (dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU);
+}
+
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     graph(params, no_build{}) {
     GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
@@ -728,7 +751,13 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_head(cur);
+    if (mtp_output_hi_alone(model)) {
+        ggml_tensor * hi = build_lora_mm(model.output_hi, cur);
+        ggml_tensor * lo = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, model.output_lo->ne[1], cur->ne[1]), -INFINITY);
+        cur = ggml_concat_gather0(ctx0, hi, lo, model.output_inv_perm);
+    } else {
+        cur = build_head(cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }

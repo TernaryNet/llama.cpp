@@ -112,6 +112,15 @@ tokens in one step:
     -ngl 99 -fa on -c 16384 -np 1 --spec-type draft-mtp --spec-draft-n-max 1
 ```
 
+The output matrix is stored in two parts, `output_hi` with the 40960 frequent tokens of the
+vocabulary and `output_lo` with the rest. Where `output_lo` lies in host memory (the CPU backend, or
+a card that does not hold the whole model), the draft head leaves it out by default: a drafted token
+reads 71 MB of the matrix instead of 336. Tokens of `output_lo` are then not drafted; the model
+itself still writes them, because it computes all rows and checks every draft. On a processor two
+drafted tokens (`--spec-draft-n-max 2`) are faster than one. On a card that holds the matrix nothing
+changes. `LLAMA_SPEC_MTP_SHORT_HEAD=0` gives the drafts the whole matrix, `=1` the short one
+everywhere.
+
 ### Benchmark
 
 ```bash
@@ -183,6 +192,7 @@ previous behaviour.
 | `GGML_CUDA_NO_CONCAT_GATHER0=1` | The two-part output head as a concat and a gather |
 | `GGML_CUDA_NO_SIDE_STREAM=1` | One CUDA stream (`GGML_CUDA_SIDE_DEBUG=1` prints the regions that run on the second) |
 | `LLAMA_SPEC_MTP_NO_DEFER=1`, `LLAMA_SPEC_MTP_NO_PAD=1` | Draft head: the catch-up of a verified batch as its own decode; draft batches not kept at one size |
+| `LLAMA_SPEC_MTP_SHORT_HEAD=0`, `=1` | Draft head: the whole output matrix, or `output_hi` alone, wherever the matrix lies |
 | `LLAMA_FILE_BUFFERS=1` | Metal: weights read from the file without mapping it, as on a device with a small address space |
 
 ## License
