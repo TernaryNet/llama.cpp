@@ -15,12 +15,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        name: [ qwen4, attention, products, both ]
+        copy: [ 1, 2, 3, 4 ]
         include:
-          - { name: qwen4,       base: 05390988c39d, more: "" }
-          - { name: attention,   base: 5007593b7,    more: "" }
-          - { name: products,    base: 235278cdf,    more: "" }
-          - { name: both,        base: 5007593b7,    more: "235278cdf" }
-    name: ${{ matrix.name }}
+          - { name: qwen4,       base: 05390988c, more: "" }
+          - { name: attention,   base: 5007593b7, more: "" }
+          - { name: products,    base: 235278cdf, more: "" }
+          - { name: both,        base: 5007593b7, more: "235278cdf" }
+    name: ${{ matrix.name }} ${{ matrix.copy }}
 
     steps:
       - name: Clone
@@ -54,7 +56,7 @@ jobs:
           cd tools/server/tests
           python -m pytest -s -q unit/test_pieces.py 2>&1 | grep "^PIECES\|passed\|failed\|Error"
 
-      - name: The test itself, 12 times
+      - name: The test itself, 6 times
         run: |
           cd tools/server/tests
-          for i in $(seq 12); do python -m pytest -q "unit/test_realtime.py::test_live_asr_chunked_audio" 2>&1 | tail -n 1; done
+          for i in $(seq 6); do python -m pytest -q "unit/test_realtime.py::test_live_asr_chunked_audio" 2>&1 | tail -n 1; done
