@@ -1259,7 +1259,6 @@ class T3_2(__Quant, qtype=GGMLQuantizationType.T3_2):
         return (d[:, :, None] * (q.astype(np.float32) - 1).reshape(n_blocks, 4, 128)).reshape(n_blocks, 512)
 
 
-
 class T3_4(__Quant, qtype=GGMLQuantizationType.T3_4):
     # fork (id 72): 256 ternary weights in 54 bytes: k[2] (grid codes), qh[2][2] (4-trit bytes), qs[2][24] (5-trit bytes);
     # sub-block s (weights 128 s ..) is code * D[k[s]], D the grid of T3_2, its trits laid out as a T3_2 sub-block's (and
@@ -1392,6 +1391,7 @@ class U9_2(__Quant, qtype=GGMLQuantizationType.U9_2):
             out[:, s] = d[:, s, None] * (3 * ta.astype(np.float32) + tb.astype(np.float32) - 4)
         return out.reshape(n_blocks, 256)
 
+
 class T3_6(__Quant, qtype=GGMLQuantizationType.T3_6):
     # fork (id 77): 64 ternary weights in 14 bytes: k (grid code), qh (one 4-trit byte), qs[12] (5-trit bytes); the block
     # is code * D[k], D the grid of T3_2. Its 64-weight part is the first two chunks of a T3_1 block's qh / qs with the
@@ -1405,16 +1405,16 @@ class T3_6(__Quant, qtype=GGMLQuantizationType.T3_6):
         digit = np.empty(64, dtype=np.intp)
         for c in range(2):
             for i in range(8):
-                for l in range(4):
+                for k in range(4):
                     if i <= 4:
-                        b, n = qs + 4 * c + l, i
+                        b, n = qs + 4 * c + k, i
                     elif i <= 6:
-                        b, n = qs + 8 + 2 * c + (i - 5), l
-                    elif l < 2:
-                        b, n = qs + 8 + 2 * c + l, 4
+                        b, n = qs + 8 + 2 * c + (i - 5), k
+                    elif k < 2:
+                        b, n = qs + 8 + 2 * c + k, 4
                     else:
-                        b, n = qh, 2 * c + l - 2
-                    byte[32 * c + 4 * i + l], digit[32 * c + 4 * i + l] = b, n
+                        b, n = qh, 2 * c + k - 2
+                    byte[32 * c + 4 * i + k], digit[32 * c + 4 * i + k] = b, n
         return byte, digit
 
     @classmethod
@@ -1684,6 +1684,7 @@ class P5_1(__Quant, qtype=GGMLQuantizationType.P5_1):
             u[..., 24 + 4 * lvl : 28 + 4 * lvl] = t >> 8
             f = t & 0xFF
         return d * (u.reshape((n, 128)) - 2).astype(np.float32)
+
 
 class P5_2(__Quant, qtype=GGMLQuantizationType.P5_2):
     # fork (id 74): 128 five-level weights with a scale per 64 in 42 bytes: P5_1's 38 code bytes (P5_1._pack), then

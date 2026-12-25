@@ -199,7 +199,7 @@ def check(lib, rng, rows: int, c: int, stored: str, want: T, corrupt: bool = Fal
         "bpw_with_row_factor": 8 * (blocks.shape[1] + 4) / c,
     })
     res["exact"] = all(res[key] == 0 for key in ("code_mismatches", "value_mismatches", "f32_scale_mismatches",
-                                                  "gguf_py_block_mismatches")) and res["c_block_mismatches"] in (0, None)
+                                                 "gguf_py_block_mismatches")) and res["c_block_mismatches"] in (0, None)
     return res
 
 
