@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 7a97ed04a..b3ef07d69 100644
+index 7a97ed04a..8d8a44f1c 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
 @@ -11696,6 +11696,29 @@ struct ggml_gated_delta_net_block {
@@ -97,7 +97,44 @@ index 7a97ed04a..b3ef07d69 100644
              }
          }
          return;
-@@ -12231,7 +12269,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -12076,6 +12114,36 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+     int64_t r0,
+     int64_t r1) {
+ 
++    // trial: GDN_FTZ=1 treats denormal numbers as zero in this operation, GDN_COUNT=1 counts them in its inputs and in the new states
++    static const bool ftz   = getenv("GDN_FTZ")   && atoi(getenv("GDN_FTZ"));
++    static const bool count = getenv("GDN_COUNT") && atoi(getenv("GDN_COUNT"));
++#if defined(__SSE2__)
++    struct csr {
++        const unsigned old = _mm_getcsr();
++        ~csr() { _mm_setcsr(old); }
++    } keep_csr;
++    if (ftz) {
++        _mm_setcsr(keep_csr.old | 0x8040);
++    }
++#endif
++    if (count && r0 == 0) {
++        static int seen = 0;
++        if (seen++ % 7 == 0 && seen < 220) {
++            for (int is : { 0, 1, 2, 5 }) {
++                const ggml_tensor * t = dst->src[is];
++                int64_t sub = 0, tiny = 0, n = 0;
++                for (int64_t i3 = 0; i3 < t->ne[3]; i3++) for (int64_t i2 = 0; i2 < t->ne[2]; i2++) for (int64_t i1 = 0; i1 < t->ne[1]; i1++) {
++                    const float * x = (const float *) ((const char *) t->data + i1*t->nb[1] + i2*t->nb[2] + i3*t->nb[3]);
++                    for (int64_t i = 0; i < t->ne[0]; i++) {
++                        const float a = fabsf(x[i]);
++                        n++; sub += a > 0.0f && a < 1.17549435e-38f; tiny += a > 0.0f && a < 1e-20f;
++                    }
++                }
++                fprintf(stderr, "GDN_COUNT %s, input %d: %lld values, %lld denormal, %lld below 1e-20\n", dst->name, is, (long long) n, (long long) sub, (long long) tiny);
++            }
++        }
++    }
++
+     ggml_tensor * src_q     = dst->src[0];
+     ggml_tensor * src_k     = dst->src[1];
+     ggml_tensor * src_v     = dst->src[2];
+@@ -12231,7 +12299,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
              // a block of tokens; it ends with a token after which a snapshot is taken
              const int64_t n = MIN(MIN((int64_t) GGML_GATED_DELTA_NET_TOKENS, n_tokens - t), MAX(t_snap, t) + 1 - t);
  
