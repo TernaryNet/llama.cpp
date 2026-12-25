@@ -5,17 +5,24 @@ param([int] $rounds = 3)
 $n = [int] $env:NUMBER_OF_PROCESSORS
 $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
 $os = Get-CimInstance Win32_OperatingSystem
-$free = [int] ((Get-PSDrive C).Free/1GB)
-Write-Output "$($cpu.Name.Trim()), $($cpu.NumberOfCores) cores, $n hardware threads, $([int] ($os.TotalVisibleMemorySize/1MB)) GB of memory, $free GB free on C:, $($os.Caption)"
+$drives = @(Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -gt 1GB } | Sort-Object Free -Descending)
+Write-Output "$($cpu.Name.Trim()), $($cpu.NumberOfCores) cores, $n hardware threads, $([int] ($os.TotalVisibleMemorySize/1MB)) GB of memory, $($os.Caption); free: $(($drives | ForEach-Object { "$($_.Name): $([int] ($_.Free/1GB)) GB" }) -join ', ')"
 Write-Output "base $(git -C base log -1 --format='%h %s')"
 Write-Output "next $(git -C next log -1 --format='%h %s')"
-if ($free -lt 40) { Write-Output '!! not enough room for the model'; exit 1 }
 
 # the model comes while the programs are built
 $from = 'https://huggingface.co/TernaryNet/T-Qwen4-35B-A3B-GGUF/resolve/abeb088ec5102aa0118b80a5aa299d856f658d2e'
-$files = @{ 'model.gguf' = 'T-Qwen4-35B-A3B-8.9GB-00001-of-00002.gguf'; 'ple.gguf' = 'T-Qwen4-35B-A3B-engram-IQ4_NL.gguf' }
+# the larger file on the drive with the most room; the builds need 4 GB where they are
+$room = @{}; foreach ($d in $drives) { $room[$d.Name] = $d.Free/1GB - $(if ($PWD.Path.StartsWith("$($d.Name):")) { 4 } else { 1 }) }
+function drive([double] $gb) { $d = $room.Keys | Sort-Object { $room[$_] } -Descending | Select-Object -First 1; if ($room[$d] -lt $gb) { return $null }; $room[$d] -= $gb; New-Item -ItemType Directory -Force "$d`:\model" > $null; "$d`:\model" }
+$at = @{}
+foreach ($f in @('ple.gguf', 'T-Qwen4-35B-A3B-engram-IQ4_NL.gguf', 10.8), @('model.gguf', 'T-Qwen4-35B-A3B-8.9GB-00001-of-00002.gguf', 9.5)) {
+    $d = drive $f[2]
+    if (-not $d) { Write-Output '!! not enough room for the model'; exit 1 }
+    $at[$f[0]] = @{ path = "$d\$($f[0])"; url = "$from/$($f[1])" }
+}
 $t0 = Get-Date
-$get = foreach ($f in $files.Keys) { Start-Process curl.exe -ArgumentList '-sSfL', '--retry', '3', '-o', $f, "$from/$($files[$f])" -NoNewWindow -PassThru }
+$get = foreach ($f in $at.Values) { Start-Process curl.exe -ArgumentList '-sSfL', '--retry', '3', '-o', $f.path, $f.url -NoNewWindow -PassThru }
 
 foreach ($t in 'base', 'next') {
     git -C $t apply "$PWD/kit/bench/prof.patch"
@@ -50,13 +57,13 @@ foreach ($b in $builds.Keys) {
     Write-Output "$b`: built in $([int] ((Get-Date) - $s).TotalSeconds) s"
 }
 $get | Wait-Process
-foreach ($f in $files.Keys) { if (-not (Test-Path $f)) { Write-Output "!! no $f"; exit 1 }; Write-Output "$f`: $([math]::Round((Get-Item $f).Length/1e9, 1)) GB" }
+foreach ($f in $at.Values) { if (-not (Test-Path $f.path)) { Write-Output "!! no $($f.path)"; exit 1 }; Write-Output "$($f.path): $([math]::Round((Get-Item $f.path).Length/1e9, 1)) GB" }
 Write-Output "the model was here $([int] ((Get-Date) - $t0).TotalSeconds) s after the start at the latest"
 
 $bad = 0
 function turn([string] $b, [string[]] $more) {
     $s = Get-Date
-    $o = & $bench[$b] -m model.gguf --ple ple.gguf --repack 1 -ub 512 -r 1 -o csv @more 2> err.txt
+    $o = & $bench[$b] -m $at['model.gguf'].path --ple $at['ple.gguf'].path --repack 1 -ub 512 -r 1 -o csv @more 2> err.txt
     if ($LASTEXITCODE -ne 0) { Write-Output "!! $b`: exit $LASTEXITCODE"; Get-Content err.txt -Tail 5; $script:bad = 1; return }
     foreach ($r in ($o | ConvertFrom-Csv)) { "{0,-10} {1,2} threads  {2,-6} {3,8:f2} tokens a second" -f $b, $r.n_threads, $(if ([int] $r.n_prompt) { 'prompt' } else { 'token' }), [double] $r.avg_ts }
     Write-Output "$b`: $([int] ((Get-Date) - $s).TotalSeconds) s"
