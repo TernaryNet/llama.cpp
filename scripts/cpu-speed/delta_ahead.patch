@@ -1,28 +1,46 @@
 diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
-index 7a97ed04a..e8178a1e7 100644
+index 7a97ed04a..664279f9b 100644
 --- a/ggml/src/ggml-cpu/ops.cpp
 +++ b/ggml/src/ggml-cpu/ops.cpp
-@@ -11696,6 +11696,61 @@ struct ggml_gated_delta_net_block {
+@@ -11696,6 +11696,91 @@ struct ggml_gated_delta_net_block {
      float       * attn; // [n][S_v], with q
  };
  
 +// trial: GDN_TIME=1 prints where the time of the operation goes, a line a thread, when the program ends
 +#if defined(__x86_64__)
 +#include <chrono>
++#include <sched.h>
 +struct ggml_gdn_clock {
 +    struct alignas(64) line { uint64_t t[8]; };
 +    line acc[256] = {};
++    int  cpu[256] = {};
++    struct chunk { uint32_t t; int16_t thread, cpu; };
++    chunk chunks[2][64][160] = {}; // the last times of a node's pieces: [first or second pass][node, counted by its first tensor's address][piece]
++    const void * node[64] = {};
++    int number(const void * p) {
++        for (int i = 0; i < 64; i++) {
++            if (node[i] == p) { return i; }
++            if (node[i] == nullptr) { node[i] = p; return i; }
++        }
++        return 63;
++    }
 +    const bool on = getenv("GDN_TIME") && atoi(getenv("GDN_TIME"));
 +    const uint64_t c0 = __rdtsc();
 +    const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
 +    ~ggml_gdn_clock() {
 +        if (!on) { return; }
 +        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count()/(double) (__rdtsc() - c0);
++        for (int p = 0; p < 2; p++) for (int n = 0; n < 64; n++) {
++            if (chunks[p][n][0].t == 0) { continue; }
++            fprintf(stderr, "GDN_PIECES %s node %2d, us:processor", p ? "again" : "once ", n);
++            for (int c = 0; c < 160 && chunks[p][n][c].t; c++) { fprintf(stderr, " %.0f:%d", us*chunks[p][n][c].t, chunks[p][n][c].cpu); }
++            fprintf(stderr, "\n");
++        }
 +        for (int i = 0; i < 256; i++) {
 +            const uint64_t * t = acc[i].t;
-+            if (t[5]) {
-+                fprintf(stderr, "GDN_TIME thread %2d: %llu nodes, us a node: all %.0f, of it inputs copied %.0f, rows %.0f, outputs copied %.0f, before the first head %.0f; blocks a node %.0f\n", i, (unsigned long long) t[5],
-+                        us*t[0]/t[5], us*t[1]/t[5], us*t[2]/t[5], us*t[3]/t[5], us*t[4]/t[5], (double) t[6]/t[5]);
++            if (t[5] && i < 255) {
++                fprintf(stderr, "GDN_TIME %s thread %2d (last on processor %2d, %.2f GHz): %llu nodes, us a node: all %.0f, of it inputs copied %.0f, rows %.0f, outputs copied %.0f, before the first head %.0f; blocks a node %.0f\n",
++                        i < 64 ? "once " : "again", i % 64, cpu[i], 4.0*t[5]/(us*t[7]), (unsigned long long) t[5], us*t[0]/t[5], us*t[1]/t[5], us*t[2]/t[5], us*t[3]/t[5], us*t[4]/t[5], (double) t[6]/t[5]);
 +            }
 +        }
 +    }
@@ -32,10 +50,22 @@ index 7a97ed04a..e8178a1e7 100644
 +#define GDN_NOW()      (ggml_gdn_clk.on ? __rdtsc() : 0)
 +#define GDN_ADD(k, a)  do { if (ggml_gdn_clk.on) { ggml_gdn_clk.acc[ggml_gdn_ith].t[k] += __rdtsc() - (a); } } while (0)
 +#define GDN_COUNT1(k)  do { if (ggml_gdn_clk.on) { ggml_gdn_clk.acc[ggml_gdn_ith].t[k]++; } } while (0)
++// the core's clock after the operation: 4000 additions that wait for each other, one a cycle
++static void ggml_gdn_core() {
++    if (ggml_gdn_clk.on) {
++        unsigned long x = 1, n = 500;
++        const uint64_t a = __rdtsc();
++        __asm__ volatile("1: add %0, %0\n add %0, %0\n add %0, %0\n add %0, %0\n add %0, %0\n add %0, %0\n add %0, %0\n add %0, %0\n sub $1, %1\n jnz 1b" : "+r"(x), "+r"(n));
++        ggml_gdn_clk.acc[ggml_gdn_ith].t[7] += __rdtsc() - a;
++        ggml_gdn_clk.cpu[ggml_gdn_ith] = sched_getcpu();
++    }
++}
++#define GDN_CORE()     ggml_gdn_core()
 +#else
 +#define GDN_NOW()      0
 +#define GDN_ADD(k, a)  GGML_UNUSED(a)
 +#define GDN_COUNT1(k)
++#define GDN_CORE()
 +#endif
 +
 +// The keys, queries, values and outputs of the tokens behind a block. In the tensors the tokens of a head lie a multiple of a page
@@ -64,7 +94,7 @@ index 7a97ed04a..e8178a1e7 100644
  // The decay of a row (read at src, written at row) and its delta for the token: (v - sum_i row[i]*k[i]) * beta.
  // The vector operations of ggml_vec_scale_f32 (or ggml_vec_mul_f32) and ggml_vec_dot_f32, in their order.
  template <bool KDA>
-@@ -11842,7 +11897,8 @@ static void ggml_gated_delta_net_tokens(
+@@ -11842,7 +11927,8 @@ static void ggml_gated_delta_net_tokens(
          float       * s,
          const ggml_gated_delta_net_block & b,
          const float   scale,
@@ -74,7 +104,7 @@ index 7a97ed04a..e8178a1e7 100644
      const int64_t n = b.n;
  
      if (n == 1) {
-@@ -11860,6 +11916,10 @@ static void ggml_gated_delta_net_tokens(
+@@ -11860,6 +11946,10 @@ static void ggml_gated_delta_net_tokens(
      for (int64_t j0 = 0; j0 < n_rows; j0 += GGML_GATED_DELTA_NET_ROWS) {
          const int64_t nr = MIN((int64_t) GGML_GATED_DELTA_NET_ROWS, n_rows - j0);
  
@@ -85,7 +115,7 @@ index 7a97ed04a..e8178a1e7 100644
          float delta[GGML_GATED_DELTA_NET_ROWS];
  
          for (int64_t r = 0; r < nr; ++r) {
-@@ -11982,7 +12042,8 @@ static void ggml_gated_delta_net_run(
+@@ -11982,7 +12072,8 @@ static void ggml_gated_delta_net_run(
          const bool    kda,
          const float   scale,
          float       * gate,
@@ -95,7 +125,7 @@ index 7a97ed04a..e8178a1e7 100644
      const int64_t n_rows = ggml_gated_delta_net_rows(S_v, n_part, n_state, src, t0, n, s_in, kda);
      n_state = n_rows;
      if (n_rows < n_part) {
-@@ -12009,6 +12070,8 @@ static void ggml_gated_delta_net_run(
+@@ -12009,6 +12100,8 @@ static void ggml_gated_delta_net_run(
          float   g0[GGML_GATED_DELTA_NET_TOKENS];
          float   beta[GGML_GATED_DELTA_NET_TOKENS];
  
@@ -104,7 +134,7 @@ index 7a97ed04a..e8178a1e7 100644
          for (int64_t t = 0; t < n; ++t) {
              memcpy(bk + t*S_v, src.k + (t0 + t)*src.nbk, S_v*sizeof(float));
              if (src.q) {
-@@ -12027,25 +12090,39 @@ static void ggml_gated_delta_net_run(
+@@ -12027,25 +12120,39 @@ static void ggml_gated_delta_net_run(
              beta[t] = *(const float *) (src.beta + (t0 + t)*src.nbb);
          }
  
@@ -148,7 +178,7 @@ index 7a97ed04a..e8178a1e7 100644
              }
          }
          return;
-@@ -12076,6 +12153,36 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -12076,6 +12183,36 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
      int64_t r0,
      int64_t r1) {
  
@@ -185,7 +215,7 @@ index 7a97ed04a..e8178a1e7 100644
      ggml_tensor * src_q     = dst->src[0];
      ggml_tensor * src_k     = dst->src[1];
      ggml_tensor * src_v     = dst->src[2];
-@@ -12231,7 +12338,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
+@@ -12231,7 +12368,7 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
              // a block of tokens; it ends with a token after which a snapshot is taken
              const int64_t n = MIN(MIN((int64_t) GGML_GATED_DELTA_NET_TOKENS, n_tokens - t), MAX(t_snap, t) + 1 - t);
  
@@ -194,27 +224,55 @@ index 7a97ed04a..e8178a1e7 100644
              s_cur = s_out;
              t += n;
  
-@@ -12288,15 +12395,23 @@ static void ggml_compute_forward_gated_delta_net_f32(
+@@ -12288,14 +12425,45 @@ static void ggml_compute_forward_gated_delta_net_f32(
      const int64_t dr = nth == 1 || ggml_is_numa() ? V->ne[0] * ((n_heads + nth - 1) / nth) :
          ggml_gated_delta_net_chunk_rows(V->ne[0], n_heads, nth);
  
+-    if (ith == 0) {
+-      ggml_threadpool_chunk_set(params->threadpool, nth);
+-    }
++    // trial: GDN_TWICE=1 computes a prompt's node a second time at once, with clocks of its own: the same numbers, now in the caches
 +    const bool gdn_big = V->ne[2] > 1; // prompts only
-+    const uint64_t gdn_s = GDN_NOW();
-     if (ith == 0) {
-       ggml_threadpool_chunk_set(params->threadpool, nth);
-     }
++    static const bool twice = getenv("GDN_TWICE") && atoi(getenv("GDN_TWICE"));
++    for (int pass = 0; pass < (twice && gdn_big ? 2 : 1); pass++) {
++        if (pass > 0) {
++            ggml_barrier(params->threadpool);
++        }
++        const uint64_t gdn_s = GDN_NOW();
++        if (ith == 0) {
++            ggml_threadpool_chunk_set(params->threadpool, nth);
++        }
  
-     ggml_barrier(params->threadpool);
+-    ggml_barrier(params->threadpool);
++        ggml_barrier(params->threadpool);
  
+-    for (int64_t r0 = dr * ith; r0 < n_rows; r0 = dr * ggml_threadpool_chunk_add(params->threadpool, 1)) {
+-        ggml_compute_forward_gated_delta_net_one_chunk(params, dst, state_out, r0, MIN(r0 + dr, n_rows));
 +#if defined(__x86_64__)
-+    ggml_gdn_ith = gdn_big ? ith : 255;
++        ggml_gdn_ith = gdn_big ? ith + 64*pass : 255;
 +#endif
-+    GDN_ADD(4, gdn_s);
-     for (int64_t r0 = dr * ith; r0 < n_rows; r0 = dr * ggml_threadpool_chunk_add(params->threadpool, 1)) {
-         ggml_compute_forward_gated_delta_net_one_chunk(params, dst, state_out, r0, MIN(r0 + dr, n_rows));
++        GDN_ADD(4, gdn_s);
++#if defined(__x86_64__)
++        static int gdn_node = 0;
++        if (ith == 0 && gdn_big && ggml_gdn_clk.on) {
++            gdn_node = ggml_gdn_clk.number(dst);
++        }
++        ggml_barrier(params->threadpool);
++#endif
++        for (int64_t r0 = dr * ith; r0 < n_rows; r0 = dr * ggml_threadpool_chunk_add(params->threadpool, 1)) {
++            const uint64_t gdn_c = GDN_NOW();
++            ggml_compute_forward_gated_delta_net_one_chunk(params, dst, state_out, r0, MIN(r0 + dr, n_rows));
++#if defined(__x86_64__)
++            if (gdn_big && ggml_gdn_clk.on && r0/dr < 160) {
++                ggml_gdn_clk.chunks[pass][gdn_node][r0/dr] = { (uint32_t) (__rdtsc() - gdn_c), (int16_t) ith, (int16_t) sched_getcpu() };
++            }
++#else
++            GGML_UNUSED(gdn_c);
++#endif
++        }
++        GDN_ADD(0, gdn_s);
++        GDN_COUNT1(5);
++        GDN_CORE();
      }
-+    GDN_ADD(0, gdn_s);
-+    GDN_COUNT1(5);
  }
  
- void ggml_compute_forward_gated_delta_net(

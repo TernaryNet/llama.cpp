@@ -63,21 +63,20 @@ lscpu | grep -E 'Model name|L2|L3' | tr -s ' ' | tee -a "$T"; uptime | tee -a "$
 
 # ---- trees and builds
 log ""; log "== trees and builds"
-[ -d "$W/repo" ] || git init -q "$W/repo"
+# shellcheck source=scripts/cpu-speed/trees.sh
+. "$HERE/trees.sh"
 want=""
 if [ -n "$STOCK" ]; then { has M || has P; } && want="up base all"; fi
 if [ -n "$MODEL_8$MODEL_5" ] && has Q; then want="$want up base q8"; fi
 [ -n "$want" ] || want="up base all q8"
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
     v=SHA_$n; sha=${!v}; r=$REPO; [ $n = up ] && r=$UPSTREAM
-    if [ ! -e "$W/$n/CMakeLists.txt" ]; then
-        { git -C "$W/repo" fetch -q --depth 1 "$r" "$sha" && git -C "$W/repo" worktree add -q --detach "$W/$n" "$sha" && git -C "$W/$n" apply "$HERE/prof.patch"; } 2>> "$OUT/logs/trees.txt" || { bad "no tree $n: $(tail -n 1 "$OUT/logs/trees.txt")"; finish; }
-    fi
+    make_tree $n "$r" "$sha" prof.patch || finish
     t="ggml"; [ -z "$FAKE_BENCH" ] && case $n in up|base) t="ggml llama-bench" ;; esac
     # shellcheck disable=SC2086
     { cmake -S "$W/$n" -B "$W/$n/build" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_EXAMPLES=OFF ${CMAKE_MORE:-} && timeout 1200 cmake --build "$W/$n/build" -j "$NP" --target $t; } > "$OUT/logs/up_build_$n.log" 2>&1 ||
         { bad "build of $n: $(grep -m 1 'error' "$OUT/logs/up_build_$n.log" | cut -c1-200)"; finish; }
-    log "built $n ${sha:0:9} $(date -u +%T)"
+    log "built $n $(made_of $n) $(date -u +%T)"
 done
 bench() { if [ -n "$FAKE_BENCH" ]; then echo "$FAKE_BENCH"; elif [ "$1" = up ]; then echo "$W/up/build/bin/llama-bench"; else echo "$W/base/build/bin/llama-bench"; fi; }
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do

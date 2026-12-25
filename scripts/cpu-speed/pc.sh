@@ -51,8 +51,8 @@
 #   S. GATED_DELTA_NET by itself (delta.cpp) with dc: clock cycles for a row of the state and a token, near and far from the memory, with one thread and one a large core, bound to them, also with huge pages; and with a thread on
 #      every core; 1 minute, no model, STEPS="S"
 #   A. the table of single matrices of step F alone, with more forms: requests for the beginnings of the next rows (fx_n256), 512 bytes ahead in the row (fx_a512), both (fx_a512n), one row at a time (fx_r1); 5 minutes, no model
-#   Z. T-Qwen4, repacked, a prompt of 512 tokens: where the time of GATED_DELTA_NET goes in the model, thread by thread, and by itself with inputs that all threads have written just before (dz: dc with prof.patch and
-#      delta_ahead.patch, which has the clocks); 2 minutes, STEPS="Z"
+#   Z. T-Qwen4, repacked, a prompt of 512 tokens: where the time of GATED_DELTA_NET goes in the model (dz: dc with prof.patch and delta_ahead.patch, which has the clocks): with denormal numbers as they are and taken as zero, how
+#      many of its inputs are denormal, and the time of every piece of every node, computed twice, one time straight after the other; 3 minutes, STEPS="Z"
 #   T. how many threads to take where there are two kinds of cores: T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones from one thread a large core to all hardware threads, alone on the machine and beside two
 #      programs that keep two processors busy: base and all, the threads waiting awake for each other (GOMP_SPINCOUNT=300000); about 10 minutes, STEPS="T"
 #   N. the number of threads that base and thr choose by themselves, and T-Qwen4 with it; about 5 minutes, STEPS="N"
@@ -125,9 +125,10 @@ for f in avx2 fma f16c avx_vnni avx512f avx512_vnni; do printf '%s %s  ' $f "$(g
 
 # ---- trees and builds
 log ""; log "== trees and builds"
-[ -d "$W/repo" ] || git init -q "$W/repo"
+# shellcheck source=scripts/cpu-speed/trees.sh
+. "$HERE/trees.sh"
 tree() {  # <name>
-    local v=SHA_$1 ps="" p
+    local v=SHA_$1 ps=""
     case $1 in
         ask)  v=SHA_rows ps="ask.patch" ;;
         far)  v=SHA_rows ps="prof.patch distance.patch" ;;
@@ -140,10 +141,8 @@ tree() {  # <name>
         fx)   v=SHA_f1 ps="column.patch" ;;
         dz)   v=SHA_dc ps="delta_ahead.patch prof.patch" ;;
     esac
-    local sha=${!v}
-    [ -e "$W/$1/CMakeLists.txt" ] && return 0
-    { git -C "$W/repo" fetch -q --depth 1 "$REPO" "$sha" && git -C "$W/repo" worktree add -q --detach "$W/$1" "$sha"; } 2>> "$OUT/logs/trees.txt" || { bad "no tree $1: $(tail -n 1 "$OUT/logs/trees.txt")"; return 1; }
-    for p in $ps; do git -C "$W/$1" apply "$HERE/$p" 2>> "$OUT/logs/trees.txt" || { bad "$p does not apply"; rm -f "$W/$1/CMakeLists.txt"; return 1; }; done
+    # shellcheck disable=SC2086
+    make_tree "$1" "$REPO" "${!v}" $ps
 }
 build() {  # <name> <targets>
     local n=$1 f=""; shift
@@ -151,7 +150,7 @@ build() {  # <name> <targets>
     # shellcheck disable=SC2086
     { cmake -S "$W/$n" -B "$W/$n/build" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_EXAMPLES=OFF $f ${CMAKE_MORE:-} && timeout 1200 cmake --build "$W/$n/build" -j "$NP" --target "$@"; } > "$OUT/logs/build_$n.log" 2>&1 ||
         { bad "build of $n: $(grep -m 1 'error' "$OUT/logs/build_$n.log" | cut -c1-200)"; return 1; }
-    log "built $n $(git -C "$W/$n" rev-parse --short=9 HEAD) $(date -u +%T); warnings: $(grep -c 'warning:' "$OUT/logs/build_$n.log")"
+    log "built $n $(made_of "$n") $(date -u +%T); warnings: $(grep -c 'warning:' "$OUT/logs/build_$n.log")"
 }
 want="base"
 has K && want="$want rows ask"
@@ -476,19 +475,26 @@ step_A() {
     column_table f0 f1 fx_n256 fx_a512 fx_a512n fx_r1
 }
 step_Z() {
-    local a th l=$W/dz/build/bin
-    log ""; log "== Z. T-Qwen4, repacked, a prompt of 512 tokens: where the time of GATED_DELTA_NET goes in the model, a line a thread"
-    for th in $(echo "$TWO" | tr ',' ' '); do
+    local th r f l=$W/dz/build/bin
+    log ""; log "== Z. T-Qwen4, repacked, a prompt of 512 tokens: where the time of GATED_DELTA_NET goes in the model"
+    zrun() {  # <threads> <repetitions> <file> <environment ...>
+        local t=$1 n=$2 o=$3; shift 3
+        env "$@" GDN_AHEAD=0 GOMP_SPINCOUNT=300000 LD_LIBRARY_PATH="$l" timeout 280 "$BENCH" -m "$MODEL" -ngl 0 -t "$t" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 0 -ub 512 -r "$n" -o csv 2> "$o" > /dev/null < /dev/null || bad "step Z, $t threads"
+    }
+    # denormal numbers as they are and taken as zero, in turn
+    for r in $(rounds 3); do for f in $(order "$r" 0 1); do
         late && continue
-        GGML_FORK_PROF=1 GDN_TIME=1 GDN_AHEAD=0 GOMP_SPINCOUNT=300000 LD_LIBRARY_PATH=$l timeout 280 "$BENCH" -m "$MODEL" -ngl 0 -t "$th" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 0 -ub 512 -r 4 -o csv 2> "$OUT/logs/time_z.$th.txt" > /dev/null < /dev/null || bad "step Z, $th threads"
-        log "$th threads: $(grep "op GATED_DELTA_NET" "$OUT/logs/time_z.$th.txt" | tr -s ' ' | cut -d' ' -f3-)"; grep "^GDN_TIME" "$OUT/logs/time_z.$th.txt" | cut -c1-240 | tee -a "$T"
-    done
-    log "the operation by itself, its inputs written just before by all threads (delta.cpp fresh), $ONE threads, bound"
-    g++ -std=c++17 -O2 -I"$W/dz/ggml/include" "$HERE/delta.cpp" -o "$W/delta_z" -L"$l" -lggml -lggml-cpu -lggml-base 2> "$OUT/logs/delta.log" || { bad "delta.cpp: $(grep -m 1 error "$OUT/logs/delta.log" | cut -c1-200)"; return; }
-    for a in 0 1; do
-        GGML_FORK_PROF=1 GDN_TIME=1 GDN_AHEAD=$a GOMP_SPINCOUNT=300000 LD_LIBRARY_PATH=$l timeout 200 taskset -c "$CPUS_HERE" "$W/delta_z" "$ONE" fresh 2> "$OUT/logs/time_fresh.$a.txt"
-        log "requests $a: $(grep "op GATED_DELTA_NET" "$OUT/logs/time_fresh.$a.txt" | tr -s ' ' | cut -d' ' -f3-)"; grep "^GDN_TIME" "$OUT/logs/time_fresh.$a.txt" | head -n 2 | cut -c1-240 | tee -a "$T"
-    done
+        zrun "$ONE" 2 "$OUT/logs/ftz.$f.$r.txt" GGML_FORK_PROF=1 GDN_FTZ="$f"
+        log "$ONE threads, denormal numbers $([ "$f" = 1 ] && echo "taken as zero" || echo "as they are  "): $(grep "op GATED_DELTA_NET" "$OUT/logs/ftz.$f.$r.txt" | tr -s ' ' | cut -d' ' -f3-)"
+    done; done
+    zrun "$ONE" 1 "$OUT/logs/denormal.txt" GDN_COUNT=1
+    # a line a thread, and the time of every piece of every node, computed twice, one time straight after the other
+    for th in $(echo "$TWO" | tr ',' ' '); do for f in 0 1; do
+        late && continue
+        zrun "$th" 1 "$OUT/logs/pieces.$th.$f.txt" GDN_TIME=1 GDN_TWICE=1 GDN_FTZ="$f"
+        grep -q "^GDN_TIME" "$OUT/logs/pieces.$th.$f.txt" || bad "step Z: no clocks in this build"
+    done; done
+    python3 "$HERE/pieces.py" "$OUT/logs" | tee -a "$T"
 }
 step_F() {
     local r x k names b=$W/f1/build/bin
