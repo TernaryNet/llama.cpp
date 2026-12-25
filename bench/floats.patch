@@ -1,0 +1,50 @@
+--- a/ggml/src/ggml-cpu/mul-mat-float.cpp
++++ b/ggml/src/ggml-cpu/mul-mat-float.cpp
+@@ -39,6 +39,9 @@
+ #endif
+ 
+ #if defined(MUL_MAT_FLOAT_X86) || defined(MUL_MAT_FLOAT_SSE) || defined(MUL_MAT_FLOAT_NEON)
++
++// trial: the sizes of a job, to be set from outside
++int64_t mmf_stretch = 3072, mmf_most_rows = 256 << 10, mmf_most_cols = 256 << 10, mmf_job_rows = 64, mmf_job_cols = 72;
+ 
+ namespace {
+ 
+@@ -341,10 +344,9 @@
+ constexpr int64_t MOST_ROWS = 96 << 10;
+ constexpr int64_t MOST_COLS = 96 << 10;
+ #elif defined(MUL_MAT_FLOAT_X86)
+-// a tile's columns stay in the first-level cache
+-constexpr int64_t STRETCH   = 3072;
+-constexpr int64_t MOST_ROWS = 256 << 10;
+-constexpr int64_t MOST_COLS = 256 << 10;
++#define STRETCH   mmf_stretch
++#define MOST_ROWS mmf_most_rows
++#define MOST_COLS mmf_most_cols
+ #else
+ // A NEON tile takes no more than the second-level cache gives, and each stretch starts its ten streams anew: long ones.
+ constexpr int64_t STRETCH   = 12288;
+@@ -356,11 +358,11 @@
+ // values in a page
+ constexpr int64_t PAGE = 4096/sizeof(float);
+ // where a row is longer than a stretch the job keeps its sums between stretches, a vector each: at most so many of them
+-constexpr int64_t JOB_ROWS = 64;
+-constexpr int64_t JOB_COLS = 72;
++#define JOB_ROWS mmf_job_rows
++#define JOB_COLS mmf_job_cols
+ 
+ template <class T>
+-constexpr int64_t stretch_values() {
++int64_t stretch_values() {
+     return STRETCH/(int64_t) sizeof(typename T::X);
+ }
+ 
+@@ -545,7 +547,7 @@
+     const int64_t r2    = ne12/ne02;
+     const int64_t r3    = ne13/ne03;
+     const int64_t n_mat = ne12*ne13;
+-    constexpr int64_t KS = stretch_values<T>();
++    const int64_t KS = stretch_values<T>();
+ 
+     const cut     c      = cut_of(ne01, ne11, n_mat, params->nth, std::min(ne00, KS)*(int64_t) sizeof(typename T::X), ne00 > KS);
+     const int64_t n_jobs = c.nr*c.nc*n_mat;

@@ -119,6 +119,28 @@ jobs:
         shell: pwsh
         run: ./kit/bench/speed_of.ps1 "${{ matrix.set.types }}"
 
+  bench:
+    if: ${{ inputs.script == 'bench' }}
+    name: ${{ matrix.set.name }} ${{ matrix.n }}
+    runs-on: windows-2025
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        set: ${{ fromJSON(inputs.trees) }}
+        n: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: kit
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.set.base }}
+          path: src
+      - name: Build and time
+        shell: pwsh
+        run: ./kit/bench/${{ matrix.set.script }}.ps1
+
   model:
     if: ${{ inputs.script == 'model' }}
     name: the whole model with ${{ matrix.set.name }} ${{ matrix.n }}
@@ -298,7 +320,7 @@ jobs:
         run: ./kit/bench/queue.ps1 ${{ matrix.tree }} ${{ matrix.build }}
 
   msvc:
-    if: ${{ inputs.script != 'full' && inputs.script != 'threads' && inputs.script != 'queue' && inputs.script != 'ready' && inputs.script != 'cards' && inputs.script != 'whole' && inputs.script != 'speed_of' && inputs.script != 'variants' && inputs.script != 'crash' && inputs.script != 'model' }}
+    if: ${{ inputs.script != 'full' && inputs.script != 'threads' && inputs.script != 'queue' && inputs.script != 'ready' && inputs.script != 'cards' && inputs.script != 'whole' && inputs.script != 'speed_of' && inputs.script != 'variants' && inputs.script != 'crash' && inputs.script != 'model' && inputs.script != 'bench' }}
     name: ${{ inputs.script }} ${{ matrix.n }}
     runs-on: windows-2025
     timeout-minutes: 120
