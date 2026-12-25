@@ -1,7 +1,12 @@
 # Experts on the drive: an experiment
 
-For models whose experts do not fit in RAM. Not a feature, not for use, and not to be merged: a branch on top of a release of
-T-DeepSeek-V4.1-Flash that tries out what a real version should do. Linux only.
+For models whose experts do not fit in RAM. Not a feature, not for use, and not to be merged: branches on top of two releases
+that try out what a real version should do. Linux only.
+
+| model | branch | release |
+|---|---|---|
+| T-DeepSeek-V4.1-Flash | `experts-tier-trial` | `t-ds4.1-v1.1-e527761` |
+| T-NemoChonk-Flash-422B-A24B-Preview | `experts-tier-trial-nemochonk` | `t-nemochonk-v1.0-ce0c72e` |
 
 A mapped model file that is larger than the RAM is read through Linux's file cache, page by page, and the pages that the next
 token needs are often the ones that just had to leave. Here the experts that the processor computes are not loaded at all. When a
@@ -53,6 +58,9 @@ For each part the server's log says how long it took, how much was read, how muc
 | `arrive.cpp` | how long it takes until one, three or nine missing parts of an expert are there, by the size of the reads and by who waits for them; needs a large file on the drive and no model |
 | `guess.cpp` | how many of the missing experts of the next layer its router names one layer earlier, from the input of the present layer's router; gives a table, no speeds |
 | `../../tests/test-experts-tier.cpp` | the products of toy layers with experts from a file against the same with all experts in memory, bit for bit |
+
+The commands are the ones for T-DeepSeek. For T-NemoChonk the first line takes the branch `experts-tier-trial-nemochonk`, the others
+the names of its folder and file.
 
 ```bash
 git clone --depth 1 -b experts-tier-trial https://github.com/TernaryNet/llama.cpp trial
