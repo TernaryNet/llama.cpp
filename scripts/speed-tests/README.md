@@ -25,7 +25,8 @@ cd .. && bash tests/scripts/speed-tests/mac_host.sh work                        
 | `compare_upstream.sh` | our branch, upstream and an open pull request of upstream on one card with the same stock file: the K/V cache on the card and in system memory, 16, 8 and 4 bits; with a second argument also a branch that holds both |
 | `page_commands.py` | starts the calculator's own commands (`page_commands.json`) word for word on a PC that ran `home_pc.sh`: whether the server starts, its memory and its speeds |
 | `drive.py` | answers with a part of the experts on the drive: a second process holds memory, so that a PC with much of it plays a smaller one |
-| `experts_early.patch` | an experiment for that case, for the processor's code of a release: asks the drive for all chosen experts at once (`GGML_EXPERTS_EARLY=2`) |
+| `experts_early.patch` | an experiment for that case, for the processor's code of a release: asks the drive for all chosen experts at once (`GGML_EXPERTS_EARLY=2`). It did not help: with 64 GB answers were 13 to 20 % slower |
+| `cache_test.c` | why: how fast random pieces of the model's files arrive through Linux's file cache and around it |
 | `fork_tests_mac.sh` | builds the branches one after the other and runs their own tests: CPU kernels, operators, model graphs |
 | `mac_host.sh` | builds each release with Metal, downloads its model and runs the list below; then a short chat with and without the draft model |
 | `corners_mac.json` | the list: prompts, answers, long contexts, cache types, several users, the CPU alone |
