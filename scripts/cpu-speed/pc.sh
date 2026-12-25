@@ -301,7 +301,7 @@ step_X() {
     table X $names
 }
 step_Y() {
-    local r x a b names="wait wait_own noomp" s=${SERVER:-$W/draft/build/bin/llama-server} t0 t1 t2
+    local r x a b names="wait wait_own noomp" s=${SERVER:-$(ls -t "$W"/draft*/build/bin/llama-server 2> /dev/null | head -n 1)} t0 t1 t2
     log ""; log "== Y. T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones, OpenMP's barrier, the counter, and a build without OpenMP: tokens a second"
     # shellcheck disable=SC2086
     for r in $(rounds 6); do for x in $(order "$r" $names); do turn Y "$r" "$x" "$TWO" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
@@ -330,7 +330,7 @@ step_Y() {
     else
         log "no limit on processor time can be set here: $(tail -n 1 "$OUT/logs/limit.txt" | cut -c1-120)"
     fi
-    if [ ! -x "$s" ]; then log "no llama-server here (draft.sh builds one): the time after an answer is left out"; return; fi
+    if [ ! -x "${s:-none}" ]; then log "no llama-server here (draft.sh builds one): the time after an answer is left out"; return; fi
     log "a server with $CORES threads after an answer of 64 tokens: the processor time that it takes in the first second and in the five after it, in hundredths of a second"
     for x in $names; do
         late && return

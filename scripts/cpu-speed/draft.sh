@@ -45,13 +45,16 @@ THREADS=${THREADS:-$CORES}
 log "== cpu_draft $(date -u +%FT%TZ): $(lscpu | sed -n 's/^Model name: *//p' | head -n 1), $THREADS threads of $NP; $NPREDICT tokens an answer; ${COMMIT:0:9}"
 lscpu | grep -E 'L2|L3' | tr -s ' ' | tee -a "$T"; uptime | tee -a "$T"
 if [ -z "$SERVER" ]; then
+    # (a tree for each commit: WORK may hold those of earlier runs)
+    D=$W/draft_${COMMIT:0:9}
     [ -d "$W/repo" ] || git init -q "$W/repo"
-    [ -e "$W/draft/CMakeLists.txt" ] || { git -C "$W/repo" fetch -q --depth 1 "$REPO" "$COMMIT" && git -C "$W/repo" worktree add -q --detach "$W/draft" "$COMMIT"; } 2> "$OUT/draft/tree.log" || { bad "no tree: $(tail -n 1 "$OUT/draft/tree.log")"; finish; }
+    [ -e "$D/CMakeLists.txt" ] || { git -C "$W/repo" fetch -q --depth 1 "$REPO" "$COMMIT" && git -C "$W/repo" worktree add -q --detach "$D" "$COMMIT"; } 2> "$OUT/draft/tree.log" || { bad "no tree: $(tail -n 1 "$OUT/draft/tree.log")"; finish; }
     # shellcheck disable=SC2086
-    { cmake -S "$W/draft" -B "$W/draft/build" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF ${CMAKE_MORE:-} && cmake --build "$W/draft/build" -j "$NP" --target llama-server; } > "$OUT/draft/build.log" 2>&1 ||
+    { cmake -S "$D" -B "$D/build" -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF ${CMAKE_MORE:-} && cmake --build "$D/build" -j "$NP" --target llama-server; } > "$OUT/draft/build.log" 2>&1 ||
         { bad "build: $(grep -m 1 'error' "$OUT/draft/build.log" | cut -c1-200)"; finish; }
-    SERVER=$W/draft/build/bin/llama-server
-    log "built $(git -C "$W/draft" rev-parse --short=9 HEAD) $(date -u +%T)"
+    SERVER=$D/build/bin/llama-server
+    log "built $(git -C "$D" rev-parse --short=9 HEAD) $(date -u +%T)"
+    [ "$(git -C "$D" rev-parse HEAD)" = "$COMMIT" ] || { bad "the tree is not that of ${COMMIT:0:9}"; finish; }
 fi
 cat > "$OUT/draft/ask.py" <<'PY'
 import json, sys, urllib.request
