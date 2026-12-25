@@ -1428,6 +1428,12 @@ void ggml_compute_forward_mul_mat(
         return;
     }
 
+    // fork: rows of a few elements (a depthwise convolution)
+    if (!params->use_ref && ggml_compute_forward_mul_mat_few(params, dst)) {
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
+
     // fork: weights that are not repacked, 16 rows at a time
     if (!params->use_ref && ggml_compute_forward_mul_mat_plain_rows(params, dst)) {
         ggml_compute_forward_mul_mat_scale(params, dst);
