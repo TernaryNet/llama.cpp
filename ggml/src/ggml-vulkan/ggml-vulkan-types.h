@@ -616,6 +616,39 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
     { 3, 2, 2 }, // hc_post->src[2] == scale (post)
 };
 
+// fork: the same without the first scale
+static constexpr std::initializer_list<ggml_op> hc_post_sigmoid_pattern { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_post_sigmoid_edges {
+    { 1, 0, 0 }, // scale->src[0]   == sigmoid
+    { 2, 2, 1 }, // hc_post->src[2] == scale (post)
+};
+
+// fork: signs on the input of a Hadamard transform
+static constexpr std::initializer_list<ggml_op> fwht_signs_pattern { GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+
+static constexpr std::initializer_list<std::array<int, 3>> fwht_signs_edges {
+    { 1, 0, 0 }, // reshape->src[0] == mul
+    { 2, 1, 1 }, // mul_mat->src[1] == reshape
+};
+
+// fork: the same with a SILU before the signs
+static constexpr std::initializer_list<ggml_op> fwht_silu_signs_pattern { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+
+static constexpr std::initializer_list<std::array<int, 3>> fwht_silu_signs_edges {
+    { 1, 0, 0 }, // mul->src[0]     == silu
+    { 2, 0, 1 }, // reshape->src[0] == mul
+    { 3, 1, 2 }, // mul_mat->src[1] == reshape
+};
+
+// fork: values of an F32 table as I32 (the rows of the experts in a stack)
+static constexpr std::initializer_list<ggml_op> get_rows_i32_pattern { GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_CPY };
+
+static constexpr std::initializer_list<std::array<int, 3>> get_rows_i32_edges {
+    { 1, 0, 0 }, // reshape->src[0] == get_rows
+    { 2, 0, 1 }, // cpy->src[0]     == reshape
+};
+
 static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
     { 1, 0, 0 }, // reshape->src[0]  == softmax
     { 2, 0, 0 }, // argsort->src[0]  == softmax
@@ -897,6 +930,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
     vk_pipeline pipeline_get_rows[GGML_TYPE_COUNT];
     vk_pipeline pipeline_get_rows_f32[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_get_rows_f32_i32; // fork
     vk_pipeline pipeline_get_rows_back_f32;
     vk_pipeline pipeline_acc_f32;
     vk_pipeline pipeline_set_f32;
@@ -1011,6 +1045,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
     vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
     vk_pipeline pipeline_fwht_f16[num_fwht_pipelines];
+    vk_pipeline pipeline_fwht_signs_f32[num_fwht_pipelines]; // fork
     uint32_t    fwht_rows_per_wg[num_fwht_pipelines] = {};
     vk_pipeline pipeline_cumsum_f32;
     vk_pipeline pipeline_cumsum_small_f32;
@@ -1415,6 +1450,9 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    // fork
+    bool fused_fwht_signs {};
+    bool fused_get_rows_i32 {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER
