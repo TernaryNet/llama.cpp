@@ -2,6 +2,7 @@
 
 #include "ggml.h"
 #include "llama-arch.h"
+#include "llama-experts-reader.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-batch.h"
@@ -602,6 +603,20 @@ llama_context::llama_context(
             moe_cache = std::make_unique<llama_moe_cache>(model, model.no_alloc(), backend_ptrs, backend_buft, cparams.moe_cache_size, cparams.moe_cache_cpu_share);
         }
 
+        // an experiment, see llama-experts-reader.h
+        if (!model.no_alloc() && cparams.op_offload) {
+            const bool mapped = moe_cache_reader::env("LLAMA_EXPERTS_DIRECT_IO", 0) != 0;
+            experts_min_tokens = moe_cache_reader::env("GGML_EXPERTS_TIER_DEVICE", 0);
+            llama_experts_place_t place_fn = nullptr;
+            if (experts_min_tokens > 0 && backend_cpu != nullptr) {
+                place_fn = (llama_experts_place_t) ggml_backend_reg_get_proc_address(
+                        ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu)), "ggml_backend_cpu_experts_place");
+            }
+            if (mapped || place_fn != nullptr) {
+                experts_reader.reset(new moe_cache_reader(model, place_fn, mapped));
+            }
+        }
+
         sched_reserve();
 
         if (!cparams.flash_attn) {
@@ -766,6 +781,7 @@ void llama_context::sched_new(const sched_params & params) {
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    ggml_backend_sched_set_source_callback(sched.get(), sched_source_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
     sched_params_cur = params;
@@ -1860,6 +1876,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ret = GGML_STATUS_FAILED;
             return nullptr;
         }
+
+        // before the scheduler puts its copies into the nodes
+        find_expert_products(gf);
 
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
@@ -3178,9 +3197,17 @@ ggml_status llama_context::graph_compute(
 
     copy_experts.reset();
 
+    if (experts_reader && !expert_products.empty()) {
+        experts_reader->begin_graph();
+    }
+
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
+    }
+
+    if (experts_reader && !expert_products.empty()) {
+        experts_reader->end_graph(expert_products[0].node->ne[2]);
     }
 
     // stop polling while the other backends wrap up
@@ -3191,6 +3218,110 @@ ggml_status llama_context::graph_compute(
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
 
     return status;
+}
+
+void llama_context::experts_reader_deleter::operator()(moe_cache_reader * reader) const {
+    delete reader;
+}
+
+// whether sched_copy_experts has the bytes of these experts, which are neither loaded nor mapped, and a device is to compute with them
+bool llama_context::sched_source_experts(const ggml_tensor * weight, const ggml_tensor * op, void * user_data) {
+    const auto * lctx = static_cast<const llama_context *>(user_data);
+    if (!lctx->experts_reader || !lctx->experts_reader->only_in_file(weight)) {
+        return false;
+    }
+    return op == nullptr || (op->op == GGML_OP_MUL_MAT_ID && op->src[0] == weight && op->ne[2] >= lctx->experts_min_tokens);
+}
+
+void llama_context::find_expert_products(ggml_cgraph * gf) {
+    expert_products.clear();
+    if (!experts_reader) {
+        return;
+    }
+    std::unordered_map<const ggml_tensor *, int> computed;
+    for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+        const ggml_tensor * node = ggml_graph_node(gf, i);
+        computed[node] = i;
+        if (node->op == GGML_OP_MUL_MAT_ID && node->ne[2] > 1 && (node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+            const auto it = computed.find(node->src[2]);
+            expert_products.push_back({ node, node->src[0], node->src[2], i, it == computed.end() ? -1 : it->second });
+        }
+    }
+}
+
+static void mark_experts(const ggml_tensor * ids, const int32_t * data, std::vector<bool> & used) {
+    for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
+        for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
+            const int32_t id = data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
+            // a negative id is a skipped slot: it names no expert to copy
+            if (id >= 0) {
+                GGML_ASSERT(id < (int64_t) used.size());
+                used[id] = true;
+            }
+        }
+    }
+}
+
+// the experts that are used, consecutive ones together, and a bit extra to ensure there are no NaNs in the padding of the last expert
+static std::vector<moe_cache_reader::range> expert_ranges(const std::vector<bool> & used, size_t expert_size) {
+    std::vector<moe_cache_reader::range> res;
+    const size_t n_expert = used.size();
+    for (size_t first = 0; first < n_expert; first++) {
+        if (used[first]) {
+            size_t end = first + 1;
+            while (end < n_expert && used[end]) {
+                end++;
+            }
+            res.push_back({ first*expert_size, (end - first)*expert_size + (end < n_expert ? std::min<size_t>(expert_size, 512) : 0) });
+            first = end;
+        }
+    }
+    return res;
+}
+
+// the experts of the products behind `node` that are chosen by now: they are read while the device computes the products before them
+void llama_context::announce_experts(ggml_backend_t backend, const ggml_tensor * node) {
+    moe_cache_reader::stage * stage = experts_reader->stage_of(backend);
+    auto it = std::find_if(expert_products.begin(), expert_products.end(), [&](const expert_product & p) { return p.node == node; });
+    if (!experts_reader->ahead || stage == nullptr || it == expert_products.end()) {
+        return;
+    }
+    const int i_node = it->i_node;
+    for (++it; it != expert_products.end() && it->i_ids >= 0 && it->i_ids < i_node; ++it) {
+        moe_cache_reader::place at;
+        if (!experts_reader->find(it->w, at)) {
+            continue;
+        }
+        // computed by the processor in a split before this one. Until the split that reads them they keep their memory
+        if (ggml_backend_sched_get_tensor_backend(sched.get(), const_cast<ggml_tensor *>(it->node)) != backend ||
+            ggml_backend_sched_get_tensor_backend(sched.get(), const_cast<ggml_tensor *>(it->ids)) != backend_cpu ||
+            it->ids->type != GGML_TYPE_I32) {
+            break;
+        }
+        std::vector<bool> used(it->w->ne[2]);
+        mark_experts(it->ids, (const int32_t *) it->ids->data, used);
+        experts_reader->announce(backend, *stage, it->node, at, expert_ranges(used, it->w->nb[2]));
+    }
+}
+
+// `node` is the last product whose experts are chosen: the first experts of the one behind it are read on suspicion, as many as there is
+// pinned memory for. They are uploaded whether they are needed or not
+void llama_context::guess_experts(ggml_backend_t backend, const ggml_tensor * node) {
+    moe_cache_reader::stage * stage = experts_reader->stage_of(backend);
+    auto it = std::find_if(expert_products.begin(), expert_products.end(), [&](const expert_product & p) { return p.node == node; });
+    if (!experts_reader->guess || stage == nullptr || experts_reader->products.size() != 1 || it == expert_products.end() || ++it == expert_products.end()) {
+        return;
+    }
+    moe_cache_reader::place at;
+    if (!experts_reader->find(it->w, at) || ggml_backend_sched_get_tensor_backend(sched.get(), const_cast<ggml_tensor *>(it->node)) != backend) {
+        return;
+    }
+    const size_t n = std::min<size_t>(it->w->ne[2], stage->slots.size()*experts_reader->slot_size/it->w->nb[2]);
+    if (n > 0) {
+        std::vector<bool> first(it->w->ne[2]);
+        std::fill_n(first.begin(), n, true);
+        experts_reader->announce(backend, *stage, it->node, at, expert_ranges(first, it->w->nb[2]), n*it->w->nb[2]);
+    }
 }
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
@@ -3204,11 +3335,9 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     auto & st = lctx->copy_experts;
 
     // the ids must be computed before the split starts, so only the first node of the split is considered
-    if (ggml_graph_n_nodes(graph) == 0) {
-        return false;
-    }
-    const ggml_tensor * node = ggml_graph_node(graph, 0);
-    if (node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
+    const ggml_tensor * node = ggml_graph_n_nodes(graph) > 0 ? ggml_graph_node(graph, 0) : nullptr;
+    if (node == nullptr || node->op != GGML_OP_MUL_MAT_ID || node->src[0] != dst) {
+        GGML_ASSERT(!(lctx->experts_reader && lctx->experts_reader->only_in_file(src)) && "the scheduler has no other source for these experts");
         return false;
     }
 
@@ -3221,6 +3350,24 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     const ggml_tensor * ids = node->src[2];
     if (ggml_nelements(ids) == 0) {
         return true;
+    }
+
+    // read from the file instead of through the mapping, or not mapped at all
+    moe_cache_reader::stage * stage = nullptr;
+    moe_cache_reader::place   at;
+    if (lctx->experts_reader && lctx->experts_reader->find(src, at)) {
+        stage = lctx->experts_reader->stage_of(backend);
+        GGML_ASSERT((stage != nullptr || at.src != nullptr) && "no memory for the experts that are in the file only");
+    }
+    if (stage != nullptr) {
+        ggml_backend_synchronize(backend);
+        lctx->experts_reader->synced(backend);
+        if (lctx->experts_reader->is_next(node) && lctx->experts_reader->products.front().guessed == 0) {
+            lctx->experts_reader->n_ahead++;
+            lctx->guess_experts(backend, node);
+            lctx->experts_reader->upload(backend, *stage, dst);
+            return true;
+        }
     }
 
     const int64_t n_expert    = src->ne[2];
@@ -3245,6 +3392,29 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
 
         st.ids = ids;
+    }
+
+    if (stage != nullptr) {
+        if (lctx->experts_reader->is_next(node)) {
+            // begun on suspicion: only the experts that were not among the guessed ones are missing
+            GGML_ASSERT(lctx->experts_reader->products.size() == 1);
+            const size_t guessed = lctx->experts_reader->products.front().guessed;
+            std::vector<bool> missing = st.used;
+            for (size_t i = 0; i < guessed/expert_size; i++) {
+                lctx->experts_reader->n_vain += missing[i] ? 0 : expert_size;
+                missing[i] = false;
+            }
+            lctx->experts_reader->n_guessed += guessed;
+            lctx->experts_reader->products.front().guessed = 0;
+            lctx->experts_reader->add(backend, *stage, at, expert_ranges(missing, expert_size));
+        } else {
+            lctx->experts_reader->drop();
+            lctx->experts_reader->announce(backend, *stage, node, at, expert_ranges(st.used, expert_size));
+        }
+        lctx->announce_experts(backend, node);
+        lctx->guess_experts(backend, node);
+        lctx->experts_reader->upload(backend, *stage, dst);
+        return true;
     }
 
     // group consecutive experts and copy them together

@@ -2714,17 +2714,24 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // an experiment (ggml-cpu/experts-tier.h): where the experts lie in system memory, the rows of all their products are looked up
     // before the first product. The processor can then ask the drive for all parts of a missing expert at once, and where the maps
     // are on a graphics card the layer is not cut at every lookup. GGML_EXPERTS_TIER_EARLY=1 does it without the tier as well, 0 never.
+    // The same for llama-experts-reader.h, which reads the experts of the later products while a device computes the first.
     static const bool early_ids = [] {
-        const char * mib   = getenv("GGML_EXPERTS_TIER_MIB");
-        const char * early = getenv("GGML_EXPERTS_TIER_EARLY");
-        return early != nullptr ? atoi(early) != 0 : mib != nullptr && atoll(mib) > 0;
+        const char * mib    = getenv("GGML_EXPERTS_TIER_MIB");
+        const char * direct = getenv("LLAMA_EXPERTS_DIRECT_IO");
+        const char * early  = getenv("GGML_EXPERTS_TIER_EARLY");
+        return early != nullptr ? atoi(early) != 0 : (mib != nullptr && atoll(mib) > 0) || (direct != nullptr && atoi(direct) != 0);
     }();
     if (early_ids && tiers) {
         ggml_tensor * ids_flat = nullptr;
         for (const ggml_tensor * w : { up_exps, gate_exps, down_exps }) {
             if (const llama_tier_stack * tier = w && llm_in_system_memory(w) ? tiers->find(w) : nullptr) {
-                build_tier_ids(tier->map_lo, selected_experts, &ids_flat);
-                build_tier_ids(tier->map_hi, selected_experts, &ids_flat);
+                for (ggml_tensor * map : { tier->map_lo, tier->map_hi }) {
+                    ggml_tensor * m = build_tier_ids(map, selected_experts, &ids_flat);
+                    if (llm_in_system_memory(map)) {
+                        // else the scheduler lets a device compute the last one, in front of a product that it offloads
+                        ggml_backend_sched_set_tensor_backend(sched, m, backend_cpu);
+                    }
+                }
             }
         }
     }
