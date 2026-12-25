@@ -11531,6 +11531,52 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
 
 // ggml_compute_forward_gated_delta_net
 
+// The exp of the gates of a token, one for each channel of a head (the gate per channel). Through the vector
+// function of vec.h where the build has one, every element the same way: whole vectors, then the end of the row
+// through a padded copy (under a predicate with SVE). A gate's value then does not depend on its place in the row
+// or on the row's length, and the two forms of the op, which both call this, agree bit for bit. exp(0) is 1 and
+// exp(-inf) is 0 in every form. A build without a vector function takes the C library's.
+static inline void ggml_gated_delta_net_gate(const int64_t n, float * y, const float * x) {
+    int64_t i = 0;
+#if defined(__ARM_FEATURE_SVE) && defined(__aarch64__)
+    const int64_t step = (int64_t) svcntw();
+    for (; i < n; i += step) {
+        const svbool_t pg = svwhilelt_b32_s64(i, n);
+        svst1_f32(pg, y + i, ggml_v_expf(pg, svld1_f32(pg, x + i)));
+    }
+#elif (defined(__ARM_NEON) && defined(__aarch64__)) || (defined(__AVX512F__) && defined(__AVX512DQ__)) || \
+      (defined(__AVX2__) && defined(__FMA__)) || defined(__SSE2__)
+#if defined(__ARM_NEON) && defined(__aarch64__)
+#define GGML_GATED_DELTA_NET_GATE_STEP 4
+#define GGML_GATED_DELTA_NET_GATE_EXP(dst, src) vst1q_f32(dst, ggml_v_expf(vld1q_f32(src)))
+#elif defined(__AVX512F__) && defined(__AVX512DQ__)
+#define GGML_GATED_DELTA_NET_GATE_STEP 16
+#define GGML_GATED_DELTA_NET_GATE_EXP(dst, src) _mm512_storeu_ps(dst, ggml_v_expf(_mm512_loadu_ps(src)))
+#elif defined(__AVX2__) && defined(__FMA__)
+#define GGML_GATED_DELTA_NET_GATE_STEP 8
+#define GGML_GATED_DELTA_NET_GATE_EXP(dst, src) _mm256_storeu_ps(dst, ggml_v_expf(_mm256_loadu_ps(src)))
+#else
+#define GGML_GATED_DELTA_NET_GATE_STEP 4
+#define GGML_GATED_DELTA_NET_GATE_EXP(dst, src) _mm_storeu_ps(dst, ggml_v_expf(_mm_loadu_ps(src)))
+#endif
+    for (; i + GGML_GATED_DELTA_NET_GATE_STEP <= n; i += GGML_GATED_DELTA_NET_GATE_STEP) {
+        GGML_GATED_DELTA_NET_GATE_EXP(y + i, x + i);
+    }
+    if (i < n) {
+        float pad[GGML_GATED_DELTA_NET_GATE_STEP] = { 0.0f };
+        memcpy(pad, x + i, (n - i) * sizeof(float));
+        GGML_GATED_DELTA_NET_GATE_EXP(pad, pad);
+        memcpy(y + i, pad, (n - i) * sizeof(float));
+    }
+#undef GGML_GATED_DELTA_NET_GATE_STEP
+#undef GGML_GATED_DELTA_NET_GATE_EXP
+#else
+    for (; i < n; ++i) {
+        y[i] = expf(x[i]);
+    }
+#endif
+}
+
 // One token's update of the state of a head, and the token's output when q_d is given, with the vector functions:
 // for head sizes that are no whole number of vector steps and for builds without the vector macros (the others go
 // through ggml_gated_delta_net_tokens below).
@@ -11555,9 +11601,7 @@ static inline void ggml_gated_delta_net_token(
     float g0 = 0.0f;
     if (kda) {
         // S[i][:] *= exp(g[i]): the same vector in every row
-        for (int64_t i = 0; i < S_v; ++i) {
-            gate[i] = expf(g_d[i]);
-        }
+        ggml_gated_delta_net_gate(S_v, gate, g_d);
     } else {
         g0 = expf(g_d[0]);
     }
@@ -11597,8 +11641,52 @@ static inline void ggml_gated_delta_net_token(
     }
 }
 
-#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v)
+#if defined(GGML_SIMD) && !defined(__riscv_v)
 #define GGML_GATED_DELTA_NET_BLOCKS
+
+// The vectors of the block form are those of the vector functions, since every element must see their
+// operations in their order.
+#if defined(__ARM_FEATURE_SVE)
+// An SVE build: the vector functions take eight registers of ggml_cpu_get_sve_cnt() bytes a step and add the eight
+// sums of a dot product in adjacent pairs, then the elements of the last sum in pairs. With registers of 16 bytes
+// (the Neoverse N2, V2 and V3) these are eight NEON registers and vaddvq_f32, so the block form is written with
+// NEON for that length and is taken at that length only; at any other length a token at a time, as before.
+#define GGML_GDN_VEC              float32x4_t
+#define GGML_GDN_EPR              4
+#define GGML_GDN_ARR              8
+#define GGML_GDN_STEP             32
+#define GGML_GDN_VEC_ZERO         vdupq_n_f32(0.0f)
+#define GGML_GDN_VEC_SET1(x)      vdupq_n_f32(x)
+#define GGML_GDN_VEC_LOAD(p)      vld1q_f32(p)
+#define GGML_GDN_VEC_STORE(p, r)  vst1q_f32(p, r)
+#define GGML_GDN_VEC_FMA(a, b, c) vfmaq_f32(a, b, c)
+#define GGML_GDN_VEC_MUL(a, b)    vmulq_f32(a, b)
+#define GGML_GDN_VEC_REDUCE(res, x)         \
+{                                           \
+    (x)[0] = vaddq_f32((x)[0], (x)[1]);     \
+    (x)[2] = vaddq_f32((x)[2], (x)[3]);     \
+    (x)[4] = vaddq_f32((x)[4], (x)[5]);     \
+    (x)[6] = vaddq_f32((x)[6], (x)[7]);     \
+    (x)[0] = vaddq_f32((x)[0], (x)[2]);     \
+    (x)[4] = vaddq_f32((x)[4], (x)[6]);     \
+    (x)[0] = vaddq_f32((x)[0], (x)[4]);     \
+    (res) = vaddvq_f32((x)[0]);             \
+}
+#define GGML_GDN_BLOCKS_HERE()    (ggml_cpu_get_sve_cnt() == 16)
+#else
+#define GGML_GDN_VEC              GGML_F32_VEC
+#define GGML_GDN_EPR              GGML_F32_EPR
+#define GGML_GDN_ARR              GGML_F32_ARR
+#define GGML_GDN_STEP             GGML_F32_STEP
+#define GGML_GDN_VEC_ZERO         GGML_F32_VEC_ZERO
+#define GGML_GDN_VEC_SET1         GGML_F32_VEC_SET1
+#define GGML_GDN_VEC_LOAD         GGML_F32_VEC_LOAD
+#define GGML_GDN_VEC_STORE        GGML_F32_VEC_STORE
+#define GGML_GDN_VEC_FMA          GGML_F32_VEC_FMA
+#define GGML_GDN_VEC_MUL          GGML_F32_VEC_MUL
+#define GGML_GDN_VEC_REDUCE       GGML_F32_VEC_REDUCE
+#define GGML_GDN_BLOCKS_HERE()    true
+#endif
 
 // A block of tokens of one head: the inputs of its tokens one token after the other, and their outputs.
 struct ggml_gated_delta_net_block {
@@ -11624,25 +11712,25 @@ static inline float ggml_gated_delta_net_row_decay(
         const float * k,
         const float   v,
         const float   beta) {
-    const GGML_F32_VEC vg = GGML_F32_VEC_SET1(g0);
+    const GGML_GDN_VEC vg = GGML_GDN_VEC_SET1(g0);
 
-    GGML_F32_VEC ar[GGML_F32_ARR];
-    GGML_F32_VEC sum[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
-    for (int64_t i = 0; i < S_v; i += GGML_F32_STEP) {
-        for (int l = 0; l < GGML_F32_ARR; l++) {
-            ar[l] = GGML_F32_VEC_LOAD(src + i + l*GGML_F32_EPR);
+    GGML_GDN_VEC ar[GGML_GDN_ARR];
+    GGML_GDN_VEC sum[GGML_GDN_ARR] = { GGML_GDN_VEC_ZERO };
+    for (int64_t i = 0; i < S_v; i += GGML_GDN_STEP) {
+        for (int l = 0; l < GGML_GDN_ARR; l++) {
+            ar[l] = GGML_GDN_VEC_LOAD(src + i + l*GGML_GDN_EPR);
             if (KDA) {
-                ar[l] = GGML_F32_VEC_MUL(ar[l], GGML_F32_VEC_LOAD(gate + i + l*GGML_F32_EPR));
+                ar[l] = GGML_GDN_VEC_MUL(ar[l], GGML_GDN_VEC_LOAD(gate + i + l*GGML_GDN_EPR));
             } else {
-                ar[l] = GGML_F32_VEC_MUL(ar[l], vg);
+                ar[l] = GGML_GDN_VEC_MUL(ar[l], vg);
             }
-            GGML_F32_VEC_STORE(row + i + l*GGML_F32_EPR, ar[l]);
+            GGML_GDN_VEC_STORE(row + i + l*GGML_GDN_EPR, ar[l]);
 
-            sum[l] = GGML_F32_VEC_FMA(sum[l], ar[l], GGML_F32_VEC_LOAD(k + i + l*GGML_F32_EPR));
+            sum[l] = GGML_GDN_VEC_FMA(sum[l], ar[l], GGML_GDN_VEC_LOAD(k + i + l*GGML_GDN_EPR));
         }
     }
     float sumf = 0.0f;
-    GGML_F32_VEC_REDUCE(sumf, sum);
+    GGML_GDN_VEC_REDUCE(sumf, sum);
 
     return (v - sumf) * beta;
 }
@@ -11659,24 +11747,24 @@ static inline void ggml_gated_delta_net_row_update(
         const float * q,
         const float   scale,
         float       * attn) {
-    const GGML_F32_VEC vd = GGML_F32_VEC_SET1(delta);
+    const GGML_GDN_VEC vd = GGML_GDN_VEC_SET1(delta);
 
-    GGML_F32_VEC ar[GGML_F32_ARR];
-    GGML_F32_VEC out[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
-    for (int64_t i = 0; i < S_v; i += GGML_F32_STEP) {
-        for (int l = 0; l < GGML_F32_ARR; l++) {
-            ar[l] = GGML_F32_VEC_LOAD(src + i + l*GGML_F32_EPR);
-            ar[l] = GGML_F32_VEC_FMA(ar[l], GGML_F32_VEC_LOAD(k + i + l*GGML_F32_EPR), vd);
-            GGML_F32_VEC_STORE(row + i + l*GGML_F32_EPR, ar[l]);
+    GGML_GDN_VEC ar[GGML_GDN_ARR];
+    GGML_GDN_VEC out[GGML_GDN_ARR] = { GGML_GDN_VEC_ZERO };
+    for (int64_t i = 0; i < S_v; i += GGML_GDN_STEP) {
+        for (int l = 0; l < GGML_GDN_ARR; l++) {
+            ar[l] = GGML_GDN_VEC_LOAD(src + i + l*GGML_GDN_EPR);
+            ar[l] = GGML_GDN_VEC_FMA(ar[l], GGML_GDN_VEC_LOAD(k + i + l*GGML_GDN_EPR), vd);
+            GGML_GDN_VEC_STORE(row + i + l*GGML_GDN_EPR, ar[l]);
 
             if (OUT) {
-                out[l] = GGML_F32_VEC_FMA(out[l], ar[l], GGML_F32_VEC_LOAD(q + i + l*GGML_F32_EPR));
+                out[l] = GGML_GDN_VEC_FMA(out[l], ar[l], GGML_GDN_VEC_LOAD(q + i + l*GGML_GDN_EPR));
             }
         }
     }
     if (OUT) {
         float outf = 0.0f;
-        GGML_F32_VEC_REDUCE(outf, out);
+        GGML_GDN_VEC_REDUCE(outf, out);
 
         *attn = outf * scale;
     }
@@ -11699,39 +11787,39 @@ static inline float ggml_gated_delta_net_row_step(
         const float * k1,
         const float   v1,
         const float   beta1) {
-    const GGML_F32_VEC vd = GGML_F32_VEC_SET1(delta0);
-    const GGML_F32_VEC vg = GGML_F32_VEC_SET1(g1);
+    const GGML_GDN_VEC vd = GGML_GDN_VEC_SET1(delta0);
+    const GGML_GDN_VEC vg = GGML_GDN_VEC_SET1(g1);
 
-    GGML_F32_VEC ar[GGML_F32_ARR];
-    GGML_F32_VEC out[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
-    GGML_F32_VEC sum[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
-    for (int64_t i = 0; i < S_v; i += GGML_F32_STEP) {
-        for (int l = 0; l < GGML_F32_ARR; l++) {
-            ar[l] = GGML_F32_VEC_LOAD(row + i + l*GGML_F32_EPR);
-            ar[l] = GGML_F32_VEC_FMA(ar[l], GGML_F32_VEC_LOAD(k0 + i + l*GGML_F32_EPR), vd);
+    GGML_GDN_VEC ar[GGML_GDN_ARR];
+    GGML_GDN_VEC out[GGML_GDN_ARR] = { GGML_GDN_VEC_ZERO };
+    GGML_GDN_VEC sum[GGML_GDN_ARR] = { GGML_GDN_VEC_ZERO };
+    for (int64_t i = 0; i < S_v; i += GGML_GDN_STEP) {
+        for (int l = 0; l < GGML_GDN_ARR; l++) {
+            ar[l] = GGML_GDN_VEC_LOAD(row + i + l*GGML_GDN_EPR);
+            ar[l] = GGML_GDN_VEC_FMA(ar[l], GGML_GDN_VEC_LOAD(k0 + i + l*GGML_GDN_EPR), vd);
 
             if (OUT) {
-                out[l] = GGML_F32_VEC_FMA(out[l], ar[l], GGML_F32_VEC_LOAD(q0 + i + l*GGML_F32_EPR));
+                out[l] = GGML_GDN_VEC_FMA(out[l], ar[l], GGML_GDN_VEC_LOAD(q0 + i + l*GGML_GDN_EPR));
             }
 
             if (KDA) {
-                ar[l] = GGML_F32_VEC_MUL(ar[l], GGML_F32_VEC_LOAD(gate1 + i + l*GGML_F32_EPR));
+                ar[l] = GGML_GDN_VEC_MUL(ar[l], GGML_GDN_VEC_LOAD(gate1 + i + l*GGML_GDN_EPR));
             } else {
-                ar[l] = GGML_F32_VEC_MUL(ar[l], vg);
+                ar[l] = GGML_GDN_VEC_MUL(ar[l], vg);
             }
-            GGML_F32_VEC_STORE(row + i + l*GGML_F32_EPR, ar[l]);
+            GGML_GDN_VEC_STORE(row + i + l*GGML_GDN_EPR, ar[l]);
 
-            sum[l] = GGML_F32_VEC_FMA(sum[l], ar[l], GGML_F32_VEC_LOAD(k1 + i + l*GGML_F32_EPR));
+            sum[l] = GGML_GDN_VEC_FMA(sum[l], ar[l], GGML_GDN_VEC_LOAD(k1 + i + l*GGML_GDN_EPR));
         }
     }
     if (OUT) {
         float outf = 0.0f;
-        GGML_F32_VEC_REDUCE(outf, out);
+        GGML_GDN_VEC_REDUCE(outf, out);
 
         *attn0 = outf * scale;
     }
     float sumf = 0.0f;
-    GGML_F32_VEC_REDUCE(sumf, sum);
+    GGML_GDN_VEC_REDUCE(sumf, sum);
 
     return (v1 - sumf) * beta1;
 }
@@ -11823,7 +11911,7 @@ static void ggml_gated_delta_net_run(
         float       * gate,
         float       * work) {
 #if defined(GGML_GATED_DELTA_NET_BLOCKS)
-    if (S_v % GGML_F32_STEP == 0) {
+    if (S_v % GGML_GDN_STEP == 0 && GGML_GDN_BLOCKS_HERE()) {
         // The inputs of the block side by side, on a cache line. In the tensors the tokens of a head are a multiple
         // of a page apart (the same cache sets for every token, where they would not stay in L1 together) and may be
         // half a cache line off.
@@ -11848,9 +11936,7 @@ static void ggml_gated_delta_net_run(
 
             const float * g_d = (const float *) (src.g + (t0 + t)*src.nbg);
             if (kda) {
-                for (int64_t i = 0; i < S_v; ++i) {
-                    bg[t*S_v + i] = expf(g_d[i]);
-                }
+                ggml_gated_delta_net_gate(S_v, bg + t*S_v, g_d);
             } else {
                 g0[t] = expf(g_d[0]);
             }
