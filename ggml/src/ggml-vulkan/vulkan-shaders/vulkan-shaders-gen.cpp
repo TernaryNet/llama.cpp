@@ -879,6 +879,10 @@ void process_shaders() {
         if (tname != "f16" && tname != "bf16") {
             string_to_spv("dequant_" + tname, is_fork_quant(tname) ? "dequant_fork.comp" : "dequant_" + tname + ".comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float16_t"}}));
         }
+        // fork: the types whose scale is a half, as Q8_0
+        if (is_fork_quant(tname) && tname != "t3_2") {
+            string_to_spv("fork_to_q8_0_" + tname, "fork_to_q8_0.comp", merge_maps(base_dict, {{data_a_key, "1"}}));
+        }
         // Fused dequant+transpose variant for FA quant-KV (per-head-contiguous f16 scratch).
         if (tname == "q8_0") {
             string_to_spv("dequant_" + tname + "_transpose", "dequant_" + tname + ".comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float16_t"}, {"DEQUANT_TRANSPOSE", "1"}}));

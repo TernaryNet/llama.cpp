@@ -324,6 +324,10 @@ struct vk_op_count_experts_push_constants {
 };
 
 // fork
+struct vk_op_fork_to_q8_0_push_constants {
+    uint32_t n_pairs;
+};
+
 struct vk_op_zero_skipped_slots_push_constants {
     uint32_t nei0;
     uint32_t nei1;

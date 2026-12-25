@@ -1,0 +1,45 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout (push_constant) uniform parameter
+{
+    uint n_pairs;
+} p;
+
+#include "types.glsl"
+
+layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
+layout (binding = 1) writeonly buffer D {uint data_d[];};
+
+// fork: the weights of a block type of fork_types.glsl as Q8_0 blocks, for the types whose scale is a half: the same codes and scales.
+// An invocation writes a pair of blocks (64 weights, 17 words).
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n_pairs) {
+        return;
+    }
+
+    const uint ib    = i / (QUANT_K / 64);
+    const uint c     = 2 * (i % (QUANT_K / 64));
+    const uint d     = FORK_SCALE_BITS(data_a[ib]);
+    const uint first = 17 * i;
+
+    int32_t q0[8];
+    int32_t q1[8];
+    FORK_UNPACK(data_a[ib], c,     q0)
+    FORK_UNPACK(data_a[ib], c + 1, q1)
+
+    // d, 32 codes, d, 32 codes: the codes of the first block are two bytes off the words
+    data_d[first] = d | (uint(q0[0]) << 16);
+    [[unroll]] for (uint j = 1; j < 8; ++j) {
+        data_d[first + j] = (uint(q0[j - 1]) >> 16) | (uint(q0[j]) << 16);
+    }
+    data_d[first + 8] = (uint(q0[7]) >> 16) | (d << 16);
+    [[unroll]] for (uint j = 0; j < 8; ++j) {
+        data_d[first + 9 + j] = uint(q1[j]);
+    }
+}

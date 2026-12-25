@@ -5,6 +5,7 @@
 //   block_X              the words w[] of a block, QUANT_K_X weights
 //   X_CODES(BLK, J)      the signed codes of the weights 4J .. 4J + 3, a byte each
 //   X_SCALE(BLK, J)      the scale of these weights
+//   X_SCALE_BITS(BLK)    the scale of a block that has one, as the bits of a half
 //   X_UNPACK(BLK, C, Q)  a statement: Q[0..7] = the codes of chunk C, the weights 32C .. 32C + 31; fewer operations a weight
 //                        than X_CODES
 // They are macros because BLK is a block in a buffer: a function would copy the block.
@@ -30,6 +31,21 @@ void fork_signed_chunk(const uint sum[8], const uint offset, out int32_t q[8]) {
     }
 }
 #define FORK_ZERO_CHUNK uint[8](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u)
+#define FORK_ZERO_WORDS uint[9](0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u)
+
+// measurement only: 0: a digit at a time; 1: prefixes of the digits, merged with masks; 2: merged as byte vectors;
+// 99: wrong on purpose, to see that the number arrives
+layout (constant_id = 100) const uint FORK_DECODE = 0;
+// The upper bytes of the 16-bit lanes: e has the lanes 0, 2, o the lanes 1, 3
+uint fork_merge(const uint e, const uint o) {
+    if (FORK_DECODE == 99) {
+        return 0u;
+    }
+    if (FORK_DECODE == 2) {
+        return pack32(u8vec4(unpack8(e).y, unpack8(o).y, unpack8(e).w, unpack8(o).w));
+    }
+    return ((e >> 8u) & 0x00FF00FFu) | (o & 0xFF00FF00u);
+}
 
 // ---- base 3: the trits of a 128-weight part, laid out as qs[24] / qh[2] of the 28-byte ternary type (id 63). Weight
 // 32c + 4i + k (chunk c, int i, lane k): i <= 4: qs[4c + k], digit i; i = 5, 6: qs[16 + 2c + i - 5], digit k; i = 7:
@@ -70,6 +86,40 @@ void t3_add_chunk(inout uint sum[8], const uint lo, const uint hi, const uint qh
     }
 }
 
+// The prefixes P(i) = floor(b 3^(i + 1) / 256) have digit i = P(i) - 3 P(i - 1). It is linear in them, so that the parts of a code are
+// summed first (exact modulo 2^32, a byte a lane). Words 0 .. 4: P(i) of qs[4c + k]; 5, 6: P(k) of qs[16 + 2c + i - 5];
+// 7, 8: of the int 7 the prefixes and the ones before them.
+void t3_add_words(inout uint sum[9], const uint lo, const uint hi, const uint qh, const uint c) {
+    const uint hi_c = t3_hi(hi, c);
+    uint e = lo & 0x00FF00FFu;
+    uint o = (lo >> 8u) & 0x00FF00FFu;
+    [[unroll]] for (uint i = 0; i < 5; ++i) {
+        e *= 3u;
+        o *= 3u;
+        sum[i] = 3u * sum[i] + fork_merge(e, o);
+    }
+    // the lanes b 3, b 27 and b 9, b 81
+    const uint e5 = (hi_c & 0xFFu) * 0x001B0003u, o5 = 3u * e5;
+    const uint e6 = (hi_c >> 8u)   * 0x001B0003u, o6 = 3u * e6;
+    sum[5] = 3u * sum[5] + fork_merge(e5, o5);
+    sum[6] = 3u * sum[6] + fork_merge(e6, o6);
+    const uint t  = t3_h(qh, c) * ((c & 1u) != 0u ? 9u : 1u);
+    const uint e7 = (o5 >> 16u) | (t << 16u);
+    const uint o7 = (o6 >> 16u) | ((3u * t) << 16u);
+    sum[7] = 3u * sum[7] + fork_merge(3u * e7, 3u * o7);
+    sum[8] = 3u * sum[8] + fork_merge(e7, o7);
+}
+void t3_sums(const uint words[9], out uint sum[8]) {
+    sum[0] = words[0];
+    [[unroll]] for (uint i = 1; i < 5; ++i) {
+        sum[i] = words[i] - 3u * words[i - 1];
+    }
+    // words - ((3 words) << 8)
+    sum[5] = words[5] * 0xFFFFFD01u;
+    sum[6] = words[6] * 0xFFFFFD01u;
+    sum[7] = words[7] - 3u * words[8];
+}
+
 // U27_1, 27 levels: code = 9a + 3b + c - 13, the trits a, b, c of three parts P
 #define QUANT_K_U27_1 128
 struct block_u27_1
@@ -83,12 +133,22 @@ struct block_u27_1
 #define U27_1_SUM(BLK, J) (9u * U27_1_TRITS(BLK, 0u, J) + 3u * U27_1_TRITS(BLK, 1u, J) + U27_1_TRITS(BLK, 2u, J))
 #define U27_1_CODES(BLK, J) fork_signed(U27_1_SUM(BLK, J), 13u)
 #define U27_1_SCALE(BLK, J) unpackHalf2x16(BLK.w[0]).x
-#define U27_1_UNPACK(BLK, C, Q) { \
-    uint sum[8] = FORK_ZERO_CHUNK; \
-    [[unroll]] for (uint part = 0; part < 3; ++part) { \
-        t3_add_chunk(sum, U27_1_QS(BLK, part, C), U27_1_QS(BLK, part, 4u + ((C) >> 1u)), U27_1_QH(BLK, part), C); \
-    } \
-    fork_signed_chunk(sum, 13u, Q); }
+#define U27_1_SCALE_BITS(BLK) (BLK.w[0] & 0xFFFFu)
+#define U27_1_OFFSET 13u
+#define U27_1_SUMS(BLK, C, SUM) \
+    if (FORK_DECODE == 0) { \
+        SUM = FORK_ZERO_CHUNK; \
+        [[unroll]] for (uint part = 0; part < 3; ++part) { \
+            t3_add_chunk(SUM, U27_1_QS(BLK, part, C), U27_1_QS(BLK, part, 4u + ((C) >> 1u)), U27_1_QH(BLK, part), C); \
+        } \
+    } else { \
+        uint words[9] = FORK_ZERO_WORDS; \
+        [[unroll]] for (uint part = 0; part < 3; ++part) { \
+            t3_add_words(words, U27_1_QS(BLK, part, C), U27_1_QS(BLK, part, 4u + ((C) >> 1u)), U27_1_QH(BLK, part), C); \
+        } \
+        t3_sums(words, SUM); \
+    }
+#define U27_1_UNPACK(BLK, C, Q) { uint sum[8]; U27_1_SUMS(BLK, C, sum) fork_signed_chunk(sum, U27_1_OFFSET, Q); }
 
 // U81_1, 81 levels: code = 3 (9a + 3b + c) + e - 40, the trits a, b, c as in U27_1, e of a fourth part
 #define QUANT_K_U81_1 128
@@ -100,13 +160,24 @@ struct block_u81_1
     fork_signed(3u * U27_1_SUM(BLK, J) + \
                 t3_trits(BLK.w[20u + ((J) >> 3u)], BLK.w[24u + ((J) >> 4u)], BLK.w[26], (J) >> 3u, (J) & 7u), 40u)
 #define U81_1_SCALE(BLK, J) unpackHalf2x16(BLK.w[0]).x
-#define U81_1_UNPACK(BLK, C, Q) { \
-    uint sum[8] = FORK_ZERO_CHUNK; \
-    [[unroll]] for (uint part = 0; part < 3; ++part) { \
-        t3_add_chunk(sum, U27_1_QS(BLK, part, C), U27_1_QS(BLK, part, 4u + ((C) >> 1u)), U27_1_QH(BLK, part), C); \
-    } \
-    t3_add_chunk(sum, BLK.w[20u + (C)], BLK.w[24u + ((C) >> 1u)], BLK.w[26], C); \
-    fork_signed_chunk(sum, 40u, Q); }
+#define U81_1_SCALE_BITS(BLK) (BLK.w[0] & 0xFFFFu)
+#define U81_1_OFFSET 40u
+#define U81_1_SUMS(BLK, C, SUM) \
+    if (FORK_DECODE == 0) { \
+        SUM = FORK_ZERO_CHUNK; \
+        [[unroll]] for (uint part = 0; part < 3; ++part) { \
+            t3_add_chunk(SUM, U27_1_QS(BLK, part, C), U27_1_QS(BLK, part, 4u + ((C) >> 1u)), U27_1_QH(BLK, part), C); \
+        } \
+        t3_add_chunk(SUM, BLK.w[20u + (C)], BLK.w[24u + ((C) >> 1u)], BLK.w[26], C); \
+    } else { \
+        uint words[9] = FORK_ZERO_WORDS; \
+        [[unroll]] for (uint part = 0; part < 3; ++part) { \
+            t3_add_words(words, U27_1_QS(BLK, part, C), U27_1_QS(BLK, part, 4u + ((C) >> 1u)), U27_1_QH(BLK, part), C); \
+        } \
+        t3_add_words(words, BLK.w[20u + (C)], BLK.w[24u + ((C) >> 1u)], BLK.w[26], C); \
+        t3_sums(words, SUM); \
+    }
+#define U81_1_UNPACK(BLK, C, Q) { uint sum[8]; U81_1_SUMS(BLK, C, sum) fork_signed_chunk(sum, U81_1_OFFSET, Q); }
 
 // T3_2, three levels: four sub-blocks S of 128 weights, each with a part and the scale D[k[S]]
 #define QUANT_K_T3_2 512
@@ -122,11 +193,19 @@ float t3_2_scale(const uint k) { return k == 0u ? 0.0f : exp2(float(k) / 32.0f -
     fork_signed(t3_trits(T3_2_QS(BLK, (J) >> 5u, ((J) >> 3u) & 3u), T3_2_QS(BLK, (J) >> 5u, 4u + (((J) >> 4u) & 1u)), \
                          T3_2_QH(BLK, (J) >> 5u), ((J) >> 3u) & 3u, (J) & 7u), 1u)
 #define T3_2_SCALE(BLK, J) t3_2_scale((BLK.w[0] >> (8u * ((J) >> 5u))) & 0xFFu)
-#define T3_2_UNPACK(BLK, C, Q) { \
-    uint sum[8] = FORK_ZERO_CHUNK; \
-    t3_add_chunk(sum, T3_2_QS(BLK, (C) >> 2u, (C) & 3u), T3_2_QS(BLK, (C) >> 2u, 4u + (((C) >> 1u) & 1u)), \
-                      T3_2_QH(BLK, (C) >> 2u), (C) & 3u); \
-    fork_signed_chunk(sum, 1u, Q); }
+#define T3_2_OFFSET 1u
+#define T3_2_SUMS(BLK, C, SUM) \
+    if (FORK_DECODE == 0) { \
+        SUM = FORK_ZERO_CHUNK; \
+        t3_add_chunk(SUM, T3_2_QS(BLK, (C) >> 2u, (C) & 3u), T3_2_QS(BLK, (C) >> 2u, 4u + (((C) >> 1u) & 1u)), \
+                          T3_2_QH(BLK, (C) >> 2u), (C) & 3u); \
+    } else { \
+        uint words[9] = FORK_ZERO_WORDS; \
+        t3_add_words(words, T3_2_QS(BLK, (C) >> 2u, (C) & 3u), T3_2_QS(BLK, (C) >> 2u, 4u + (((C) >> 1u) & 1u)), \
+                            T3_2_QH(BLK, (C) >> 2u), (C) & 3u); \
+        t3_sums(words, SUM); \
+    }
+#define T3_2_UNPACK(BLK, C, Q) { uint sum[8]; T3_2_SUMS(BLK, C, sum) fork_signed_chunk(sum, T3_2_OFFSET, Q); }
 
 // ---- base 5: P5_1, five levels. Chunk c has the words a = w[2c], b = w[2c + 1] and the bits 12c .. 12c + 11 of the field H =
 // w[8], w[9]. The upper seven bits of a's bytes hold the ints 0, 1, 2 of the chunk, those of b's bytes the ints 3, 4, 5; the
@@ -156,20 +235,42 @@ uint p5_1_digits(const uint a, const uint b, const uint h, const uint i) {
     fork_signed(p5_1_digits(BLK.w[2u * ((J) >> 3u)], BLK.w[2u * ((J) >> 3u) + 1u], \
                             p5_1_h(BLK.w[8], BLK.w[9], (J) >> 3u), (J) & 7u), 2u)
 #define P5_1_SCALE(BLK, J) unpackHalf2x16(BLK.w[9]).y
-void p5_1_chunk(const uint a, const uint b, const uint h, out int32_t q[8]) {
+#define P5_1_SCALE_BITS(BLK) (BLK.w[9] >> 16u)
+void p5_1_sums(const uint a, const uint b, const uint h, out uint q[8]) {
     uvec2 x = fork_lanes(a & 0xFEFEFEFEu);
     uvec2 y = fork_lanes(b & 0xFEFEFEFEu);
-    [[unroll]] for (uint i = 0; i < 3; ++i) {
-        q[i]      = fork_signed(fork_digits(x, 5u), 2u);
-        q[3u + i] = fork_signed(fork_digits(y, 5u), 2u);
-        x = (x * 5u) & 0x00FF00FFu;
-        y = (y * 5u) & 0x00FF00FFu;
+    uvec2 z = fork_lanes(p5_1_pairs(a, b, h));
+    if (FORK_DECODE == 0) {
+        [[unroll]] for (uint i = 0; i < 3; ++i) {
+            q[i]      = fork_digits(x, 5u);
+            q[3u + i] = fork_digits(y, 5u);
+            x = (x * 5u) & 0x00FF00FFu;
+            y = (y * 5u) & 0x00FF00FFu;
+        }
+        q[6] = fork_digits(z, 5u);
+        q[7] = fork_digits((z * 5u) & 0x00FF00FFu, 5u);
+    } else {
+        // as t3_add_words with base 5
+        uint px = 0u, py = 0u;
+        [[unroll]] for (uint i = 0; i < 3; ++i) {
+            x *= 5u;
+            y *= 5u;
+            const uint nx = fork_merge(x.x, x.y);
+            const uint ny = fork_merge(y.x, y.y);
+            q[i]      = nx - 5u * px;
+            q[3u + i] = ny - 5u * py;
+            px = nx;
+            py = ny;
+        }
+        z *= 5u;
+        q[6] = fork_merge(z.x, z.y);
+        z *= 5u;
+        q[7] = fork_merge(z.x, z.y) - 5u * q[6];
     }
-    const uvec2 z = fork_lanes(p5_1_pairs(a, b, h));
-    q[6] = fork_signed(fork_digits(z, 5u), 2u);
-    q[7] = fork_signed(fork_digits((z * 5u) & 0x00FF00FFu, 5u), 2u);
 }
-#define P5_1_UNPACK(BLK, C, Q) p5_1_chunk(BLK.w[2u * (C)], BLK.w[2u * (C) + 1u], p5_1_h(BLK.w[8], BLK.w[9], C), Q);
+#define P5_1_OFFSET 2u
+#define P5_1_SUMS(BLK, C, SUM) p5_1_sums(BLK.w[2u * (C)], BLK.w[2u * (C) + 1u], p5_1_h(BLK.w[8], BLK.w[9], C), SUM);
+#define P5_1_UNPACK(BLK, C, Q) { uint sum[8]; P5_1_SUMS(BLK, C, sum) fork_signed_chunk(sum, P5_1_OFFSET, Q); }
 
 // ---- the type of source 0 in a shader for one type
 #if defined(DATA_A_P5_1)
@@ -177,12 +278,14 @@ void p5_1_chunk(const uint a, const uint b, const uint h, out int32_t q[8]) {
 #define A_TYPE block_p5_1
 #define FORK_CODES(BLK, J) P5_1_CODES(BLK, J)
 #define FORK_SCALE(BLK, J) P5_1_SCALE(BLK, J)
+#define FORK_SCALE_BITS(BLK) P5_1_SCALE_BITS(BLK)
 #define FORK_UNPACK(BLK, C, Q) P5_1_UNPACK(BLK, C, Q)
 #elif defined(DATA_A_U27_1)
 #define QUANT_K QUANT_K_U27_1
 #define A_TYPE block_u27_1
 #define FORK_CODES(BLK, J) U27_1_CODES(BLK, J)
 #define FORK_SCALE(BLK, J) U27_1_SCALE(BLK, J)
+#define FORK_SCALE_BITS(BLK) U27_1_SCALE_BITS(BLK)
 #define FORK_UNPACK(BLK, C, Q) U27_1_UNPACK(BLK, C, Q)
 #elif defined(DATA_A_T3_2)
 #define QUANT_K QUANT_K_T3_2
@@ -195,6 +298,7 @@ void p5_1_chunk(const uint a, const uint b, const uint h, out int32_t q[8]) {
 #define A_TYPE block_u81_1
 #define FORK_CODES(BLK, J) U81_1_CODES(BLK, J)
 #define FORK_SCALE(BLK, J) U81_1_SCALE(BLK, J)
+#define FORK_SCALE_BITS(BLK) U81_1_SCALE_BITS(BLK)
 #define FORK_UNPACK(BLK, C, Q) U81_1_UNPACK(BLK, C, Q)
 #endif
 #if defined(FORK_CODES)

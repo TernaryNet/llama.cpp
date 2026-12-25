@@ -657,17 +657,19 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 }
 
 #ifdef MULMAT_QUANT
-// fork: the types of fork_types.glsl, a chunk of 32 weights (BK) of a row. pos_a counts 4 values.
-void load_fork_to_shmem(const uint pos_a, const uint col) {
-    const uint chunk = pos_a / 8 + col * p.stride_a / 32;
+// fork: the types of fork_types.glsl, a chunk of 32 weights of a row: chunk k of the BK / 32 in a step. pos_a counts 4 values.
+void load_fork_to_shmem(const uint pos_a, const uint col, const uint k) {
+    const uint chunk = pos_a / 8 + col * p.stride_a / 32 + k;
 
-    int32_t q[8];
+    uint  q[8];
+    uint  offset = 0u;
     float d = 0.0f;
 #define LOAD_FORK_TYPE(TYPE, BUF) \
     if (MmTypeA == GGML_TYPE_##TYPE) { \
         const uint ib = chunk / (QUANT_K_##TYPE / 32); \
         const uint c  = chunk % (QUANT_K_##TYPE / 32); \
-        TYPE##_UNPACK(BUF.data[ib], c, q) \
+        TYPE##_SUMS(BUF.data[ib], c, q) \
+        offset = TYPE##_OFFSET; \
         d = TYPE##_SCALE(BUF.data[ib], 8u * c); \
     }
     LOAD_FORK_TYPE(P5_1,  a_p5_1)
@@ -676,9 +678,31 @@ void load_fork_to_shmem(const uint pos_a, const uint col) {
     LOAD_FORK_TYPE(U81_1, a_u81_1)
 
     [[unroll]] for (uint i = 0; i < 8; ++i) {
-        const vec4 v = d * vec4(unpack8(q[i]));
-        store_a(col, 2u * i,      FLOAT_TYPEV2(v.xy));
-        store_a(col, 2u * i + 1u, FLOAT_TYPEV2(v.zw));
+        FLOAT_TYPEV4 v;
+#ifdef FLOAT16
+        if (FORK_HALF >= 2) {
+            // the half with the bits 0x6400 + n is 1024 + n: no conversion
+            const uint one = 0x64006400u;
+            uint xy, zw;
+            if (FORK_HALF == 2) {
+                xy = (q[i] & 0xFFu)          | ((q[i] << 8u) & 0xFF0000u) | one;
+                zw = ((q[i] >> 16u) & 0xFFu) | ((q[i] >> 8u) & 0xFF0000u) | one;
+            } else {
+                const u8vec4 b = unpack8(q[i]);
+                xy = pack32(u8vec4(b.x, uint8_t(0x64), b.y, uint8_t(0x64)));
+                zw = pack32(u8vec4(b.z, uint8_t(0x64), b.w, uint8_t(0x64)));
+            }
+            const float16_t zero = float16_t(1024.0f + float(offset) + (FORK_HALF == 99 ? 1.0f : 0.0f));
+            v = FLOAT_TYPE(d) * (f16vec4(unpackFloat2x16(xy), unpackFloat2x16(zw)) - zero);
+        } else
+#endif
+        if (FORK_HALF == 1) {
+            v = FLOAT_TYPE(d) * FLOAT_TYPEV4(unpack8(fork_signed(q[i], offset)));
+        } else {
+            v = FLOAT_TYPEV4(d * vec4(unpack8(fork_signed(q[i], offset))));
+        }
+        store_a(col, 16u * k + 2u * i,      v.xy);
+        store_a(col, 16u * k + 2u * i + 1u, v.zw);
     }
 }
 #endif

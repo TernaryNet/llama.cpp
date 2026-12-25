@@ -620,6 +620,44 @@ static void ggml_vk_init_iq_grids(vk_device & device) {
     ggml_vk_buffer_write(device->iq_grid_buf, 0, grids.get(), sizeof(vk_iq_grids));
 }
 
+// measurement only: the switches of this branch, each read once
+//   GGML_VK_FORK_OFF=<name>,<name>...  rules left out: short, zeros, idtiles, split, gate, signs, rows; subgroup (a row stays in one, NVIDIA)
+//   GGML_VK_FORK_DECODE=<n>            the form of the unpacking (fork_types.glsl)
+//   GGML_VK_FORK_LOAD_B=1              a step of a tile loads the matrices of B once
+//   GGML_VK_FORK_HALF=<n>              how the tiles get halves from the codes (mul_mm_funcs.glsl)
+//   GGML_VK_FORK_UNPACK=<columns>      from this many columns on A is unpacked to Q8_0 first (on any device), 0: never
+//   GGML_VK_FORK_TILES=<tile>;<tile>;<tile>, GGML_VK_FORK_ID_TILES likewise: invocations,BM,BN,BK,WM,WN each, 0,0,0,0,0,0: as before
+//   GGML_VK_FORK_ID_EXPERTS=<n>        the columns of an expert are estimated as if there were at least n of them
+//   GGML_VK_FORK_SPLIT=<a>,<b>,<c>     fewer than a tiles a core: parts for b tiles a core, of at least c values
+//   GGML_VK_FORK_ROWS=<n>              rows an invocation of the one-column shaders of MUL_MAT
+//   GGML_VK_FORK_CORES=<n>             the number of cores, for a device that reports none
+// GGML_VK_PERF_LOGGER prints the shader of a product, the results of a workgroup and the parts along K behind the shapes.
+static std::vector<uint32_t> ggml_vk_fork_numbers(const char * name, std::vector<uint32_t> numbers) {
+    if (const char * s = getenv(name)) {
+        numbers.clear();
+        for (char * end = nullptr; *s != 0; s = *end != 0 ? end + 1 : end) {
+            numbers.push_back((uint32_t) strtoul(s, &end, 10));
+            GGML_ASSERT(end != s);
+        }
+    }
+    return numbers;
+}
+static uint32_t ggml_vk_fork_number(const char * name, uint32_t number) {
+    return ggml_vk_fork_numbers(name, { number }).at(0);
+}
+static bool ggml_vk_fork_off(const char * name) {
+    const char * s = getenv("GGML_VK_FORK_OFF");
+    return s != nullptr && ("," + std::string(s) + ",").find("," + std::string(name) + ",") != std::string::npos;
+}
+
+static std::string ggml_vk_fork_note(const vk_pipeline & pipeline, uint32_t split_k, const char * more) {
+    if (!vk_perf_logger_enabled) {
+        return "";
+    }
+    return " | " + pipeline->name + " " + std::to_string(pipeline->wg_denoms[0]) + "x" + std::to_string(pipeline->wg_denoms[1]) +
+        (split_k > 1 ? " split " + std::to_string(split_k) : "") + more;
+}
+
 static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipeline, size_t spv_size, const void* spv_data, const std::string entrypoint,
                                          uint32_t parameter_count, std::array<uint32_t, 3> wg_denoms, std::vector<uint32_t> specialization_constants,
                                          bool disable_robustness, bool require_full_subgroups, uint32_t required_subgroup_size) {
@@ -757,11 +795,20 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
     }
 
     std::vector<vk::SpecializationMapEntry> specialization_entries(specialization_constants.size());
+    const size_t n_constants = specialization_constants.size();
 
     for (size_t i = 0; i < specialization_constants.size(); i++) {
         specialization_entries[i].constantID = i;
         specialization_entries[i].offset = i * sizeof(uint32_t);
         specialization_entries[i].size = sizeof(uint32_t);
+    }
+    // measurement only: ignored by a shader without a constant of this number
+    static const uint32_t fork_constants[] = {
+        ggml_vk_fork_number("GGML_VK_FORK_DECODE", 0), ggml_vk_fork_number("GGML_VK_FORK_LOAD_B", 0), ggml_vk_fork_number("GGML_VK_FORK_HALF", 0),
+    };
+    for (uint32_t i = 0; i < 3; i++) {
+        specialization_constants.push_back(fork_constants[i]);
+        specialization_entries.push_back({ 100 + i, (uint32_t) ((n_constants + i) * sizeof(uint32_t)), sizeof(uint32_t) });
     }
 
     vk::SpecializationInfo specialization_info(
@@ -3469,6 +3516,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             {{ 128, 64, 64, 32, mm_warp_8, 32, 2, tm, tn, tk, mm_warp_8 }, {64, 64, 1}, m_align},
             {{ 128, 128, 128, 32, mm_warp_8 * 2, 64, 2, tm, tn, tk, mm_warp_8 }, {128, 128, 1}, l_align},
         };
+        auto fork_tiles = [&](const char * name, std::vector<vk_tile_config> tiles) {
+            const std::vector<uint32_t> v = ggml_vk_fork_numbers(name, {});
+            GGML_ASSERT(v.size() % 6 == 0 && v.size() <= 18);
+            for (size_t i = 0; i < v.size(); i += 6) {
+                if (v[i] == 0) {
+                    continue;
+                }
+                // every subgroup has its own part of the tile, and all of them together the whole tile
+                GGML_ASSERT(v[i] / mm_warp_8 == v[i + 1] / v[i + 4] * (v[i + 2] / v[i + 5]));
+                tiles[i/6] = {{ v[i], v[i + 1], v[i + 2], v[i + 3], v[i + 4], v[i + 5], 2, tm, tn, tk, mm_warp_8 }, { v[i + 1], v[i + 2], 1 }, std::max(m_align, v[i + 3])};
+            }
+            return tiles;
+        };
         // An invocation unpacks a chunk of a row, so that 128 rows keep all of them busy. An expert has few columns.
         const std::vector<vk_tile_config> tc_fork_id = {
             {{ 128, 128,  32, 32, mm_warp_8,     32, 2, tm, tn, tk, mm_warp_8 }, {128,  32, 1}, m_align},
@@ -3478,9 +3538,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         spec_fn_t fork_spec = [&, type](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec_quant(wt, a, (uint32_t)type); };
         auto fork_create = [&](ggml_type type_b, bool f16acc, bool is_id, const std::string& name, size_t len, const void* data) {
             std::vector<vk_tile_config> tc;
-            for (const auto & config : filter_tc(is_id ? tc_fork_id : tc_fork, type, is_id)) {
+            for (const auto & config : filter_tc(is_id ? fork_tiles("GGML_VK_FORK_ID_TILES", tc_fork_id) : fork_tiles("GGML_VK_FORK_TILES", tc_fork), type, is_id)) {
                 if (ggml_vk_matmul_shmem_support(device, config.warptile, is_id, type)) {
                     tc.push_back(config);
+                } else {
+                    fprintf(stderr, "ggml_vulkan: no shared memory for the tile %u x %u x %u of %s\n", config.warptile[1], config.warptile[2], config.warptile[3], name.c_str());
                 }
             }
             add_narrow_n_cm1(tc, type, is_id);
@@ -3730,7 +3792,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     {GGML_TYPE_Q5_1,   "mul_mat_vec_q5_1_q8_1_f32",   arr_dmmv_q5_1_q8_1_f32_len[reduc],   arr_dmmv_q5_1_q8_1_f32_data[reduc],   rm_stdq_int},
                     {GGML_TYPE_Q8_0,   "mul_mat_vec_q8_0_q8_1_f32",   arr_dmmv_q8_0_q8_1_f32_len[reduc],   arr_dmmv_q8_0_q8_1_f32_data[reduc],   rm_stdq_int},
 #define X_FORK(TYPE, name) \
-                    {TYPE,   "mul_mat_vec_" #name "_q8_1_f32",   arr_dmmv_##name##_q8_1_f32_len[reduc],   arr_dmmv_##name##_q8_1_f32_data[reduc],   rm_stdq_int},
+                    {TYPE,   "mul_mat_vec_" #name "_q8_1_f32",   arr_dmmv_##name##_q8_1_f32_len[reduc],   arr_dmmv_##name##_q8_1_f32_data[reduc],   ggml_vk_fork_number("GGML_VK_FORK_ROWS", rm_stdq_int)},
                     FOR_EACH_FORK_TYPE(X_FORK)
 #undef X_FORK
                     {GGML_TYPE_MXFP4,  "mul_mat_vec_mxfp4_q8_1_f32",  arr_dmmv_mxfp4_q8_1_f32_len[reduc],  arr_dmmv_mxfp4_q8_1_f32_data[reduc],  2*rm_stdq_int},
@@ -3833,7 +3895,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const auto create_subgroup_rows = [&](bool mul_mat_id, bool q8_1, ggml_type type, const char * name, size_t spv_size, const void * spv_data) {
             const uint32_t lanes = ggml_vk_subgroup_rows_size(device, q8_1);
             // the rows of an invocation, as in the other shaders
-            const uint32_t rm = !q8_1 ? rm_stdq : mul_mat_id ? rm_id(rm_stdq_int) : rm_stdq_int;
+            const uint32_t rm = !q8_1 ? rm_stdq : mul_mat_id ? rm_id(rm_stdq_int) : ggml_vk_fork_number("GGML_VK_FORK_ROWS", rm_stdq_int);
             for (uint32_t i = 0; i < 3; ++i) {
                 const uint32_t rows = 2u << i;
                 // a row has at least four chunks
@@ -3876,6 +3938,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #define X_FORK(TYPE, name) \
     ggml_vk_create_pipeline(device, device->pipeline_dequant[TYPE], "dequant_" #name, dequant_##name##_len, dequant_##name##_data, "main", 2, 5 * sizeof(uint32_t), {256 * 4, 1, 1}, {}, 1);
     FOR_EACH_FORK_TYPE(X_FORK)
+#undef X_FORK
+    // fork: the types whose scale is a half
+#define X_FORK(TYPE, name) \
+    ggml_vk_create_pipeline(device, device->pipeline_fork_to_q8_0[TYPE], "fork_to_q8_0_" #name, fork_to_q8_0_##name##_len, fork_to_q8_0_##name##_data, "main", 2, sizeof(vk_op_fork_to_q8_0_push_constants), {256, 1, 1}, {}, 1);
+    X_FORK(GGML_TYPE_P5_1,  p5_1)
+    X_FORK(GGML_TYPE_U27_1, u27_1)
+    X_FORK(GGML_TYPE_U81_1, u81_1)
 #undef X_FORK
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q2_0], "dequant_q2_0", dequant_q2_0_len, dequant_q2_0_data, "main", 2, 5 * sizeof(uint32_t), {256 * 4, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q4_0], "dequant_q4_0", dequant_q4_0_len, dequant_q4_0_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
@@ -5295,6 +5364,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         } else {
             device->shader_core_count = 0;
         }
+        device->shader_core_count = ggml_vk_fork_number("GGML_VK_FORK_CORES", device->shader_core_count);
         device->float_controls_rte_fp16 = vk12_props.shaderRoundingModeRTEFloat16;
         device->float_controls_denorm_preserve_fp16 = vk12_props.shaderDenormPreserveFloat16;
 
@@ -6753,13 +6823,15 @@ vk_pipeline ggml_vk_get_to_fp16(ggml_backend_vk_context * ctx, ggml_type type) {
 // fork: on NVIDIA a row of this fork's types stays in one subgroup. An invocation takes 32 weights a round, so that four subgroups a
 // row (the large workgroup) are up to 25 % slower on an RTX 3060, and only faster with few rows (512) of 8192 weights.
 static bool ggml_vk_fork_type_one_subgroup(const vk_device & device, ggml_type type) {
-    return device->vendor_id == VK_VENDOR_ID_NVIDIA && ggml_vk_is_fork_type(type);
+    static const bool off = ggml_vk_fork_off("subgroup");
+    return !off && device->vendor_id == VK_VENDOR_ID_NVIDIA && ggml_vk_is_fork_type(type);
 }
 
 // fork: one column times rows whose chunks of 32 weights do not fill every round of a subgroup. An invocation takes one chunk a round,
 // so several rows share the subgroup.
 static vk_pipeline ggml_vk_get_subgroup_rows(const vk_device & device, ggml_type a_type, ggml_type b_type, uint32_t k, bool mul_mat_id) {
-    if (!ggml_vk_is_fork_type(a_type) || (b_type != GGML_TYPE_F32 && b_type != GGML_TYPE_Q8_1)) {
+    static const bool off = ggml_vk_fork_off("short");
+    if (off || !ggml_vk_is_fork_type(a_type) || (b_type != GGML_TYPE_F32 && b_type != GGML_TYPE_Q8_1)) {
         return nullptr;
     }
     const bool     q8_1   = b_type == GGML_TYPE_Q8_1;
@@ -7151,13 +7223,15 @@ static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m,
     }
 
     // fork: these tiles are sized for several resident workgroups per core. With fewer than two, aim for four.
-    if (fork_cm1 && !narrow_n && ctx->device->shader_core_count != 0) {
+    static const bool off = ggml_vk_fork_off("split");
+    static const std::vector<uint32_t> rule = ggml_vk_fork_numbers("GGML_VK_FORK_SPLIT", { 2, 4, 512 });
+    if (!off && fork_cm1 && !narrow_n && ctx->device->shader_core_count != 0) {
         const uint32_t tiles = CEIL_DIV(m, pipeline->wg_denoms[0]) * CEIL_DIV(n, pipeline->wg_denoms[1]);
-        if (tiles >= 2 * ctx->device->shader_core_count) {
+        if (tiles >= rule[0] * ctx->device->shader_core_count) {
             return 1;
         }
         // at most 8 parts of at least 512 values, on 256-value boundaries like below
-        uint32_t split_k = std::min({8u, CEIL_DIV(4 * ctx->device->shader_core_count, tiles), std::max(1u, k / 512)});
+        uint32_t split_k = std::min({8u, CEIL_DIV(rule[1] * ctx->device->shader_core_count, tiles), std::max(1u, k / rule[2])});
         while (split_k > 1 && ROUNDUP_POW2(CEIL_DIV(uint64_t(k), split_k), 256) * (split_k - 1) >= k) {
             --split_k;
         }
@@ -7745,6 +7819,16 @@ static ggml_type ggml_vk_mul_mat_b_type(
     return f16_type;
 }
 
+// fork: a matrix product unpacks A again for each column of tiles. With several of them, a type whose scale is a half is unpacked once
+// before the product, to Q8_0 (the same weights), and the coopmat2 shader of that type reads the copy.
+static bool ggml_vk_fork_unpacks_to_q8_0(const vk_device & device, const ggml_tensor * src0, const ggml_tensor * src1) {
+    static const uint32_t min_cols = ggml_vk_fork_number("GGML_VK_FORK_UNPACK", 128);
+    static const bool     any_path = getenv("GGML_VK_FORK_UNPACK") != nullptr;
+    return min_cols != 0 && (device->coopmat2 || (any_path && src1->type == GGML_TYPE_F32 && ggml_vk_dim01_contiguous(src1))) &&
+           device->pipeline_fork_to_q8_0[src0->type] != nullptr && src1->ne[1] >= min_cols && ggml_is_contiguous(src0) &&
+           ggml_row_size(GGML_TYPE_Q8_0, ggml_nelements(src0)) <= 64u * 1024 * 1024;
+}
+
 static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool disable_split_k) {
     VK_LOG_DEBUG("ggml_vk_mul_mat_q_f16((" << src0 << ", name=" << src0->name << ", type=" << ggml_type_name(src0->type) << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << ggml_type_name(src1->type) << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
@@ -7794,28 +7878,31 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     // If src0 is BF16, try to use a BF16 x BF16 multiply
     ggml_type f16_type = src0->type == GGML_TYPE_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F16;
 
+    const bool x_to_q8_0 = ggml_vk_fork_unpacks_to_q8_0(ctx->device, src0, src1); // fork
+    const ggml_type x_type = x_to_q8_0 ? GGML_TYPE_Q8_0 : src0->type;
+
     const bool is_coopmat = ctx->device->coopmat_support || ctx->device->coopmat2;
     const bool can_quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
                                 src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
     // coopmat shaders are fast enough that memory bandwidth reduction from f16 activations helps
     const bool prefer_f16_b = is_coopmat && ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
 
-    const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
+    const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, x_type, src1, f16_type,
                                         ggml_prec_get_acc(dst), false, can_quantize_y, prefer_f16_b);
 
     const bool quantize_y       = y_kernel_type == GGML_TYPE_Q8_1;
     const bool y_f32_kernel     = y_kernel_type == GGML_TYPE_F32;
     const bool y_needs_reformat = !quantize_y && (!ggml_vk_dim01_contiguous(src1) || y_kernel_type != src1->type);
 
-    ggml_type mmp_type_a = src0->type;
+    ggml_type mmp_type_a = x_type;
     const ggml_type mmp_type_b = y_kernel_type;
     const std::vector<vk_matmul_pipeline_pair> * mmp_map =
         ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst));
 
-    const bool qx_needs_dequant = mmp_map == nullptr || x_non_contig;
+    const bool qx_needs_dequant = mmp_map == nullptr || x_non_contig || x_to_q8_0;
     const bool qy_needs_dequant = y_needs_reformat;
 
-    if (qx_needs_dequant) {
+    if (qx_needs_dequant && !x_to_q8_0) {
         // dequant src0 to f16
         mmp_type_a = f16_type;
         mmp_map = ggml_vk_get_mul_mat_mat_pipeline_map(ctx, mmp_type_a, mmp_type_b, ggml_prec_get_acc(dst));
@@ -7864,7 +7951,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     const uint64_t qx_sz = ggml_type_size(src0->type) * x_ne / ggml_blck_size(src0->type);
     const uint64_t qy_sz = ggml_type_size(src1->type) * y_ne / ggml_blck_size(src1->type);
-    const uint64_t x_sz = !qx_needs_dequant ? qx_sz : sizeof(ggml_fp16_t) * x_ne;
+    const uint64_t x_sz = !qx_needs_dequant ? qx_sz : x_to_q8_0 ? ggml_row_size(GGML_TYPE_Q8_0, x_ne) : sizeof(ggml_fp16_t) * x_ne;
     const uint64_t y_sz = quantize_y ? (ggml_vk_align_size(y_ne, 128) * ggml_type_size(GGML_TYPE_Q8_1) / ggml_blck_size(GGML_TYPE_Q8_1)) : (y_f32_kernel ? sizeof(float) * y_ne : sizeof(ggml_fp16_t) * y_ne);
     const uint64_t d_sz = sizeof(float) * d_ne;
 
@@ -7875,7 +7962,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     if (x_non_contig) {
         to_fp16_vk_0 = ggml_vk_get_cpy_pipeline(ctx, src0, nullptr, f16_type);
     } else {
-        to_fp16_vk_0 = ggml_vk_get_to_fp16(ctx, src0->type);
+        to_fp16_vk_0 = x_to_q8_0 ? ctx->device->pipeline_fork_to_q8_0[src0->type] : ggml_vk_get_to_fp16(ctx, src0->type);
     }
     if (y_needs_reformat) {
         to_fp16_vk_1 = ggml_vk_get_cpy_pipeline(ctx, src1, nullptr, y_kernel_type);
@@ -7972,6 +8059,10 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     if (x_non_contig) {
         ggml_vk_cpy_to_contiguous(ctx, subctx, to_fp16_vk_0, src0, ggml_vk_subbuffer(ctx, d_Qx, qx_buf_offset), ggml_vk_subbuffer(ctx, d_X, 0));
+    } else if (x_to_q8_0) {
+        const vk_op_fork_to_q8_0_push_constants pc = { (uint32_t)(x_ne / 64) };
+        ggml_vk_dispatch_pipeline(ctx, subctx, to_fp16_vk_0, { vk_subbuffer{ d_Qx, qx_buf_offset, qx_sz }, vk_subbuffer{ d_X, 0, x_sz } }, pc, { pc.n_pairs, 1, 1 });
+        ggml_vk_sync_buffers(ctx, subctx);
     } else if (qx_needs_dequant) {
         const std::vector<uint32_t> pc = { (uint32_t)ne01, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)(ggml_nelements(src0)) };
         ggml_vk_dispatch_pipeline(ctx, subctx, to_fp16_vk_0, { vk_subbuffer{ d_Qx, qx_buf_offset, qx_sz }, vk_subbuffer{ d_X, 0, x_sz } }, pc, { (uint32_t)(x_ne), 1, 1});
@@ -8026,6 +8117,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         : (uint64_t)src1->nb[1];
 
     // compute
+    ctx->fork_note = ggml_vk_fork_note(pipeline, stream_k_groups != 0 ? 1 : split_k, x_to_q8_0 ? " unpacked" : "");
     ggml_vk_matmul(
         ctx, subctx, pipeline,
         { d_X, x_buf_offset, x_range }, { d_Y, y_buf_offset, y_range },
@@ -8361,6 +8453,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     }
 
     ggml_pipeline_request_descriptor_sets(ctx, dmmv, CEIL_DIV(ne12 * ne13, ctx->device->properties.limits.maxComputeWorkGroupCount[1]));
+    ctx->fork_note = ggml_vk_fork_note(dmmv, 1, "");
 
     uint32_t base_work_group_y = 0;
     while (base_work_group_y < ne12 * ne13) {
@@ -9058,7 +9151,9 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     const bool qy_needs_dequant = y_needs_reformat;
 
     // fork: the tiles of this fork's types with KHR matrices on a coopmat2 device go by the mean number of columns of an expert
-    const uint32_t n_tile = !qx_needs_dequant && ggml_vk_fork_type_uses_cm1(ctx->device, src0->type) ? CEIL_DIV(nei0 * nei1, n_as) : nei1;
+    static const bool     off_idtiles = ggml_vk_fork_off("idtiles");
+    static const uint32_t min_experts = ggml_vk_fork_number("GGML_VK_FORK_ID_EXPERTS", 1);
+    const uint32_t n_tile = !off_idtiles && !qx_needs_dequant && ggml_vk_fork_type_uses_cm1(ctx->device, src0->type) ? CEIL_DIV(nei0 * nei1, std::max<uint64_t>(n_as, min_experts)) : nei1;
 
     const uint32_t kpad = quantize_y ? 0 : ggml_vk_align_size(ne10, ggml_vk_guess_matmul_pipeline_align_map(ctx, *mmp_map, ne01, n_tile, true));
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8;
@@ -9122,7 +9217,8 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     }
     vk_pipeline count_experts = ctx->device->pipeline_count_experts;
     // fork: two stacks of experts of different types share the slots, each skips those of the other one: many rows to zero
-    const bool zero_in_parallel = ggml_vk_is_fork_type(src0->type);
+    static const bool off_zeros = ggml_vk_fork_off("zeros");
+    const bool zero_in_parallel = !off_zeros && ggml_vk_is_fork_type(src0->type);
 
     const size_t expert_data_size = sizeof(uint32_t) * row_map_words;
 
@@ -9305,6 +9401,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     }
 
     // compute
+    ctx->fork_note = ggml_vk_fork_note(pipeline, 1, zero_in_parallel ? " zeros" : "");
     ggml_vk_matmul_id(
         ctx, subctx, pipeline,
         { d_X, x_buf_offset, x_range }, { d_Y, y_buf_offset, y_range },
@@ -9543,6 +9640,8 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
             fusion_flags |= MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D;
         }
     }
+
+    ctx->fork_note = ggml_vk_fork_note(dmmv, 1, "");
 
     // Loop over the batch dimension
     for (uint32_t expert_i1 = 0; expert_i1 < nei1; ++expert_i1) {
@@ -15993,7 +16092,8 @@ static bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int
 
 // fork
 static bool ggml_vk_can_fuse_hc_post_sigmoid(const struct ggml_cgraph * cgraph, int node_idx) {
-    if (!ggml_can_fuse_subgraph(cgraph, node_idx, hc_post_sigmoid_pattern, { node_idx + 2 }) || !ggml_check_edges(cgraph, node_idx, hc_post_sigmoid_edges)) {
+    static const bool off = ggml_vk_fork_off("gate");
+    if (off || !ggml_can_fuse_subgraph(cgraph, node_idx, hc_post_sigmoid_pattern, { node_idx + 2 }) || !ggml_check_edges(cgraph, node_idx, hc_post_sigmoid_edges)) {
         return false;
     }
     const ggml_tensor * sigmoid = cgraph->nodes[node_idx];
@@ -16008,6 +16108,10 @@ static bool ggml_vk_can_fuse_hc_post_sigmoid(const struct ggml_cgraph * cgraph, 
 // fork: a product with signs before a Hadamard transform, and with silu a SILU before that: the shader applies them while it
 // loads its input
 static bool ggml_vk_can_fuse_fwht_signs(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx, bool silu) {
+    static const bool off = ggml_vk_fork_off("signs");
+    if (off) {
+        return false;
+    }
     if (silu ? !ggml_can_fuse_subgraph(cgraph, node_idx, fwht_silu_signs_pattern, { node_idx + 3 }) || !ggml_check_edges(cgraph, node_idx, fwht_silu_signs_edges) :
                !ggml_can_fuse_subgraph(cgraph, node_idx, fwht_signs_pattern, { node_idx + 2 }) || !ggml_check_edges(cgraph, node_idx, fwht_signs_edges)) {
         return false;
@@ -16027,7 +16131,8 @@ static bool ggml_vk_can_fuse_fwht_signs(const ggml_backend_vk_context * ctx, con
 
 // fork
 static bool ggml_vk_can_fuse_get_rows_i32(const struct ggml_cgraph * cgraph, int node_idx) {
-    if (!ggml_can_fuse_subgraph(cgraph, node_idx, get_rows_i32_pattern, { node_idx + 2 }) || !ggml_check_edges(cgraph, node_idx, get_rows_i32_edges)) {
+    static const bool off = ggml_vk_fork_off("rows");
+    if (off || !ggml_can_fuse_subgraph(cgraph, node_idx, get_rows_i32_pattern, { node_idx + 2 }) || !ggml_check_edges(cgraph, node_idx, get_rows_i32_edges)) {
         return false;
     }
     const ggml_tensor * rows = cgraph->nodes[node_idx];
@@ -16820,6 +16925,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             ctx->query_pool = ctx->device->device.createQueryPool(query_create_info);
             ctx->num_queries = query_create_info.queryCount;
             ctx->query_fusion_names.resize(ctx->num_queries);
+            ctx->query_fork_notes.resize(ctx->num_queries);
             ctx->query_fusion_node_count.resize(ctx->num_queries);
             ctx->query_nodes.resize(ctx->num_queries);
             ctx->query_node_idx.resize(ctx->num_queries);
@@ -17224,6 +17330,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 // track a single node/fusion for the current query
                 ctx->query_nodes[ctx->query_idx] = cgraph->nodes[i];
                 ctx->query_fusion_names[ctx->query_idx] = fusion_string;
+                ctx->query_fork_notes[ctx->query_idx] = std::exchange(ctx->fork_note, "");
                 compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->query_pool, ctx->query_idx++);
                 ggml_vk_sync_buffers(ctx, compute_ctx);
             } else {
@@ -17282,7 +17389,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             for (int i = 1; i < ctx->query_idx; i++) {
                 auto node = ctx->query_nodes[i];
                 auto name = ctx->query_fusion_names[i];
-                ctx->perf_logger->log_timing(node, name, uint64_t((timestamps[i] - timestamps[i-1]) * ctx->device->properties.limits.timestampPeriod));
+                ctx->perf_logger->log_timing(node, name, uint64_t((timestamps[i] - timestamps[i-1]) * ctx->device->properties.limits.timestampPeriod), ctx->query_fork_notes[i]);
             }
         } else {
             // Log each group of nodes

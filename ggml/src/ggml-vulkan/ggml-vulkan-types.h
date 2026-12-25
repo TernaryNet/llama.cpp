@@ -913,6 +913,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_quantize_q8_1_x4;
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_fork_to_q8_0[GGML_TYPE_COUNT]; // fork
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
     vk_pipeline pipeline_fa_kv_rows_copy;
     vk_pipeline pipeline_dequant_mul_mat_vec_f32_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
@@ -1346,9 +1347,9 @@ class vk_perf_logger {
     std::string get_node_fusion_name(const ggml_tensor * node, const char *fusion_name, uint64_t *n_flops);
 
 
-    void log_timing(const ggml_tensor * node, const char *fusion_name, uint64_t time) {
+    void log_timing(const ggml_tensor * node, const char *fusion_name, uint64_t time, const std::string & fork_note = "") {
         uint64_t n_flops;
-        std::string name = get_node_fusion_name(node, fusion_name, &n_flops);
+        std::string name = get_node_fusion_name(node, fusion_name, &n_flops) + fork_note;
         if (n_flops) {
             flops[name].push_back(n_flops);
         }
@@ -1457,6 +1458,9 @@ struct ggml_backend_vk_context {
     std::unique_ptr<vk_perf_logger> perf_logger;
     vk::QueryPool query_pool;
     std::vector<const char *> query_fusion_names;
+    // measurement only: the shader of a product and its tile
+    std::string fork_note;
+    std::vector<std::string> query_fork_notes;
     std::vector<int> query_fusion_node_count;
     std::vector<ggml_tensor *> query_nodes;
     std::vector<int> query_node_idx;
