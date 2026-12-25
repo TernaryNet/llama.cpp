@@ -13612,8 +13612,8 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
                 t += n;
             }
 
-            // the committed state, the new tokens go on in the scratch
-            if (keep) {
+            // the committed state, the new tokens go on in the scratch (without a pending token it is the old one, which may be there already)
+            if (keep && s_cur != state_out_base + (iv3 * H + iv1) * S_v * S_v + j0 * S_v) {
                 memcpy(state_out_base + (iv3 * H + iv1) * S_v * S_v + j0 * S_v, s_cur, n_part * S_v * sizeof(float));
             }
         }
@@ -13726,7 +13726,7 @@ void ggml_compute_forward_gated_delta_net(
 // fork: GATED_DELTA_NET and the CPY of its new states into the memory cells of a recurrent model in one step: the kernel writes them
 // there, and the part of its output where they would lie is not written. Returns how many nodes behind node_n are done with that, 0 if
 // something else needs that part or the cells hold anything that the kernel still reads; then nothing is computed.
-// The cells may be those of the old states: a row is read before it is written, and by no other thread. (Not with a replay.)
+// The cells may be those of the old states: a row is read before it is written, and by no other thread.
 int ggml_compute_forward_gated_delta_net_into_cells(
         const ggml_compute_params * params,
         const ggml_cgraph * cgraph,
@@ -13738,7 +13738,7 @@ int ggml_compute_forward_gated_delta_net_into_cells(
     const size_t        n_out   = ggml_nelements(V)*sizeof(float);     // the outputs, the states lie behind them
     const size_t        n_state = ggml_nelements(state)*sizeof(float);
 
-    if (gdn->src[0]->type != GGML_TYPE_F32 || gdn->src[6] != nullptr || ggml_get_op_params_i32(gdn, 0) != 1 || (gdn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+    if (gdn->src[0]->type != GGML_TYPE_F32 || ggml_get_op_params_i32(gdn, 0) != 1 || (gdn->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return 0;
     }
 
