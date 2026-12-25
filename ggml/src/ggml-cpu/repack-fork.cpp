@@ -2972,6 +2972,37 @@ static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chu
     groups_dot_digits<NPARTS, SCALE>(nc, 1, grp, 0, nsub, act, out);
 }
 
+// How the threads divide the groups of a product (those of all its matrices, one matrix after the other) and its columns.
+// Groups that do not divide evenly, such as 17 for 16 threads, are shared by nc threads, a part of the columns each, if that
+// makes the largest part cheaper. Which thread computes an output does not change it.
+struct division {
+    struct part {
+        int64_t g0, g1, c0, c1;  // the groups g0 .. g1 - 1 for the columns c0 .. c1 - 1
+    };
+
+    const int64_t ngroup, ncol, nth;
+    int64_t       nc = 1;
+
+    division(int64_t ngroup, int64_t ncol, int64_t nth) : ngroup(ngroup), ncol(ncol), nth(nth) {
+        // twice the cost of the largest part, in products of a group and a column: to read and decode a group costs about as
+        // much as 8 columns of it, to read a column as much as half a group of it
+        auto largest = [&](int64_t n) {
+            const int64_t g = (ngroup*n + nth - 1)/nth, c = (ncol + n - 1)/n;
+            return 2*g*c + 16*g + c;
+        };
+        for (int64_t n = 2; n <= std::min(nth, ncol); n++) {
+            if (nth % n == 0 && largest(n) < largest(nc)) {
+                nc = n;
+            }
+        }
+    }
+
+    part of(int64_t ith) const {
+        const int64_t r = ith/nc, c = ith % nc;
+        return { r*ngroup*nc/nth, (r + 1)*ngroup*nc/nth, c*ncol/nc, (c + 1)*ncol/nc };
+    }
+};
+
 template <int NPARTS, int SCALE>
 class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
     const type_desc td;
@@ -2990,12 +3021,12 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
     // last group of a weight padded to 16 rows, a scratch block of 16 rows a column. Returns the rows to copy from the
     // scratch afterwards (flush_tail), 0 for none
     static int64_t group_outs(ggml_tensor * dst, int64_t i12, int64_t g, std::vector<float *> & outs,
-                              std::vector<float> & tail) {
+                              std::vector<float> & tail, int64_t j0 = 0) {
         const int64_t rem = dst->ne[0] - g*ROWS;
         const int64_t ne11 = (int64_t) outs.size();
         if (rem >= ROWS) {
             for (int64_t i11 = 0; i11 < ne11; i11++) {
-                outs[i11] = (float *) ((char *) dst->data + i11*dst->nb[1] + i12*dst->nb[2]) + g*ROWS;
+                outs[i11] = (float *) ((char *) dst->data + (j0 + i11)*dst->nb[1] + i12*dst->nb[2]) + g*ROWS;
             }
             return 0;
         }
@@ -3005,10 +3036,10 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         }
         return rem;
     }
-    static void flush_tail(ggml_tensor * dst, int64_t i12, int64_t g, int64_t rem, const std::vector<float> & tail) {
+    static void flush_tail(ggml_tensor * dst, int64_t i12, int64_t g, int64_t rem, const std::vector<float> & tail, int64_t j0 = 0) {
         const int64_t ne11 = (int64_t) tail.size()/ROWS;
         for (int64_t i11 = 0; i11 < ne11; i11++) {
-            memcpy((float *) ((char *) dst->data + i11*dst->nb[1] + i12*dst->nb[2]) + g*ROWS, tail.data() + i11*ROWS,
+            memcpy((float *) ((char *) dst->data + (j0 + i11)*dst->nb[1] + i12*dst->nb[2]) + g*ROWS, tail.data() + i11*ROWS,
                    (size_t) rem*sizeof(float));
         }
     }
@@ -3064,8 +3095,8 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                 const int64_t n_as = op->src[0]->ne[2];
                 const int64_t ne12 = src1->ne[2];
                 const int64_t n_ids = op->src[2]->ne[0];
-                // per expert: a count, then (id, token) of each routed slot
-                size = act + sizeof(int64_t)*n_as + sizeof(int32_t)*2*n_as*ne12*n_ids + 64;
+                // where each expert's slots begin, two numbers a slot
+                size = act + sizeof(int32_t)*(n_as + 2 + 2*ne12*n_ids) + 64;
                 return true;
             }
             default:
@@ -3175,7 +3206,8 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
 #endif
 
     // the activations of every column of src1 (contiguous rows of floats), by the threads
-    static act_chunk * convert_src1(ggml_compute_params * params, const ggml_tensor * src1) {
+    template <typename F>
+    static act_chunk * convert_src1(ggml_compute_params * params, const ggml_tensor * src1, const F & in_use) {
         act_chunk * act = (act_chunk *) GGML_PAD((uintptr_t) params->wdata, 64);
         const int64_t K = src1->ne[0];
         const int64_t ncols = ggml_nrows(src1);
@@ -3189,7 +3221,9 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         };
         if (ncols >= params->nth) {
             for (int64_t col = params->ith; col < ncols; col += params->nth) {
-                act_row<NPARTS>(col_x(col), act + col*stride, K);
+                if (in_use(col)) {
+                    act_row<NPARTS>(col_x(col), act + col*stride, K);
+                }
             }
         } else {
             // fewer columns than threads (decode): every thread converts its slice of each column's chunks, instead of
@@ -3197,7 +3231,9 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
             const int64_t c0 = (params->ith*nchunk)/params->nth;
             const int64_t c1 = ((params->ith + 1)*nchunk)/params->nth;
             for (int64_t col = 0; col < ncols && c0 < c1; col++) {
-                act_row<NPARTS>(col_x(col) + c0*QK8_0, act + col*stride + c0, (c1 - c0)*QK8_0);
+                if (in_use(col)) {
+                    act_row<NPARTS>(col_x(col) + c0*QK8_0, act + col*stride + c0, (c1 - c0)*QK8_0);
+                }
             }
         }
         return act;
@@ -3213,7 +3249,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         GGML_ASSERT(nb0 == sizeof(float));
         GGML_ASSERT(ne03 == 1 && ne13 == 1 && ne12 % ne02 == 0);
 
-        act_chunk * act = convert_src1(params, src1);
+        act_chunk * act = convert_src1(params, src1, [](int64_t) { return true; });
 #if defined(GGML_FORK_REPACK_SME)
         if (ne11 >= SME_MIN && sme_ok()) {
             forward_mul_mat_sme(params, op, act);
@@ -3228,27 +3264,28 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         // the last group of a 2-D weight padded to 16 rows included
         const int64_t ngroup = (ne01 + ROWS - 1)/ROWS;
         const int64_t r2     = ne12/ne02;
-        const int64_t g0 = (params->ith*ngroup)/params->nth;
-        const int64_t g1 = ((params->ith + 1)*ngroup)/params->nth;
-        // this thread's whole groups end at gw; a weight padded to 16 rows has one more group, the last thread's
-        const int64_t gw = std::min(g1, ne01/ROWS);
-        std::vector<const act_chunk *> acols(ne11);
-        std::vector<float *> outs(ne11);
+        const auto    part   = division(ne12*ngroup, ne11, params->nth).of(params->ith);
+        const int64_t nc     = part.c1 - part.c0;
+        std::vector<const act_chunk *> acols(nc);
+        std::vector<float *> outs(nc);
         std::vector<float> tail;
-        for (int64_t i12 = 0; i12 < ne12; i12++) {
+        for (int64_t i12 = part.g0/ngroup; i12*ngroup < part.g1; i12++) {
+            const int64_t g0 = std::max<int64_t>(part.g0 - i12*ngroup, 0), g1 = std::min(part.g1 - i12*ngroup, ngroup);
+            // the whole groups end at gw; a weight padded to 16 rows has one more group
+            const int64_t gw = std::min(g1, ne01/ROWS);
             const uint8_t * w = (const uint8_t *) src0->data + (i12/r2)*mbytes;
-            for (int64_t i11 = 0; i11 < ne11; i11++) {
-                acols[i11] = act + (i11 + i12*ne11)*act_stride(ne00);
-                outs[i11]  = (float *) ((char *) dst->data + i11*nb1 + i12*nb2) + g0*ROWS;
+            for (int64_t j = 0; j < nc; j++) {
+                acols[j] = act + (part.c0 + j + i12*ne11)*act_stride(ne00);
+                outs[j]  = (float *) ((char *) dst->data + (part.c0 + j)*nb1 + i12*nb2) + g0*ROWS;
             }
             if (g0 < gw) {
-                groups_dot_digits<NPARTS, SCALE>((int) ne11, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data());
+                groups_dot_digits<NPARTS, SCALE>((int) nc, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data());
             }
             if (gw < g1) {
-                const int64_t rem = group_outs(dst, i12, gw, outs, tail);
-                group_dot_n<NPARTS, SCALE>((int) ne11, w + gw*gbytes, nsub, acols.data(), outs.data());
+                const int64_t rem = group_outs(dst, i12, gw, outs, tail, part.c0);
+                group_dot_n<NPARTS, SCALE>((int) nc, w + gw*gbytes, nsub, acols.data(), outs.data());
                 if (rem) {
-                    flush_tail(dst, i12, gw, rem, tail);
+                    flush_tail(dst, i12, gw, rem, tail, part.c0);
                 }
             }
         }
@@ -3273,26 +3310,46 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         // the last group of a 2-D weight padded to 16 rows included (MUL_MAT_ID on it: one expert)
         const int64_t ngroup = (ne01 + ROWS - 1)/ROWS;
 
-        act_chunk * act = convert_src1(params, src1);
-        int64_t * counts = (int64_t *) GGML_PAD((uintptr_t) (act + ggml_nrows(src1)*act_stride(ne00)), 64);
-        int32_t * slots  = (int32_t *) (counts + n_as);  // [n_as][ne12*n_ids] of (id, token)
-        const int64_t cap = ne12*n_ids;
+        const int64_t nslot  = ids->ne[1]*n_ids;
+        GGML_ASSERT(nb2 == ne1*nb1);
+
+        auto expert = [&](int64_t t, int64_t id) {
+            return *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + id*ids->nb[0]);
+        };
+        // a skipped slot's own column is not read
+        act_chunk * act = convert_src1(params, src1, [&](int64_t col) { return ne11 < n_ids || expert(col/ne11, col % ne11) >= 0; });
+        // the slots by expert, as (column of src1, row of dst): expert e's are number first[e] .. first[e + 1] - 1, after the
+        // skipped ones from first[-1]
+        int32_t * first = (int32_t *) GGML_PAD((uintptr_t) (act + ggml_nrows(src1)*act_stride(ne00)), 64) + 1;
+        int32_t * slots = first + n_as + 1;
+
+        // every id < 0 skips the slot, as in the plain CPU product: a row of zeros. The threads share them: where the experts
+        // of a layer are split over two stacks, every slot is skipped in one of the two products
+        for (int64_t i = params->ith*nslot/params->nth; i < (params->ith + 1)*nslot/params->nth; i++) {
+            const int64_t t = i/n_ids, id = i % n_ids;
+            if (expert(t, id) < 0) {
+                memset((char *) dst->data + id*nb1 + t*nb2, 0, ne0*sizeof(float));
+            }
+        }
 
         if (params->ith == 0) {
-            memset(counts, 0, n_as*sizeof(int64_t));
+            // count, add up, fill from the back
+            memset(first - 1, 0, (n_as + 2)*sizeof(int32_t));
             for (int64_t t = 0; t < ids->ne[1]; t++) {
                 for (int64_t id = 0; id < n_ids; id++) {
-                    const int32_t e = *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + id*ids->nb[0]);
-                    // every id < 0 skips the slot, as in the plain CPU product
+                    const int32_t e = expert(t, id);
                     GGML_ASSERT(e < n_as);
-                    if (e < 0) {
-                        memset((char *) dst->data + id*nb1 + t*nb2, 0, ne0*sizeof(float));
-                        continue;
-                    }
-                    int32_t * sl = slots + 2*(e*cap + counts[e]);
-                    sl[0] = (int32_t) id;
-                    sl[1] = (int32_t) t;
-                    counts[e]++;
+                    first[std::max(e, -1)]++;
+                }
+            }
+            for (int64_t e = -1; e < n_as; e++) {
+                first[e + 1] += first[e];
+            }
+            for (int64_t t = ids->ne[1] - 1; t >= 0; t--) {
+                for (int64_t id = n_ids - 1, j = ne11 - 1; id >= 0; id--, j = j > 0 ? j - 1 : ne11 - 1) {
+                    int32_t * sl = slots + 2*--first[std::max(expert(t, id), -1)];
+                    sl[0] = (int32_t) (t*ne11 + j);
+                    sl[1] = (int32_t) (t*n_ids + id);
                 }
             }
         }
@@ -3304,9 +3361,10 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         // threads split the rest and the tasks of the smaller experts, in the digit form
         std::vector<int32_t> big, small;
         for (int64_t e = 0; e < n_as; e++) {
-            if (counts[e] >= SME_MIN) {
+            const int64_t cnt = first[e + 1] - first[e];
+            if (cnt >= SME_MIN) {
                 big.push_back((int32_t) e);
-            } else if (counts[e] > 0) {
+            } else if (cnt > 0) {
                 small.push_back((int32_t) e);
             }
         }
@@ -3326,21 +3384,19 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
             const float * A = nullptr;
             int64_t last_e = -1;
             for (int64_t cur = t0; cur < t1; cur++) {
-                const int64_t e = cur < nbig ? big[cur/ngroup] : small[(cur - nbig)/ngroup], g = cur % ngroup, cnt = counts[e];
+                const int64_t e = cur < nbig ? big[cur/ngroup] : small[(cur - nbig)/ngroup], g = cur % ngroup, cnt = first[e + 1] - first[e];
                 if (e != last_e) {
                     acols.resize(cnt);
                     outs.resize(cnt);
                     for (int64_t k = 0; k < cnt; k++) {
-                        const int32_t * sl = slots + 2*(e*cap + k);
-                        acols[k] = act + ((sl[0] % ne11) + sl[1]*ne11)*act_stride(ne00);
+                        acols[k] = act + slots[2*(first[e] + k)]*act_stride(ne00);
                     }
                     // the SME tasks are the first thread's before n_sme (with one thread: every big expert's)
                     A = params->ith == 0 && cur < n_sme ? pack_thread((int) cnt, acols.data(), ne00/QK8_0) : nullptr;
                     last_e = e;
                 }
                 for (int64_t k = 0; k < cnt; k++) {
-                    const int32_t * sl = slots + 2*(e*cap + k);
-                    outs[k] = (float *) ((char *) dst->data + sl[0]*nb1 + sl[1]*nb2) + g*ROWS;
+                    outs[k] = (float *) ((char *) dst->data + slots[2*(first[e] + k) + 1]*nb1) + g*ROWS;
                 }
                 const uint8_t * w = (const uint8_t *) src0->data + e*mbytes + g*gbytes;
                 const int64_t rem = slot_tail(ne01, g, outs, real, tail);
@@ -3361,26 +3417,32 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         }
 #endif
 
-        const int64_t g0 = (params->ith*ngroup)/params->nth;
-        const int64_t g1 = ((params->ith + 1)*ngroup)/params->nth;
-        // this thread's whole groups end at gw; a weight padded to 16 rows has one more group, the last thread's
-        const int64_t gw = std::min(g1, ne01/ROWS);
+        // Every expert's groups are divided among the threads, turned by one thread from one expert in use to the next: the
+        // larger parts of an uneven division are not always the same threads'
+        const int64_t nth = params->nth;
+        int64_t part = params->ith;
         std::vector<const act_chunk *> acols;
         std::vector<float *> outs, real;
         std::vector<float> tail;
         for (int64_t e = 0; e < n_as; e++) {
-            const int64_t cnt = counts[e];
-            if (cnt == 0 || g0 >= g1) {
+            const int64_t cnt = first[e + 1] - first[e];
+            if (cnt <= 0) {
                 continue;
             }
+            const int64_t g0 = part*ngroup/nth, g1 = (part + 1)*ngroup/nth;
+            part = (part + 1) % nth;
+            if (g0 >= g1) {
+                continue;
+            }
+            // the whole groups end at gw; a weight padded to 16 rows has one more group
+            const int64_t gw = std::min(g1, ne01/ROWS);
             acols.resize(cnt);
             outs.resize(cnt);
             const uint8_t * w = (const uint8_t *) src0->data + e*mbytes;
             for (int64_t k = 0; k < cnt; k++) {
-                const int32_t * sl = slots + 2*(e*cap + k);
-                const int64_t id = sl[0], t = sl[1];
-                acols[k] = act + ((id % ne11) + t*ne11)*act_stride(ne00);
-                outs[k]  = (float *) ((char *) dst->data + id*nb1 + t*nb2) + g0*ROWS;
+                const int32_t * sl = slots + 2*(first[e] + k);
+                acols[k] = act + sl[0]*act_stride(ne00);
+                outs[k]  = (float *) ((char *) dst->data + sl[1]*nb1) + g0*ROWS;
             }
             if (g0 < gw) {
                 groups_dot_digits<NPARTS, SCALE>((int) cnt, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data());
