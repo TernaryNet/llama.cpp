@@ -34,6 +34,8 @@
 #   Y. T-Qwen4, repacked: today's program with OpenMP's barrier, with a counter ("own": the rule of GCC's library for processors with cores all alike, awake for 300000 pauses, then asleep) and built without OpenMP (its threads
 #      wait awake however long it takes), one and two threads a core; then twice as many threads as processors, the same beside two programs that keep two processors busy, one thread a core where the program may use the time of
 #      half the processors only, as in many containers (with systemd and the right to set that limit), and the processor time after an answer (with the server that draft.sh has built); about 25 minutes, STEPS="Y"
+#   V. how the threads wait, T-Qwen4, repacked: base as it is, with GOMP_SPINCOUNT=300000 ("spin"), and built without OpenMP (noomp): one thread a large core and one a hardware thread, alone and beside two programs that keep
+#      two processors busy, then twice as many threads as processors; a run that takes more than 100 seconds is stopped and has no figure; about 25 minutes, STEPS="V"
 #   T. how many threads to take where there are two kinds of cores: T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones from one thread a large core to all hardware threads, alone on the machine and beside two
 #      programs that keep two processors busy: base and all, the threads waiting awake for each other (GOMP_SPINCOUNT=300000); about 10 minutes, STEPS="T"
 #   N. the number of threads that base and thr choose by themselves, and T-Qwen4 with it; about 5 minutes, STEPS="N"
@@ -136,6 +138,7 @@ has P && want="$want prof far"
 has L && want="$want far"
 has W && want="$want all noomp"
 has T && want="$want all"
+has V && want="$want noomp"
 has G && want="$want bar own"
 has X && want="$want noomp bar own"
 has N && want="$want thr"
@@ -178,9 +181,10 @@ turn() {
         *_limit)  b="$LIMIT env LD_LIBRARY_PATH=$W/${x%%_*}/build/bin $e" ;;
     esac
     # shellcheck disable=SC2086
-    LD_LIBRARY_PATH="$W/${x%%_*}/build/bin" timeout 280 env $e $b "$BENCH" -m "$m" -ngl 0 -t "$th" "$@" -o csv 2> "$OUT/logs/last_$s.err" < /dev/null | python3 -c 'import csv, sys
+    LD_LIBRARY_PATH="$W/${x%%_*}/build/bin" timeout "$LONGEST" env $e $b "$BENCH" -m "$m" -ngl 0 -t "$th" "$@" -o csv 2> "$OUT/logs/last_$s.err" < /dev/null | python3 -c 'import csv, sys
 for r in csv.DictReader(sys.stdin): print(sys.argv[1] + ("_ub" + r["n_ubatch"] if sys.argv[3] == "U" else ""), sys.argv[2], r["n_threads"], "prompt" if int(r["n_prompt"]) else "token", r["avg_ts"])' "$x" "$r" "$s" >> "$OUT/logs/turns_$s.txt"
-    [ "${PIPESTATUS[0]}" = 0 ] || bad "step $s: $x, round $r: $(tail -n 1 "$OUT/logs/last_$s.err" | cut -c1-200)"
+    local st=${PIPESTATUS[0]}
+    if [ "$st" = 124 ] && [ "$LONGEST" = 100 ]; then log "$x, round $r, $th threads: stopped after $LONGEST seconds"; elif [ "$st" != 0 ]; then bad "step $s: $x, round $r: $(tail -n 1 "$OUT/logs/last_$s.err" | cut -c1-200)"; fi
 }
 table() {  # <step> <names>: the middle of the rounds, the ratio to the first name (of the middles, and round by round with its standard error), the rounds
     python3 - "$OUT/logs/turns_$1.txt" "${@:2}" <<'PY' | tee -a "$T"
@@ -200,6 +204,7 @@ sys.exit(0 if v else 1)
 PY
     [ "${PIPESTATUS[0]}" = 0 ] || bad "step $1: no turns"
 }
+LONGEST=280
 rounds() { if [ "$QUICK" = 1 ]; then echo 0; else seq 0 $((${ROUNDS:-$1} - 1)); fi; }
 step_K() {
     log ""; log "== K. T-Qwen4, repacked, 48 generated tokens: tokens a second"
@@ -342,6 +347,31 @@ step_Y() {
         kill $a 2> /dev/null; wait $a 2> /dev/null
     done
 }
+step_V() {
+    local r x a b n names="base base_spin noomp"
+    LONGEST=100
+    log ""; log "== V. T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones, how the threads wait: tokens a second"
+    log "OpenMP here: $(OMP_DISPLAY_ENV=VERBOSE LD_LIBRARY_PATH="$W/base/build/bin" "$BENCH" --help 2>&1 | grep -E 'SPINCOUNT|WAIT_POLICY' | tr -s ' ' | tr '\n' ';')"
+    # shellcheck disable=SC2086
+    for r in $(rounds 5); do for x in $(order "$r" $names); do for n in "$ONE" "$NP"; do turn V "$r" "$x" "$n" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done; done
+    # shellcheck disable=SC2086
+    table V $names
+    log "beside two busy programs"
+    : > "$OUT/logs/turns_V2.txt"
+    sh -c 'while :; do :; done' & a=$!; sh -c 'while :; do :; done' & b=$!
+    # shellcheck disable=SC2086
+    for r in $(rounds 4); do for x in $(order "$r" $names); do for n in "$ONE" "$NP"; do turn V2 "$r" "$x" "$n" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done; done
+    kill $a $b; wait $a $b 2> /dev/null
+    # shellcheck disable=SC2086
+    table V2 $names
+    log "$((2*NP)) threads on $NP hardware threads, a prompt of 128 tokens and 16 generated ones"
+    : > "$OUT/logs/turns_V3.txt"
+    # shellcheck disable=SC2086
+    for r in $(rounds 3); do for x in $(order "$r" $names); do turn V3 "$r" "$x" $((2*NP)) "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 128 -n 16 -ub 512 -r 1; done; done
+    # shellcheck disable=SC2086
+    table V3 $names
+    LONGEST=280
+}
 step_T() {
     local r x a b th
     th=$( { echo "$ONE"; seq $((ONE + 4)) 4 "$CORES"; echo "$CORES"; echo "$NP"; } | awk -v n="$NP" '$1 <= n' | sort -un | paste -sd,)
@@ -393,7 +423,7 @@ for s in $STEPS; do
     late && break
     : > "$OUT/logs/turns_$s.txt"
     case $s in
-        K|B|C|D|P|L|U|G|H|W|X|T|N|Y) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q) step_Q ;;
         M) step_M ;;
         *) bad "no step $s" ;;
