@@ -62,6 +62,9 @@
 #   R3. ordinary text of 4096 tokens and 64 single tokens behind it, T-Qwen4 and an ordinary model (Qwen3-4B, 2048 tokens): the attention's denormal numbers as they are (gzp) and as zero (gyp), with the time of FLASH_ATTN_EXT;
 #      about 10 minutes, STEPS="R3"
 #   LC. long contexts: T-Qwen4, repacked, a prompt of 512 tokens and 32 generated ones behind 4096 and behind 16384 tokens: base, fa, all; about 15 minutes, STEPS="LC"
+#   OLD2. a processor without AVX2: T-Qwen4, repacked, a prompt of 512 tokens and 32 generated ones with old, and with every pull request of the queue merged; one more build and about 8 minutes, STEPS="OLD2"
+#   NEXT. T-Qwen4 with qwen4 and with every pull request of its queue merged: a prompt of 512 tokens and 64 generated ones, repacked and with --no-repack, the same behind 4096 tokens, and where the time goes;
+#      about 20 minutes, STEPS="NEXT"
 #   OLD. a processor without AVX2: T-Qwen4, repacked: 16 tokens of a prompt and 4 generated ones with base (minutes: there are no kernels for it) and with old, then old with 512 and 64 and one or two threads a core, and where its time
 #      goes; about 15 minutes, STEPS="OLD"
 #   T. how many threads to take where there are two kinds of cores: T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones from one thread a large core to all hardware threads, alone on the machine and beside two
@@ -83,6 +86,7 @@ SHA_q8=4e575c48ed5049df9506e1c85fa5f25cdb75c727
 SHA_thr=488031763379e4dad7dfa3c8ab41a2c9db2b262b
 SHA_fa=5007593b796c9c282b83099cfc964a338acb2213
 SHA_old=5155b72500eb42e43ff3a5f03577f58719a57ed8
+SHA_next=7a33f5c6126cd6c7b08093cbe5752bb636e0e162
 SHA_d0=e080f41c663ade27c406ffb65e19f8057ef53319
 SHA_dp=0643878b3b879b2c1d1293b270c6aca330d0c20f
 SHA_dc=91d3716c0e039555566e395db5f7cb7fb44a133c
@@ -158,6 +162,7 @@ tree() {  # <name>
         ally) v=SHA_all ps="denormals.patch attention.patch" ;;
         gzp)  v=SHA_base ps="denormals.patch prof.patch" ;;
         oldp) v=SHA_old ps="prof.patch" ;;
+        nextp) v=SHA_next ps="prof.patch" ;;
         gyp)  v=SHA_base ps="denormals.patch attention.patch prof.patch" ;;
     esac
     # shellcheck disable=SC2086
@@ -196,6 +201,8 @@ has R2 && want="$want allz ally"
 has R3 && want="$want gzp gyp"
 has OLD && want="$want old oldp"
 has LC && want="$want fa all"
+has NEXT && want="$want next nextp"
+has OLD2 && want="$want old next"
 has G && want="$want bar own"
 has X && want="$want noomp bar own"
 has N && want="$want thr"
@@ -560,6 +567,31 @@ step_R3() {
         done; done
     done
 }
+step_OLD2() {
+    local r x
+    log ""; log "== OLD2. T-Qwen4, repacked, on a processor without AVX2: the packed types' kernels alone, and with the whole queue merged: tokens a second"
+    LONGEST=600
+    for r in $(rounds 3); do for x in $(order "$r" old next); do turn OLD2 "$r" "$x" "$TWO" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 32 -ub 512 -r 1; done; done
+    table OLD2 old next
+    LONGEST=280
+}
+step_NEXT() {
+    local r x
+    log ""; log "== NEXT. T-Qwen4 with qwen4 and with every pull request of its queue merged (cpu-queue-rehearsal): tokens a second"
+    for r in $(rounds 4); do for x in $(order "$r" base next); do turn NEXT "$r" "$x" "$TWO" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
+    log "repacked, a prompt of 512 tokens, 64 generated ones"; table NEXT base next
+    LONGEST=900
+    for r in $(rounds 2); do for x in $(order "$r" base next); do turn NEXTn "$r" "$x" "$ONE" "$MODEL" ${PLE:+--ple "$PLE"} --repack 0 -p 512 -n 64 -ub 512 -r 1; done; done
+    log "the same with --no-repack"; table NEXTn base next
+    for r in $(rounds 2); do for x in $(order "$r" base next); do turn NEXTd "$r" "$x" "$ONE" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 32 -d 4096 -ub 512 -r 1 --no-warmup; done; done
+    log "repacked, behind 4096 tokens"; table NEXTd base next
+    for x in "-p 512 -n 0" "-p 0 -n 32"; do
+        # shellcheck disable=SC2086
+        GGML_FORK_PROF=1 LD_LIBRARY_PATH="$W/nextp/build/bin" timeout 600 "$BENCH" -m "$MODEL" -ngl 0 -t "$ONE" ${PLE:+--ple "$PLE"} --repack 1 $x -ub 512 -r 1 -o csv 2> "$OUT/logs/next_${x// /_}.txt" > /dev/null < /dev/null || bad "step NEXT, profile with $x"
+        log "where the time goes, $x:"; grep "FORK_PROF op" "$OUT/logs/next_${x// /_}.txt" | head -n 16 | tr -s ' ' | cut -d' ' -f3- | tee -a "$T"
+    done
+    LONGEST=280
+}
 step_LC() {
     local r x d
     log ""; log "== LC. T-Qwen4, repacked, a prompt of 512 tokens and 32 generated ones behind a long context: tokens a second"
@@ -700,7 +732,7 @@ for s in $STEPS; do
     late && break
     : > "$OUT/logs/turns_$s.txt"
     case $s in
-        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F|Z|R|R2|R3|OLD|LC) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F|Z|R|R2|R3|OLD|OLD2|LC|NEXT) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q|J|O) step_$s ;;
         M|S|A) step_$s ;;
         *) bad "no step $s" ;;
