@@ -11632,6 +11632,26 @@ static GGML_MADD_NOINLINE float ggml_mul_rounded_f32(const float a, const float 
 }
 #endif
 
+// one multiply-add of floats by the rule above: a*b + sum
+static inline float ggml_madd_f32(const float a, const float b, const float sum) {
+#if defined(GGML_MADD_VEC) && defined(__FMA__)
+    return _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(a), _mm_set_ss(b), _mm_set_ss(sum)));
+#elif defined(GGML_MADD_VEC) && !defined(__AVX512F__) && (defined(__AVX__) || defined(__SSE3__))
+    return _mm_cvtss_f32(_mm_add_ss(_mm_mul_ss(_mm_set_ss(a), _mm_set_ss(b)), _mm_set_ss(sum)));
+#elif defined(GGML_MADD_VEC) && defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA)
+    return vgetq_lane_f32(vfmaq_f32(vdupq_n_f32(sum), vdupq_n_f32(a), vdupq_n_f32(b)), 0);
+#elif defined(GGML_MADD_VEC)
+    // the vector multiply-add with the values in every lane
+    float lanes[GGML_F32_EPR];
+    GGML_F32_VEC_STORE(lanes, GGML_F32_VEC_FMA(GGML_F32_VEC_SET1(sum), GGML_F32_VEC_SET1(a), GGML_F32_VEC_SET1(b)));
+    return lanes[0];
+#elif defined(GGML_MADD_FMAF)
+    return fmaf(a, b, sum);
+#else
+    return sum + ggml_mul_rounded_f32(a, b);
+#endif
+}
+
 // ggml_compute_forward_ssm_conv
 
 // tokens from which the rows are worked on in blocks, and the rows and tokens of a block
@@ -15381,6 +15401,539 @@ void ggml_compute_forward_fwht(const ggml_compute_params * params, ggml_tensor *
 
 // ggml_compute_forward_lightning_indexer
 
+// Key lanes. The keys of a chunk are converted and transposed once into groups of GGML_LIGHTNING_INDEXER_LANES keys:
+// row i of a group holds the i-th value of each of its keys. One multiply-add of a head's i-th value with row i is
+// then a step of the dot products of that head with every key of the group, and after the n steps each lane holds a
+// dot product: the sum of its products in the order of the values, one multiply-add a value by the rule stated in
+// front of SSM_CONV. The ReLU, the weight and the sum over the heads go on in the lanes too.
+// A dot product so does not depend on the width of the vectors, on the group it is in or on what is computed beside
+// it: every build with a fused multiply-add gives the same bits. (ggml_vec_dot_f32 adds the products in an order of
+// its own for each vector width.)
+// For the builds with AVX-512, with AVX and for 64-bit Arm with NEON (SVE builds take the NEON form, at every size
+// of the SVE registers); the other builds, and heads of more than GGML_LIGHTNING_INDEXER_LANES_N values, keep one
+// ggml_vec_dot_f32 a head and key.
+#if defined(__AVX512F__)
+#define GGML_LIGHTNING_INDEXER_LANES 16
+typedef __m512 ggml_lix_vec;
+
+static inline ggml_lix_vec ggml_lix_zero(void)                         { return _mm512_setzero_ps(); }
+static inline ggml_lix_vec ggml_lix_load(const float * x)              { return _mm512_loadu_ps(x); }
+static inline void         ggml_lix_store(float * x, ggml_lix_vec a)   { _mm512_storeu_ps(x, a); }
+static inline ggml_lix_vec ggml_lix_set1(const float a)                { return _mm512_set1_ps(a); }
+static inline ggml_lix_vec ggml_lix_add(ggml_lix_vec a, ggml_lix_vec b) { return _mm512_add_ps(a, b); }
+// a*b + sum
+static inline ggml_lix_vec ggml_lix_madd(ggml_lix_vec sum, ggml_lix_vec a, ggml_lix_vec b) { return _mm512_fmadd_ps(a, b, sum); }
+// a > 0 ? a : 0, so +0 for -0 and for NaN (the instruction gives its second operand then)
+static inline ggml_lix_vec ggml_lix_relu(ggml_lix_vec a)               { return _mm512_max_ps(a, _mm512_setzero_ps()); }
+// mask where it is -inf, sum elsewhere
+static inline ggml_lix_vec ggml_lix_hide(ggml_lix_vec mask, ggml_lix_vec sum) {
+    return _mm512_mask_blend_ps(_mm512_cmp_ps_mask(mask, _mm512_set1_ps(-INFINITY), _CMP_EQ_OQ), sum, mask);
+}
+// whether a lane is not -inf
+static inline bool ggml_lix_seen(ggml_lix_vec mask) {
+    return _mm512_cmp_ps_mask(mask, _mm512_set1_ps(-INFINITY), _CMP_NEQ_UQ) != 0;
+}
+#elif defined(__AVX__)
+#define GGML_LIGHTNING_INDEXER_LANES 8
+typedef __m256 ggml_lix_vec;
+
+static inline ggml_lix_vec ggml_lix_zero(void)                         { return _mm256_setzero_ps(); }
+static inline ggml_lix_vec ggml_lix_load(const float * x)              { return _mm256_loadu_ps(x); }
+static inline void         ggml_lix_store(float * x, ggml_lix_vec a)   { _mm256_storeu_ps(x, a); }
+static inline ggml_lix_vec ggml_lix_set1(const float a)                { return _mm256_set1_ps(a); }
+static inline ggml_lix_vec ggml_lix_add(ggml_lix_vec a, ggml_lix_vec b) { return _mm256_add_ps(a, b); }
+// a*b + sum: fused in a build with FMA, the product rounded first in one without
+static inline ggml_lix_vec ggml_lix_madd(ggml_lix_vec sum, ggml_lix_vec a, ggml_lix_vec b) { return GGML_F32x8_FMA(sum, a, b); }
+static inline ggml_lix_vec ggml_lix_relu(ggml_lix_vec a)               { return _mm256_max_ps(a, _mm256_setzero_ps()); }
+static inline ggml_lix_vec ggml_lix_hide(ggml_lix_vec mask, ggml_lix_vec sum) {
+    return _mm256_blendv_ps(sum, mask, _mm256_cmp_ps(mask, _mm256_set1_ps(-INFINITY), _CMP_EQ_OQ));
+}
+static inline bool ggml_lix_seen(ggml_lix_vec mask) {
+    return _mm256_movemask_ps(_mm256_cmp_ps(mask, _mm256_set1_ps(-INFINITY), _CMP_NEQ_UQ)) != 0;
+}
+#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA) && (defined(__aarch64__) || defined(_M_ARM64))
+#define GGML_LIGHTNING_INDEXER_LANES 4
+typedef float32x4_t ggml_lix_vec;
+
+static inline ggml_lix_vec ggml_lix_zero(void)                         { return vdupq_n_f32(0.0f); }
+static inline ggml_lix_vec ggml_lix_load(const float * x)              { return vld1q_f32(x); }
+static inline void         ggml_lix_store(float * x, ggml_lix_vec a)   { vst1q_f32(x, a); }
+static inline ggml_lix_vec ggml_lix_set1(const float a)                { return vdupq_n_f32(a); }
+static inline ggml_lix_vec ggml_lix_add(ggml_lix_vec a, ggml_lix_vec b) { return vaddq_f32(a, b); }
+static inline ggml_lix_vec ggml_lix_madd(ggml_lix_vec sum, ggml_lix_vec a, ggml_lix_vec b) { return vfmaq_f32(sum, a, b); }
+static inline ggml_lix_vec ggml_lix_relu(ggml_lix_vec a) {
+    return vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(a), vcgtzq_f32(a)));
+}
+static inline ggml_lix_vec ggml_lix_hide(ggml_lix_vec mask, ggml_lix_vec sum) {
+    return vbslq_f32(vceqq_f32(mask, vdupq_n_f32(-INFINITY)), mask, sum);
+}
+static inline bool ggml_lix_seen(ggml_lix_vec mask) {
+    return vminvq_u32(vceqq_f32(mask, vdupq_n_f32(-INFINITY))) == 0;
+}
+#else
+#define GGML_LIGHTNING_INDEXER_LANES 1
+#endif
+
+#if GGML_LIGHTNING_INDEXER_LANES > 1
+// The heads that go against two groups of keys at a time: what the registers hold next to the rows of the keys, and
+// enough sums in work that the multiply-adds do not wait for each other. On 64-bit Arm GCC (13 and 15) adds moves
+// between registers to the loop from six heads on, up to a tenth of its instructions, and the ten sums of five heads
+// are enough for the Neoverse cores. clang adds none, and an Apple core needs the sixteen sums of eight heads.
+// GGML_LIGHTNING_INDEXER_HEADS on the compiler's command line gives a build another number, 2 to 8 (to compare them).
+#if !defined(GGML_LIGHTNING_INDEXER_HEADS)
+#if GGML_LIGHTNING_INDEXER_LANES == 8
+#define GGML_LIGHTNING_INDEXER_HEADS 6
+#elif GGML_LIGHTNING_INDEXER_LANES == 4 && defined(__GNUC__) && !defined(__clang__)
+#define GGML_LIGHTNING_INDEXER_HEADS 5
+#else
+#define GGML_LIGHTNING_INDEXER_HEADS 8
+#endif
+#endif
+
+// GCC stores the sums in every step of the main loop unless the loops after it are unrolled early.
+#if defined(__GNUC__) && !defined(__clang__)
+#define GGML_LIGHTNING_INDEXER_UNROLL _Pragma("GCC unroll 8")
+#else
+#define GGML_LIGHTNING_INDEXER_UNROLL
+#endif
+
+// how many of the n heads that are left go next: the last two times share them evenly (a few heads alone would wait
+// for their sums)
+static inline int ggml_lightning_indexer_next(const int n) {
+    const int n_max = GGML_LIGHTNING_INDEXER_HEADS;
+    return n <= n_max ? n : n < 2*n_max ? (n + 1)/2 : n_max;
+}
+
+// kt[i*GGML_LIGHTNING_INDEXER_LANES + j] = rows[j][i]: the keys rows[j] of n values each as n rows of lanes
+static inline void ggml_lightning_indexer_transpose(const int n, const float * const * rows, float * kt) {
+    int i = 0;
+#if GGML_LIGHTNING_INDEXER_LANES == 16
+    for (; i + 16 <= n; i += 16) {
+        __m512 r[16];
+        __m512 t[16];
+        for (int j = 0; j < 16; ++j) {
+            r[j] = _mm512_loadu_ps(rows[j] + i);
+        }
+        for (int j = 0; j < 16; j += 2) {
+            t[j]     = _mm512_unpacklo_ps(r[j], r[j + 1]);
+            t[j + 1] = _mm512_unpackhi_ps(r[j], r[j + 1]);
+        }
+        for (int j = 0; j < 16; j += 4) {
+            r[j]     = _mm512_castpd_ps(_mm512_unpacklo_pd(_mm512_castps_pd(t[j]),     _mm512_castps_pd(t[j + 2])));
+            r[j + 1] = _mm512_castpd_ps(_mm512_unpackhi_pd(_mm512_castps_pd(t[j]),     _mm512_castps_pd(t[j + 2])));
+            r[j + 2] = _mm512_castpd_ps(_mm512_unpacklo_pd(_mm512_castps_pd(t[j + 1]), _mm512_castps_pd(t[j + 3])));
+            r[j + 3] = _mm512_castpd_ps(_mm512_unpackhi_pd(_mm512_castps_pd(t[j + 1]), _mm512_castps_pd(t[j + 3])));
+        }
+        for (int j = 0; j < 4; ++j) {
+            t[j]      = _mm512_shuffle_f32x4(r[j],     r[j + 4],  0x88);
+            t[j + 4]  = _mm512_shuffle_f32x4(r[j],     r[j + 4],  0xdd);
+            t[j + 8]  = _mm512_shuffle_f32x4(r[j + 8], r[j + 12], 0x88);
+            t[j + 12] = _mm512_shuffle_f32x4(r[j + 8], r[j + 12], 0xdd);
+        }
+        for (int j = 0; j < 4; ++j) {
+            r[j]      = _mm512_shuffle_f32x4(t[j],     t[j + 8],  0x88);
+            r[j + 8]  = _mm512_shuffle_f32x4(t[j],     t[j + 8],  0xdd);
+            r[j + 4]  = _mm512_shuffle_f32x4(t[j + 4], t[j + 12], 0x88);
+            r[j + 12] = _mm512_shuffle_f32x4(t[j + 4], t[j + 12], 0xdd);
+        }
+        for (int j = 0; j < 16; ++j) {
+            _mm512_storeu_ps(kt + (size_t) (i + j)*16, r[j]);
+        }
+    }
+#elif GGML_LIGHTNING_INDEXER_LANES == 8
+    for (; i + 8 <= n; i += 8) {
+        __m256 r[8];
+        __m256 t[8];
+        for (int j = 0; j < 8; ++j) {
+            r[j] = _mm256_loadu_ps(rows[j] + i);
+        }
+        for (int j = 0; j < 8; j += 2) {
+            t[j]     = _mm256_unpacklo_ps(r[j], r[j + 1]);
+            t[j + 1] = _mm256_unpackhi_ps(r[j], r[j + 1]);
+        }
+        for (int j = 0; j < 8; j += 4) {
+            r[j]     = _mm256_shuffle_ps(t[j],     t[j + 2], 0x44);
+            r[j + 1] = _mm256_shuffle_ps(t[j],     t[j + 2], 0xee);
+            r[j + 2] = _mm256_shuffle_ps(t[j + 1], t[j + 3], 0x44);
+            r[j + 3] = _mm256_shuffle_ps(t[j + 1], t[j + 3], 0xee);
+        }
+        for (int j = 0; j < 4; ++j) {
+            _mm256_storeu_ps(kt + (size_t) (i + j)*8,     _mm256_permute2f128_ps(r[j], r[j + 4], 0x20));
+            _mm256_storeu_ps(kt + (size_t) (i + j + 4)*8, _mm256_permute2f128_ps(r[j], r[j + 4], 0x31));
+        }
+    }
+#else
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t r0 = vld1q_f32(rows[0] + i);
+        const float32x4_t r1 = vld1q_f32(rows[1] + i);
+        const float32x4_t r2 = vld1q_f32(rows[2] + i);
+        const float32x4_t r3 = vld1q_f32(rows[3] + i);
+        const float64x2_t t0 = vreinterpretq_f64_f32(vtrn1q_f32(r0, r1));
+        const float64x2_t t1 = vreinterpretq_f64_f32(vtrn2q_f32(r0, r1));
+        const float64x2_t t2 = vreinterpretq_f64_f32(vtrn1q_f32(r2, r3));
+        const float64x2_t t3 = vreinterpretq_f64_f32(vtrn2q_f32(r2, r3));
+        vst1q_f32(kt + (size_t) i*4,       vreinterpretq_f32_f64(vtrn1q_f64(t0, t2)));
+        vst1q_f32(kt + (size_t) (i + 1)*4, vreinterpretq_f32_f64(vtrn1q_f64(t1, t3)));
+        vst1q_f32(kt + (size_t) (i + 2)*4, vreinterpretq_f32_f64(vtrn2q_f64(t0, t2)));
+        vst1q_f32(kt + (size_t) (i + 3)*4, vreinterpretq_f32_f64(vtrn2q_f64(t1, t3)));
+    }
+#endif
+    for (; i < n; ++i) {
+        for (int j = 0; j < GGML_LIGHTNING_INDEXER_LANES; ++j) {
+            kt[(size_t) i*GGML_LIGHTNING_INDEXER_LANES + j] = rows[j][i];
+        }
+    }
+}
+
+// score[g] = max(q[h] . key, 0)*w[h] + score[g] for the heads h = 0 .. H - 1 in order and every key of the G groups
+// at kt (each n rows of lanes, one group after the other)
+template <int H, int G>
+static inline void ggml_lightning_indexer_lanes(const int n, const float * const * q, const float * w, const float * kt,
+        ggml_lix_vec * score) {
+    const size_t group = (size_t) n*GGML_LIGHTNING_INDEXER_LANES;
+    ggml_lix_vec dot[H][G];
+    for (int h = 0; h < H; ++h) {
+        for (int g = 0; g < G; ++g) {
+            dot[h][g] = ggml_lix_zero();
+        }
+    }
+    int i = 0;
+#if GGML_LIGHTNING_INDEXER_LANES == 4
+    // four rows of every group held, and four values of a head in one register, each taken by its place
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t kv[G][4];
+        GGML_LIGHTNING_INDEXER_UNROLL
+        for (int g = 0; g < G; ++g) {
+            for (int j = 0; j < 4; ++j) {
+                kv[g][j] = vld1q_f32(kt + g*group + (size_t) (i + j)*4);
+            }
+        }
+        GGML_LIGHTNING_INDEXER_UNROLL
+        for (int h = 0; h < H; ++h) {
+            const float32x4_t qv = vld1q_f32(q[h] + i);
+            GGML_LIGHTNING_INDEXER_UNROLL
+            for (int g = 0; g < G; ++g) {
+                dot[h][g] = vfmaq_laneq_f32(dot[h][g], kv[g][0], qv, 0);
+                dot[h][g] = vfmaq_laneq_f32(dot[h][g], kv[g][1], qv, 1);
+                dot[h][g] = vfmaq_laneq_f32(dot[h][g], kv[g][2], qv, 2);
+                dot[h][g] = vfmaq_laneq_f32(dot[h][g], kv[g][3], qv, 3);
+            }
+        }
+    }
+#endif
+    for (; i < n; ++i) {
+        ggml_lix_vec kv[G];
+        for (int g = 0; g < G; ++g) {
+            kv[g] = ggml_lix_load(kt + g*group + (size_t) i*GGML_LIGHTNING_INDEXER_LANES);
+        }
+        GGML_LIGHTNING_INDEXER_UNROLL
+        for (int h = 0; h < H; ++h) {
+            const ggml_lix_vec qv = ggml_lix_set1(q[h][i]);
+            GGML_LIGHTNING_INDEXER_UNROLL
+            for (int g = 0; g < G; ++g) {
+                dot[h][g] = ggml_lix_madd(dot[h][g], qv, kv[g]);
+            }
+        }
+    }
+    // ReLU and weights (prescaled)
+    GGML_LIGHTNING_INDEXER_UNROLL
+    for (int h = 0; h < H; ++h) {
+        const ggml_lix_vec wv = ggml_lix_set1(w[h]);
+        GGML_LIGHTNING_INDEXER_UNROLL
+        for (int g = 0; g < G; ++g) {
+            score[g] = ggml_lix_madd(score[g], ggml_lix_relu(dot[h][g]), wv);
+        }
+    }
+}
+
+// the same for n_h heads, 1 to GGML_LIGHTNING_INDEXER_HEADS
+template <int G>
+static inline void ggml_lightning_indexer_lanes_heads(const int n_h, const int n, const float * const * q, const float * w,
+        const float * kt, ggml_lix_vec * score) {
+    switch (n_h) {
+        case 1: ggml_lightning_indexer_lanes<1, G>(n, q, w, kt, score); break;
+        case 2: ggml_lightning_indexer_lanes<2, G>(n, q, w, kt, score); break;
+#if GGML_LIGHTNING_INDEXER_HEADS >= 3
+        case 3: ggml_lightning_indexer_lanes<3, G>(n, q, w, kt, score); break;
+#endif
+#if GGML_LIGHTNING_INDEXER_HEADS >= 4
+        case 4: ggml_lightning_indexer_lanes<4, G>(n, q, w, kt, score); break;
+#endif
+#if GGML_LIGHTNING_INDEXER_HEADS >= 5
+        case 5: ggml_lightning_indexer_lanes<5, G>(n, q, w, kt, score); break;
+#endif
+#if GGML_LIGHTNING_INDEXER_HEADS >= 6
+        case 6: ggml_lightning_indexer_lanes<6, G>(n, q, w, kt, score); break;
+#endif
+#if GGML_LIGHTNING_INDEXER_HEADS >= 7
+        case 7: ggml_lightning_indexer_lanes<7, G>(n, q, w, kt, score); break;
+#endif
+#if GGML_LIGHTNING_INDEXER_HEADS >= 8
+        case 8: ggml_lightning_indexer_lanes<8, G>(n, q, w, kt, score); break;
+#endif
+        default: GGML_ABORT("lightning indexer: heads at a time");
+    }
+}
+
+// the scores of the tokens [t0, t1) against the keys [ik0, ik1) of stream s, in lanes
+static void ggml_compute_forward_lightning_indexer_tile_lanes(
+        const ggml_compute_params * params,
+        ggml_tensor * dst,
+        const int s,
+        const int t0,
+        const int t1,
+        const int ik0,
+        const int ik1) {
+
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * w = dst->src[2]; // weights
+    const ggml_tensor * m = dst->src[3]; // mask
+
+    const size_t nbq1 = q->nb[1], nbq2 = q->nb[2], nbq3 = q->nb[3];
+    const size_t nbk2 = k->nb[2], nbk3 = k->nb[3];
+    const size_t nbw1 = w->nb[1], nbw3 = w->nb[3];
+    const size_t nbm1 = m->nb[1], nbm3 = m->nb[3];
+    const size_t nb1  = dst->nb[1], nb3 = dst->nb[3];
+    const int64_t nem3 = m->ne[3];
+
+    const int n_embd = q->ne[0];
+    const int n_head = q->ne[1];
+    const int ith    = params->ith;
+
+    const int    L     = GGML_LIGHTNING_INDEXER_LANES;
+    const int    n_key = GGML_LIGHTNING_INDEXER_KEYS_LANES(n_embd);
+    const size_t group = (size_t) n_embd*L;
+
+    ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
+    const bool k_is_f32 = k->type == GGML_TYPE_F32;
+
+    // this thread's work memory: the chunk of keys in groups, a group's keys as floats (for the keys of another
+    // type), a key of zeros (for the lanes after the last key), and of the token in work the heads that have a weight
+    float        * k_chunk = (float *) GGML_LIGHTNING_INDEXER_WORK_AT(params->wdata, ith, n_embd, n_head);
+    float        * k_float = k_chunk + (size_t) GGML_LIGHTNING_INDEXER_KEYS(n_embd)*n_embd;
+    float        * k_zero  = k_float + (size_t) GGML_LIGHTNING_INDEXER_LANES_MAX*n_embd;
+    const float ** q_live  = (const float **) (((uintptr_t) (k_zero + n_embd) + 7) & ~(uintptr_t) 7);
+    float        * w_live  = (float *) (q_live + n_head);
+
+    memset(k_zero, 0, (size_t) n_embd*sizeof(float));
+
+    for (int ic = ik0; ic < ik1; ic += n_key) {
+        const int nk = MIN(n_key, ik1 - ic);
+        const int ng = (nk + L - 1)/L;
+        // the groups of this chunk that are converted
+        bool g_done[GGML_LIGHTNING_INDEXER_KEYS_MAX/4];
+        for (int g = 0; g < ng; ++g) {
+            g_done[g] = false;
+        }
+        for (int t = t0; t < t1; ++t) {
+            const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
+            const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
+            float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
+            const char        *   q_tok =                      (char *)   q->data + t*nbq2 +        s*nbq3;
+            // the heads of this token that have a weight
+            int n_live = 0;
+            for (int h = 0; h < n_head; ++h) {
+                if (w_row[h] != 0.0f) {
+                    q_live[n_live] = (const float *) (q_tok + h*nbq1);
+                    w_live[n_live] = w_row[h];
+                    n_live++;
+                }
+            }
+            // the masks of the chunk's cells; the lanes after the last key count as hidden
+            float mask[GGML_LIGHTNING_INDEXER_KEYS_MAX + GGML_LIGHTNING_INDEXER_LANES_MAX];
+            ggml_cpu_fp16_to_fp32(m_row + ic, mask, nk);
+            for (int j = nk; j < ng*L; ++j) {
+                mask[j] = -INFINITY;
+            }
+            for (int g0 = 0; g0 < ng; g0 += 2) {
+                // the groups of this pair with a cell that is not hidden: their keys in lanes, if they are not yet
+                const int g1 = MIN(g0 + 2, ng);
+                bool seen[2] = { false, false };
+                for (int g = g0; g < g1; ++g) {
+                    seen[g - g0] = ggml_lix_seen(ggml_lix_load(mask + g*L));
+                    if (!seen[g - g0] || n_live == 0 || g_done[g]) {
+                        continue;
+                    }
+                    const float * rows[GGML_LIGHTNING_INDEXER_LANES_MAX];
+                    for (int j = 0; j < L; ++j) {
+                        const int ik = ic + g*L + j;
+                        if (ik >= ik1) {
+                            rows[j] = k_zero;
+                            continue;
+                        }
+                        const char * k_row = (const char *) k->data + ik*nbk2 + s*nbk3;
+                        if (k_is_f32) {
+                            rows[j] = (const float *) k_row;
+                            continue;
+                        }
+                        float * k_cnv = k_float + (size_t) j*n_embd;
+                        switch (k->type) {
+                            case GGML_TYPE_F16:  ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) k_row, k_cnv, n_embd); break;
+                            case GGML_TYPE_BF16: ggml_cpu_bf16_to_fp32((const ggml_bf16_t *) k_row, k_cnv, n_embd); break;
+                            default:             k_to_float(k_row, k_cnv, n_embd);                                   break;
+                        }
+                        rows[j] = k_cnv;
+                    }
+                    ggml_lightning_indexer_transpose(n_embd, rows, k_chunk + g*group);
+                    g_done[g] = true;
+                }
+                // the heads against both groups, or against the one that is seen
+                ggml_lix_vec score[2] = { ggml_lix_zero(), ggml_lix_zero() };
+                if (seen[0] || seen[1]) {
+                    const int     g  = seen[0] ? 0 : 1;
+                    const float * kt = k_chunk + (g0 + g)*group;
+                    for (int i = 0, n_h = 0; i < n_live; i += n_h) {
+                        n_h = ggml_lightning_indexer_next(n_live - i);
+                        if (seen[0] && seen[1]) {
+                            ggml_lightning_indexer_lanes_heads<2>(n_h, n_embd, q_live + i, w_live + i, kt, score);
+                        } else {
+                            ggml_lightning_indexer_lanes_heads<1>(n_h, n_embd, q_live + i, w_live + i, kt, score + g);
+                        }
+                    }
+                }
+                // apply mask
+                for (int g = g0; g < g1; ++g) {
+                    const int j0   = g*L;
+                    const int have = MIN(L, nk - j0);
+                    if (!seen[g - g0]) {
+                        for (int j = 0; j < have; ++j) {
+                            dst_row[ic + j0 + j] = mask[j0 + j];
+                        }
+                        continue;
+                    }
+                    const ggml_lix_vec mv  = ggml_lix_load(mask + j0);
+                    const ggml_lix_vec out = ggml_lix_hide(mv, ggml_lix_add(score[g - g0], mv));
+                    if (have == L) {
+                        ggml_lix_store(dst_row + ic + j0, out);
+                    } else {
+                        float tail[GGML_LIGHTNING_INDEXER_LANES_MAX];
+                        ggml_lix_store(tail, out);
+                        for (int j = 0; j < have; ++j) {
+                            dst_row[ic + j0 + j] = tail[j];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
+
+// the scores of the tokens [t0, t1) against the keys [ik0, ik1) of stream s
+static void ggml_compute_forward_lightning_indexer_tile(
+        const ggml_compute_params * params,
+        ggml_tensor * dst,
+        const int s,
+        const int t0,
+        const int t1,
+        const int ik0,
+        const int ik1) {
+
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * w = dst->src[2]; // weights
+    const ggml_tensor * m = dst->src[3]; // mask
+
+    GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
+    GGML_TENSOR_LOCALS(size_t,  nbk,  k, nb)
+    GGML_TENSOR_LOCALS(size_t,  nbw,  w, nb)
+    GGML_TENSOR_LOCALS(int64_t, nem,  m, ne)
+    GGML_TENSOR_LOCALS(size_t,  nbm,  m, nb)
+    GGML_TENSOR_LOCALS(size_t,  nb, dst, nb)
+
+    GGML_UNUSED(nbq0);
+    GGML_UNUSED(nbk0);
+    GGML_UNUSED(nbk1);
+    GGML_UNUSED(nbw0);
+    GGML_UNUSED(nbw2);
+    GGML_UNUSED(nem0);
+    GGML_UNUSED(nem1);
+    GGML_UNUSED(nem2);
+    GGML_UNUSED(nbm0);
+    GGML_UNUSED(nbm2);
+    GGML_UNUSED(nb0);
+    GGML_UNUSED(nb2);
+
+    const int n_embd = q->ne[0];
+    const int n_head = q->ne[1];
+    const int ith    = params->ith;
+
+    // A cell that the mask hides (-inf) gets -inf without its dot products, and a head of weight 0 is left out (a
+    // model pads its heads with such heads up to a count that the backends have kernels for). With finite dot
+    // products and weights both give the bits of the full sum: the score starts at +0, adding a zero of either sign
+    // leaves it as it is, and a finite score plus -inf is -inf. (An infinite dot product, or a weight that is not
+    // finite at a hidden cell, gives NaN in the full sum and does not here.)
+    // The sum over the heads is one multiply-add a head in the order of the heads, by the rule stated in front of
+    // SSM_CONV.
+#if GGML_LIGHTNING_INDEXER_LANES > 1
+    if (n_embd <= GGML_LIGHTNING_INDEXER_LANES_N) {
+        ggml_compute_forward_lightning_indexer_tile_lanes(params, dst, s, t0, t1, ik0, ik1);
+        return;
+    }
+#endif
+
+    ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
+
+    // One dot product a head and key. The keys are taken in chunks, every token of the tile through a chunk: a key
+    // is converted to float once a chunk and not once a token (F16 and BF16 keys with the backend's own conversion),
+    // and only if a token sees it. F32 keys are read in place, one chunk for all of them. The chunk is this thread's
+    // work memory.
+    const bool k_is_f32 = k->type == GGML_TYPE_F32;
+    const int  n_chunk  = k_is_f32 ? MAX(1, ik1 - ik0) : GGML_LIGHTNING_INDEXER_KEYS(n_embd);
+    float    * k_chunk  = (float *) GGML_LIGHTNING_INDEXER_WORK_AT(params->wdata, ith, n_embd, n_head);
+
+    for (int ic = ik0; ic < ik1; ic += n_chunk) {
+        const int nk = MIN(n_chunk, ik1 - ic);
+        bool k_done[GGML_LIGHTNING_INDEXER_KEYS_MAX];
+        for (int j = 0; j < GGML_LIGHTNING_INDEXER_KEYS_MAX; ++j) {
+            k_done[j] = false;
+        }
+        for (int t = t0; t < t1; ++t) {
+            const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
+            const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
+            float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
+            const char        *   q_tok =                      (char *)   q->data + t*nbq2 +        s*nbq3;
+            for (int j = 0; j < nk; ++j) {
+                const int ik = ic + j;
+                const float mask = GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                if (mask == -INFINITY) {
+                    dst_row[ik] = mask;
+                    continue;
+                }
+                const char  * k_row = (const char *) k->data + ik*nbk2 + s*nbk3;
+                const float * k_f32 = (const float *) k_row;
+                if (!k_is_f32) {
+                    float * k_cnv = k_chunk + (size_t) j*n_embd;
+                    if (!k_done[j]) {
+                        switch (k->type) {
+                            case GGML_TYPE_F16:  ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) k_row, k_cnv, n_embd); break;
+                            case GGML_TYPE_BF16: ggml_cpu_bf16_to_fp32((const ggml_bf16_t *) k_row, k_cnv, n_embd); break;
+                            default:             k_to_float(k_row, k_cnv, n_embd);                                   break;
+                        }
+                        k_done[j] = true;
+                    }
+                    k_f32 = k_cnv;
+                }
+                float score = 0.0f;
+                for (int h = 0; h < n_head; ++h) {
+                    if (w_row[h] == 0.0f) {
+                        continue;
+                    }
+                    // dot product of q and k for head h
+                    float qk = 0.0f;
+                    const float * q_row = (const float *) (q_tok + h*nbq1);
+                    ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, k_f32, 0, 1);
+                    // ReLU and weights (prescaled)
+                    score = ggml_madd_f32(MAX(qk, 0.0f), w_row[h], score);
+                }
+                // apply mask
+                dst_row[ik] = score + mask;
+            }
+        }
+    }
+}
+
 void ggml_compute_forward_lightning_indexer(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -15395,22 +15948,11 @@ void ggml_compute_forward_lightning_indexer(
     GGML_ASSERT(   w->type == GGML_TYPE_F32);
     GGML_ASSERT(   m->type == GGML_TYPE_F16);
 
-    GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
-    GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
-    GGML_TENSOR_LOCALS(int64_t, nek,  k, ne)
-    GGML_TENSOR_LOCALS(size_t,  nbk,  k, nb)
-    GGML_TENSOR_LOCALS(int64_t, new,  w, ne)
-    GGML_TENSOR_LOCALS(size_t,  nbw,  w, nb)
-    GGML_TENSOR_LOCALS(int64_t, nem,  m, ne)
-    GGML_TENSOR_LOCALS(size_t,  nbm,  m, nb)
-    GGML_TENSOR_LOCALS(int64_t, ne, dst, ne)
-    GGML_TENSOR_LOCALS(size_t,  nb, dst, nb)
-
-    GGML_ASSERT( nb0 == ggml_type_size(dst->type));
-    GGML_ASSERT(nbq0 == ggml_type_size(  q->type));
-    GGML_ASSERT(nbk0 == ggml_type_size(  k->type));
-    GGML_ASSERT(nbw0 == ggml_type_size(  w->type));
-    GGML_ASSERT(nbm0 == ggml_type_size(  m->type));
+    GGML_ASSERT(dst->nb[0] == ggml_type_size(dst->type));
+    GGML_ASSERT(  q->nb[0] == ggml_type_size(  q->type));
+    GGML_ASSERT(  k->nb[0] == ggml_type_size(  k->type));
+    GGML_ASSERT(  w->nb[0] == ggml_type_size(  w->type));
+    GGML_ASSERT(  m->nb[0] == ggml_type_size(  m->type));
 
     const int n_embd    = q->ne[0];
     const int n_head    = q->ne[1];
@@ -15418,47 +15960,58 @@ void ggml_compute_forward_lightning_indexer(
     const int n_stream  = q->ne[3];
     const int n_kv      = k->ne[2];
 
-    ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
-    GGML_ASSERT((k->type == GGML_TYPE_F32 || k_to_float) && "lightning indexer: unsupported K-type");
+    GGML_ASSERT((k->type == GGML_TYPE_F32 || ggml_get_type_traits(k->type)->to_float) && "lightning indexer: unsupported K-type");
 
-    const int nr  = n_kv;
     const int ith = params->ith;
     const int nth = params->nth;
 
-    // (temporary) buffer for K converted to float
-    float * k_row_f32 = (float *) params->wdata + ith*(1*n_embd + CACHE_LINE_SIZE_F32);
+    // One token (or a machine with NUMA nodes, as for the other ops that share out chunks): each thread takes its
+    // share of the keys.
+    if (n_tokens == 1 || ggml_is_numa()) {
+        // rows per thread
+        const int dr = (n_kv + nth - 1)/nth;
 
-    // rows per thread
-    const int dr = (nr + nth - 1)/nth;
+        // row range for this thread
+        const int ir0 = dr*ith;
+        const int ir1 = MIN(ir0 + dr, n_kv);
 
-    // row range for this thread
-    const int ir0 = dr*ith;
-    const int ir1 = MIN(ir0 + dr, nr);
-
-    for (int s = 0; s < n_stream; ++s) {
-        for (int t = 0; t < n_tokens; ++t) {
-            const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
-            const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
-            float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
-            for (int ik = ir0; ik < ir1; ++ik) {
-                char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
-                if (k_to_float) {
-                    k_to_float(k_row, k_row_f32, n_embd);
-                } else {
-                    k_row_f32 = (float *) k_row;
-                }
-                float score = 0.0f;
-                for (int h = 0; h < n_head; ++h) {
-                    // dot product of q and k for head h
-                    float qk = 0.0f;
-                    const float * q_row = (float *) ((char *) q->data + h*nbq1 + t*nbq2 + s*nbq3);
-                    ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, k_row_f32, 0, 1);
-                    // ReLU and weights (prescaled)
-                    score += MAX(qk, 0.0f) * w_row[h];
-                }
-                // apply mask
-                dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
-            }
+        for (int s = 0; s < n_stream; ++s) {
+            ggml_compute_forward_lightning_indexer_tile(params, dst, s, 0, n_tokens, ir0, ir1);
         }
+        return;
+    }
+
+    // Several tokens: tiles of tokens and keys, and a thread takes the next tile when it has finished one. The mask
+    // of a prompt hides a different number of cells from every key (all tokens see the first keys, few see the
+    // last), so equal shares of the keys are unequal shares of the work.
+    // A tile has the tokens whose queries fill 512 KB, and a chunk of keys or fewer, in whole pairs of groups: about
+    // 16 tiles a thread.
+    const int n_tt = MAX(1, MIN(n_tokens, 131072/MAX(1, n_embd*n_head)));
+    const int n_tb = (n_tokens + n_tt - 1)/n_tt;
+    const int n_kc_want = MAX(1, (16*nth + n_tb*n_stream - 1)/MAX(1, n_tb*n_stream));
+    const int n_kt = GGML_PAD(MAX(1, MIN(GGML_LIGHTNING_INDEXER_KEYS(n_embd), (n_kv + n_kc_want - 1)/n_kc_want)),
+            2*GGML_LIGHTNING_INDEXER_LANES);
+    const int n_kc = (n_kv + n_kt - 1)/n_kt;
+    const int n_tiles = n_stream*n_tb*n_kc;
+
+    if (ith == 0) {
+        // the first tiles are the threads' own, by their numbers
+        ggml_threadpool_chunk_set(params->threadpool, nth);
+    }
+
+    ggml_barrier(params->threadpool);
+
+    int tile = ith;
+
+    while (tile < n_tiles) {
+        const int kc = tile%n_kc;
+        const int tb = (tile/n_kc)%n_tb;
+        const int s  = tile/(n_kc*n_tb);
+
+        ggml_compute_forward_lightning_indexer_tile(params, dst, s,
+                tb*n_tt, MIN((tb + 1)*n_tt, n_tokens),
+                kc*n_kt, MIN((kc + 1)*n_kt, n_kv));
+
+        tile = ggml_threadpool_chunk_add(params->threadpool, 1);
     }
 }
