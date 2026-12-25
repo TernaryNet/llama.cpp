@@ -19,6 +19,10 @@
 // the layout of the inputs or the place of an element in its row (the same streams shifted by a few elements, in
 // rows of other lengths).
 //
+// REPEAT copies the bits (random ones): repeats in every dimension, a single element over a row, gaps in dims 1 to 3 of the source,
+// fewer rows than threads. SUM_ROWS adds a row up in element order in double precision (with Accelerate on Apple the reference is
+// one thread).
+//
 // SSM_CONV takes each output as the sum over the taps, in tap order, of the same multiply-add (sum = x[t + k]*c[k] +
 // sum, starting from 0). A generated token and a prompt run through different loops of the op (a token at a time, or
 // rows in blocks along their tokens): token counts on both sides of the switch and of the block and vector sizes,
@@ -32,7 +36,8 @@
 //
 // RMS_NORM sums the squares of a row in element order in double precision: the reference is that loop. Shapes with
 // few rows in dimension 1 and many in the others (the split is over all rows), in place, and followed by a MUL
-// (which the CPU backend may fuse).
+// (which the CPU backend may fuse). In some cases the mean of every row lies next to the middle between two floats,
+// where a sum in another order of the additions is often rounded to the other one.
 //
 // ADD, SUB, MUL and DIV give each element the operation on the two values converted to float, rounded once, and once
 // more where the output is in half precision. src1 with one element a row (an expert's output times its weight) has a loop
@@ -60,6 +65,9 @@
 // tokens run one node at a time, each from the state the one before returned, must give the bits of the single
 // node: token counts below, at and above the block size and its multiples, with and without a gate per channel,
 // with snapshots that end blocks early, and as a replay.
+// Rows of zeros at the end of the state whose values are zeros may be left out. The rows of a state do not depend on each other, so
+// the same case with its rows in reverse order (the zeros at the start, where none is left out) must give the same bits: with zeros
+// of either sign, values that start in the middle of a block, and infinities and NaN in the inputs.
 //
 // FLASH_ATTN_EXT runs in tiles of keys: sums of products (small matrix products), a vector exp and a running softmax,
 // whose float order differs from build to build. Its outputs are compared with a double reference (NMSE) and must not
@@ -566,6 +574,79 @@ static void test_hc_pre_gates_exact(int64_t n_embd, int64_t hc, int64_t T) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// REPEAT, SUM_ROWS
+
+// x [n0, n1, n2, n3] repeated r0, r1, r2, r3 times. With a gap, x is a view of a tensor that has gap more elements in dim 0, one
+// more row in dim 1 and one more slice in dim 2
+static void test_repeat(ggml_type type, int64_t n0, int64_t n1, int64_t n2, int64_t n3, int64_t r0, int64_t r1, int64_t r2, int64_t r3, int64_t gap) {
+    const std::string name = format("repeat %s [%lld, %lld, %lld, %lld] x [%lld, %lld, %lld, %lld] gap=%lld", ggml_type_name(type), (long long) n0, (long long) n1, (long long) n2, (long long) n3,
+                                    (long long) r0, (long long) r1, (long long) r2, (long long) r3, (long long) gap);
+    case_begin(name);
+
+    const size_t es = ggml_type_size(type);
+    const int64_t m0 = n0 + gap, m1 = n1 + (gap > 0), m2 = n2 + (gap > 0);
+    std::vector<unsigned char> x(es*m0*m1*m2*n3);
+    for (auto & a : x) {
+        a = (unsigned char) (rng() >> 11);
+    }
+    std::vector<unsigned char> y;
+    for (int64_t i3 = 0; i3 < n3*r3; i3++) {
+        for (int64_t i2 = 0; i2 < n2*r2; i2++) {
+            for (int64_t i1 = 0; i1 < n1*r1; i1++) {
+                for (int64_t i0 = 0; i0 < n0*r0; i0++) {
+                    const unsigned char * a = x.data() + es*(i0%n0 + m0*(i1%n1 + m1*(i2%n2 + m2*(i3%n3))));
+                    y.insert(y.end(), a, a + es);
+                }
+            }
+        }
+    }
+    std::vector<float> ref((y.size() + sizeof(float) - 1)/sizeof(float), 0.0f);
+    memcpy(ref.data(), y.data(), y.size());
+
+    for (int nth : THREADS) {
+        graph g(x.size() + 2*y.size());
+        ggml_tensor * t = ggml_new_tensor_4d(g.ctx, type, m0, m1, m2, n3);
+        memcpy(t->data, x.data(), x.size());
+        t = ggml_view_4d(g.ctx, t, n0, n1, n2, n3, t->nb[1], t->nb[2], t->nb[3], 0);
+        check(same_bits(g.run(ggml_repeat_4d(g.ctx, t, n0*r0, n1*r1, n2*r2, n3*r3), nth), ref), name + format(" threads=%d", nth));
+    }
+}
+
+static void test_sum_rows(int64_t n0, int64_t n1, int64_t n2, int64_t n3, int64_t gap) {
+    const std::string name = format("sum_rows [%lld, %lld, %lld, %lld] gap=%lld", (long long) n0, (long long) n1, (long long) n2, (long long) n3, (long long) gap);
+    case_begin(name);
+
+    // terms of very different sizes: the last bits show the order and the precision
+    const int64_t m0 = n0 + gap, m1 = n1 + (gap > 0), m2 = n2 + (gap > 0);
+    std::vector<float> x = randn(m0*m1*m2*n3);
+    for (size_t i = 0; i < x.size(); i += 7) {
+        x[i] *= 1e7f;
+    }
+    auto run = [&](int nth) {
+        graph g(4*x.size());
+        ggml_tensor * t = g.tensor(x, m0, m1, m2, n3);
+        t = ggml_view_4d(g.ctx, t, n0, n1, n2, n3, t->nb[1], t->nb[2], t->nb[3], 0);
+        return g.run(ggml_sum_rows(g.ctx, t), nth);
+    };
+#if defined(__APPLE__)
+    const std::vector<float> ref = run(1);
+#else
+    std::vector<float> ref(n1*n2*n3);
+    for (size_t r = 0; r < ref.size(); r++) {
+        const float * a = x.data() + m0*(r%n1 + m1*(r/n1%n2 + m2*(r/(n1*n2))));
+        double sum = 0.0;
+        for (int64_t i = 0; i < n0; i++) {
+            sum += (double) a[i];
+        }
+        ref[r] = (float) sum;
+    }
+#endif
+    for (int nth : THREADS) {
+        check(same_bits(run(nth), ref), name + format(" threads=%d", nth));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // SSM_CONV
 
 // sx [d_conv - 1 + n_t, d_inner, n_s], c [d_conv, d_inner] -> [d_inner, n_t, n_s]
@@ -750,10 +831,37 @@ static void test_sort(const std::string & kind, int64_t n, int64_t k, ggml_sort_
 // ---------------------------------------------------------------------------------------------------------------------
 // RMS_NORM
 
-// mode 0: rms_norm; 1: rms_norm in place; 2: rms_norm * w with w [n0, n1]; 3: w * rms_norm with w of the full shape
-static void test_rms_norm(int64_t n0, int64_t n1, int64_t n2, int64_t n3, int mode) {
-    const std::string name = format("rms_norm [%lld, %lld, %lld, %lld] mode=%d",
-                                    (long long) n0, (long long) n1, (long long) n2, (long long) n3, mode);
+// Two elements of a row are set so that the mean of its squares lies next to the middle between two floats: the last bits
+// of the sum decide which one it is, and they depend on the order of the additions.
+static void rms_norm_tie(std::vector<float> & x, int64_t r, int64_t n0) {
+    float * xr = x.data() + r*n0;
+    xr[r % n0]          = 0.0f;
+    xr[(r + n0/2) % n0] = 0.0f;
+    double sum = 0.0;
+    for (int64_t i = 0; i < n0; i++) {
+        sum += (double) (xr[i] * xr[i]);
+    }
+    const float m0 = (float) (sum/n0*1.001);
+    const float m1 = nextafterf(m0, INFINITY);
+    const double target = ((double) m0 + (double) m1)/2*n0;
+    for (int64_t i : { r % n0, (r + n0/2) % n0 }) {
+        // the largest float whose square, in single precision, is not above what is missing
+        const double miss = target - sum;
+        float v = (float) sqrt(miss);
+        while ((double) (v*v) > miss) {
+            v = nextafterf(v, 0.0f);
+        }
+        xr[i] = v;
+        sum += (double) (v*v);
+    }
+}
+
+// mode 0: rms_norm; 1: rms_norm in place; 2: rms_norm * w with w [n0, n1]; 3: w * rms_norm with w of the full shape;
+// 4: rms_norm * w, both in the memory of the input (where the graph allocator puts them if nothing else reads it)
+// tie: rows whose mean is hard to round
+static void test_rms_norm(int64_t n0, int64_t n1, int64_t n2, int64_t n3, int mode, bool tie = false) {
+    const std::string name = format("rms_norm [%lld, %lld, %lld, %lld] mode=%d%s",
+                                    (long long) n0, (long long) n1, (long long) n2, (long long) n3, mode, tie ? " tie" : "");
     case_begin(name);
 
     const float eps = 1e-6f;
@@ -763,6 +871,9 @@ static void test_rms_norm(int64_t n0, int64_t n1, int64_t n2, int64_t n3, int mo
 
     std::vector<float> ref(x.size());
     for (int64_t r = 0; r < n1*n2*n3; r++) {
+        if (tie) {
+            rms_norm_tie(x, r, n0);
+        }
         const float * xr = x.data() + r*n0;
         double sum = 0.0;
         for (int64_t i = 0; i < n0; i++) {
@@ -790,6 +901,12 @@ static void test_rms_norm(int64_t n0, int64_t n1, int64_t n2, int64_t n3, int mo
             out = ggml_rms_norm_inplace(g.ctx, xt, eps);
         } else if (mode == 2) {
             out = ggml_mul(g.ctx, ggml_rms_norm(g.ctx, xt, eps), g.tensor(w, n0, n1));
+        } else if (mode == 4) {
+            ggml_tensor * norm = ggml_rms_norm(g.ctx, xt, eps);
+            out = ggml_mul(g.ctx, norm, g.tensor(w, n0, n1));
+            norm->data    = xt->data;
+            out->data     = xt->data;
+            out->view_src = xt;
         } else {
             out = ggml_mul(g.ctx, g.tensor(w, n0, n1, n2, n3), ggml_rms_norm(g.ctx, xt, eps));
         }
@@ -1448,6 +1565,104 @@ static void test_gdn_padded(int64_t S, int64_t Hk, int64_t Hv, int64_t T, int64_
         check(attn_ok,  gdn_name(c, "padded, bits of the attention scores") + format(" threads=%d", nth));
         check(state_ok, gdn_name(c, "padded, bits of the state") + format(" threads=%d", nth));
         check(zero_ok,  gdn_name(c, "padded, the padding stays zero") + format(" threads=%d", nth));
+    }
+}
+
+// The case with the rows of the state, and the values with them, in reverse order. The outputs of a run are put into the order of the case
+static std::vector<float> gdn_run_reversed(const gdn_case & c, int nth) {
+    // blocks of n values, S blocks after another in reverse order
+    auto reversed = [&](std::vector<float> v, int64_t n, int64_t from = 0) {
+        for (int64_t e = from; e < (int64_t) v.size(); e += c.S*n) {
+            for (int64_t j = 0; j < c.S/2; j++) {
+                std::swap_ranges(v.begin() + e + j*n, v.begin() + e + (j + 1)*n, v.begin() + e + (c.S - 1 - j)*n);
+            }
+        }
+        return v;
+    };
+    gdn_case r = c;
+    r.v     = reversed(c.v,     1);
+    r.pv    = reversed(c.pv,    1);
+    r.state = reversed(c.state, c.S);
+
+    const std::vector<float> o = gdn_run(r, nth);
+    const int64_t n_attn = c.S*c.Hv*c.T*c.B;
+    std::vector<float> attn(o.begin(), o.begin() + n_attn);
+    std::vector<float> back = reversed(attn, 1);
+    const std::vector<float> state = reversed(o, c.S, n_attn);
+    back.insert(back.end(), state.begin() + n_attn, state.end());
+    return back;
+}
+
+// the last Z rows of the state are zeros and have the values 0
+static void test_gdn_zero_rows(int64_t S, int64_t T, bool kda, int64_t P, bool keep, int64_t Z, const std::string & kind) {
+    const int64_t Hk = 2, Hv = 4, B = 2;
+    const float   inf = std::numeric_limits<float>::infinity();
+    const float   nan = std::numeric_limits<float>::quiet_NaN();
+
+    gdn_case c = gdn_make(S, Hk, Hv, T, B, kda, P, keep, false);
+    const std::string name = gdn_name(c, "zero rows") + format(" Z=%lld ", (long long) Z) + kind;
+    case_begin(name);
+
+    for (std::vector<float> * v : { &c.v, &c.pv }) {
+        for (size_t i = 0; i < v->size(); i++) {
+            if ((int64_t) i % S >= S - Z) {
+                (*v)[i] = kind == "minus" && rng() % 2 ? -0.0f : 0.0f;
+            }
+        }
+    }
+    for (size_t i = 0; i < c.state.size(); i++) {
+        if ((int64_t) i/S % S >= S - Z) {
+            c.state[i] = 0.0f;
+        }
+    }
+    // the other cases have something in the second head of the first sequence and in the last head of the second one
+    for (int64_t e : { (int64_t) 1, 2*Hv - 1 }) {
+        const int64_t b = e/Hv;
+        const int64_t h = e%Hv;
+        const int64_t t = T/2;
+        const int64_t j = S - 1 - (Z - 1)/2;
+        const size_t  i = S/3;
+        if (kind == "state-minus") {
+            // a key below zero in every token keeps the sign: -0 + k*(+0)
+            c.state[i + S*(j + S*e)] = -0.0f;
+            for (int64_t u = 0; u < T; u++) {
+                float & k = c.k[i + S*(h%Hk + Hk*(u + T*b))];
+                k = -fabsf(k);
+            }
+            for (int64_t u = 0; u < P; u++) {
+                float & k = c.pk[i + S*(h%Hk + Hk*(u + P*b))];
+                k = -fabsf(k);
+            }
+        } else if (kind == "state-tiny") {
+            c.state[i + S*(j + S*e)] = std::numeric_limits<float>::denorm_min();
+        } else if (kind == "late") {
+            c.v[j + S*(h + Hv*(t + T*b))] = 1.0f;
+        } else if (kind == "inf-k") {
+            c.k[i + S*(h%Hk + Hk*(t + T*b))] = inf;
+        } else if (kind == "nan-q") {
+            c.q[i + S*(h%Hk + Hk*(t + T*b))] = nan;
+        } else if (kind == "inf-gate") {
+            c.g[(kda ? i : 0) + c.g0()*(h + Hv*(t + T*b))] = 100.0f;
+        } else if (kind == "nan-gate") {
+            c.g[(kda ? i : 0) + c.g0()*(h + Hv*(t + T*b))] = nan;
+        } else if (kind == "inf-beta") {
+            c.beta[h + Hv*(t + T*b)] = -inf;
+        }
+    }
+
+    for (int nth : { 1, 4 }) {
+        const std::vector<float> out = gdn_run(c, nth);
+        check(same_bits(out, gdn_run_reversed(c, nth)), name + format(", bits of the reverse order, threads=%d", nth));
+
+        if (kind == "zero" || kind == "minus") {
+            bool ok = true;
+            for (int64_t e = 0; e < (int64_t) out.size(); e++) {
+                const int64_t j = e < S*Hv*T*B ? e % S : (e - S*Hv*T*B)/S % S;
+                const float zero = 0.0f;
+                ok = ok && (j < S - Z || memcmp(&out[e], &zero, sizeof(float)) == 0);
+            }
+            check(ok, name + format(", the rows stay zeros, threads=%d", nth));
+        }
     }
 }
 
@@ -2437,6 +2652,24 @@ int main(int argc, char ** argv) {
         }
     }
 
+    for (ggml_type type : { GGML_TYPE_F32, GGML_TYPE_I32, GGML_TYPE_F16, GGML_TYPE_BF16 }) {
+        for (int64_t gap : { 0, 3 }) {
+            test_repeat(type,  1, 1, 1, 1, 100, 7, 1, 1, gap);
+            test_repeat(type, 33, 1, 5, 1,   1, 3, 1, 1, gap);
+            test_repeat(type, 17, 2, 3, 2,   3, 2, 2, 3, gap);
+            test_repeat(type,  5, 3, 1, 4,   1, 1, 6, 1, gap);
+            test_repeat(type, 40, 2, 1, 1,   2, 1, 1, 1, gap);
+            test_repeat(type,  1, 9, 2, 1,  13, 1, 1, 2, gap);
+        }
+    }
+    for (int64_t gap : { 0, 5 }) {
+        for (int64_t n0 : { 1, 2, 31, 128, 1000 }) {
+            test_sum_rows(n0,  1, 1, 1, gap);
+            test_sum_rows(n0, 23, 1, 1, gap);
+            test_sum_rows(n0,  3, 5, 2, gap);
+        }
+    }
+
     for (int64_t n_t : { 1, 2, 15, 16, 17, 31, 255, 256, 257, 300 }) {
         for (int64_t d_inner : { 1, 17, 100 }) {
             test_ssm_conv(4, d_inner, n_t, 1);
@@ -2471,6 +2704,9 @@ int main(int argc, char ** argv) {
         test_rms_norm(17, 2, 3, 2, mode);
         test_rms_norm(1, 5, 5, 1, mode);
         test_rms_norm(129, 37, 1, 1, mode);
+        test_rms_norm(40, 100, 1, 1, mode, true);
+        test_rms_norm(300, 50, 1, 1, mode, true);
+        test_rms_norm(5120, 8, 1, 1, mode, true);
     }
 
     for (const char * kind : { "distinct", "bits", "equal", "two", "zeros", "zero-pair", "pairs", "few", "enough", "half", "inf", "nan", "up",
@@ -2534,6 +2770,20 @@ int main(int argc, char ** argv) {
 
         test_gdn_padded(64,  2, 4, 3, 2, kda);
         test_gdn_padded(256, 1, 2, 2, 1, kda);
+
+        // S a whole number of vector steps, and not
+        for (int64_t S : { 64, 20 }) {
+            for (const char * kind : { "zero", "minus", "state-minus", "state-tiny", "late", "inf-k", "nan-q", "inf-gate", "nan-gate", "inf-beta" }) {
+                for (int64_t T : { 1, 6, 19 }) {
+                    test_gdn_zero_rows(S, T, kda, 0, false, S/2, kind);
+                    test_gdn_zero_rows(S, T, kda, 0, false, 3, kind);
+                }
+                test_gdn_zero_rows(S, 3, kda, 10, false, S/2 + 1, kind);
+                test_gdn_zero_rows(S, 3, kda, 10, true,  S/2 + 1, kind);
+            }
+            test_gdn_zero_rows(S, 9, kda, 0, false, S, "zero");
+            test_gdn_zero_rows(S, 9, kda, 0, false, 1, "zero");
+        }
     }
 
     // (the cases below keep their random values)
@@ -2728,6 +2978,14 @@ int main(int argc, char ** argv) {
     for (int64_t n = 1; n <= 130; n++) {
         test_soft_max_top(n);
     }
+
+    // (after every other case: the cases above keep their inputs)
+    test_rms_norm(5, 1, 1, 1, 4);
+    test_rms_norm(33, 4, 7, 1, 4);
+    test_rms_norm(300, 4, 9, 1, 4);
+    test_rms_norm(2048, 4, 3, 1, 4);
+    test_rms_norm(17, 2, 3, 2, 4);
+    test_rms_norm(300, 50, 1, 1, 4, true);
 
     case_end();
 
