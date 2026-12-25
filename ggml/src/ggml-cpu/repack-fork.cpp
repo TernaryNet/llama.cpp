@@ -4544,7 +4544,6 @@ class tensor_traits : public expert_traits {
         const int64_t n_as   = ne02;
         const int64_t nsub   = ne00/SUB;
         const size_t  gbytes = group_bytes(src0);
-        const size_t  mbytes = matrix_bytes(src0);
         // the last group of a 2-D weight padded to 16 rows included (MUL_MAT_ID on it: one expert)
         const int64_t ngroup = (ne01 + ROWS - 1)/ROWS;
 
@@ -4645,7 +4644,7 @@ class tensor_traits : public expert_traits {
                 for (int64_t k = 0; k < cnt; k++) {
                     outs[k] = (float *) ((char *) dst->data + slots[2*(first[e] + k) + 1]*nb1) + g*ROWS;
                 }
-                const uint8_t * w = (const uint8_t *) src0->data + e*mbytes + g*gbytes;
+                const uint8_t * w = group_at(src0, e, g);
                 const int64_t rem = slot_tail(ne01, g, outs, real, tail);
                 if (A) {
                     group_dot_sme<NPARTS, SCALE>((int) cnt, w, nsub, A, outs.data());
@@ -4682,7 +4681,6 @@ class tensor_traits : public expert_traits {
                 const int64_t gw = std::min(g1, ne01/ROWS);
                 acols.resize(cnt);
                 outs.resize(cnt);
-                const uint8_t * w = (const uint8_t *) src0->data + e*mbytes;
                 for (int64_t k = 0; k < cnt; k++) {
                     const int32_t * sl = slots + 2*(first[e] + k);
                     acols[k] = act + sl[0]*act_stride(ne00);
@@ -4691,15 +4689,15 @@ class tensor_traits : public expert_traits {
                 if (g0 < gw) {
                     // the thread goes on with its part of the next expert
                     const bool more = p.t == params->ith && i + 1 < nused;
-                    groups_dot((int) cnt, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data(),
-                               more ? (const uint8_t *) src0->data + used[2 + i]*mbytes + (q + 1) % nth*ngroup/nth*gbytes : nullptr, true, scratch);
+                    groups_dot((int) cnt, gw - g0, group_at(src0, e, g0), gbytes, nsub, acols.data(), outs.data(),
+                               more ? group_at(src0, used[2 + i], (q + 1) % nth*ngroup/nth) : nullptr, true, scratch);
                 }
                 if (gw < g1) {
                     for (int64_t k = 0; k < cnt; k++) {
                         outs[k] += (gw - g0)*ROWS;
                     }
                     const int64_t rem = slot_tail(ne01, gw, outs, real, tail);
-                    last_group_dot((int) cnt, ne01 - gw*ROWS, w + gw*gbytes, gbytes, nsub, acols.data(), outs.data(), scratch);
+                    last_group_dot((int) cnt, ne01 - gw*ROWS, group_at(src0, e, gw), gbytes, nsub, acols.data(), outs.data(), scratch);
                     if (rem) {
                         slot_tail_flush(rem, real, tail);
                     }
