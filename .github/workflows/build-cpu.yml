@@ -42,10 +42,75 @@ jobs:
           cd src
           git config user.name scratch && git config user.email scratch@localhost
           for p in ${{ matrix.set.pulls }}; do git fetch -q origin pull/$p/head && git merge -q --no-edit -m "with #$p" FETCH_HEAD || exit 1; done
+          # a branch without pull request 63: its two repairs for this compiler
+          if [ -n "${{ matrix.set.repairs }}" ]; then
+            git fetch -q origin 4b910edd0f8a851332acc8a360d08c953b2c8af9 && git cherry-pick FETCH_HEAD > /dev/null || exit 1
+            sed -i 's/__builtin_popcountll(r & \([im]\))/std::bitset<64>(r \& \1).count()/; s/^#include <array>/#include <array>\n#include <bitset>/' tests/test-backend-ops.cpp
+            git commit -q -am "without __builtin_popcountll" || true; grep -c __builtin_popcount tests/test-backend-ops.cpp || true
+          fi
           git log --oneline -8 --first-parent
       - name: Build and test
         shell: pwsh
         run: ./kit/bench/ready.ps1 ${{ matrix.build }}
+
+  cards:
+    if: ${{ inputs.script == 'cards' }}
+    name: ${{ matrix.set.name }}, ${{ matrix.kind }}
+    runs-on: ${{ matrix.kind == 'cuda' && 'windows-2022' || 'windows-2025' }}
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        set: ${{ fromJSON(inputs.trees) }}
+        kind: [vulkan, cuda]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: kit
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.set.base }}
+          path: src
+          fetch-depth: 0
+      - name: Merge the ready pull requests
+        shell: bash
+        run: |
+          cd src
+          git config user.name scratch && git config user.email scratch@localhost
+          for p in ${{ matrix.set.pulls }}; do git fetch -q origin pull/$p/head && git merge -q --no-edit -m "with #$p" FETCH_HEAD || exit 1; done
+          git log --oneline -20 --first-parent
+      - name: Vulkan SDK
+        if: ${{ matrix.kind == 'vulkan' }}
+        shell: pwsh
+        run: |
+          curl.exe -s -o $env:RUNNER_TEMP/VulkanSDK-Installer.exe -L "https://sdk.lunarg.com/sdk/download/1.4.357.0/windows/vulkansdk-windows-X64-1.4.357.0.exe"
+          & "$env:RUNNER_TEMP\VulkanSDK-Installer.exe" --accept-licenses --default-answer --confirm-command install
+          Add-Content $env:GITHUB_ENV "VULKAN_SDK=C:\VulkanSDK\1.4.357.0"
+          Add-Content $env:GITHUB_PATH "C:\VulkanSDK\1.4.357.0\bin"
+      - name: ggml-vulkan and test-backend-ops with MSVC
+        if: ${{ matrix.kind == 'vulkan' }}
+        shell: pwsh
+        run: |
+          cmake -S src -B build -A x64 -DGGML_VULKAN=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF > cfg.txt 2>&1
+          if ($LASTEXITCODE -ne 0) { Write-Output '!! configure fails'; Get-Content cfg.txt -Tail 30; exit 1 }
+          Select-String -Path cfg.txt -Pattern 'C compiler identification|Vulkan' | ForEach-Object { $_.Line }
+          cmake --build build --config Release -j $env:NUMBER_OF_PROCESSORS --target ggml-vulkan test-backend-ops > build.txt 2>&1
+          $e = $LASTEXITCODE; Write-Output "cmake --build: exit $e"
+          Select-String -Path build.txt -Pattern '\): (fatal )?error |: (fatal )?error (C|LNK|MSB)\d+' | ForEach-Object { ($_.Line -replace '\[[^\]]*\]$', '').Trim() } | Sort-Object -Unique | Select-Object -First 60
+          exit $e
+      - uses: ./kit/.github/actions/windows-setup-cuda
+        if: ${{ matrix.kind == 'cuda' }}
+        with:
+          cuda_version: '12.4'
+          cuda_arch: x64
+      - name: ggml-cuda with MSVC as the host compiler
+        if: ${{ matrix.kind == 'cuda' }}
+        shell: cmd
+        run: |
+          choco install ninja -y > nul
+          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          cmake -S src -B build -G "Ninja Multi-Config" -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_CPU=OFF -DGGML_CUDA=ON -DGGML_CUDA_CCCL_VERSION=v3.4.3 -DCMAKE_CUDA_ARCHITECTURES=86 -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF
+          cmake --build build --config Release -j %NUMBER_OF_PROCESSORS% --target ggml-cuda
 
   queue:
     if: ${{ inputs.script == 'queue' }}
@@ -70,7 +135,7 @@ jobs:
         run: ./kit/bench/queue.ps1 ${{ matrix.tree }} ${{ matrix.build }}
 
   msvc:
-    if: ${{ inputs.script != 'full' && inputs.script != 'threads' && inputs.script != 'queue' && inputs.script != 'ready' }}
+    if: ${{ inputs.script != 'full' && inputs.script != 'threads' && inputs.script != 'queue' && inputs.script != 'ready' && inputs.script != 'cards' }}
     name: ${{ inputs.script }} ${{ matrix.n }}
     runs-on: windows-2025
     timeout-minutes: 120
