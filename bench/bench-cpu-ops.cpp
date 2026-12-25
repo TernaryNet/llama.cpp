@@ -249,6 +249,7 @@ static void fill_weights(ggml_tensor * w, std::mt19937 & rng) {
     if (type == GGML_TYPE_T3_3)                             { scale_at = {0, 2}; }
     if (type == GGML_TYPE_P5_1)                             { scale_at = {38}; }
     if (type == GGML_TYPE_Q6_K)                             { scale_at = {208}; }
+    if (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q5_0)   { scale_at = {0}; }
 #if defined(BENCH_HAS_U27_2)
     if (type == GGML_TYPE_U27_2)                            { scale_at = {80}; }
 #endif
@@ -517,6 +518,13 @@ static void run_products() {
         // rows 128 and 7168 wide
         { GGML_TYPE_BF16,   128, 12288,   0, 0, { 512, 1 } },
         { GGML_TYPE_F32,   7168,   896,   0, 0, { 512, 1 } },
+        // two types with a scale for every 32 weights: a matrix, experts, and rows that end inside 128 weights
+        { GGML_TYPE_Q8_0,  2048,  2048,   0, 0, { 512, 64, 8, 4, 3, 2, 1 } },
+        { GGML_TYPE_Q5_0,  2048,  2048,   0, 0, { 512, 64, 8, 4, 3, 2, 1 } },
+        { GGML_TYPE_Q8_0,  2048,   512,  64, 8, { 512, 64, 16, 8, 4, 2, 1 } },
+        { GGML_TYPE_Q5_0,  2048,   512,  64, 8, { 512, 64, 16, 8, 4, 2, 1 } },
+        { GGML_TYPE_Q8_0,   864,  2048,   0, 0, { 512, 1 } },
+        { GGML_TYPE_Q5_0,   864,  2048,   0, 0, { 512, 1 } },
         // Matrices that no cache holds (270 to 470 MB), a few columns: the weights come from memory, as every matrix of
         // a model does when a token is generated. The cases above with one column stay in a cache between the runs.
         { GGML_TYPE_F32,   2048, 57344,   0, 0, { 4, 3, 2, 1 }, "mem" },
@@ -529,6 +537,8 @@ static void run_products() {
         { GGML_TYPE_P5_1,  2048, 458752,  0, 0, { 4, 2, 1 }, "mem" },
         { GGML_TYPE_U81_1, 2048, 163840,  0, 0, { 4, 2, 1 }, "mem" },
         { GGML_TYPE_U9_1,  2048, 327680,  0, 0, { 2, 1 }, "mem" },
+        { GGML_TYPE_Q8_0,  2048, 131072,  0, 0, { 8, 4, 2, 1 }, "mem" },
+        { GGML_TYPE_Q5_0,  2048, 196608,  0, 0, { 8, 4, 2, 1 }, "mem" },
         // a prompt's tokens over so many experts that most have one column, from memory
         { GGML_TYPE_T3_2,  2048,   512, 8192, 8, { 512 } },
         // the same with experts of two groups of rows: the part of a larger expert that one thread of 16 has
