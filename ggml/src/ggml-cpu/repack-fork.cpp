@@ -643,6 +643,29 @@ static bool asks_ahead(size_t sb_bytes, int64_t nc) {
     return cpu_is_intel() || (int64_t) sb_bytes <= SLOW*nc;
 }
 
+#if defined(GGML_FORK_REPACK_512)
+// Whether one column's plain rows are first copied as they lie, 16 rows one after the other, and the next 16 asked for into L1.
+// The repack's layout takes a block of each row in turn, and a Zen 5 core reads the rows more slowly in that order: without the
+// copy a model's token takes 1.05 times as long with 8 threads on 8 cores, 1.02 times with 16. On Zen 4 and on Intel's cores the
+// copy costs more than it gains. Zen 5 is the first core with AVX-512 and AVX-VNNI that is not Intel's
+static bool rows_in_order() {
+    static const bool in_order = [] {
+        if (cpu_is_intel()) {
+            return false;
+        }
+#if defined(_MSC_VER)
+        int v[4];
+        __cpuidex(v, 7, 1);
+        return (v[0] >> 4 & 1) != 0;
+#else
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        return __get_cpuid_count(7, 1, &a, &b, &c, &d) != 0 && (a >> 4 & 1) != 0;
+#endif
+    }();
+    return in_order;
+}
+#endif
+
 // How a thread reads its weights: ng groups of nsub sub-blocks, nb groups at a time, a sub-block of each in turn; then the
 // groups at then (null: not known).
 struct read_order {
@@ -1122,7 +1145,8 @@ static void digit_tile(const __m512i (*W)[4][8], const act_chunk * const * act, 
 // one group against one column (decode): a chunk pair's code vectors are used once, straight from the registers
 // ROWS_OF: grp is the first of 16 plain rows of that type, rsz bytes apart. The copy of a block is made when its turn comes: it
 // stays in L1 with the rows, where a whole group's, 7 to 20 KB, would not beside another thread on the same core
-template <int NPARTS, int SCALE, bool ASK, ggml_type ROWS_OF = GGML_TYPE_COUNT>
+// NEAR_ROWS: the rows that come next are asked for into L1 (see rows_in_order), not into L2
+template <int NPARTS, int SCALE, bool ASK, ggml_type ROWS_OF = GGML_TYPE_COUNT, bool NEAR_ROWS = false>
 static FORK_NOINLINE void group_dot1(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out, const read_order & order, size_t rsz = 0) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     using rows = plain_rows<ROWS_OF>;
@@ -1130,7 +1154,7 @@ static FORK_NOINLINE void group_dot1(const uint8_t * grp, int64_t nsub, const ac
     __m512 acc = _mm512_setzero_ps();
     for (int64_t s = 0; s < nsub; s++) {
         const uint8_t * sb = grp + s*SB_BYTES;
-        lines_ahead<SB_BYTES, true> ahead;
+        lines_ahead<SB_BYTES, !NEAR_ROWS> ahead;
         if constexpr (ASK) {
             ahead = { order, sb, 0, s };
         }
@@ -4064,15 +4088,27 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
 #if defined(GGML_FORK_REPACK_512) || defined(GGML_FORK_REPACK_AVX2)
             if (nc == 1) {
                 for (int64_t g = 0; g < ng; g++) {
+                    const uint8_t * rows = w + g*gbytes;
+                    size_t          each = rsz;
                     // the rows that come next, if they are known
                     const uint8_t * p = g + 1 < ng ? w + (g + 1)*gbytes : then;
                     const read_order order(w, gbytes, ng, 1, nsub, SB_BYTES, nullptr, { p, p != nullptr ? p + gbytes : nullptr });
 #if defined(GGML_FORK_REPACK_512)
                     auto * dot = p != nullptr ? group_dot1<NPARTS, SCALE, true, TYPE> : group_dot1<NPARTS, SCALE, false, TYPE>;
+                    if (rows_in_order()) {
+                        each = nsub/plain_rows<TYPE>::SUBS*plain_rows<TYPE>::BYTES;
+                        for (int r = 0; r < ROWS; r++) {
+                            memcpy(scratch + r*each, rows + r*rsz, each);
+                        }
+                        rows = scratch;
+                        if (p != nullptr) {
+                            dot = group_dot1<NPARTS, SCALE, true, TYPE, true>;
+                        }
+                    }
 #else
                     auto * dot = p != nullptr ? group_dot1_2<NPARTS, SCALE, true, TYPE> : group_dot1_2<NPARTS, SCALE, false, TYPE>;
 #endif
-                    dot(w + g*gbytes, nsub, act[0], out[0] + g*ROWS, order, rsz);
+                    dot(rows, nsub, act[0], out[0] + g*ROWS, order, each);
                 }
                 return;
             }
