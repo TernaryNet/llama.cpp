@@ -188,7 +188,8 @@ struct conv_step {
     const ggml_tensor * conv;
     float *             y;       // where the output goes: the place of conv or, if the step has the SILU too, of that
     int                 i_conv;  // the node conv
-    int                 n_nodes; // nodes from conv on that the step does: one, or those up to the SILU
+    int                 n_more;  // nodes behind conv that need nothing more: those up to the SILU, or one without work
+    bool                silu;
     int64_t             chunk;   // tokens (of all sequences, one after the other) that the threads compute before they meet
     bool                up;      // the first chunk first, else the last one
 };
@@ -201,6 +202,11 @@ static bool overlap(const ggml_tensor * a, const ggml_tensor * b) {
 
 static bool is_computed(const ggml_tensor * t) {
     return (t->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+}
+
+// whether there is nothing to do for node i of the graph
+static bool is_idle(const ggml_cgraph * cgraph, const int i) {
+    return i < cgraph->n_nodes && (ggml_op_is_empty(cgraph->nodes[i]->op) || !is_computed(cgraph->nodes[i]));
 }
 
 // whether a view of cat has nothing but elements of its last n columns
@@ -251,7 +257,7 @@ static bool output_fits(conv_step & s, const ggml_tensor * y) {
 static bool find_step(const ggml_cgraph * cgraph, const int i, conv_step & s) {
     const ggml_tensor * cat = cgraph->nodes[i];
     if (cat->op != GGML_OP_CONCAT || ggml_get_op_params_i32(cat, 0) != 0 || cat->view_src || (cat->flags & GGML_TENSOR_FLAG_OUTPUT) ||
-        !is_computed(cat)) {
+        !is_computed(cat) || !is_idle(cgraph, i + 1)) {
         return false;
     }
     const ggml_tensor * state = cat->src[0];
@@ -313,12 +319,14 @@ static bool find_step(const ggml_cgraph * cgraph, const int i, conv_step & s) {
         }
         const ggml_tensor * y = i1 < cgraph->n_nodes ? cgraph->nodes[i1] : nullptr;
         if (y && y->op == GGML_OP_UNARY && ggml_get_unary_op(y) == GGML_UNARY_OP_SILU && y->src[0] == sum && is_computed(y) && output_fits(s, y)) {
-            s.n_nodes = i1 + 1 - j;
+            s.n_more = i1 - j;
+            s.silu   = true;
             return true;
         }
     }
-    s.n_nodes = 1;
-    return output_fits(s, conv);
+    s.n_more = 1;
+    s.silu   = false;
+    return is_idle(cgraph, j + 1) && output_fits(s, conv);
 }
 
 // in the place of the CONCAT: the columns that the rest of the step and the views read
@@ -361,7 +369,7 @@ static void conv_tokens(const conv_step & s, const int64_t q, const int64_t t0, 
         /*.w_nb   =*/ w->nb[1],
         /*.y      =*/ at(s.y, q*s.conv->nb[2]),
         /*.y_nb   =*/ s.conv->nb[1],
-        /*.silu   =*/ s.n_nodes > 1,
+        /*.silu   =*/ s.silu,
     };
     for (int64_t c = c0; c < c1; c += BLOCK) {
         const int64_t n = std::min(BLOCK, c1 - c);
@@ -403,14 +411,14 @@ int ggml_compute_forward_conv_step(const ggml_compute_params * params, const ggm
         forward_concat(params, s);
         return 1;
     }
-    if (node->op == GGML_OP_SSM_CONV) {
+    if (node->op == GGML_OP_SSM_CONV && node->ne[1] >= MIN_TOKENS) {
         for (int i = node_n - 1; i >= 0 && i >= node_n - MAX_NODES; --i) {
             if (cgraph->nodes[i] == node->src[0]) {
                 if (!find_step(cgraph, i, s) || s.i_conv != node_n) {
                     return 0;
                 }
                 forward_conv(params, s);
-                return s.n_nodes;
+                return s.n_more;
             }
         }
     }

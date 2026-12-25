@@ -25,10 +25,11 @@ extern "C" {
 // the output are the same. If the graph's allocator has put y on a part of x, the tokens are computed in chunks, in an order in
 // which no input is overwritten before it is read.
 //
-// Every thread calls this for a CONCAT and for an SSM_CONV, with the graph's nodes before and after it in place. It returns
-// how many nodes from node_n on are done: 1 for the CONCAT, for SSM_CONV 1 or those up to its SILU, and 0 if the node is no
-// part of such a step (it is computed as usual then). Whether nodes form a step is seen from the graph alone, so both calls
-// come to the same answer.
+// Every thread calls this for a CONCAT and for an SSM_CONV, with the graph's nodes before and after it in place. If the node is
+// part of such a step, its share of it is done, and the answer is how many of the nodes behind it need nothing more: up to the
+// SILU, or one that has nothing to compute, as the view of the last columns behind the CONCAT. A graph without such a node
+// there is not taken. The answer is 0 if the node is to be computed as usual. Whether nodes form a step is seen from the graph
+// alone, so both calls come to the same result.
 int ggml_compute_forward_conv_step(const struct ggml_compute_params * params, const struct ggml_cgraph * cgraph, int node_n);
 
 #ifdef __cplusplus

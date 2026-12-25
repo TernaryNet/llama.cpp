@@ -5,7 +5,8 @@
 // Each graph runs twice: as it is, and with the CONCAT marked as an output, which rules the step out. The step leaves the
 // columns of the CONCAT that nobody reads as they are. The test fills them with a pattern before, so it sees whether the step
 // was taken: it has to be in graphs of the form that the models have, and it must not be where it would be wrong (another node
-// reads the CONCAT, or writes into the input's memory before SSM_CONV comes to read it, ...).
+// reads the CONCAT, or writes into the input's memory before SSM_CONV comes to read it, ...), or where the backend could not say
+// so: the CONCAT and, without the SILU, SSM_CONV need a node behind them that has nothing to compute.
 //
 // With GGML_CPU_DISABLE_FUSION=1 no graph may take the step. All tensors lie in allocations of their own.
 
@@ -26,7 +27,7 @@ enum form {
     SILU,              // the form in the models, each output in memory of its own
     SILU_ON_X,         // ... all outputs in the place of the input
     SILU_ON_CONV,      // ... SILU in place
-    NO_SILU,           // the output of SSM_CONV is the end
+    NO_SILU,           // the output of SSM_CONV (or a RESHAPE of it) is the end
     NO_SILU_ON_X,
     CONV_READ_TWICE,   // SILU and another node read the output of SSM_CONV
     CONV_IS_OUTPUT,    // the output of SSM_CONV is an output of the graph
@@ -60,6 +61,8 @@ enum form {
     STATE_BY_TOKENS,   // the channels of a token are side by side in the state
     LONGER_STATE,      // a column more than SSM_CONV needs
     NO_CONV,           // no SSM_CONV after the CONCAT, whose last columns are the only ones that are read
+    WORK_BEHIND_CAT,   // the node behind the CONCAT has something to compute
+    NO_STORE,          // ... and is SSM_CONV: nobody reads the last columns
     N_FORMS,
     // checked with many distances: all outputs begin some values before or after the input and lie on a part of it
     SILU_MOVED = N_FORMS,
@@ -76,9 +79,28 @@ static const char * form_names[N_FORMS_ALL] = {
     "another SILU first", "another RESHAPE and SILU first", "SILU not selected", "SILU on the taps", "x with room between tokens",
     "last columns read later", "x written", "x written in place", "CONCAT read", "CONCAT read later", "view of one more column", "view of rows",
     "CONCAT written", "no SILU across x", "no SILU on x with room between tokens", "SILU on x with room between sequences", "diagonal view", "x by channels", "state by tokens", "longer state",
-    "no SSM_CONV", "SILU moved", "no SILU moved", "RESHAPE before SILU moved", "SILU moved, x with room between tokens",
-    "SILU moved, x with room between sequences",
+    "no SSM_CONV", "work right behind CONCAT", "SSM_CONV right behind CONCAT", "SILU moved", "no SILU moved", "RESHAPE before SILU moved",
+    "SILU moved, x with room between tokens", "SILU moved, x with room between sequences",
 };
+
+// Forms whose step ends with SSM_CONV. It is there if the node behind that has nothing to compute, as a RESHAPE of the output.
+static bool ends_with_conv(const form f) {
+    switch (f) {
+        case NO_SILU:
+        case NO_SILU_ON_X:
+        case NO_SILU_ACROSS_X:
+        case NO_SILU_ON_X_APART:
+        case NO_SILU_MOVED:
+        case CONV_READ_TWICE:
+        case CONV_IS_OUTPUT:
+        case SILU_ON_CAT:
+        case SILU_ACROSS_X:
+        case SILU_ON_TAPS:
+        case OTHER_ACTIVATION:
+        case OTHER_SILU: return true;
+        default:         return false;
+    }
+}
 
 struct shape {
     int64_t n_ch;  // channels
@@ -149,8 +171,10 @@ static std::vector<uint8_t> bytes(const ggml_tensor * t) {
     return std::vector<uint8_t>((const uint8_t *) t->data, (const uint8_t *) t->data + ggml_nbytes(t));
 }
 
+// reshaped: a RESHAPE behind SSM_CONV in the forms of ends_with_conv()
 // moved: how many values the outputs of the forms ..._MOVED begin after the input (before it if negative)
-static outcome run(const shape & s, const form f, const bool step, const int n_threads, const int n_between, const int64_t moved) {
+static outcome run(const shape & s, const form f, const bool step, const int n_threads, const int n_between, const bool reshaped,
+                   const int64_t moved) {
     graph g(1234 + 7*f + 31*(uint32_t) s.n_ch + (uint32_t) s.n_t);
     ggml_context * ctx = g.ctx;
     const int64_t n = s.taps - 1;
@@ -179,8 +203,8 @@ static outcome run(const shape & s, const form f, const bool step, const int n_t
     ggml_tensor * last  = ggml_view_3d(ctx, cat, n, s.n_ch, s.n_seq, cat->nb[1], cat->nb[2], s.n_t*sizeof(float));
     ggml_tensor * store = ggml_cpy(ctx, last, ggml_view_1d(ctx, cache, n*s.n_ch*s.n_seq, 0));
 
-    std::vector<ggml_tensor *> outs = { store };
-    std::vector<ggml_tensor *> before, after;
+    std::vector<ggml_tensor *> outs = { f == NO_STORE ? cache : store };
+    std::vector<ggml_tensor *> first, before, after;
     const auto extra = [&](std::vector<ggml_tensor *> & list, ggml_tensor * t) {
         list.push_back(t);
         outs.push_back(t);
@@ -206,22 +230,23 @@ static outcome run(const shape & s, const form f, const bool step, const int n_t
         default:            g.own(conv); break;
     }
 
-    ggml_tensor * y = conv;
-    ggml_tensor * r = ggml_reshape_2d(ctx, conv, s.n_ch, ggml_nelements(conv)/s.n_ch); // (for the forms that have it)
+    ggml_tensor * r   = ggml_reshape_2d(ctx, conv, s.n_ch, ggml_nelements(conv)/s.n_ch); // (for the forms that have it)
+    ggml_tensor * sum = ends_with_conv(f) && reshaped ? r : conv;
+    ggml_tensor * y   = sum;
     switch (f) {
         case NO_SILU:
         case NO_SILU_ON_X:
         case NO_SILU_ON_X_APART:
         case NO_SILU_ACROSS_X:
         case NO_SILU_MOVED:    break;
-        case OTHER_ACTIVATION: y = g.own(ggml_gelu(ctx, conv)); break;
+        case OTHER_ACTIVATION: y = g.own(ggml_gelu(ctx, sum)); break;
         case NO_CONV:          y = g.own(ggml_silu(ctx, other)); break;
         case RESHAPED:
         case RESHAPE_READ_TWICE:
         case RESHAPE_IS_OUTPUT: y = g.own(ggml_silu(ctx, r)); break;
         case RESHAPED_ON_X:
         case RESHAPED_MOVED:   y = graph::on(ggml_silu(ctx, r), conv->data); break;
-        default:               y = ggml_silu(ctx, conv); break;
+        default:               y = ggml_silu(ctx, sum); break;
     }
     if (y->data == nullptr) {
         switch (f) {
@@ -248,6 +273,11 @@ static outcome run(const shape & s, const form f, const bool step, const int n_t
         case X_WRITTEN_IN_PLACE: extra(before, ggml_scale_inplace(ctx, x, 2.0f)); outs.pop_back(); break;
         case CAT_READ:           extra(before, g.own(ggml_scale(ctx, cat, 2.0f))); break;
         case CAT_READ_LATER:     extra(after,  g.own(ggml_scale(ctx, cat, 2.0f))); break;
+        case WORK_BEHIND_CAT: { // (scaled before the state is stored)
+            ggml_tensor * t = g.own(ggml_scale(ctx, other, 2.0f));
+            outs.push_back(t);
+            first = { cat, t };
+        } break;
         case WIDE_VIEW:
             extra(before, g.own(ggml_scale(ctx, ggml_view_3d(ctx, cat, n + 1, s.n_ch, s.n_seq, cat->nb[1], cat->nb[2], (s.n_t - 1)*sizeof(float)), 2.0f)));
             break;
@@ -265,7 +295,7 @@ static outcome run(const shape & s, const form f, const bool step, const int n_t
         case OTHER_RESHAPED: {
             ggml_tensor * t = g.own(ggml_silu(ctx, f == OTHER_SILU ? other : ggml_reshape_2d(ctx, other, 1, s.n_ch)));
             outs.push_back(t);
-            before.push_back(conv);
+            before.push_back(sum);
             before.push_back(t);
         } break;
         default: break;
@@ -277,7 +307,12 @@ static outcome run(const shape & s, const form f, const bool step, const int n_t
     }
 
     ggml_cgraph * gf = ggml_new_graph(ctx);
-    ggml_build_forward_expand(gf, store);
+    for (ggml_tensor * t : first) {
+        ggml_build_forward_expand(gf, t);
+    }
+    if (f != NO_STORE) {
+        ggml_build_forward_expand(gf, store);
+    }
     for (ggml_tensor * t : before) {
         ggml_build_forward_expand(gf, t);
     }
@@ -330,9 +365,10 @@ int main() {
 
     int n_run = 0, n_step = 0, n_fail = 0;
     enum { NO, YES, EITHER };
-    const auto check = [&](const shape & s, const form f, const int n_threads, const int n_between, const int expected, const int64_t moved = 0) {
-        const outcome a = run(s, f, true,  n_threads, n_between, moved);
-        const outcome b = run(s, f, false, n_threads, n_between, moved);
+    const auto check = [&](const shape & s, const form f, const int n_threads, const int n_between, const int expected,
+                           const bool reshaped = true, const int64_t moved = 0) {
+        const outcome a = run(s, f, true,  n_threads, n_between, reshaped, moved);
+        const outcome b = run(s, f, false, n_threads, n_between, reshaped, moved);
         const char * bad = nullptr;
         if (b.taken != outcome::NODES && b.taken != outcome::UNKNOWN) {
             bad = "the reference took the step";
@@ -350,8 +386,9 @@ int main() {
         n_step += a.taken == outcome::STEP;
         if (bad) {
             n_fail++;
-            printf("FAIL: %s by %d, %d channels, %d tokens, %d taps, %d sequences, %d threads, %d nodes between: %s\n", form_names[f],
-                (int) moved, (int) s.n_ch, (int) s.n_t, (int) s.taps, (int) s.n_seq, n_threads, n_between, bad);
+            printf("FAIL: %s%s by %d, %d channels, %d tokens, %d taps, %d sequences, %d threads, %d nodes between: %s\n", form_names[f],
+                ends_with_conv(f) && !reshaped ? " without RESHAPE" : "", (int) moved, (int) s.n_ch, (int) s.n_t, (int) s.taps,
+                (int) s.n_seq, n_threads, n_between, bad);
         }
     };
 
@@ -369,7 +406,8 @@ int main() {
                     const shape s = { n_ch, n_t, taps, 1 + (k/5) % 2 };
                     // (with one channel these two are like the first form)
                     const bool usual = (n_ch == 1 && (f == DIAGONAL_VIEW || f == STATE_BY_TOKENS)) || (s.n_seq == 1 && f == SEQS_APART_ON_X);
-                    check(s, f, threads[k % 4], k % 3, f < LATE_READER || usual ? YES : NO);
+                    const bool reshaped = !ends_with_conv(f) || (k/3) % 4 != 0;
+                    check(s, f, threads[k % 4], k % 3, (f < LATE_READER || usual) && reshaped ? YES : NO, reshaped);
                 }
             }
         }
@@ -397,7 +435,7 @@ int main() {
                         const bool    apart = moved >= (side > 0 ? len_x : len_y);
                         const bool    same  = f != X_APART_MOVED && (f != SEQS_APART_MOVED || s.n_seq == 1);
                         check(s, f, threads[(k/7) % 4], k % 3,
-                            apart || (same && moved >= 24*n_ch) ? YES : !same || moved < 8*n_ch ? NO : EITHER, side*moved);
+                            apart || (same && moved >= 24*n_ch) ? YES : !same || moved < 8*n_ch ? NO : EITHER, true, side*moved);
                     }
                 }
             }

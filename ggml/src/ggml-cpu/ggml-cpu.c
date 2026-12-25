@@ -12,6 +12,7 @@
 #include "binary-ops.h"
 #include "vec.h"
 #include "ops.h"
+#include "conv-step.h"
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
@@ -3310,6 +3311,11 @@ static int ggml_cpu_try_fuse_ops(
                 return 1;
             }
         }
+    }
+
+    if (node->op == GGML_OP_CONCAT || node->op == GGML_OP_SSM_CONV) {
+        // fork: CONCAT, SSM_CONV and SILU of a recurrent layer in one step
+        return ggml_compute_forward_conv_step(params, cgraph, node_n);
     }
 
     return 0;
