@@ -1203,7 +1203,7 @@ static std::vector<float> gdn_run(const gdn_case & c, int nth, std::vector<unsig
         out = ggml_gated_delta_net_ext(g.ctx, q, k, v, gt, bt, st, nullptr, nullptr, nullptr, nullptr, false);
     }
     if (words != nullptr) {
-        words->assign(nth, ~0u);
+        words->assign(more_threads ? nth : limit_threads(nth), ~0u);
         out = ggml_map_custom1_inplace(g.ctx, out, [](ggml_tensor *, const ggml_tensor *, int ith, int, void * data) {
             (*(std::vector<unsigned int> *) data)[ith] = control_word();
         }, GGML_N_TASKS_MAX, words);
