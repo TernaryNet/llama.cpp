@@ -46,6 +46,7 @@
 #include "ggml-cpu.h"
 #include "ggml-cpu-impl.h"
 #include "simd-mappings.h"
+#include "ops.h"
 #include "traits.h"
 #include "repack.h"
 #include "repack-fork.h"
@@ -452,6 +453,10 @@ static void repack_u5_row(uint8_t * pd, int r, const uint8_t codes[128]) {
     }
 }
 
+// 16 rows of rsz bytes at row0, nsub sub-blocks each, into the group at grp by the vector code of the type; false: this build has
+// none. The bytes are those of the code below
+static bool pack_group(const type_desc & td, const uint8_t * row0, size_t rsz, int64_t nsub, uint8_t * grp);
+
 static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * data, size_t data_size) {
     GGML_ASSERT(data_size == ggml_nbytes(t));
     const int64_t K     = t->ne[0];
@@ -490,6 +495,9 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
             memcpy(tmp.data(), src + g*ROWS*rsz, rows_g*rsz);
             memset(tmp.data() + rows_g*rsz, 0, (ROWS - rows_g)*rsz);
             uint8_t * gd = dst + g*ROWS*rsz_dst;
+            if (pack_group(td, tmp.data(), rsz, nsub, gd)) {
+                continue;
+            }
             for (int64_t s = 0; s < nsub; s++) {
                 uint8_t * sb = gd + s*sb_bytes;
                 memset(sb + sc_bytes + part_bytes(td.nparts), 0, pad_bytes(td.nparts));
@@ -552,6 +560,18 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
 
 // ----------------------------------------------------------------------------------------------------------------------
 // kernels: NC activation columns against one 16-row group
+
+// plain_rows<TYPE>: a block of BYTES bytes of a row holds SUBS sub-blocks. pack: the blocks of 16 rows at p, rsz bytes apart, into
+// their sub-blocks at sb, as repack_tensor's scalar code does. Types without a pack here keep that code, and their plain rows the
+// plain kernels
+template <ggml_type TYPE> struct plain_rows { static constexpr bool HAS = false; static constexpr int SUBS = 0; };
+
+// Where the groups are copies of plain rows (plain_product), the rows that the thread copies next: it asks for them, instead of
+// what it reads, a sub-block's bytes with each sub-block. No rows: it does not
+struct next_rows {
+    const uint8_t * p   = nullptr;
+    const uint8_t * end = nullptr;
+};
 
 #if defined(GGML_FORK_REPACK_512) || defined(GGML_FORK_REPACK_AVX2)
 
@@ -621,6 +641,29 @@ static bool asks_ahead(size_t sb_bytes, int64_t nc) {
     return cpu_is_intel() || (int64_t) sb_bytes <= SLOW*nc;
 }
 
+#if defined(GGML_FORK_REPACK_512)
+// Whether one column's plain rows are first copied as they lie, 16 rows one after the other, and the next 16 asked for into L1.
+// The repack's layout takes a block of each row in turn, and a Zen 5 core reads the rows more slowly in that order: without the
+// copy a model's token takes 1.05 times as long with 8 threads on 8 cores, 1.02 times with 16. On Zen 4 and on Intel's cores the
+// copy costs more than it gains. Zen 5 is the first core with AVX-512 and AVX-VNNI that is not Intel's
+static bool rows_in_order() {
+    static const bool in_order = [] {
+        if (cpu_is_intel()) {
+            return false;
+        }
+#if defined(_MSC_VER)
+        int v[4];
+        __cpuidex(v, 7, 1);
+        return (v[0] >> 4 & 1) != 0;
+#else
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        return __get_cpuid_count(7, 1, &a, &b, &c, &d) != 0 && (a >> 4 & 1) != 0;
+#endif
+    }();
+    return in_order;
+}
+#endif
+
 // How a thread reads its weights: ng groups of nsub sub-blocks, nb groups at a time, a sub-block of each in turn; then the
 // groups at then (null: not known).
 struct read_order {
@@ -640,10 +683,13 @@ struct read_order {
     int64_t         skip;  // from the end of a group to the start of the one nb further
     const uint8_t * end;
     const uint8_t * then;
+    next_rows       next;
+    int64_t         nb;
 
-    FORK_INLINE read_order(const uint8_t * grp, int64_t gbytes, int64_t ng, int64_t nb, int64_t nsub, int64_t sbytes, const uint8_t * then) :
+    FORK_INLINE read_order(const uint8_t * grp, int64_t gbytes, int64_t ng, int64_t nb, int64_t nsub, int64_t sbytes, const uint8_t * then,
+                           const next_rows & next) :
         l1((AHEAD_L1 + sbytes - 1)/sbytes, gbytes, nb, sbytes), l2((AHEAD_L2 + sbytes - 1)/sbytes, gbytes, nb, sbytes),
-        nsub(nsub), skip(nb*gbytes - nsub*sbytes), end(grp + ng*gbytes), then(then) {}
+        nsub(nsub), skip(nb*gbytes - nsub*sbytes), end(grp + ng*gbytes), then(then), next(next), nb(nb) {}
 
     // sb: sub-block s of the i-th of the nb groups; null: not known
     FORK_INLINE const uint8_t * after(const lead & l, const uint8_t * sb, int64_t i, int64_t s) const {
@@ -661,8 +707,15 @@ struct lines_ahead {
     const uint8_t * p2 = nullptr;
 
     FORK_INLINE lines_ahead() {}
-    FORK_INLINE lines_ahead(const read_order & o, const uint8_t * sb, int64_t i, int64_t s) :
-        p1(o.after(o.l1, sb, i, s)), p2(L2 ? o.after(o.l2, sb, i, s) : nullptr) {}
+    FORK_INLINE lines_ahead(const read_order & o, const uint8_t * sb, int64_t i, int64_t s) {
+        if (o.next.p != nullptr) {
+            const uint8_t * p = o.next.p + (s*o.nb + i)*SB_BYTES;
+            (L2 ? p2 : p1) = p < o.next.end ? p : nullptr;
+            return;
+        }
+        p1 = o.after(o.l1, sb, i, s);
+        p2 = L2 ? o.after(o.l2, sb, i, s) : nullptr;
+    }
 
     static constexpr int  LINES    = (int) ((SB_BYTES + 63)/64);
     static constexpr bool IN_PARTS = LINES > 16;
@@ -699,6 +752,21 @@ struct lines_ahead {
         }
     }
 };
+
+// sub-block s of the 16 rows at row0: in the copy of its block, which is made for the block's first one
+template <ggml_type TYPE>
+static FORK_INLINE const uint8_t * copy_of(const uint8_t * row0, size_t rsz, int64_t s, size_t sb_bytes, uint8_t * copy) {
+    using rows = plain_rows<TYPE>;
+    if (s % rows::SUBS == 0) {
+        const uint8_t * p = row0 + s/rows::SUBS*rows::BYTES;
+        if constexpr (TYPE == GGML_TYPE_P5_1) {
+            rows::template pack<true>(p, rsz, copy);
+        } else {
+            rows::pack(p, rsz, copy);
+        }
+    }
+    return copy + s % rows::SUBS*sb_bytes;
+}
 
 // The sums of a block of groups and columns are stored when the block is done, a few lines each to places that are far
 // apart. A tile (n_g groups from g, n columns) asks for its lines with sub-block outs_at of the block.
@@ -892,18 +960,24 @@ static FORK_INLINE void p5_digits(__m512i v, __m512i * W) {
     }
 }
 
-template <int SCALE>
+// PAIRS: the pair fields' upper three bits lie behind the sub-block as bytes (plain_rows<P5_1>::pack), not in the masks
+template <int SCALE, bool PAIRS>
 static FORK_INLINE void decode_p5(const uint8_t * sb, int k, __m512i W[2][8]) {
     for (int c = 0; c < 2; c++) {
         const uint8_t * cd = sb + scale_bytes(SCALE) + P5_CHUNK*(2*k + c);
         const __m512i a = load64(cd);
         const __m512i b = load64(cd + 64);
-        uint64_t m[3];
-        memcpy(m, cd + 128, sizeof(m));
         // the pair fields: bit 0 from the A byte, bit 1 from the B byte's bit 0, bits 2 .. 4 from the three masks
-        __m512i g = _mm512_maskz_mov_epi8(_cvtu64_mask64(m[0]), _mm512_set1_epi8(4));
-        g = _mm512_mask_add_epi8(g, _cvtu64_mask64(m[1]), g, _mm512_set1_epi8(8));
-        g = _mm512_mask_add_epi8(g, _cvtu64_mask64(m[2]), g, _mm512_set1_epi8(16));
+        __m512i g;
+        if constexpr (PAIRS) {
+            g = load64(sb + scale_bytes(SCALE) + P5_PART_BYTES + 64*(2*k + c));
+        } else {
+            uint64_t m[3];
+            memcpy(m, cd + 128, sizeof(m));
+            g = _mm512_maskz_mov_epi8(_cvtu64_mask64(m[0]), _mm512_set1_epi8(4));
+            g = _mm512_mask_add_epi8(g, _cvtu64_mask64(m[1]), g, _mm512_set1_epi8(8));
+            g = _mm512_mask_add_epi8(g, _cvtu64_mask64(m[2]), g, _mm512_set1_epi8(16));
+        }
         // bit 0 of a and the bits above it of 2 b, then the bits above bit 1 from g
         g = _mm512_ternarylogic_epi32(_mm512_ternarylogic_epi32(a, _mm512_add_epi8(b, b), _mm512_set1_epi8(1), 0xE4), g, _mm512_set1_epi8(3), 0xE4);
 #if defined(__AVX512VBMI__)
@@ -950,10 +1024,10 @@ static FORK_INLINE void decode_u5(const uint8_t * sb, int k, __m512i W[2][8]) {
 }
 
 // W[c] = the code vectors of chunk 2k + c of a sub-block
-template <int NPARTS, int SCALE>
+template <int NPARTS, int SCALE, bool PAIRS = false>
 static FORK_INLINE void decode_pair(const uint8_t * sb, int k, __m512i W[2][8]) {
     if constexpr (NPARTS == P5) {
-        decode_p5<SCALE>(sb, k, W);
+        decode_p5<SCALE, PAIRS>(sb, k, W);
     } else if constexpr (NPARTS == U5) {
         decode_u5<SCALE>(sb, k, W);
     } else {
@@ -1067,15 +1141,23 @@ static void digit_tile(const __m512i (*W)[4][8], const act_chunk * const * act, 
 }
 
 // one group against one column (decode): a chunk pair's code vectors are used once, straight from the registers
-template <int NPARTS, int SCALE, bool ASK>
-static FORK_NOINLINE void group_dot1(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out, const read_order & order) {
+// ROWS_OF: grp is the first of 16 plain rows of that type, rsz bytes apart. The copy of a block is made when its turn comes: it
+// stays in L1 with the rows, where a whole group's, 7 to 20 KB, would not beside another thread on the same core
+// NEAR_ROWS: the rows that come next are asked for into L1 (see rows_in_order), not into L2
+template <int NPARTS, int SCALE, bool ASK, ggml_type ROWS_OF = GGML_TYPE_COUNT, bool NEAR_ROWS = false>
+static FORK_NOINLINE void group_dot1(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out, const read_order & order, size_t rsz = 0) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
+    using rows = plain_rows<ROWS_OF>;
+    alignas(64) uint8_t copy[rows::SUBS*SB_BYTES + 4*64];
     __m512 acc = _mm512_setzero_ps();
     for (int64_t s = 0; s < nsub; s++) {
         const uint8_t * sb = grp + s*SB_BYTES;
-        lines_ahead<SB_BYTES, true> ahead;
+        lines_ahead<SB_BYTES, !NEAR_ROWS> ahead;
         if constexpr (ASK) {
             ahead = { order, sb, 0, s };
+        }
+        if constexpr (ROWS_OF != GGML_TYPE_COUNT) {
+            sb = copy_of<ROWS_OF>(grp, rsz, s, SB_BYTES, copy);
         }
         __m512 D[2];
         sub_scales<SCALE>(sb, D);
@@ -1086,7 +1168,7 @@ static FORK_NOINLINE void group_dot1(const uint8_t * grp, int64_t nsub, const ac
             const act_chunk * a = act + 4*s + 2*k;
             __m512i W[1][2][8];
             ahead.template ask_part<4>(2*k);
-            decode_pair<NPARTS, SCALE>(sb, k, W[0]);
+            decode_pair<NPARTS, SCALE, ROWS_OF != GGML_TYPE_COUNT>(sb, k, W[0]);
             chunk_dot<1, 1, 2>(W, &a, 0, fsum);
             ahead.template ask_part<4>(2*k + 1);
             chunk_dot<1, 1, 2>(W, &a, 1, fsum);
@@ -1120,13 +1202,13 @@ static constexpr digit_tiles k_tiles;
 
 // ng groups (gbytes apart) against nc columns; out[j] + g*ROWS are group g's 16 rows of column j. The blocks: see
 // COL_BLOCK. Each (group, column) sum is formed in the same order whatever the block and tile sizes. then: see read_order;
-// ask: whether to ask for the weights ahead of time.
-template <int NPARTS, int SCALE>
+// ask: whether to ask for the weights ahead of time. PLAIN: only the NEON kernels have a use for it (PLAIN_FORM).
+template <int NPARTS, int SCALE, bool PLAIN = false>
 static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out,
-                              const uint8_t * then = nullptr, bool ask = true) {
+                              const uint8_t * then = nullptr, bool ask = true, const next_rows & next = {}) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     if (nc == 1) {
-        const read_order order(grp, gbytes, ng, 1, nsub, SB_BYTES, then);
+        const read_order order(grp, gbytes, ng, 1, nsub, SB_BYTES, then, next);
         for (int64_t g = 0; g < ng; g++) {
             if (ask) {
                 group_dot1<NPARTS, SCALE, true>(grp + g*gbytes, nsub, act[0], out[0] + g*ROWS, order);
@@ -1146,7 +1228,7 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
     const int     ncb = (nc + COL_BLOCK - 1)/COL_BLOCK;
     for (int64_t ib = 0; ib < ngb; ib++) {
         const int64_t gb = ng*ib/ngb, ge = ng*(ib + 1)/ngb;
-        const read_order order(grp, gbytes, ng, ge - gb, nsub, SB_BYTES, then);
+        const read_order order(grp, gbytes, ng, ge - gb, nsub, SB_BYTES, then, next);
         for (int kb = 0; kb < ncb; kb++) {
             const int jb = (int) ((int64_t) nc*kb/ncb), je = (int) ((int64_t) nc*(kb + 1)/ncb);
             for (int64_t g = gb; g < ge; g++) {
@@ -1330,6 +1412,10 @@ static inline int32x4_t start_get(const start_s32 & s) {
 #endif
 #endif
 static constexpr int64_t AHEAD = FORK_NEON_AHEAD;
+// whether a product with plain rows asks for the rows that it copies next
+#ifndef FORK_NEON_ASK_ROWS
+#define FORK_NEON_ASK_ROWS 1
+#endif
 
 // how a thread reads its weights: groups of nsub sub-blocks up to end, nb groups at a time, a sub-block of each in turn;
 // then the groups at then (null: not known)
@@ -1337,19 +1423,27 @@ struct read_order {
     int64_t         gbytes, nb, nsub;
     const uint8_t * end;
     const uint8_t * then;
+    next_rows       next;
 };
 
 // The requests that go with one sub-block: K lines with each chunk, the others before the first. COLUMN: from a kernel
-// for one column
-template <int NPARTS, size_t SB_BYTES, bool COLUMN = false>
+// for one column. PLAIN: the groups are copies of plain rows, and the requests are for the rows that are copied next
+template <int NPARTS, size_t SB_BYTES, bool COLUMN = false, bool PLAIN = false>
 struct ask_lines {
-    static constexpr bool ON = AHEAD > 0 && (NPARTS == U5 || NPARTS == 1);
+    static constexpr bool PLAIN_ROWS = PLAIN;
+    static constexpr bool ON = PLAIN ? FORK_NEON_ASK_ROWS != 0 : AHEAD > 0 && (NPARTS == U5 || NPARTS == 1);
     static constexpr int  N  = (SB_BYTES + 63)/64, K = N/4;
     const uint8_t * p;  // where the sub-block is that comes so much later; not known: the one at hand
     const bool one;     // one group after the other
 
-    FORK_INLINE ask_lines(const read_order & o, const uint8_t * sb, int64_t s) : p(sb), one(COLUMN || o.nb == 1) {
-        if constexpr (ON) {
+    // g: the number of the sub-block's group
+    FORK_INLINE ask_lines(const read_order & o, const uint8_t * sb, int64_t s, int64_t g = 0) : p(sb), one(!PLAIN && (COLUMN || o.nb == 1)) {
+        if constexpr (ON && PLAIN) {
+            // a sub-block's bytes with each sub-block, one after the other
+            const int64_t at = (o.nb == 1 ? g*o.nsub + s : s*o.nb + g)*(int64_t) SB_BYTES;
+            p = at < o.next.end - o.next.p ? o.next.p + at : sb;
+            ask(4*K, N);
+        } else if constexpr (ON) {
             constexpr int64_t n = (AHEAD + SB_BYTES - 1)/SB_BYTES*SB_BYTES;
             const uint8_t * q = one ? sb + n : sb + SB_BYTES + (s + 1 < o.nsub ? 0 : (o.nb - 1)*o.gbytes);
             p = q < o.end ? q : o.then != nullptr ? o.then + (q - o.end) : sb;
@@ -1372,6 +1466,11 @@ struct ask_lines {
             }
         }
     }
+};
+// a decoder's place for them where there are none
+struct ask_nothing {
+    static constexpr bool PLAIN_ROWS = false;
+    FORK_INLINE void operator()(int) const {}
 };
 
 // Byte multipliers, and 5 for 32-bit sums, loaded so that the compiler does not know them: a multiply by one of them
@@ -1689,6 +1788,15 @@ FORK_TILE_FN void decode_sub_neon(const uint8_t * sb, CODES & W, const ASK & ask
         }
         two_digits<NPARTS, false>(a, small, m9, Q[0][h], Q[1][h]);
         two_digits<NPARTS, false>(b, small, m9, Q[2][h], Q[3][h]);
+        if constexpr (ASK::PLAIN_ROWS) {
+            // a copy has a row's two bytes as its block has them: digits 0 and 1 of the first are chunk 0's, 2 and 3 chunk 1's,
+            // those of the second chunk 2's and 3's
+            const uint8x16_t d0 = Q[0][h], d1 = Q[1][h], d2 = Q[2][h], d3 = Q[3][h];
+            Q[0][h] = vtrn1q_u8(d0, d1);
+            Q[2][h] = vtrn2q_u8(d0, d1);
+            Q[1][h] = vtrn1q_u8(d2, d3);
+            Q[3][h] = vtrn2q_u8(d2, d3);
+        }
     }
     for (int c = 0; c < 4; c++) {
         ask(c);
@@ -1981,6 +2089,9 @@ struct p5_masks {
 };
 static_assert(120 + 8*2 + 16 == P5_CHUNK, "the last mask ends the chunk");
 
+alignas(16) static const uint8_t k_pair_mask[16] = {
+    0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0, 0xE0,
+};
 // the pair bytes P << 3 of row quad k of a P5 chunk: bit 3 from bit 0 of the A byte, bit 4 from the B byte's,
 // bits 5..7 from the three masks (bit 4r + j of mask m is bit m of row r's pair j's high field)
 static inline uint8x16_t p5_pairs_neon(const p5_masks & pm, uint8x16_t a, uint8x16_t b, int k) {
@@ -2001,6 +2112,30 @@ static inline uint8x16_t p5_pairs_neon(const p5_masks & pm, uint8x16_t a, uint8x
         p = insert_bits(p, bm, byte_mask(5 + m));
     }
     return p;
+}
+
+// A copy of plain rows has the rows' pair fields as they are, 48 bits a row and 12 of them a chunk, in the place of the masks:
+// those of row quad k with chunk k, the rows' first 32 bits, then their last 16. The 3 bits of row quad k's pairs in chunk c, in
+// bits 5..7 of their bytes, other bits below them
+static inline uint8x16_t p5_field_bits(const uint8_t * pd, int c, int k) {
+    static const uint8_t k_idx[16]   = { 0, 0, 16, 1, 4, 4, 20, 5, 8, 8, 24, 9, 12, 12, 28, 13 };
+    static const int8_t  k_shift[16] = { 5, 2, 0, 4, 5, 2, 0, 4, 5, 2, 0, 4, 5, 2, 0, 4 };
+    const uint8_t * f = pd + P5_CHUNK*k + 128;
+    // the chunk's 12 bits at the bottom of the rows' lanes, others above them
+    uint32x4_t x = vreinterpretq_u32_u8(vld1q_u8(f));
+    if (c >= 2) {
+        const uint16x4_t last = vreinterpret_u16_u8(vld1_u8(f + 16));
+        x = c == 2 ? vsraq_n_u32(vshll_n_u16(last, 8), x, 24) : vshrq_n_u32(vmovl_u16(last), 4);
+    } else if (c == 1) {
+        x = vshrq_n_u32(x, 12);
+    }
+    // pair 2 lies across two bytes, and in one of the lane shifted by a bit
+    const uint8x16x2_t t = { { vreinterpretq_u8_u32(x), vreinterpretq_u8_u32(vshrq_n_u32(x, 1)) } };
+    return vshlq_u8(vqtbl2q_u8(t, vld1q_u8(k_idx)), vld1q_s8(k_shift));
+}
+// the pair bytes from it
+static inline uint8x16_t p5_pairs_plain(const uint8_t * pd, uint8x16_t a, uint8x16_t b, int c, int k) {
+    return insert_bits(vshlq_n_u8(vsliq_n_u8(a, b, 1), 3), p5_field_bits(pd, c, k), vld1q_u8(own_load(k_pair_mask)));
 }
 
 // The bytes of a telescoped chain and their dot product with lane LANE of y (a sum a row): unsigned as they are with
@@ -2056,8 +2191,8 @@ static inline void telescope_level_neon(uint8x16_t x[4], uint8x16_t m, int8x16_t
 }
 
 // one column of a P5 group, telescoped
-template <int SCALE>
-static FORK_NOINLINE void group_dot1_p5_neon(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out) {
+template <int SCALE, bool PLAIN>
+static FORK_NOINLINE void group_dot1_p5_neon(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out, const read_order & order) {
     constexpr size_t SCALE_BYTES = scale_bytes(SCALE);
     constexpr size_t SB_BYTES    = SCALE_BYTES + P5_PART_BYTES;
     constexpr int offset = TELE_UNSIGNED ? code_offset(P5) : 0;
@@ -2070,6 +2205,7 @@ static FORK_NOINLINE void group_dot1_p5_neon(const uint8_t * grp, int64_t nsub, 
     }
     for (int64_t s = 0; s < nsub; s++) {
         const uint8_t * sb = grp + s*SB_BYTES;
+        const ask_lines<P5, SB_BYTES, true, PLAIN> ask(order, sb, s);
         float32x4_t D[2][4];
         sub_scales_neon<SCALE>(sb, D);
         float32x4_t fsum[4];
@@ -2077,6 +2213,7 @@ static FORK_NOINLINE void group_dot1_p5_neon(const uint8_t * grp, int64_t nsub, 
             fsum[k] = zero_f32();
         }
         for (int c = 0; c < 4; c++) {
+            ask(c);
             const act_chunk & ac = act[4*s + c];
             int8x16_t y0, y1;
             act_vecs(ac, y0, y1);
@@ -2093,7 +2230,7 @@ static FORK_NOINLINE void group_dot1_p5_neon(const uint8_t * grp, int64_t nsub, 
                 const uint8x16_t b = vld1q_u8(cd + 64 + 16*k);
                 xa[k] = tele_bytes(vandq_u8(a, kfe));
                 xb[k] = tele_bytes(vandq_u8(b, kfe));
-                xp[k] = tele_bytes(p5_pairs_neon(pm, a, b, k));
+                xp[k] = tele_bytes(PLAIN ? p5_pairs_plain(sb + SCALE_BYTES, a, b, c, k) : p5_pairs_neon(pm, a, b, k));
                 A[k]  = zero_s32();
                 B[k]  = start_get(start);
             }
@@ -2142,10 +2279,11 @@ static constexpr pent_table make_pent_table() {
 alignas(16) static constexpr pent_table k_pents = make_pent_table();
 
 // a P5 sub-block's digits (codes plus 2)
-template <int SCALE, typename CODES>
-FORK_TILE_FN void decode_sub_p5_neon(const uint8_t * sb, CODES & W) {
+template <int SCALE, typename CODES, typename ASK>
+FORK_TILE_FN void decode_sub_p5_neon(const uint8_t * sb, CODES & W, const ASK & ask) {
     const uint8x16_t kfe = byte_mask(MASK_FE), m25 = mul_u8<MUL_25>(), m5 = MUL_HIGH ? mul_u8<MUL_5>() : m25;
     for (int c = 0; c < 4; c++) {
+        ask(c);
         chunk_begin(W, c);
         const uint8_t * cd = sb + scale_bytes(SCALE) + P5_CHUNK*c;
         const p5_masks pm(cd);
@@ -2162,7 +2300,7 @@ FORK_TILE_FN void decode_sub_p5_neon(const uint8_t * sb, CODES & W) {
                 d[3*i + 1] = vqtbl2q_u8(table2(k_pents.d[1]), n2);
                 d[3*i + 2] = MUL_HIGH ? mul_high(f, m5) : vshrq_n_u8(vhaddq_u8(f, vshrq_n_u8(f, 2)), 5);
             }
-            const uint8x16_t n2 = mul_high(p5_pairs_neon(pm, a, b, k), m25);
+            const uint8x16_t n2 = mul_high(ASK::PLAIN_ROWS ? p5_pairs_plain(sb + scale_bytes(SCALE), a, b, c, k) : p5_pairs_neon(pm, a, b, k), m25);
             put_levels<0>(W, c, k, d[0], d[1]);
             put_levels<1>(W, c, k, d[2], d[3]);
             put_levels<2>(W, c, k, d[4], d[5]);
@@ -2347,7 +2485,7 @@ static FORK_NOINLINE void group_dot1_u5_neon(const uint8_t * grp, int64_t nsub, 
 template <int NPARTS, int SCALE, typename CODES, typename ASK>
 FORK_TILE_FN void decode_sub(const uint8_t * sb, CODES & W, const ASK & ask) {
     if constexpr (NPARTS == P5) {
-        decode_sub_p5_neon<SCALE>(sb, W);
+        decode_sub_p5_neon<SCALE>(sb, W, ask);
     } else if constexpr (NPARTS == U5) {
         decode_sub_u5s_neon<SCALE>(sb, W, ask);
     } else {
@@ -2356,7 +2494,7 @@ FORK_TILE_FN void decode_sub(const uint8_t * sb, CODES & W, const ASK & ask) {
 }
 
 // one column of a group, the codes from the decoder into the sums: out[0..15] = the 16 rows' dot products
-template <int NPARTS, int SCALE>
+template <int NPARTS, int SCALE, bool PLAIN>
 static FORK_NOINLINE void group_dot1_neon(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out, const read_order & order) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     // (the sums are values of this function: in the struct GCC kept them in memory between the sub-blocks)
@@ -2372,7 +2510,7 @@ static FORK_NOINLINE void group_dot1_neon(const uint8_t * grp, int64_t nsub, con
             S.acc[k]  = acc[k];
             S.fsum[k] = zero_f32();
         }
-        decode_sub<NPARTS, SCALE>(S.sb, S, ask_lines<NPARTS, SB_BYTES, true>(order, S.sb, s));
+        decode_sub<NPARTS, SCALE>(S.sb, S, ask_lines<NPARTS, SB_BYTES, true, PLAIN>(order, S.sb, s));
         for (int k = 0; k < 4; k++) {
             acc[k] = S.acc[k];
         }
@@ -2387,30 +2525,31 @@ static FORK_NOINLINE void group_dot1_neon(const uint8_t * grp, int64_t nsub, con
 // Two columns already pay for storing a sub-block's codes: against two passes of these kernels (cycles a chunk in L1,
 // Neoverse V3 with GCC 13.3) T3 109 for 131, P5 125 for 167, U9 150 for 212, U81 258 for 395, U27 96 for 119; on Apple M1
 // 46 for 65, 54 for 80, 62 for 109, 111 for 210 and 40 for 50.
-template <int NPARTS, int SCALE>
+template <int NPARTS, int SCALE, bool PLAIN>
 static void groups_dot1_neon(int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * act, float * out, const read_order & order) {
     for (int64_t g = 0; g < ng; g++) {
         if constexpr (NPARTS == P5 && !MUL_HIGH) {
-            group_dot1_p5_neon<SCALE>(grp + g*gbytes, nsub, act, out + g*ROWS);
+            group_dot1_p5_neon<SCALE, PLAIN>(grp + g*gbytes, nsub, act, out + g*ROWS, order);
         } else if constexpr (NPARTS == U5) {
             group_dot1_u5_neon<SCALE>(grp + g*gbytes, nsub, act, out + g*ROWS, order);
         } else {
-            group_dot1_neon<NPARTS, SCALE>(grp + g*gbytes, nsub, act, out + g*ROWS, order);
+            group_dot1_neon<NPARTS, SCALE, PLAIN>(grp + g*gbytes, nsub, act, out + g*ROWS, order);
         }
     }
 }
 
 // ng groups (gbytes apart) against nc columns; out[j] + g*ROWS are group g's 16 rows of column j. The blocks: see
 // COL_BLOCK. Each (group, column) sum is formed in the same order whatever the block sizes.
+// PLAIN: the groups are copies of plain rows (pack_rows), GROUP_BLOCK at the most
 #if defined(GGML_FORK_REPACK_MMLA)
-template <int NPARTS, int SCALE>
+template <int NPARTS, int SCALE, bool PLAIN = false>
 static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out,
-                              const uint8_t * then = nullptr, bool ask = true) {
+                              const uint8_t * then = nullptr, bool ask = true, const next_rows & next = {}) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     const int64_t GB = nc == 1 ? 1 : group_block(std::min(nc, COL_BLOCK), nsub);
-    const read_order order = { (int64_t) gbytes, GB, nsub, ask ? grp + (ng - 1)*gbytes + nsub*SB_BYTES : grp, ask ? then : nullptr };
+    const read_order order = { (int64_t) gbytes, PLAIN && GB > 1 ? ng : GB, nsub, ask ? grp + (ng - 1)*gbytes + nsub*SB_BYTES : grp, ask ? then : nullptr, next };
     if (nc == 1) {
-        groups_dot1_neon<NPARTS, SCALE>(ng, grp, gbytes, nsub, act[0], out[0], order);
+        groups_dot1_neon<NPARTS, SCALE, PLAIN>(ng, grp, gbytes, nsub, act[0], out[0], order);
         return;
     }
     pair_codes  W;
@@ -2443,7 +2582,7 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                 for (int64_t g = gb; g < ge; g++) {
                     const uint8_t * sb = grp + g*gbytes + s*SB_BYTES;
                     pair_scales_neon<SCALE>(sb, Dp);
-                    decode_sub<NPARTS, SCALE>(sb, W, ask_lines<NPARTS, SB_BYTES>(order, sb, s));
+                    decode_sub<NPARTS, SCALE>(sb, W, ask_lines<NPARTS, SB_BYTES, false, PLAIN>(order, sb, s, g));
                     constexpr bool HALVES = SCALE == SC_F16X2;
                     int p = 0;
                     for (; p + 2 <= np; p += 2) {
@@ -2473,14 +2612,14 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
 #define FORK_NEON_TILE 2
 #endif
 static constexpr int DIGIT_TILE_NEON  = FORK_NEON_TILE;
-template <int NPARTS, int SCALE>
+template <int NPARTS, int SCALE, bool PLAIN = false>
 static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out,
-                              const uint8_t * then = nullptr, bool ask = true) {
+                              const uint8_t * then = nullptr, bool ask = true, const next_rows & next = {}) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     const int64_t GB = nc == 1 ? 1 : group_block(std::min(nc, COL_BLOCK), nsub);
-    const read_order order = { (int64_t) gbytes, GB, nsub, ask ? grp + (ng - 1)*gbytes + nsub*SB_BYTES : grp, ask ? then : nullptr };
+    const read_order order = { (int64_t) gbytes, PLAIN && GB > 1 ? ng : GB, nsub, ask ? grp + (ng - 1)*gbytes + nsub*SB_BYTES : grp, ask ? then : nullptr, next };
     if (nc == 1) {
-        groups_dot1_neon<NPARTS, SCALE>(ng, grp, gbytes, nsub, act[0], out[0], order);
+        groups_dot1_neon<NPARTS, SCALE, PLAIN>(ng, grp, gbytes, nsub, act[0], out[0], order);
         return;
     }
     quad_codes W;
@@ -2497,7 +2636,7 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                     const uint8_t * sb = grp + g*gbytes + s*SB_BYTES;
                     float32x4_t D[2][4];
                     sub_scales_neon<SCALE>(sb, D);
-                    decode_sub<NPARTS, SCALE>(sb, W, ask_lines<NPARTS, SB_BYTES>(order, sb, s));
+                    decode_sub<NPARTS, SCALE>(sb, W, ask_lines<NPARTS, SB_BYTES, false, PLAIN>(order, sb, s, g));
                     int j0 = jb;
                     for (; j0 + DIGIT_TILE_NEON <= je; j0 += DIGIT_TILE_NEON) {
                         digit_tile_neon<DIGIT_TILE_NEON, SCALE == SC_F16X2>(W, act + j0, s, D, acc[g - gb][j0 - jb]);
@@ -2624,11 +2763,11 @@ static void panel_sme(const uint8_t * grp, int64_t nsub, float * P) {
         float32x4_t D[2][4];
         sub_scales_neon<SCALE>(sb, D);
         if constexpr (NPARTS == P5) {
-            decode_sub_p5_neon<SCALE>(sb, W);
+            decode_sub_p5_neon<SCALE>(sb, W, ask_nothing());
         } else if constexpr (NPARTS == U5) {
             decode_sub_u5_neon<SCALE>(sb, W);
         } else {
-            decode_sub_neon<NPARTS, SCALE>(sb, W, [](int) FORK_INLINE {});
+            decode_sub_neon<NPARTS, SCALE>(sb, W, ask_nothing());
         }
         for (int c = 0; c < 4; c++) {
             for (int k = 0; k < 4; k++) {
@@ -2821,14 +2960,18 @@ static FORK_INLINE void p5_digits2(__m256i v, __m256i Wc[8][2], int q0, int h) {
 }
 
 // the pair bytes P << 3 of row half h of the P5 chunk at cd, whose A and B bytes are a and b: bit 0 of the A byte to
-// bit 3, of the B byte to bit 4, the three masks' bits (half h: bits 32h ..) to bits 5 .. 7
-static FORK_INLINE __m256i p5_pairs2(const uint8_t * cd, int h, __m256i a, __m256i b) {
+// bit 3, of the B byte to bit 4, the three masks' bits (half h: bits 32h ..) to bits 5 .. 7. pairs, if not null: these three
+// bits as the bytes have them
+static FORK_INLINE __m256i p5_pairs2(const uint8_t * cd, int h, __m256i a, __m256i b, const uint8_t * pairs) {
     const __m256i one = _mm256_set1_epi8(1);
     const __m256i idx = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
                                          2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
     const __m256i sel = _mm256_set1_epi64x(0x8040201008040201ll);
     // 16-bit shifts; no bit crosses a byte
     __m256i p = _mm256_slli_epi16(_mm256_or_si256(_mm256_and_si256(a, one), _mm256_slli_epi16(_mm256_and_si256(b, one), 1)), 3);
+    if (pairs != nullptr) {
+        return _mm256_or_si256(p, _mm256_loadu_si256((const __m256i *) (pairs + 32*h)));
+    }
     for (int k = 0; k < 3; k++) {
         int32_t m;
         memcpy(&m, cd + 128 + 8*k + 4*h, 4);
@@ -2839,9 +2982,11 @@ static FORK_INLINE __m256i p5_pairs2(const uint8_t * cd, int h, __m256i a, __m25
 }
 
 // chunk c of a P5 sub-block, as 8 code vectors of two row halves (weights in order)
-template <int SCALE>
+// PAIRS: see the AVX-512 decode_p5
+template <int SCALE, bool PAIRS>
 static FORK_INLINE void decode_chunk2_p5(const uint8_t * sb, int c, __m256i Wc[8][2]) {
     const uint8_t * cd = sb + scale_bytes(SCALE) + P5_CHUNK*c;
+    const uint8_t * pairs = PAIRS ? sb + scale_bytes(SCALE) + P5_PART_BYTES + 64*c : nullptr;
     const __m256i kfe = _mm256_set1_epi8((char) 0xFE);
 #if defined(__clang__)
     // else it keeps all code vectors on the stack; GCC unrolls the loop by itself
@@ -2852,7 +2997,7 @@ static FORK_INLINE void decode_chunk2_p5(const uint8_t * sb, int c, __m256i Wc[8
         const __m256i b = load_half(cd + 64, h);
         p5_digits2<3>(_mm256_and_si256(a, kfe), Wc, 0, h);
         p5_digits2<3>(_mm256_and_si256(b, kfe), Wc, 3, h);
-        p5_digits2<2>(p5_pairs2(cd, h, a, b), Wc, 6, h);
+        p5_digits2<2>(p5_pairs2(cd, h, a, b, pairs), Wc, 6, h);
     }
 }
 
@@ -2899,10 +3044,10 @@ static FORK_INLINE void trit_parts2(const uint8_t * sb, int c, __m256i W0[5], __
 }
 
 // chunk c of a sub-block, as 8 code vectors of two row halves
-template <int NPARTS, int SCALE>
+template <int NPARTS, int SCALE, bool PAIRS = false>
 static FORK_INLINE void decode_chunk2(const uint8_t * sb, int c, __m256i Wc[8][2]) {
     if constexpr (NPARTS == P5) {
-        decode_chunk2_p5<SCALE>(sb, c, Wc);
+        decode_chunk2_p5<SCALE, PAIRS>(sb, c, Wc);
     } else if constexpr (NPARTS == U5) {
         decode_chunk2_u5<SCALE>(sb, c, Wc);
     } else {
@@ -3050,24 +3195,31 @@ static FORK_INLINE void store_rows2(float * out, __m256 h0, __m256 h1) {
 }
 
 // one group against one column (decode): each chunk's code vectors are used once, straight from the registers
-template <int NPARTS, int SCALE, bool ASK>
-static FORK_NOINLINE void group_dot1_2(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out, const read_order & order) {
+// ROWS_OF: see the AVX-512 group_dot1
+template <int NPARTS, int SCALE, bool ASK, ggml_type ROWS_OF = GGML_TYPE_COUNT>
+static FORK_NOINLINE void group_dot1_2(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out, const read_order & order, size_t rsz = 0) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
+    using rows = plain_rows<ROWS_OF>;
+    alignas(32) uint8_t copy[rows::SUBS*SB_BYTES + 4*64];
     __m256 acc[2] = { _mm256_setzero_ps(), _mm256_setzero_ps() };
     for (int64_t s = 0; s < nsub; s++) {
         const act_chunk * a = act + 4*s;
+        const uint8_t * sb = grp + s*SB_BYTES;
         lines_ahead<SB_BYTES, NPARTS == U5> ahead;
         if constexpr (ASK) {
-            ahead = { order, grp + s*SB_BYTES, 0, s };
+            ahead = { order, sb, 0, s };
+        }
+        if constexpr (ROWS_OF != GGML_TYPE_COUNT) {
+            sb = copy_of<ROWS_OF>(grp, rsz, s, SB_BYTES, copy);
         }
         __m256 D[2][2];
-        sub_scales2<SCALE>(grp + s*SB_BYTES, D);
+        sub_scales2<SCALE>(sb, D);
         __m256 fsum[1][2] = { { _mm256_setzero_ps(), _mm256_setzero_ps() } };
         ahead.ask();
         for (int c = 0; c < 4; c++) {
             __m256i Wc[8][2];
             ahead.template ask_part<4>(c);
-            decode_chunk2<NPARTS, SCALE>(grp + s*SB_BYTES, c, Wc);
+            decode_chunk2<NPARTS, SCALE, ROWS_OF != GGML_TYPE_COUNT>(sb, c, Wc);
             chunk_dot2<1, depth16(NPARTS)>(Wc, &a, c, fsum);
             if (c == 3 || (SCALE == SC_F16X2 && c == 1)) {
                 for (int h = 0; h < 2; h++) {
@@ -3102,15 +3254,15 @@ template <int G> static constexpr digit_tiles2<G> k_tiles2;
 
 // ng groups (gbytes apart) against nc columns; out[j] + g*ROWS are group g's 16 rows of column j (see the AVX-512
 // groups_dot_digits for the block order)
-template <int NPARTS, int SCALE>
+template <int NPARTS, int SCALE, bool PLAIN = false>
 static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out,
-                              const uint8_t * then = nullptr, bool ask = true) {
+                              const uint8_t * then = nullptr, bool ask = true, const next_rows & next = {}) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
 #if !defined(__AVXVNNI__)
     static_assert(depth16(NPARTS)*2*128*max_digits(NPARTS) < 32768, "a 16-bit sum of products fits");
 #endif
     if (nc == 1) {
-        const read_order order(grp, gbytes, ng, 1, nsub, SB_BYTES, then);
+        const read_order order(grp, gbytes, ng, 1, nsub, SB_BYTES, then, next);
         for (int64_t g = 0; g < ng; g++) {
             if (ask) {
                 group_dot1_2<NPARTS, SCALE, true>(grp + g*gbytes, nsub, act[0], out[0] + g*ROWS, order);
@@ -3128,7 +3280,7 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
     const int     ncb = (nc + COL_BLOCK - 1)/COL_BLOCK;
     for (int64_t ib = 0; ib < ngb; ib++) {
         const int64_t gb = ng*ib/ngb, ge = ng*(ib + 1)/ngb;
-        const read_order order(grp, gbytes, ng, ge - gb, nsub, SB_BYTES, then);
+        const read_order order(grp, gbytes, ng, ge - gb, nsub, SB_BYTES, then, next);
         for (int kb = 0; kb < ncb; kb++) {
             const int jb = (int) ((int64_t) nc*kb/ncb), je = (int) ((int64_t) nc*(kb + 1)/ncb);
             for (int64_t g = gb; g < ge; g++) {
@@ -3179,11 +3331,592 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
 #endif  // GGML_FORK_REPACK_512
 
 // ----------------------------------------------------------------------------------------------------------------------
+// 16 plain rows into a group, by vectors
+
+// whether the copies have a form of their own, which the kernels have to know (their PLAIN)
+#if defined(GGML_FORK_REPACK_NEON)
+static constexpr bool PLAIN_FORM = true;
+#else
+static constexpr bool PLAIN_FORM = false;
+#endif
+
+#if defined(GGML_FORK_REPACK_512) || defined(GGML_FORK_REPACK_AVX2)
+
+// A dword of each of the 16 rows, row r in lane r
+#if defined(GGML_FORK_REPACK_512)
+struct row_lanes { __m512i v; };  // a dword of each of the 16 rows
+
+// v[i], i < 4: dword i of the 16 bytes at p + r*stride
+static FORK_INLINE void rows_dwords(const uint8_t * p, size_t stride, row_lanes v[4]) {
+    __m512i z[4];
+    FORK_UNROLL
+    for (int i = 0; i < 4; i++) {
+        // rows i, i + 4, i + 8, i + 12
+        auto at = [&](int r) { return _mm_loadu_si128((const __m128i *) (p + r*stride)); };
+        z[i] = _mm512_castsi128_si512(at(i));
+        z[i] = _mm512_mask_broadcast_i32x4(z[i], 0x00F0, at(i + 4));
+        z[i] = _mm512_mask_broadcast_i32x4(z[i], 0x0F00, at(i + 8));
+        z[i] = _mm512_mask_broadcast_i32x4(z[i], 0xF000, at(i + 12));
+    }
+    const __m512i a = _mm512_unpacklo_epi32(z[0], z[1]), b = _mm512_unpackhi_epi32(z[0], z[1]);
+    const __m512i c = _mm512_unpacklo_epi32(z[2], z[3]), d = _mm512_unpackhi_epi32(z[2], z[3]);
+    v[0].v = _mm512_unpacklo_epi64(a, c);
+    v[1].v = _mm512_unpackhi_epi64(a, c);
+    v[2].v = _mm512_unpacklo_epi64(b, d);
+    v[3].v = _mm512_unpackhi_epi64(b, d);
+}
+static FORK_INLINE void store_dwords(uint8_t * p, row_lanes x) { _mm512_storeu_si512(p, x.v); }
+// the low words of the lanes to p, the high words to q
+static FORK_INLINE void store_words(uint8_t * p, uint8_t * q, row_lanes x) {
+    const __m512i by_lane = _mm512_shuffle_epi8(x.v, _mm512_broadcast_i32x4(_mm_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15)));
+    const __m512i w = _mm512_permutexvar_epi64(_mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7), by_lane);
+    _mm256_storeu_si256((__m256i *) p, _mm512_castsi512_si256(w));
+    _mm256_storeu_si256((__m256i *) q, _mm512_extracti64x4_epi64(w, 1));
+}
+static FORK_INLINE void store_low_words(uint8_t * p, row_lanes x)  { _mm256_storeu_si256((__m256i *) p, _mm512_cvtepi32_epi16(x.v)); }
+static FORK_INLINE void store_high_words(uint8_t * p, row_lanes x) { _mm256_storeu_si256((__m256i *) p, _mm512_cvtepi32_epi16(_mm512_srli_epi32(x.v, 16))); }
+// byte b of the lanes to p + b*step
+static FORK_INLINE void store_bytes(uint8_t * p, size_t step, row_lanes x) {
+    const __m512i by_lane = _mm512_shuffle_epi8(x.v, _mm512_broadcast_i32x4(_mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15)));
+    const __m512i w = _mm512_permutexvar_epi32(_mm512_setr_epi32(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15), by_lane);
+    _mm_storeu_si128((__m128i *) p,            _mm512_castsi512_si128(w));
+    _mm_storeu_si128((__m128i *) (p + step),   _mm512_extracti32x4_epi32(w, 1));
+    _mm_storeu_si128((__m128i *) (p + 2*step), _mm512_extracti32x4_epi32(w, 2));
+    _mm_storeu_si128((__m128i *) (p + 3*step), _mm512_extracti32x4_epi32(w, 3));
+}
+
+// The qh bytes of a part (qh[0] | qh[1] << 8, one part in each half of a lane) as the two chunk-major bytes of qh_lut. With
+// b = ceil(256 q / 81), (9 b) >> 8 is the number of the byte's first two trits, and 9 times what is left below gives the number of
+// the other two
+static FORK_INLINE row_lanes qh_chunks(row_lanes h) {
+    const prod t1 = mul_bytes(h.v, 9), t2 = mul_next(t1, 9);
+    const __m512i p02 = high_bytes(t1);  // chunks 0 and 2, in bytes 0 and 1 of a half
+    const __m512i p13 = high_bytes(t2);  // chunks 1 and 3
+    auto number = [&](__m128i digit) {
+        const __m512i T = _mm512_broadcast_i32x4(digit);
+        const __m512i q = _mm512_add_epi16(_mm512_maddubs_epi16(_mm512_shuffle_epi8(T, p02), _mm512_set1_epi16(3 << 8 | 27)),
+                                           _mm512_maddubs_epi16(_mm512_shuffle_epi8(T, p13), _mm512_set1_epi16(1 << 8 | 9)));
+        // ceil(256 q / 81) for q = 0 .. 80
+        return _mm512_srli_epi16(_mm512_mulhi_epu16(_mm512_add_epi16(_mm512_slli_epi16(q, 8), _mm512_set1_epi16(80)), _mm512_set1_epi16(25891)), 5);
+    };
+    const __m512i first  = number(_mm_setr_epi8(0, 0, 0, 1, 1, 1, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0));
+    const __m512i second = number(_mm_setr_epi8(0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0));
+    return { _mm512_or_si512(first, _mm512_slli_epi16(second, 8)) };
+}
+// (lo >> N) | (hi << (32 - N)) of the lanes
+template <int N>
+static FORK_INLINE row_lanes shift_in(row_lanes lo, row_lanes hi) { return { _mm512_or_si512(_mm512_srli_epi32(lo.v, N), _mm512_slli_epi32(hi.v, 32 - N)) }; }
+// the pair fields of a P5 chunk, pair j's three bits in bits 3j .. 3j + 2 of a row's lane: in bits 0 .. 2 of byte j
+static FORK_INLINE __m512i pair_bytes(__m512i f) {
+    const __m512i s01 = _mm512_ternarylogic_epi32(_mm512_set1_epi32(0x0000FF00), _mm512_slli_epi32(f, 5),  f, 0xCA);
+    const __m512i s23 = _mm512_ternarylogic_epi32(_mm512_set1_epi32((int) 0xFF000000), _mm512_slli_epi32(f, 15), _mm512_slli_epi32(f, 10), 0xCA);
+    return _mm512_ternarylogic_epi32(_mm512_set1_epi32((int) 0xFFFF0000), s23, s01, 0xCA);
+}
+// for decode_p5<PAIRS>
+static FORK_INLINE void store_pair_bytes(uint8_t * p, row_lanes f) {
+    _mm512_storeu_si512(p, _mm512_and_si512(_mm512_slli_epi32(pair_bytes(f.v), 2), _mm512_set1_epi8(7 << 2)));
+}
+// their three masks: bit k of pair j at bit p5_lane(r) + j of mask k
+static FORK_INLINE void store_pair_masks(uint8_t * p, row_lanes f) {
+    const __m512i x = pair_bytes(f.v);
+    FORK_UNROLL
+    for (int k = 0; k < 3; k++) {
+        const uint64_t m = _cvtmask64_u64(_mm512_test_epi8_mask(x, _mm512_set1_epi8((char) (1 << k))));
+        memcpy(p + 8*k, &m, 8);
+    }
+}
+#else
+struct row_lanes { __m256i lo, hi; };  // a dword of rows 0 .. 7 and of rows 8 .. 15
+
+static FORK_INLINE void rows_dwords(const uint8_t * p, size_t stride, row_lanes v[4]) {
+    __m256i o[2][4];
+    FORK_UNROLL
+    for (int h = 0; h < 2; h++) {
+        __m256i z[4];
+        FORK_UNROLL
+        for (int i = 0; i < 4; i++) {
+            const uint8_t * q = p + (8*h + i)*stride;  // rows i and i + 4 of the eight
+            z[i] = _mm256_loadu2_m128i((const __m128i *) (q + 4*stride), (const __m128i *) q);
+        }
+        const __m256i a = _mm256_unpacklo_epi32(z[0], z[1]), b = _mm256_unpackhi_epi32(z[0], z[1]);
+        const __m256i c = _mm256_unpacklo_epi32(z[2], z[3]), d = _mm256_unpackhi_epi32(z[2], z[3]);
+        o[h][0] = _mm256_unpacklo_epi64(a, c);
+        o[h][1] = _mm256_unpackhi_epi64(a, c);
+        o[h][2] = _mm256_unpacklo_epi64(b, d);
+        o[h][3] = _mm256_unpackhi_epi64(b, d);
+    }
+    FORK_UNROLL
+    for (int i = 0; i < 4; i++) {
+        v[i] = { o[0][i], o[1][i] };
+    }
+}
+static FORK_INLINE void store_dwords(uint8_t * p, row_lanes x) {
+    _mm256_storeu_si256((__m256i *) p, x.lo);
+    _mm256_storeu_si256((__m256i *) (p + 32), x.hi);
+}
+static FORK_INLINE void store_words(uint8_t * p, uint8_t * q, row_lanes x) {
+    const __m256i ix = _mm256_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15, 0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15);
+    const __m256i a = _mm256_shuffle_epi8(x.lo, ix), b = _mm256_shuffle_epi8(x.hi, ix);
+    // quads: rows 0-3 and 4-7 | 8-11 and 12-15
+    _mm256_storeu_si256((__m256i *) p, _mm256_permute4x64_epi64(_mm256_unpacklo_epi64(a, b), 0xD8));
+    _mm256_storeu_si256((__m256i *) q, _mm256_permute4x64_epi64(_mm256_unpackhi_epi64(a, b), 0xD8));
+}
+static FORK_INLINE void store_low_words(uint8_t * p, row_lanes x) {
+    const __m256i m = _mm256_set1_epi32(0xFFFF);
+    _mm256_storeu_si256((__m256i *) p, _mm256_permute4x64_epi64(_mm256_packus_epi32(_mm256_and_si256(x.lo, m), _mm256_and_si256(x.hi, m)), 0xD8));
+}
+static FORK_INLINE void store_high_words(uint8_t * p, row_lanes x) {
+    _mm256_storeu_si256((__m256i *) p, _mm256_permute4x64_epi64(_mm256_packus_epi32(_mm256_srli_epi32(x.lo, 16), _mm256_srli_epi32(x.hi, 16)), 0xD8));
+}
+static FORK_INLINE void store_bytes(uint8_t * p, size_t step, row_lanes x) {
+    const __m256i ix = _mm256_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+    const __m256i a = _mm256_shuffle_epi8(x.lo, ix), b = _mm256_shuffle_epi8(x.hi, ix);
+    // dwords: byte 0 of rows 0-3, byte 1, 2, 3 | the same of rows 4-7
+    const __m256i t0 = _mm256_unpacklo_epi32(a, b), t1 = _mm256_unpackhi_epi32(a, b);  // (byte 0: rows 0-3, 8-11; byte 1: ..) | (4-7, 12-15; ..)
+    const __m256i u0 = _mm256_permute4x64_epi64(t0, 0xD8), u1 = _mm256_permute4x64_epi64(t1, 0xD8);  // byte 0 whole, byte 1 whole
+    const __m256i order = _mm256_setr_epi8(0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15, 0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15);
+    const __m256i w0 = _mm256_shuffle_epi8(u0, order), w1 = _mm256_shuffle_epi8(u1, order);
+    _mm_storeu_si128((__m128i *) p,            _mm256_castsi256_si128(w0));
+    _mm_storeu_si128((__m128i *) (p + step),   _mm256_extracti128_si256(w0, 1));
+    _mm_storeu_si128((__m128i *) (p + 2*step), _mm256_castsi256_si128(w1));
+    _mm_storeu_si128((__m128i *) (p + 3*step), _mm256_extracti128_si256(w1, 1));
+}
+static FORK_INLINE __m256i qh_chunks_half(__m256i h) {
+    const prod2 t1 = mul_bytes2(h, 9), t2 = mul_next2(t1, 9);
+    const __m256i p02 = high_bytes2(t1), p13 = high_bytes2(t2);
+    auto number = [&](__m128i digit) {
+        const __m256i T = _mm256_broadcastsi128_si256(digit);
+        const __m256i q = _mm256_add_epi16(_mm256_maddubs_epi16(_mm256_shuffle_epi8(T, p02), _mm256_set1_epi16(3 << 8 | 27)),
+                                           _mm256_maddubs_epi16(_mm256_shuffle_epi8(T, p13), _mm256_set1_epi16(1 << 8 | 9)));
+        return _mm256_srli_epi16(_mm256_mulhi_epu16(_mm256_add_epi16(_mm256_slli_epi16(q, 8), _mm256_set1_epi16(80)), _mm256_set1_epi16(25891)), 5);
+    };
+    const __m256i first  = number(_mm_setr_epi8(0, 0, 0, 1, 1, 1, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0));
+    const __m256i second = number(_mm_setr_epi8(0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0));
+    return _mm256_or_si256(first, _mm256_slli_epi16(second, 8));
+}
+static FORK_INLINE row_lanes qh_chunks(row_lanes h) { return { qh_chunks_half(h.lo), qh_chunks_half(h.hi) }; }
+template <int N>
+static FORK_INLINE row_lanes shift_in(row_lanes lo, row_lanes hi) {
+    return { _mm256_or_si256(_mm256_srli_epi32(lo.lo, N), _mm256_slli_epi32(hi.lo, 32 - N)), _mm256_or_si256(_mm256_srli_epi32(lo.hi, N), _mm256_slli_epi32(hi.hi, 32 - N)) };
+}
+static FORK_INLINE __m256i pair_bytes_half(__m256i f) {
+    const __m256i even = _mm256_set1_epi16(0x00FF);
+    const __m256i s01 = _mm256_or_si256(_mm256_and_si256(f, even), _mm256_andnot_si256(even, _mm256_slli_epi32(f, 5)));
+    const __m256i s23 = _mm256_or_si256(_mm256_and_si256(_mm256_slli_epi32(f, 10), even), _mm256_andnot_si256(even, _mm256_slli_epi32(f, 15)));
+    // the upper words of the lanes from s23: there 10 and 15 bits put pairs 2 and 3
+    return _mm256_blend_epi16(s01, s23, 0xAA);
+}
+// for p5_pairs2
+static FORK_INLINE void store_pair_bytes(uint8_t * p, row_lanes f) {
+    const __m256i m = _mm256_set1_epi8((char) (7 << 5));
+    const __m256i a = _mm256_and_si256(_mm256_slli_epi32(pair_bytes_half(f.lo), 5), m), b = _mm256_and_si256(_mm256_slli_epi32(pair_bytes_half(f.hi), 5), m);
+    _mm256_storeu_si256((__m256i *) p,        _mm256_permute2x128_si256(a, b, 0x20));
+    _mm256_storeu_si256((__m256i *) (p + 32), _mm256_permute2x128_si256(a, b, 0x31));
+}
+static FORK_INLINE void store_pair_masks(uint8_t * p, row_lanes f) {
+    const __m256i a = pair_bytes_half(f.lo), b = pair_bytes_half(f.hi);
+    // the row halves of p5_lane
+    const __m256i h0 = _mm256_permute2x128_si256(a, b, 0x20), h1 = _mm256_permute2x128_si256(a, b, 0x31);
+    FORK_UNROLL
+    for (int k = 0; k < 3; k++) {
+        const int32_t m0 = _mm256_movemask_epi8(_mm256_slli_epi16(h0, 7 - k)), m1 = _mm256_movemask_epi8(_mm256_slli_epi16(h1, 7 - k));
+        memcpy(p + 8*k,     &m0, 4);
+        memcpy(p + 8*k + 4, &m1, 4);
+    }
+}
+#endif
+
+// The 24 qs bytes of a base-3 part, dwords q[0 .. 5]
+static FORK_INLINE void store_part_qs(uint8_t * pd, const row_lanes * q) {
+    FORK_UNROLL
+    for (int c = 0; c < 4; c++) {
+        store_dwords(pd + 32 + 96*c, q[c]);
+    }
+    store_words(pd + 32 + 64,        pd + 32 + 96 + 64,   q[4]);
+    store_words(pd + 32 + 2*96 + 64, pd + 32 + 3*96 + 64, q[5]);
+}
+
+// N dwords (a multiple of 4) of the rows from byte p on
+template <int N>
+static FORK_INLINE void rows_dwords_n(const uint8_t * p, size_t stride, row_lanes * v) {
+    FORK_UNROLL
+    for (int i = 0; i < N/4; i++) {
+        rows_dwords(p + 16*i, stride, v + 4*i);
+    }
+}
+
+template <> struct plain_rows<GGML_TYPE_T3_2> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 4;
+    static constexpr size_t BYTES = sizeof(block_t3_2);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        constexpr size_t SB = ROWS + PART_BYTES;
+        row_lanes v[28];
+        rows_dwords_n<24>(p, rsz, v);
+        rows_dwords(p + BYTES - 16, rsz, v + 24);  // dwords 23 .. 26
+        store_bytes(sb, SB, v[0]);
+        const row_lanes h01 = qh_chunks(v[1]), h23 = qh_chunks(v[2]);
+        store_words(sb + ROWS,        sb + ROWS + SB,   h01);
+        store_words(sb + ROWS + 2*SB, sb + ROWS + 3*SB, h23);
+        v[24] = v[25];  // dwords 24, 25, 26
+        v[25] = v[26];
+        v[26] = v[27];
+        FORK_UNROLL
+        for (int s = 0; s < 4; s++) {
+            store_part_qs(sb + ROWS + s*SB, v + 3 + 6*s);
+        }
+    }
+};
+
+template <> struct plain_rows<GGML_TYPE_T3_3> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 1;
+    static constexpr size_t BYTES = sizeof(block_t3_3);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        row_lanes v[8];
+        rows_dwords(p, rsz, v);           // d[0], d[1] | qh, qs[0 .. 1] | qs[2 .. 5] | qs[6 .. 9]
+        rows_dwords(p + 14, rsz, v + 4);  // qs[8 .. 23]
+        store_words(sb, sb + 2*ROWS, v[0]);
+        store_low_words(sb + 4*ROWS, qh_chunks(v[1]));
+        const row_lanes qs[6] = { shift_in<16>(v[1], v[2]), shift_in<16>(v[2], v[3]), v[4], v[5], v[6], v[7] };
+        store_part_qs(sb + 4*ROWS, qs);
+    }
+};
+
+template <> struct plain_rows<GGML_TYPE_U27_1> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 1;
+    static constexpr size_t BYTES = sizeof(block_u27_1);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        row_lanes v[20];
+        rows_dwords_n<20>(p, rsz, v);
+        uint8_t * pd = sb + 2*ROWS;
+        store_low_words(sb, v[0]);
+        store_high_words(pd, qh_chunks(v[0]));
+        store_words(pd + PART_BYTES, pd + 2*PART_BYTES, qh_chunks(v[13]));
+        store_part_qs(pd,                v + 1);
+        store_part_qs(pd + PART_BYTES,   v + 7);
+        store_part_qs(pd + 2*PART_BYTES, v + 14);
+    }
+};
+
+template <> struct plain_rows<GGML_TYPE_U81_1> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 1;
+    static constexpr size_t BYTES = sizeof(block_u81_1);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        row_lanes v[28];
+        rows_dwords_n<24>(p, rsz, v);
+        rows_dwords(p + BYTES - 16, rsz, v + 24);  // dwords 23 .. 26
+        uint8_t * pd = sb + 2*ROWS;
+        store_low_words(sb, v[0]);
+        store_high_words(pd, qh_chunks(v[0]));
+        store_words(pd + PART_BYTES, pd + 2*PART_BYTES, qh_chunks(v[13]));
+        store_low_words(pd + 3*PART_BYTES, qh_chunks(v[27]));
+        store_part_qs(pd,                v + 1);
+        store_part_qs(pd + PART_BYTES,   v + 7);
+        store_part_qs(pd + 2*PART_BYTES, v + 14);
+        const row_lanes qs[6] = { v[20], v[21], v[22], v[23], v[25], v[26] };
+        store_part_qs(pd + 3*PART_BYTES, qs);
+        memset(pd + 4*PART_BYTES, 0, 2*ROWS);
+    }
+};
+
+template <> struct plain_rows<GGML_TYPE_P5_1> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 1;
+    static constexpr size_t BYTES = sizeof(block_p5_1);
+    // PAIRS: the pair fields as bytes behind the sub-block, in the place of the masks (decode_p5)
+    template <bool PAIRS = false>
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        row_lanes v[12];
+        rows_dwords_n<8>(p, rsz, v);
+        rows_dwords(p + BYTES - 16, rsz, v + 8);  // dwords 6 .. 9
+        store_high_words(sb, v[11]);
+        uint8_t * pd = sb + 2*ROWS;
+        FORK_UNROLL
+        for (int c = 0; c < 4; c++) {
+            store_dwords(pd + P5_CHUNK*c,      v[2*c]);
+            store_dwords(pd + P5_CHUNK*c + 64, v[2*c + 1]);
+        }
+        // the 48 bits of the pair field, 12 a chunk
+        const row_lanes h0 = v[10], h1 = v[11];
+        const row_lanes f[4] = { h0, shift_in<12>(h0, h1), shift_in<24>(h0, h1), shift_in<4>(h1, h1) };
+        FORK_UNROLL
+        for (int c = 0; c < 4; c++) {
+            if constexpr (PAIRS) {
+                store_pair_bytes(pd + P5_PART_BYTES + 64*c, f[c]);
+            } else {
+                store_pair_masks(pd + 128 + P5_CHUNK*c, f[c]);
+            }
+        }
+    }
+};
+
+#elif defined(GGML_FORK_REPACK_NEON)
+
+// NEON: a copy keeps the qh bytes as the rows have them, and of the five-level type a row's pair field. The decoders take them
+// like that (PLAIN), which costs them a few operations a sub-block; the repack brings them into the group's form (repacked_form)
+
+// halfword i of the 8 bytes at p + r*rsz of 8 rows in v[i]
+FORK_TILE_FN void rows_halves(const uint8_t * p, size_t rsz, uint8x16_t v[4]) {
+    const auto two = [&](int r) FORK_INLINE {
+        return zip1_u16(vcombine_u8(vld1_u8(p + r*rsz), vdup_n_u8(0)), vcombine_u8(vld1_u8(p + (r + 1)*rsz), vdup_n_u8(0)));
+    };
+    const uint8x16_t a = two(0), b = two(2), c = two(4), d = two(6);
+    const uint64x2_t e = vreinterpretq_u64_u8(zip1_u32(a, b)), f = vreinterpretq_u64_u8(zip2_u32(a, b));
+    const uint64x2_t g = vreinterpretq_u64_u8(zip1_u32(c, d)), h = vreinterpretq_u64_u8(zip2_u32(c, d));
+    v[0] = vreinterpretq_u8_u64(vzip1q_u64(e, g));
+    v[1] = vreinterpretq_u8_u64(vzip2q_u64(e, g));
+    v[2] = vreinterpretq_u8_u64(vzip1q_u64(f, h));
+    v[3] = vreinterpretq_u8_u64(vzip2q_u64(f, h));
+}
+// dword i of the 16 bytes at p + r*rsz of 4 rows in v[i]
+FORK_TILE_FN void rows_dwords(const uint8_t * p, size_t rsz, uint8x16_t v[4]) {
+    const uint8x16_t r0 = vld1q_u8(p), r1 = vld1q_u8(p + rsz), r2 = vld1q_u8(p + 2*rsz), r3 = vld1q_u8(p + 3*rsz);
+    const uint8x16_t a = zip1_u32(r0, r2), b = zip2_u32(r0, r2), c = zip1_u32(r1, r3), d = zip2_u32(r1, r3);
+    v[0] = zip1_u32(a, c);
+    v[1] = zip2_u32(a, c);
+    v[2] = zip1_u32(b, d);
+    v[3] = zip2_u32(b, d);
+}
+// The 24 qs bytes at qs of 16 rows into the base-3 part at pd. Eight rows at a time: their code vectors go out in pairs
+FORK_TILE_FN void pack_qs(const uint8_t * qs, size_t rsz, uint8_t * pd) {
+    unrolled<2>([&](auto half) FORK_INLINE {
+        constexpr int h = decltype(half)::value;
+        const uint8_t * p = qs + 8*h*rsz;
+        uint8x16_t a[4], b[4], w[4];
+        rows_dwords(p,         rsz, a);
+        rows_dwords(p + 4*rsz, rsz, b);
+        unrolled<4>([&](auto chunk) FORK_INLINE {
+            constexpr int c = decltype(chunk)::value;
+            store_two((uint8x16_t *) (pd + 32 + 96*c + 32*h), a[c], b[c]);
+        });
+        rows_halves(p + 16, rsz, w);
+        unrolled<4>([&](auto chunk) FORK_INLINE {
+            constexpr int c = decltype(chunk)::value;
+            vst1q_u8(pd + 32 + 96*c + 64 + 16*h, w[c]);
+        });
+    });
+}
+
+template <> struct plain_rows<GGML_TYPE_T3_2> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 4;
+    static constexpr size_t BYTES = sizeof(block_t3_2);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        constexpr size_t SB = ROWS + PART_BYTES;
+        uint8x16_t k[2][2];
+        unrolled<2>([&](auto half) FORK_INLINE {
+            constexpr int h = decltype(half)::value;
+            uint8x16_t v[4], w[4];
+            rows_halves(p + 8*h*rsz,     rsz, v);  // k[0 .. 1], k[2 .. 3], qh[0], qh[1]
+            rows_halves(p + 8*h*rsz + 8, rsz, w);  // qh[2], qh[3]
+            k[0][h] = v[0];
+            k[1][h] = v[1];
+            vst1q_u8(sb + ROWS + 16*h,        v[2]);
+            vst1q_u8(sb + ROWS + 16*h + SB,   v[3]);
+            vst1q_u8(sb + ROWS + 16*h + 2*SB, w[0]);
+            vst1q_u8(sb + ROWS + 16*h + 3*SB, w[1]);
+        });
+        vst1q_u8(sb,        vuzp1q_u8(k[0][0], k[0][1]));
+        vst1q_u8(sb + SB,   vuzp2q_u8(k[0][0], k[0][1]));
+        vst1q_u8(sb + 2*SB, vuzp1q_u8(k[1][0], k[1][1]));
+        vst1q_u8(sb + 3*SB, vuzp2q_u8(k[1][0], k[1][1]));
+        for (int s = 0; s < 4; s++) {
+            pack_qs(p + offsetof(block_t3_2, qs) + 24*s, rsz, sb + s*SB + ROWS);
+        }
+    }
+};
+
+template <> struct plain_rows<GGML_TYPE_T3_3> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 1;
+    static constexpr size_t BYTES = sizeof(block_t3_3);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        unrolled<2>([&](auto half) FORK_INLINE {
+            constexpr int h = decltype(half)::value;
+            uint8x16_t v[4];
+            rows_halves(p + 8*h*rsz, rsz, v);  // d[0], d[1], qh
+            vst1q_u8(sb + 16*h,          v[0]);
+            vst1q_u8(sb + 16*h + 2*ROWS, v[1]);
+            vst1q_u8(sb + 16*h + 4*ROWS, v[2]);
+        });
+        pack_qs(p + offsetof(block_t3_3, qs), rsz, sb + 4*ROWS);
+    }
+};
+
+template <> struct plain_rows<GGML_TYPE_U27_1> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 1;
+    static constexpr size_t BYTES = sizeof(block_u27_1);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        uint8_t * pd = sb + 2*ROWS;
+        unrolled<2>([&](auto half) FORK_INLINE {
+            constexpr int h = decltype(half)::value;
+            uint8x16_t v[4], w[4];
+            rows_halves(p + 8*h*rsz,                              rsz, v);  // d, qha
+            rows_halves(p + 8*h*rsz + offsetof(block_u27_1, qhb), rsz, w);  // qhb, qhc
+            vst1q_u8(sb + 16*h, v[0]);
+            vst1q_u8(pd + 16*h, v[1]);
+            vst1q_u8(pd + 16*h + PART_BYTES,   w[0]);
+            vst1q_u8(pd + 16*h + 2*PART_BYTES, w[1]);
+        });
+        pack_qs(p + offsetof(block_u27_1, qsa), rsz, pd);
+        pack_qs(p + offsetof(block_u27_1, qsb), rsz, pd + PART_BYTES);
+        pack_qs(p + offsetof(block_u27_1, qsc), rsz, pd + 2*PART_BYTES);
+    }
+};
+
+template <> struct plain_rows<GGML_TYPE_U81_1> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 1;
+    static constexpr size_t BYTES = sizeof(block_u81_1);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        uint8_t * pd = sb + 2*ROWS;
+        unrolled<2>([&](auto half) FORK_INLINE {
+            constexpr int h = decltype(half)::value;
+            uint8x16_t v[4], w[4], x[4];
+            rows_halves(p + 8*h*rsz,                              rsz, v);  // d, qha
+            rows_halves(p + 8*h*rsz + offsetof(block_u81_1, qhb), rsz, w);  // qhb, qhc
+            rows_halves(p + 8*h*rsz + BYTES - 8,                  rsz, x);  // the last four: qhe, pad
+            vst1q_u8(sb + 16*h, v[0]);
+            vst1q_u8(pd + 16*h, v[1]);
+            vst1q_u8(pd + 16*h + PART_BYTES,   w[0]);
+            vst1q_u8(pd + 16*h + 2*PART_BYTES, w[1]);
+            vst1q_u8(pd + 16*h + 3*PART_BYTES, x[2]);
+        });
+        pack_qs(p + offsetof(block_u81_1, qsa), rsz, pd);
+        pack_qs(p + offsetof(block_u81_1, qsb), rsz, pd + PART_BYTES);
+        pack_qs(p + offsetof(block_u81_1, qsc), rsz, pd + 2*PART_BYTES);
+        pack_qs(p + offsetof(block_u81_1, qse), rsz, pd + 3*PART_BYTES);
+    }
+};
+
+template <> struct plain_rows<GGML_TYPE_P5_1> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 1;
+    static constexpr size_t BYTES = sizeof(block_p5_1);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        uint8_t * pd = sb + 2*ROWS;
+        unrolled<2>([&](auto half) FORK_INLINE {
+            constexpr int h = decltype(half)::value;
+            const uint8_t * q = p + 8*h*rsz;
+            // the A and B words of chunks 0 and 1, then of 2 and 3
+            unrolled<2>([&](auto two) FORK_INLINE {
+                constexpr int t = decltype(two)::value;
+                uint8x16_t a[4], b[4];
+                rows_dwords(q + 16*t,         rsz, a);
+                rows_dwords(q + 16*t + 4*rsz, rsz, b);
+                unrolled<4>([&](auto word) FORK_INLINE {
+                    constexpr int i = decltype(word)::value;
+                    store_two((uint8x16_t *) (pd + P5_CHUNK*(2*t + i/2) + 64*(i % 2) + 32*h), a[i], b[i]);
+                });
+            });
+            // the pair field in three halfwords, and the scale
+            uint8x16_t v[4];
+            rows_halves(q + 32, rsz, v);
+            vst1q_u8(pd + P5_CHUNK*2*h + 128,                  zip1_u16(v[0], v[1]));
+            vst1q_u8(pd + P5_CHUNK*(2*h + 1) + 128,            zip2_u16(v[0], v[1]));
+            vst1_u8 (pd + P5_CHUNK*2*h + 128 + 16,             vget_low_u8(v[2]));
+            vst1_u8 (pd + P5_CHUNK*(2*h + 1) + 128 + 16,       vget_high_u8(v[2]));
+            vst1q_u8(sb + 16*h, v[3]);
+        });
+    }
+};
+static_assert(offsetof(block_p5_1, d) == 38, "the pair field's 6 bytes and the scale end a block");
+
+// Two qh bytes of each of 8 rows as the two chunk-major bytes of qh_lut
+static inline uint8x16_t qh_chunks(uint8x16_t x) {
+    // the numbers of a byte's digits 0, 1 and of its digits 2, 3
+    const uint8x16_t m9 = mul_u8<MUL_9>();
+    const uint8x16_t n01 = trits2_neon(x, m9), n23 = trits2_neon(vmulq_u8(x, m9), m9);
+    const auto number = [&](int digit) {
+        const uint8x16_t t  = vld1q_u8(k_trits[0].d2[digit]);
+        const uint16x8_t ab = vreinterpretq_u16_u8(vmlaq_u8(vqtbl1q_u8(t, n23), vqtbl1q_u8(t, n01), mul_u8<MUL_3>()));
+        const uint16x8_t q  = vmlaq_n_u16(vshrq_n_u16(ab, 8), vandq_u16(ab, vdupq_n_u16(0xFF)), 9);
+        // ceil(256 q / 81) for q = 0 .. 80
+        return vshrq_n_u16(vmlaq_n_u16(vdupq_n_u16(255), q, 809), 8);
+    };
+    return vreinterpretq_u8_u16(vsliq_n_u16(number(0), number(1), 8));
+}
+// the pair field of 16 rows as the three masks of each chunk, in their place
+static void p5_field_masks(uint8_t * pd) {
+    static const uint8_t k_bits[16] = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
+    const uint8x16_t bits = vld1q_u8(k_bits);
+    uint8x16_t x[4][4];
+    for (int c = 0; c < 4; c++) {
+        for (int k = 0; k < 4; k++) {
+            x[c][k] = p5_field_bits(pd, c, k);
+        }
+    }
+    for (int c = 0; c < 4; c++) {
+        for (int m = 0; m < 3; m++) {
+            uint8x16_t t[4];
+            for (int k = 0; k < 4; k++) {
+                t[k] = vandq_u8(vtstq_u8(x[c][k], byte_mask(5 + m)), bits);
+            }
+            const uint8x16_t a = vpaddq_u8(vpaddq_u8(t[0], t[1]), vpaddq_u8(t[2], t[3]));
+            vst1_u8(pd + P5_CHUNK*c + 128 + 8*m, vget_low_u8(vpaddq_u8(a, a)));
+        }
+    }
+}
+// nsub sub-blocks of copied rows into the group's form
+static void repacked_form(const type_desc & td, int64_t nsub, uint8_t * grp) {
+    const size_t sc_bytes = scale_bytes(td.scale), sb_bytes = sc_bytes + part_bytes(td.nparts) + pad_bytes(td.nparts);
+    for (int64_t s = 0; s < nsub; s++) {
+        uint8_t * pd = grp + s*sb_bytes + sc_bytes;
+        if (td.nparts == P5) {
+            p5_field_masks(pd);
+            continue;
+        }
+        for (int p = 0; p < td.nparts; p++) {
+            for (int h = 0; h < 2; h++) {
+                vst1q_u8(pd + p*PART_BYTES + 16*h, qh_chunks(vld1q_u8(pd + p*PART_BYTES + 16*h)));
+            }
+        }
+        memset(pd + part_bytes(td.nparts), 0, pad_bytes(td.nparts));
+    }
+}
+
+#endif
+
+// nsub sub-blocks of 16 rows, one after the other
+template <ggml_type TYPE>
+static void pack_rows(const uint8_t * row0, size_t rsz, int64_t nsub, size_t sb_bytes, uint8_t * grp) {
+    using plain = plain_rows<TYPE>;
+    for (int64_t s = 0; s < nsub; s += plain::SUBS) {
+        plain::pack(row0 + s/plain::SUBS*plain::BYTES, rsz, grp + s*sb_bytes);
+    }
+}
+
+static bool pack_group(const type_desc & td, const uint8_t * row0, size_t rsz, int64_t nsub, uint8_t * grp) {
+    const size_t sb_bytes = scale_bytes(td.scale) + part_bytes(td.nparts) + pad_bytes(td.nparts);
+    auto pack = [&](auto type, int nparts) {
+        constexpr ggml_type TYPE = decltype(type)::value;
+        if constexpr (plain_rows<TYPE>::HAS) {
+            // a U27_1 that is repacked into U27_2's groups is no copy of its rows
+            if (td.type == TYPE && td.nparts == nparts) {
+                pack_rows<TYPE>(row0, rsz, nsub, sb_bytes, grp);
+#if defined(GGML_FORK_REPACK_NEON)
+                repacked_form(td, nsub, grp);
+#endif
+                return true;
+            }
+        }
+        return false;
+    };
+    return pack(std::integral_constant<ggml_type, GGML_TYPE_T3_2>(), 1) || pack(std::integral_constant<ggml_type, GGML_TYPE_T3_3>(), 1) ||
+           pack(std::integral_constant<ggml_type, GGML_TYPE_U27_1>(), 3) || pack(std::integral_constant<ggml_type, GGML_TYPE_U81_1>(), 4) ||
+           pack(std::integral_constant<ggml_type, GGML_TYPE_P5_1>(), P5);
+}
+
+// ----------------------------------------------------------------------------------------------------------------------
 
 // one group against nc columns: out[j] are its 16 rows of column j
-template <int NPARTS, int SCALE>
+template <int NPARTS, int SCALE, bool PLAIN = false>
 static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chunk * const * act, float * const * out) {
-    groups_dot_digits<NPARTS, SCALE>(nc, 1, grp, 0, nsub, act, out);
+    groups_dot_digits<NPARTS, SCALE, PLAIN>(nc, 1, grp, 0, nsub, act, out);
 }
 
 // How the threads divide the groups of a product (those of all its matrices, one matrix after the other) and its columns.
@@ -3217,12 +3950,121 @@ struct division {
     }
 };
 
-template <int NPARTS, int SCALE>
+// Products with repacked weights or, with the TYPE of its rows, with a plain one: there each thread copies the 16 rows of a group
+// into a scratch, as the repack would have stored them, before it computes with them. A copy costs about a third of one column's
+// product, and the thread asks for the next rows in the meantime
+template <int NPARTS, int SCALE, ggml_type TYPE = GGML_TYPE_COUNT>
 class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
+    static constexpr bool   PLAIN    = TYPE != GGML_TYPE_COUNT;
+    static constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     const type_desc td;
 
   public:
     explicit tensor_traits(ggml_type type) : td{type, NPARTS, SCALE} {}
+
+    // groups that a thread copies at a time for nc columns: one for a single column; else as many as the kernels take turns on, if
+    // they fit in 256 KB
+    static int64_t copied_groups(int64_t nc, size_t gbytes) {
+        return nc == 1 ? 1 : std::max<int64_t>(1, std::min<int64_t>(GROUP_BLOCK, 256*1024/gbytes));
+    }
+    // a thread's scratch: the copies, or one and the rows of a last group that is not whole
+    static size_t scratch_size(int64_t K) {
+        const size_t gbytes = K/SUB*SB_BYTES;
+        return PLAIN ? GGML_PAD(std::max<int64_t>(2, copied_groups(2, gbytes))*gbytes, 64) : 0;
+    }
+
+    // ng whole groups of the weight at w against nc columns. then: the groups that the thread goes on with (null: not known)
+    static void groups_dot(int nc, int64_t ng, const uint8_t * w, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out,
+                           const uint8_t * then, bool ask, uint8_t * scratch) {
+        if constexpr (PLAIN) {
+            const size_t  rsz = gbytes/ROWS, copy = nsub*SB_BYTES;
+#if defined(GGML_FORK_REPACK_512) || defined(GGML_FORK_REPACK_AVX2)
+            if (nc == 1) {
+                for (int64_t g = 0; g < ng; g++) {
+                    const uint8_t * rows = w + g*gbytes;
+                    size_t          each = rsz;
+                    // the rows that come next, if they are known
+                    const uint8_t * p = g + 1 < ng ? w + (g + 1)*gbytes : then;
+                    const read_order order(w, gbytes, ng, 1, nsub, SB_BYTES, nullptr, { p, p != nullptr ? p + gbytes : nullptr });
+#if defined(GGML_FORK_REPACK_512)
+                    auto * dot = p != nullptr ? group_dot1<NPARTS, SCALE, true, TYPE> : group_dot1<NPARTS, SCALE, false, TYPE>;
+                    if (rows_in_order()) {
+                        each = nsub/plain_rows<TYPE>::SUBS*plain_rows<TYPE>::BYTES;
+                        for (int r = 0; r < ROWS; r++) {
+                            memcpy(scratch + r*each, rows + r*rsz, each);
+                        }
+                        rows = scratch;
+                        if (p != nullptr) {
+                            dot = group_dot1<NPARTS, SCALE, true, TYPE, true>;
+                        }
+                    }
+#else
+                    auto * dot = p != nullptr ? group_dot1_2<NPARTS, SCALE, true, TYPE> : group_dot1_2<NPARTS, SCALE, false, TYPE>;
+#endif
+                    dot(rows, nsub, act[0], out[0] + g*ROWS, order, each);
+                }
+                return;
+            }
+#endif
+            const int64_t GB  = copied_groups(nc, copy);
+            float * o[COL_BLOCK];
+            std::vector<float *> more;
+            float ** outs = o;
+            if (nc > COL_BLOCK) {
+                more.resize(nc);
+                outs = more.data();
+            }
+            for (int64_t g = 0, n; g < ng; g += n) {
+                n = std::min(GB, ng - g);
+                for (int64_t i = 0; i < n; i++) {
+                    pack_rows<TYPE>(w + (g + i)*gbytes, rsz, nsub, SB_BYTES, scratch + i*copy);
+                }
+                for (int j = 0; j < nc; j++) {
+                    outs[j] = out[j] + g*ROWS;
+                }
+                const uint8_t * p = g + n < ng ? w + (g + n)*gbytes : then;
+                const int64_t   m = g + n < ng ? std::min(GB, ng - g - n) : 1;
+                next_rows next;
+                if (p != nullptr) {
+                    next = { p, p + m*gbytes };
+                }
+                groups_dot_digits<NPARTS, SCALE, PLAIN_FORM>(nc, n, scratch, copy, nsub, act, outs, nullptr, next.p != nullptr, next);
+            }
+        } else {
+            GGML_UNUSED(scratch);
+            groups_dot_digits<NPARTS, SCALE>(nc, ng, w, gbytes, nsub, act, out, then, ask);
+        }
+    }
+
+    // the last group of a weight, number g, of nrow < 16 rows: a repacked one is whole, padded with zero rows. Plain rows take the
+    // ones before them to make it whole, since a row has the same result in every place of a group; only a weight of less than 16
+    // rows needs a copy with zero rows
+    static void last_group_dot(int nc, int64_t g, int64_t nrow, const uint8_t * w, size_t gbytes, int64_t nsub, const act_chunk * const * act,
+                               float * const * out, uint8_t * scratch) {
+        if constexpr (PLAIN) {
+            if (g > 0) {
+                groups_dot(nc, 1, w - (ROWS - nrow)*(gbytes/ROWS), gbytes, nsub, act, out, nullptr, false, scratch);
+                for (int j = 0; j < nc; j++) {
+                    memmove(out[j], out[j] + ROWS - nrow, nrow*sizeof(float));
+                }
+                return;
+            }
+            const size_t rsz = nsub/plain_rows<TYPE>::SUBS*plain_rows<TYPE>::BYTES;
+            uint8_t * rows = scratch + nsub*SB_BYTES;
+            for (int64_t r = 0; r < nrow; r++) {
+                memcpy(rows + r*rsz, w + r*(gbytes/ROWS), rsz);
+            }
+            memset(rows + nrow*rsz, 0, (ROWS - nrow)*rsz);
+            pack_rows<TYPE>(rows, rsz, nsub, SB_BYTES, scratch);
+            w = scratch;
+        } else {
+            GGML_UNUSED(g);
+            GGML_UNUSED(nrow);
+            GGML_UNUSED(gbytes);
+            GGML_UNUSED(scratch);
+        }
+        group_dot_n<NPARTS, SCALE, PLAIN && PLAIN_FORM>(nc, w, nsub, act, out);
+    }
 
     static size_t act_row_size(int64_t K) { return (size_t) act_stride(K)*sizeof(act_chunk); }
 
@@ -3283,6 +4125,9 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
     // from one 16-row group of a repacked weight to the next: 16 of the rows of the weight a view comes from (a column
     // prefix keeps the whole rows)
     static size_t group_bytes(const ggml_tensor * w) {
+        if constexpr (PLAIN) {
+            return ROWS*w->nb[1];
+        }
         const ggml_tensor * base = w->view_src != nullptr ? w->view_src : w;
         return ROWS*row_bytes(base->ne[0]/SUB);
     }
@@ -3290,17 +4135,38 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
     // from one matrix of a stack to the next: the 16-row groups that nb[2] spans, in repacked bytes. nb[2] itself for
     // a layout that keeps its size; more for one that grows (a U27_1 stack in U27_2's groups)
     static size_t matrix_bytes(const ggml_tensor * w) {
+        if constexpr (PLAIN) {
+            return w->nb[2];
+        }
         return w->nb[2]/(ROWS*w->nb[1])*group_bytes(w);
     }
 
-    bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
+    // with the threads' scratches at the end
+    bool work_size(int n_threads, const struct ggml_tensor * op, size_t & size) override {
+        if (!shared_size(n_threads, op, size)) {
+            return false;
+        }
+        const size_t each = scratch_size(op->src[0]->ne[0]);
+        if (each > 0) {
+            size = GGML_PAD(size, 64) + 64 + n_threads*each;
+        }
+        return true;
+    }
+    static uint8_t * scratch_of(const ggml_compute_params * params, const ggml_tensor * op) {
+        size_t size = 0;
+        shared_size(params->nth, op, size);
+        return (uint8_t *) GGML_PAD((uintptr_t) params->wdata + GGML_PAD(size, 64), 64) + params->ith*scratch_size(op->src[0]->ne[0]);
+    }
+
+    // what the threads share
+    static bool shared_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) {
         const ggml_tensor * src1 = op->src[1];
         const size_t act = act_row_size(src1->ne[0])*ggml_nrows(src1) + 64;
         switch (op->op) {
             case GGML_OP_MUL_MAT:
                 size = act;
 #if defined(GGML_FORK_REPACK_SME)
-                if (src1->ne[1] >= SME_MIN && sme_ok()) {
+                if (!PLAIN && src1->ne[1] >= SME_MIN && sme_ok()) {
                     size += sme_cols_floats(src1->ne[1], src1->ne[0])*src1->ne[2]*sizeof(float) + 64;
                 }
 #endif
@@ -3465,7 +4331,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
 
         act_chunk * act = convert_src1(params, src1, [](int64_t) { return true; });
 #if defined(GGML_FORK_REPACK_SME)
-        if (ne11 >= SME_MIN && sme_ok()) {
+        if (!PLAIN && ne11 >= SME_MIN && sme_ok()) {
             forward_mul_mat_sme(params, op, act);
             return;
         }
@@ -3483,6 +4349,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         std::vector<const act_chunk *> acols(nc);
         std::vector<float *> outs(nc);
         std::vector<float> tail;
+        uint8_t * scratch = scratch_of(params, op);
         for (int64_t i12 = part.g0/ngroup; i12*ngroup < part.g1; i12++) {
             const int64_t g0 = std::max<int64_t>(part.g0 - i12*ngroup, 0), g1 = std::min(part.g1 - i12*ngroup, ngroup);
             // the whole groups end at gw; a weight padded to 16 rows has one more group
@@ -3493,12 +4360,11 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                 outs[j]  = (float *) ((char *) dst->data + (part.c0 + j)*nb1 + i12*nb2) + g0*ROWS;
             }
             if (g0 < gw) {
-                groups_dot_digits<NPARTS, SCALE>((int) nc, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data(), nullptr,
-                                                 asks_ahead(gbytes/nsub, nc));
+                groups_dot((int) nc, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data(), nullptr, asks_ahead(gbytes/nsub, nc), scratch);
             }
             if (gw < g1) {
                 const int64_t rem = group_outs(dst, i12, gw, outs, tail, part.c0);
-                group_dot_n<NPARTS, SCALE>((int) nc, w + gw*gbytes, nsub, acols.data(), outs.data());
+                last_group_dot((int) nc, gw, ne01 - gw*ROWS, w + gw*gbytes, gbytes, nsub, acols.data(), outs.data(), scratch);
                 if (rem) {
                     flush_tail(dst, i12, gw, rem, tail, part.c0);
                 }
@@ -3583,7 +4449,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                 small.push_back((int32_t) e);
             }
         }
-        if (!big.empty() && sme_ok()) {
+        if (!PLAIN && !big.empty() && sme_ok()) {
             const int     nth   = params->nth;
             const int64_t nbig  = (int64_t) big.size()*ngroup;
             const int64_t nt    = nbig + (int64_t) small.size()*ngroup;
@@ -3639,6 +4505,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         std::vector<const act_chunk *> acols;
         std::vector<float *> outs, real;
         std::vector<float> tail;
+        uint8_t * scratch = scratch_of(params, op);
         for (int64_t e = 0; e < n_as; e++) {
             const int64_t cnt = first[e + 1] - first[e];
             if (cnt <= 0) {
@@ -3664,15 +4531,15 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                 e1++;
             }
             if (g0 < gw) {
-                groups_dot_digits<NPARTS, SCALE>((int) cnt, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data(),
-                                                 e1 < n_as ? (const uint8_t *) src0->data + e1*mbytes + part*ngroup/nth*gbytes : nullptr);
+                groups_dot((int) cnt, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data(),
+                           e1 < n_as ? (const uint8_t *) src0->data + e1*mbytes + part*ngroup/nth*gbytes : nullptr, true, scratch);
             }
             if (gw < g1) {
                 for (int64_t k = 0; k < cnt; k++) {
                     outs[k] += (gw - g0)*ROWS;
                 }
                 const int64_t rem = slot_tail(ne01, gw, outs, real, tail);
-                group_dot_n<NPARTS, SCALE>((int) cnt, w + gw*gbytes, nsub, acols.data(), outs.data());
+                last_group_dot((int) cnt, gw, ne01 - gw*ROWS, w + gw*gbytes, gbytes, nsub, acols.data(), outs.data(), scratch);
                 if (rem) {
                     slot_tail_flush(rem, real, tail);
                 }
@@ -3704,7 +4571,50 @@ static bool u27_1_is_grown(const struct ggml_tensor * cur) {
     return t->type == GGML_TYPE_U27_1 && t->ne[3] == 1 && t->ne[0] % SUB == 0 && (t->ne[2] == 1 || t->ne[1] % ROWS == 0);
 }
 
+// the kernels that take 16 plain rows of this MUL_MAT's or MUL_MAT_ID's weight at a time; null: none, the plain kernels do. Any
+// distance between the rows will do
+static ggml::cpu::tensor_traits * plain_product(const struct ggml_tensor * op) {
+    const ggml_tensor * w = op->src[0];
+    const ggml_tensor * x = op->src[1];
+    if (w->ne[1] < ROWS || x->ne[3] != 1 || x->type != GGML_TYPE_F32) {
+        return nullptr;
+    }
+    auto traits = [&](auto type, auto nparts, auto scale) -> ggml::cpu::tensor_traits * {
+        constexpr ggml_type TYPE = decltype(type)::value;
+        if constexpr (plain_rows<TYPE>::HAS) {
+            static tensor_traits<decltype(nparts)::value, decltype(scale)::value, TYPE> t(TYPE);
+            return &t;
+        }
+        return nullptr;
+    };
+#define FORK_PLAIN(type, nparts, scale) case type: return traits(std::integral_constant<ggml_type, type>(), std::integral_constant<int, nparts>(), std::integral_constant<int, scale>())
+    switch (w->type) {
+        FORK_PLAIN(GGML_TYPE_T3_2,  1,  SC_GRID);
+        FORK_PLAIN(GGML_TYPE_T3_3,  1,  SC_F16X2);
+        FORK_PLAIN(GGML_TYPE_U27_1, 3,  SC_F16);
+        FORK_PLAIN(GGML_TYPE_U81_1, 4,  SC_F16);
+        FORK_PLAIN(GGML_TYPE_P5_1,  P5, SC_F16);
+        default: return nullptr;
+    }
+#undef FORK_PLAIN
+}
+
 }  // namespace ggml::cpu::repack_fork
+
+size_t ggml_mul_mat_plain_rows_size(int n_threads, const struct ggml_tensor * op) {
+    ggml::cpu::tensor_traits * t = ggml::cpu::repack_fork::plain_product(op);
+    size_t size = 0;
+    return t != nullptr && t->work_size(n_threads, op, size) ? size : 0;
+}
+
+bool ggml_compute_forward_mul_mat_plain_rows(const struct ggml_compute_params * params, struct ggml_tensor * op) {
+    ggml::cpu::tensor_traits * t = ggml::cpu::repack_fork::plain_product(op);
+    if (t == nullptr) {
+        return false;
+    }
+    struct ggml_compute_params p = *params;
+    return t->compute_forward(&p, op);
+}
 
 size_t ggml_repack_fork_alloc_size(const struct ggml_tensor * t) {
     using namespace ggml::cpu::repack_fork;
@@ -3783,6 +4693,14 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
 }
 
 #else
+
+size_t ggml_mul_mat_plain_rows_size(int /* n_threads */, const struct ggml_tensor * /* op */) {
+    return 0;
+}
+
+bool ggml_compute_forward_mul_mat_plain_rows(const struct ggml_compute_params * /* params */, struct ggml_tensor * /* op */) {
+    return false;
+}
 
 size_t ggml_repack_fork_alloc_size(const struct ggml_tensor * t) {
     return ggml_nbytes(t);
