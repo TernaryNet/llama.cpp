@@ -556,8 +556,8 @@ bool ggml_compute_forward_mul_mat_float(const struct ggml_compute_params * param
     if (!TAILS && (src0->ne[0] % W != 0 || src0->ne[1] % 4 != 0)) {
         return false;
     }
-    // For a few columns side by side the matrix kernel is as fast, which widens the weights in every tile.
-    const bool few = src1->ne[1] <= FEW_COLS && ggml_is_contiguous(src1);
+    // For a few columns side by side the matrix kernel is as fast, which widens the weights in every tile. It takes rows in fours.
+    const bool few = src1->ne[1] <= FEW_COLS && ggml_is_contiguous(src1) && src0->ne[1] % 4 == 0;
     switch (src0->type) {
         case GGML_TYPE_F32:
 #if defined(__ARM_FEATURE_SVE)

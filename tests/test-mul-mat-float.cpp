@@ -44,10 +44,20 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 // the thread counts; --threads a,b,.. gives others (an emulated processor is slow with many)
 static std::vector<int> THREADS = { 1, 2, 4, 7 };
+
+// More threads than cores wait for each other's turn at every node, which takes long: where there are not enough cores only every
+// 16th of those products has them, and the others have a thread a core.
+static int threads_of(int n_threads) {
+    static const int n_cores = std::max(1, (int) std::thread::hardware_concurrency());
+    static int n_more = 0;
+    return n_threads <= n_cores || n_more++ % 16 == 0 ? n_threads : n_cores;
+}
+
 static const int64_t COLS[]    = { 1, 2, 3, 4, 5, 7, 8, 13, 64 };
 static const int64_t MAX_COLS  = 64;
 
@@ -109,6 +119,10 @@ static bool batch_invariant(ggml_type type) {
     // these weights take the matrix kernel at every number of columns, or the dot product at every one (where
     // column_alone_by_rows: at every number from two up)
     return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
+#elif defined(__x86_64__) || defined(_M_X64)
+    // builds with the jobs of mul-mat-float.cpp, from two columns up
+    const bool jobs = ggml_cpu_has_avx512() || (ggml_cpu_has_avx2() && ggml_cpu_has_fma() && ggml_cpu_has_f16c());
+    return jobs && (type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16);
 #else
     (void) type;
     return false;
@@ -127,6 +141,8 @@ static bool batch_invariant(ggml_type type) {
 static bool column_alone_by_rows() {
 #if defined(__aarch64__) && defined(__ARM_NEON) && !defined(_MSC_VER)
     return SGEMM_FORK_COLUMN_BY_ROWS != 0;
+#elif defined(__x86_64__) || defined(_M_X64)
+    return true;
 #else
     return false;
 #endif
@@ -313,7 +329,8 @@ static void run_shape(ggml_type type, const shape & s, value_mode values) {
 
     for (int64_t n : COLS) {
         std::vector<float> first;
-        for (int n_threads : THREADS) {
+        for (int wanted : THREADS) {
+            const int n_threads = threads_of(wanted);
             const std::vector<float> r = product(w, xv, 0, n, n_threads, false);
             n_check++;
             if (first.empty()) {
@@ -376,7 +393,8 @@ static void run_shape(ggml_type type, const shape & s, value_mode values) {
                 return (size_t) (stack_col(g, j)*M + (one_weight ? i : (i + g)%M));
             };
             std::vector<float> first;
-            for (int n_threads : { THREADS.front(), THREADS.back() }) {
+            for (int wanted : { THREADS.front(), THREADS.back() }) {
+                const int n_threads = threads_of(wanted);
                 const std::vector<float> r = stack_product(one_weight ? w : ws, xv, n, apart, n_threads, false);
                 n_check++;
                 if (!first.empty()) {
@@ -406,7 +424,7 @@ static void run_shape(ggml_type type, const shape & s, value_mode values) {
             }
             // the reference mode
             if (n == 5) {
-                const std::vector<float> r = stack_product(one_weight ? w : ws, xv, n, apart, THREADS.back(), true);
+                const std::vector<float> r = stack_product(one_weight ? w : ws, xv, n, apart, threads_of(THREADS.back()), true);
                 n_check++;
                 int64_t n_diff = 0;
                 for (int64_t g = 0; g < STACK; g++) {
@@ -426,7 +444,8 @@ static void run_shape(ggml_type type, const shape & s, value_mode values) {
 
     // the reference mode
     for (int64_t n : { (int64_t) 1, (int64_t) 5 }) {
-        for (int n_threads : { THREADS.front(), THREADS.back() }) {
+        for (int wanted : { THREADS.front(), THREADS.back() }) {
+            const int n_threads = threads_of(wanted);
             const std::vector<float> r = product(w, xv, 0, n, n_threads, true);
             n_check++;
             if (memcmp(r.data(), dots.data(), r.size()*sizeof(float)) != 0) {
@@ -471,8 +490,9 @@ static void run_picks(ggml_type type, const shape & s) {
     }
 
     for (int64_t n : { (int64_t) 1, (int64_t) 2, (int64_t) 5, (int64_t) 8, (int64_t) 13 }) {
-        for (int n_threads : { THREADS.front(), THREADS.back() }) {
+        for (int wanted : { THREADS.front(), THREADS.back() }) {
             for (int use_ref = 0; use_ref < 2; use_ref++) {
+                const int n_threads = threads_of(wanted);
                 const std::vector<float> r = product(w, xv, 0, n, n_threads, use_ref != 0);
                 n_check++;
                 bool ok = true;
