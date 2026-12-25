@@ -119,6 +119,37 @@ jobs:
         shell: pwsh
         run: ./kit/bench/speed_of.ps1 "${{ matrix.set.types }}"
 
+  model:
+    if: ${{ inputs.script == 'model' }}
+    name: the whole model with ${{ matrix.set.name }} ${{ matrix.n }}
+    runs-on: windows-2025
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        set: ${{ fromJSON(inputs.trees) }}
+        n: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: kit
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.set.base }}
+          path: base
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.set.next }}
+          path: next
+      - name: Ninja and clang
+        shell: pwsh
+        run: |
+          choco install ninja -y > $null
+          clang --version
+      - name: Build and run
+        shell: pwsh
+        run: ./kit/bench/model.ps1
+
   variants:
     if: ${{ inputs.script == 'variants' }}
     name: every variant of an arm64 release, ${{ matrix.tree }} ${{ matrix.n }}
@@ -265,7 +296,7 @@ jobs:
         run: ./kit/bench/queue.ps1 ${{ matrix.tree }} ${{ matrix.build }}
 
   msvc:
-    if: ${{ inputs.script != 'full' && inputs.script != 'threads' && inputs.script != 'queue' && inputs.script != 'ready' && inputs.script != 'cards' && inputs.script != 'whole' && inputs.script != 'speed_of' && inputs.script != 'variants' && inputs.script != 'crash' }}
+    if: ${{ inputs.script != 'full' && inputs.script != 'threads' && inputs.script != 'queue' && inputs.script != 'ready' && inputs.script != 'cards' && inputs.script != 'whole' && inputs.script != 'speed_of' && inputs.script != 'variants' && inputs.script != 'crash' && inputs.script != 'model' }}
     name: ${{ inputs.script }} ${{ matrix.n }}
     runs-on: windows-2025
     timeout-minutes: 120

@@ -1,0 +1,78 @@
+# model.ps1: T-Qwen4 on this machine with four builds of the programs, tokens a second in turns, and where the time goes
+#   ./base and ./next: two trees. base_msvc, next_msvc: with Visual Studio's own compiler as docs/build.md has it; next_noomp: the same without OpenMP;
+#   next_clang: with clang and LLVM's OpenMP, also from docs/build.md. Every build has the clock of bench/prof.patch, which GGML_FORK_PROF turns on
+param([int] $rounds = 3)
+$n = [int] $env:NUMBER_OF_PROCESSORS
+$cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+$os = Get-CimInstance Win32_OperatingSystem
+$free = [int] ((Get-PSDrive C).Free/1GB)
+Write-Output "$($cpu.Name.Trim()), $($cpu.NumberOfCores) cores, $n hardware threads, $([int] ($os.TotalVisibleMemorySize/1MB)) GB of memory, $free GB free on C:, $($os.Caption)"
+Write-Output "base $(git -C base log -1 --format='%h %s')"
+Write-Output "next $(git -C next log -1 --format='%h %s')"
+if ($free -lt 40) { Write-Output '!! not enough room for the model'; exit 1 }
+
+# the model comes while the programs are built
+$from = 'https://huggingface.co/TernaryNet/T-Qwen4-35B-A3B-GGUF/resolve/abeb088ec5102aa0118b80a5aa299d856f658d2e'
+$files = @{ 'model.gguf' = 'T-Qwen4-35B-A3B-8.9GB-00001-of-00002.gguf'; 'ple.gguf' = 'T-Qwen4-35B-A3B-engram-IQ4_NL.gguf' }
+$t0 = Get-Date
+$get = foreach ($f in $files.Keys) { Start-Process curl.exe -ArgumentList '-sSfL', '--retry', '3', '-o', $f, "$from/$($files[$f])" -NoNewWindow -PassThru }
+
+foreach ($t in 'base', 'next') {
+    git -C $t apply "$PWD/kit/bench/prof.patch"
+    if ($LASTEXITCODE -ne 0) { Write-Output "!! the clock does not fit $t"; exit 1 }
+    $c = "$t/ggml/src/ggml-cpu/ggml-cpu.c"
+    $s = [IO.File]::ReadAllText("$PWD/$c")
+    $s = $s -replace '(?s)static double fork_prof_now\(void\) \{.*?\n\}', "static double fork_prof_now(void) {`n    return 1e-6*ggml_time_us();`n}"
+    [IO.File]::WriteAllText("$PWD/$c", $s)
+}
+$off = '-DLLAMA_BUILD_TESTS=OFF', '-DLLAMA_BUILD_EXAMPLES=OFF', '-DLLAMA_BUILD_SERVER=OFF'
+$builds = [ordered] @{
+    base_msvc  = @('-S', 'base')
+    next_msvc  = @('-S', 'next')
+    next_noomp = @('-S', 'next', '-DGGML_OPENMP=OFF')
+    next_clang = @('-S', 'next', '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_TOOLCHAIN_FILE=$PWD/next/cmake/x64-windows-llvm.cmake", '-DGGML_OPENMP_FETCH=ON')
+}
+$bench = @{}
+foreach ($b in $builds.Keys) {
+    $s = Get-Date
+    $a = $builds[$b]
+    if ($b -eq 'next_clang') {
+        # the developer's command prompt, which docs/build.md asks for
+        $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+        cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" x64 > nul && set" | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { Set-Item "env:$($matches[1])" $matches[2] } }
+    }
+    cmake @a -B $b @off > "$b.cfg.txt" 2>&1
+    if ($LASTEXITCODE -ne 0) { Write-Output "!! $b`: configure fails"; Get-Content "$b.cfg.txt" -Tail 30; continue }
+    Select-String -Path "$b.cfg.txt" -Pattern 'C compiler identification|Adding CPU backend|OpenMP' | ForEach-Object { "$b`: $($_.Line)" }
+    cmake --build $b --config Release -j $n --target llama-bench > "$b.build.txt" 2>&1
+    if ($LASTEXITCODE -ne 0) { Write-Output "!! $b`: build fails"; Select-String -Path "$b.build.txt" -Pattern 'error' | Select-Object -First 20 | ForEach-Object { $_.Line }; continue }
+    $bench[$b] = (Get-ChildItem -Path $b -Recurse -Filter 'llama-bench.exe' | Select-Object -First 1).FullName
+    Write-Output "$b`: built in $([int] ((Get-Date) - $s).TotalSeconds) s"
+}
+$get | Wait-Process
+foreach ($f in $files.Keys) { if (-not (Test-Path $f)) { Write-Output "!! no $f"; exit 1 }; Write-Output "$f`: $([math]::Round((Get-Item $f).Length/1e9, 1)) GB" }
+Write-Output "the model was here $([int] ((Get-Date) - $t0).TotalSeconds) s after the start at the latest"
+
+$bad = 0
+function turn([string] $b, [string[]] $more) {
+    $s = Get-Date
+    $o = & $bench[$b] -m model.gguf --ple ple.gguf --repack 1 -ub 512 -r 1 -o csv @more 2> err.txt
+    if ($LASTEXITCODE -ne 0) { Write-Output "!! $b`: exit $LASTEXITCODE"; Get-Content err.txt -Tail 5; $script:bad = 1; return }
+    foreach ($r in ($o | ConvertFrom-Csv)) { "{0,-10} {1,2} threads  {2,-6} {3,8:f2} tokens a second" -f $b, $r.n_threads, $(if ([int] $r.n_prompt) { 'prompt' } else { 'token' }), [double] $r.avg_ts }
+    Write-Output "$b`: $([int] ((Get-Date) - $s).TotalSeconds) s"
+}
+$names = @($builds.Keys | Where-Object { $bench[$_] })
+foreach ($r in 1..$rounds) {
+    Write-Output "-- round $r"
+    $list = @($names); if ($r % 2 -eq 0) { [array]::Reverse($list) }
+    foreach ($b in $list) { turn $b @('-t', "$([int] ($n/2)),$n", '-p', '512', '-n', '32') }
+}
+$env:GGML_FORK_PROF = '1'
+foreach ($w in @('-p', '512', '-n', '0'), @('-p', '0', '-n', '32')) {
+    foreach ($b in $names) {
+        Write-Output "-- where the time goes: $b, $($w -join ' ')"
+        turn $b (@('-t', "$n") + $w)
+        Select-String -Path err.txt -Pattern 'FORK_PROF op' | Select-Object -First 24 | ForEach-Object { $_.Line }
+    }
+}
+exit $bad

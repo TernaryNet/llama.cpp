@@ -1,0 +1,171 @@
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index a60e531..691bae0 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3315,6 +3315,119 @@ static int ggml_cpu_try_fuse_ops(
+     return 0;
+ }
+ 
++// fork diagnostic (not for merging): with GGML_FORK_PROF set, thread 0 times every node (its compute and the barrier
++// after it) and the process prints the wall time by (op, type of src[0]) at exit, and by the name of a weight src[0]
++// with its digits replaced (blk.#.attn_q.weight)
++#include <time.h>
++#define FORK_PROF_NAMES 1024
++static int      fork_prof_on = -1;
++static double   fork_prof_t[GGML_OP_COUNT][GGML_TYPE_COUNT];
++static int64_t  fork_prof_n[GGML_OP_COUNT][GGML_TYPE_COUNT];
++static double   fork_prof_graph_t;
++static int64_t  fork_prof_graph_n;
++static struct { char key[96]; double t; int64_t n; int64_t bytes; } fork_prof_names[FORK_PROF_NAMES];
++// denormal numbers (below 1.2e-38), slow on many cores: the nodes in which thread 0 has had one as an operand [0] or a result [1] (x86: the processor keeps two flags)
++static int64_t  fork_prof_tiny[GGML_OP_COUNT][GGML_TYPE_COUNT][2];
++#if defined(__SSE2__)
++#define FORK_PROF_FLAGS_CLEAR() _mm_setcsr(_mm_getcsr() & ~0x3fu)
++#define FORK_PROF_FLAGS()       (_mm_getcsr() & 0x3fu)
++#else
++#define FORK_PROF_FLAGS_CLEAR()
++#define FORK_PROF_FLAGS()       0u
++#endif
++static double fork_prof_now(void) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return ts.tv_sec + 1e-9*ts.tv_nsec;
++}
++static void fork_prof_name(const struct ggml_tensor * node, double dt) {
++    const struct ggml_tensor * w = node->src[0];
++    if (w == NULL || w->op != GGML_OP_NONE || w->name[0] == 0) {
++        return;
++    }
++    char key[96];
++    int  k = snprintf(key, sizeof(key), "%s %s ", ggml_op_name(node->op), ggml_type_name(w->type));
++    bool digit = false;
++    for (const char * c = w->name; *c && k < (int) sizeof(key) - 1; c++) {
++        if (*c >= '0' && *c <= '9') {
++            if (!digit) {
++                key[k++] = '#';
++            }
++            digit = true;
++        } else {
++            key[k++] = *c;
++            digit = false;
++        }
++    }
++    key[k] = 0;
++    uint32_t h = 2166136261u;
++    for (int i = 0; i < k; i++) {
++        h = (h ^ (uint8_t) key[i])*16777619u;
++    }
++    for (int probe = 0; probe < FORK_PROF_NAMES; probe++) {
++        const int i = (int) ((h + (uint32_t) probe) % FORK_PROF_NAMES);
++        if (fork_prof_names[i].n == 0) {
++            memcpy(fork_prof_names[i].key, key, sizeof(key));
++        } else if (strcmp(fork_prof_names[i].key, key) != 0) {
++            continue;
++        }
++        fork_prof_names[i].t += dt;
++        fork_prof_names[i].n++;
++        fork_prof_names[i].bytes += (int64_t) ggml_nbytes(w);
++        return;
++    }
++}
++static void fork_prof_print(void) {
++    double total = 0;
++    for (int o = 0; o < GGML_OP_COUNT; o++) {
++        for (int t = 0; t < GGML_TYPE_COUNT; t++) {
++            total += fork_prof_t[o][t];
++        }
++    }
++    fprintf(stderr, "FORK_PROF %lld graphs, %.3f s in graphs, %.3f s in nodes\n", (long long) fork_prof_graph_n, fork_prof_graph_t, total);
++    for (int o = 0; o < GGML_OP_COUNT; o++) {
++        for (int t = 0; t < GGML_TYPE_COUNT; t++) {
++            if (fork_prof_tiny[o][t][0] || fork_prof_tiny[o][t][1]) {
++                fprintf(stderr, "FORK_PROF denormal numbers in thread 0: %-16s %-8s as operands in %lld nodes, as results in %lld, of %lld\n", ggml_op_name((enum ggml_op) o), ggml_type_name((enum ggml_type) t),
++                        (long long) fork_prof_tiny[o][t][0], (long long) fork_prof_tiny[o][t][1], (long long) fork_prof_n[o][t]);
++            }
++        }
++    }
++    for (int row = 0; row < 60; row++) {
++        int bo = -1, bt = -1;
++        for (int o = 0; o < GGML_OP_COUNT; o++) {
++            for (int t = 0; t < GGML_TYPE_COUNT; t++) {
++                if (fork_prof_n[o][t] > 0 && (bo < 0 || fork_prof_t[o][t] > fork_prof_t[bo][bt])) {
++                    bo = o;
++                    bt = t;
++                }
++            }
++        }
++        if (bo < 0) {
++            break;
++        }
++        fprintf(stderr, "FORK_PROF op %-16s %-8s %9lld nodes %10.3f ms %5.1f %%  %8.2f us/node\n", ggml_op_name((enum ggml_op) bo),
++                ggml_type_name((enum ggml_type) bt), (long long) fork_prof_n[bo][bt], 1e3*fork_prof_t[bo][bt],
++                100.0*fork_prof_t[bo][bt]/total, 1e6*fork_prof_t[bo][bt]/fork_prof_n[bo][bt]);
++        fork_prof_n[bo][bt] = 0;
++    }
++    for (int row = 0; row < 40; row++) {
++        int b = -1;
++        for (int i = 0; i < FORK_PROF_NAMES; i++) {
++            if (fork_prof_names[i].n > 0 && (b < 0 || fork_prof_names[i].t > fork_prof_names[b].t)) {
++                b = i;
++            }
++        }
++        if (b < 0) {
++            break;
++        }
++        fprintf(stderr, "FORK_PROF w  %-60s %8lld nodes %10.3f ms %5.1f %%  %8.2f us/node %8.2f MB/node\n", fork_prof_names[b].key,
++                (long long) fork_prof_names[b].n, 1e3*fork_prof_names[b].t, 100.0*fork_prof_names[b].t/total,
++                1e6*fork_prof_names[b].t/fork_prof_names[b].n, fork_prof_names[b].bytes/1e6/fork_prof_names[b].n);
++        fork_prof_names[b].n = 0;
++    }
++}
++
+ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
+     struct ggml_threadpool    * tp    = state->threadpool;
+@@ -3343,6 +3456,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
+ #endif
+ 
++    if (state->ith == 0 && fork_prof_on < 0) {
++        fork_prof_on = getenv("GGML_FORK_PROF") != NULL;
++        if (fork_prof_on) {
++            atexit(fork_prof_print);
++        }
++    }
++    const bool   fork_prof = state->ith == 0 && fork_prof_on > 0;
++    const double fork_prof_g0 = fork_prof ? fork_prof_now() : 0;
+     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
+         struct ggml_tensor * node = cgraph->nodes[node_n];
+ 
+@@ -3354,6 +3475,10 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+             continue;
+         }
++        const double fork_prof_t0 = fork_prof ? fork_prof_now() : 0;
++        if (fork_prof) {
++            FORK_PROF_FLAGS_CLEAR();
++        }
+ 
+         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
+         // Try fused ops, fall back to normal compute
+@@ -3373,6 +3498,20 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
+         if (node_n + 1 < cgraph->n_nodes) {
+             ggml_barrier(state->threadpool);
+         }
++        if (fork_prof) {
++            const double dt = fork_prof_now() - fork_prof_t0;
++            const int    pt = node->src[0] == NULL ? (int) node->type : (node->op == GGML_OP_TOP_K || node->op == GGML_OP_ARGSORT) && ggml_nrows(node) == 1 ? (int) GGML_TYPE_F64 /* one row, whatever its type */ : (int) node->src[0]->type;
++            fork_prof_t[node->op][pt] += dt;
++            fork_prof_n[node->op][pt]++;
++            fork_prof_name(node, dt);
++            const unsigned flags = FORK_PROF_FLAGS();
++            fork_prof_tiny[node->op][pt][0] += (flags >> 1) & 1;
++            fork_prof_tiny[node->op][pt][1] += (flags >> 4) & 1;
++        }
++    }
++    if (fork_prof) {
++        fork_prof_graph_t += fork_prof_now() - fork_prof_g0;
++        fork_prof_graph_n++;
+     }
+ 
+ #ifdef GGML_USE_OPENMP
