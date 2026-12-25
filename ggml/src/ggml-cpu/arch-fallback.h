@@ -17,7 +17,10 @@
 #define ggml_vec_dot_t3_4_q8_0_generic ggml_vec_dot_t3_4_q8_0
 #define ggml_vec_dot_u9_2_q8_0_generic ggml_vec_dot_u9_2_q8_0
 #define ggml_vec_dot_p5_1_q8_0_generic ggml_vec_dot_p5_1_q8_0
+#define ggml_vec_dot_p5_2_q8_0_generic ggml_vec_dot_p5_2_q8_0
 #define ggml_vec_dot_t3_3_q8_0_generic ggml_vec_dot_t3_3_q8_0
+#define ggml_vec_dot_p5_4_q8_0_generic ggml_vec_dot_p5_4_q8_0
+#define ggml_vec_dot_t3_7_q8_0_generic ggml_vec_dot_t3_7_q8_0
 // quants.c
 #define quantize_row_q8_0_generic quantize_row_q8_0
 #define quantize_row_q8_1_generic quantize_row_q8_1
@@ -146,7 +149,10 @@
 #define ggml_vec_dot_t3_4_q8_0_generic ggml_vec_dot_t3_4_q8_0
 #define ggml_vec_dot_u9_2_q8_0_generic ggml_vec_dot_u9_2_q8_0
 #define ggml_vec_dot_p5_1_q8_0_generic ggml_vec_dot_p5_1_q8_0
+#define ggml_vec_dot_p5_2_q8_0_generic ggml_vec_dot_p5_2_q8_0
 #define ggml_vec_dot_t3_3_q8_0_generic ggml_vec_dot_t3_3_q8_0
+#define ggml_vec_dot_p5_4_q8_0_generic ggml_vec_dot_p5_4_q8_0
+#define ggml_vec_dot_t3_7_q8_0_generic ggml_vec_dot_t3_7_q8_0
 // ref: https://github.com/ggml-org/llama.cpp/pull/14146#issuecomment-2972561679
 // quants.c
 #define quantize_row_q8_K_generic quantize_row_q8_K
@@ -210,7 +216,10 @@
 #define ggml_vec_dot_t3_4_q8_0_generic ggml_vec_dot_t3_4_q8_0
 #define ggml_vec_dot_u9_2_q8_0_generic ggml_vec_dot_u9_2_q8_0
 #define ggml_vec_dot_p5_1_q8_0_generic ggml_vec_dot_p5_1_q8_0
+#define ggml_vec_dot_p5_2_q8_0_generic ggml_vec_dot_p5_2_q8_0
 #define ggml_vec_dot_t3_3_q8_0_generic ggml_vec_dot_t3_3_q8_0
+#define ggml_vec_dot_p5_4_q8_0_generic ggml_vec_dot_p5_4_q8_0
+#define ggml_vec_dot_t3_7_q8_0_generic ggml_vec_dot_t3_7_q8_0
 // quants.c
 #define quantize_row_q8_K_generic quantize_row_q8_K
 #define ggml_vec_dot_tq1_0_q8_K_generic ggml_vec_dot_tq1_0_q8_K
@@ -274,7 +283,10 @@
 #define ggml_vec_dot_t3_4_q8_0_generic ggml_vec_dot_t3_4_q8_0
 #define ggml_vec_dot_u9_2_q8_0_generic ggml_vec_dot_u9_2_q8_0
 #define ggml_vec_dot_p5_1_q8_0_generic ggml_vec_dot_p5_1_q8_0
+#define ggml_vec_dot_p5_2_q8_0_generic ggml_vec_dot_p5_2_q8_0
 #define ggml_vec_dot_t3_3_q8_0_generic ggml_vec_dot_t3_3_q8_0
+#define ggml_vec_dot_p5_4_q8_0_generic ggml_vec_dot_p5_4_q8_0
+#define ggml_vec_dot_t3_7_q8_0_generic ggml_vec_dot_t3_7_q8_0
 // quants.c
 #define ggml_vec_dot_nvfp4_q8_0_generic ggml_vec_dot_nvfp4_q8_0
 #define ggml_vec_dot_q2_0_q8_0_generic ggml_vec_dot_q2_0_q8_0
@@ -331,7 +343,10 @@
 #define ggml_vec_dot_t3_4_q8_0_generic ggml_vec_dot_t3_4_q8_0
 #define ggml_vec_dot_u9_2_q8_0_generic ggml_vec_dot_u9_2_q8_0
 #define ggml_vec_dot_p5_1_q8_0_generic ggml_vec_dot_p5_1_q8_0
+#define ggml_vec_dot_p5_2_q8_0_generic ggml_vec_dot_p5_2_q8_0
 #define ggml_vec_dot_t3_3_q8_0_generic ggml_vec_dot_t3_3_q8_0
+#define ggml_vec_dot_p5_4_q8_0_generic ggml_vec_dot_p5_4_q8_0
+#define ggml_vec_dot_t3_7_q8_0_generic ggml_vec_dot_t3_7_q8_0
 // quants.c
 #define quantize_row_q8_K_generic quantize_row_q8_K
 #define ggml_vec_dot_nvfp4_q8_0_generic ggml_vec_dot_nvfp4_q8_0
@@ -397,7 +412,10 @@
 #define ggml_vec_dot_t3_4_q8_0_generic ggml_vec_dot_t3_4_q8_0
 #define ggml_vec_dot_u9_2_q8_0_generic ggml_vec_dot_u9_2_q8_0
 #define ggml_vec_dot_p5_1_q8_0_generic ggml_vec_dot_p5_1_q8_0
+#define ggml_vec_dot_p5_2_q8_0_generic ggml_vec_dot_p5_2_q8_0
 #define ggml_vec_dot_t3_3_q8_0_generic ggml_vec_dot_t3_3_q8_0
+#define ggml_vec_dot_p5_4_q8_0_generic ggml_vec_dot_p5_4_q8_0
+#define ggml_vec_dot_t3_7_q8_0_generic ggml_vec_dot_t3_7_q8_0
 // quants.c
 #define ggml_vec_dot_tq1_0_q8_K_generic ggml_vec_dot_tq1_0_q8_K
 #define ggml_vec_dot_tq2_0_q8_K_generic ggml_vec_dot_tq2_0_q8_K

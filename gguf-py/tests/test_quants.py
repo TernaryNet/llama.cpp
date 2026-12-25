@@ -195,7 +195,9 @@ def do_test(libggml_path: Path, quick: bool = False, user_type: GGMLQuantization
             np.testing.assert_array_equal(pydq[~nan_mask].view(np.uint32), ggdq[~nan_mask].view(np.uint32))
             logger.info("All 256 FP8 E4M3 encodings match C")
 
-        rc = r.copy(order="C")
+        # rows of whole blocks (P5_4 / T3_7 blocks are 640 wide)
+        blck = gguf.GGML_QUANT_SIZES[qtype][0]
+        rc = r[..., : r.shape[-1] // blck * blck].copy(order="C")
 
         pyq = None
         ggq = None
@@ -234,7 +236,8 @@ def do_test(libggml_path: Path, quick: bool = False, user_type: GGMLQuantization
                 else:
                     logger.info(f"Dequantization from {qtype.name} matches exactly ✅")
 
-            rq_shape = gguf.quants.quant_shape_to_byte_shape((8, 1024, 1024 // 2), qtype)
+            # half a row of whole blocks: 512 weights, or one block when blocks are wider
+            rq_shape = gguf.quants.quant_shape_to_byte_shape((8, 1024, max(blck, 1024 // 2 // blck * blck)), qtype)
             rq = np.random.random(rq_shape).astype(np.float16).view(np.uint8)
 
             logger.debug(f"Dequantizing random f16 data as {qtype.name} with Python")

@@ -4924,7 +4924,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 }  // namespace ggml::cpu::repack
 
 static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
-    // fork: T3_2, T3_3, T3_4, U9_2, U27_1, U81_1, U27_2, P5_1 (repack-fork.cpp)
+    // fork: T3_2, T3_3, T3_4, T3_7, U9_2, U27_1, U81_1, U27_2, P5_1, P5_2, P5_4 (repack-fork.cpp)
     if (const ggml::cpu::tensor_traits * fork = ggml_repack_fork_get_traits(cur)) {
         return fork;
     }
@@ -5205,7 +5205,7 @@ static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer(gg
 }
 
 static size_t ggml_backend_cpu_repack_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor) {
-    // fork: a 2-D U27_1 grows in its repack (repack-fork.h)
+    // fork: a 2-D U27_1, a P5_4 and a T3_7 grow in their repack (repack-fork.h)
     return ggml_repack_fork_alloc_size(tensor);
 
     GGML_UNUSED(buft);

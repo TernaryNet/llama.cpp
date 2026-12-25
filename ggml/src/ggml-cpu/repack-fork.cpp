@@ -1,4 +1,5 @@
-// fork: CPU_REPACK for the base-3 types T3_2, T3_3, T3_4, U9_2, U27_1 and U81_1, the five-level P5_1 and the 5-bit U27_2.
+// fork: CPU_REPACK for the base-3 types T3_2, T3_3, T3_4, T3_7, U9_2, U27_1 and U81_1, the five-level P5_1, P5_2 and P5_4 and
+// the 5-bit U27_2.
 //
 // Layout. Rows are taken 16 at a time. A 16-row group holds, for each 128-weight sub-block of its rows in order, the
 // 16 rows' scales (T3_2: the grid codes k, 16 bytes; U27_1, U81_1: the fp16 d, 32 bytes; T3_3: the fp16 d[0] of the 16
@@ -17,8 +18,10 @@
 //   masks  24 bytes  three 64-bit masks; bit k of pair j's three bits from the 48-bit field is bit lane(r, j) of mask
 //                    k: 4r + j (AVX-512 builds) or the AVX2 row-half byte lane of row r (AVX2 builds)
 //   Pair j (5 bits) is the fraction byte P << 3 of weights 32c + 24 + j (digit 0) and 32c + 28 + j (digit 1).
+// P5_2 is P5_1 with two scales, of weights 0..63 and 64..127 (64 scale bytes, as T3_3's). P5_4 and T3_7 are repacked as
+// P5_2 and T3_3 (see is_640).
 // A group is 16 times the bytes of a row and every row keeps its scale and codes, so the tensor keeps its size and
-// strides (an expert of a 3-d tensor starts where it did).
+// strides (an expert of a 3-d tensor starts where it did); but for U27_1, P5_4 and T3_7, which grow (is_grown).
 //
 // Kernels (AVX-512 VNNI, AVX2 with FMA and F16C, or aarch64 NEON with dotprod: see its section). The activations
 // are the Q8_0 blocks the vec_dot path uses (same quantize_row_q8_0), rearranged per 32-chunk (act_chunk); every
@@ -280,6 +283,11 @@ static void get_sub(ggml_type type, const uint8_t * row, int64_t s, sub_src & o)
             o.scale = blk + offsetof(block_p5_1, d);
             o.qs[0] = blk + offsetof(block_p5_1, qs);
         } break;
+        case GGML_TYPE_P5_2: {
+            const uint8_t * blk = row + s*sizeof(block_p5_2);
+            o.scale = blk + offsetof(block_p5_2, d);
+            o.qs[0] = blk + offsetof(block_p5_2, qs);
+        } break;
         case GGML_TYPE_T3_3: {
             const uint8_t * blk = row + s*sizeof(block_t3_3);
             o.scale = blk + offsetof(block_t3_3, d);
@@ -450,6 +458,79 @@ static void repack_u5_row(uint8_t * pd, int r, const uint8_t codes[128]) {
     }
 }
 
+// P5_4 and T3_7 have blocks of 640 weights. Sub-block s of a row (chunks 4j .. 4j + 3 of block s / 5, j = s % 5, scales d[2j],
+// d[2j + 1]) is first written out as a block of P5_2 or T3_3 with the same codes and scales, and the row is repacked as one of
+// those types. It gets a little longer: 42 bytes a 128 weights against 41.6, 30 against 29.6
+static bool is_640(ggml_type type) {
+    return type == GGML_TYPE_P5_4 || type == GGML_TYPE_T3_7;
+}
+
+static void t3_7_sub(const uint8_t * row, int64_t s, block_t3_3 & o) {
+    const block_t3_7 * b = (const block_t3_7 *) (row + (s/5)*sizeof(block_t3_7));
+    const int j = (int) (s % 5);
+    o.d[0] = b->d[2*j];
+    o.d[1] = b->d[2*j + 1];
+    memcpy(o.qs,      b->qq + 16*j, 16);
+    memcpy(o.qs + 16, b->qp + 8*j,  8);
+    // weights 30, 31 of chunk c (trits m = 2 (4j + c) and m + 1 of qx, 5 a byte) to T3_3's qh: digits 2 (c % 2) and
+    // 2 (c % 2) + 1 of qh[c / 2]
+    for (int k = 0; k < 2; k++) {
+        int t[4];
+        for (int l = 0; l < 4; l++) {
+            const int m = 2*(4*j + 2*k + l/2) + (l & 1);
+            t[l] = trit_digit(b->qx[m/5], m % 5);
+        }
+        o.qh[k] = trit_enc4(t);
+    }
+}
+
+static void p5_4_sub(const uint8_t * row, int64_t s, block_p5_2 & o) {
+    const block_p5_4 * b = (const block_p5_4 *) (row + (s/5)*sizeof(block_p5_4));
+    const int j = (int) (s % 5);
+    o.d[0] = b->d[2*j];
+    o.d[1] = b->d[2*j + 1];
+    uint64_t h = 0;
+    for (int c = 0; c < 4; c++) {
+        const int cc = 4*j + c;
+        const uint8_t * w = b->qs + 8*cc;
+        // X: bit 0 of the chunk's 8 code bytes, then its 11 bits of qx; S's six digits are weights 24..29, P's two 30, 31
+        uint32_t xb = 0;
+        for (int k = 0; k < 8; k++) {
+            xb |= (uint32_t) (w[k] & 1) << k;
+        }
+        const int bit = 11*cc;
+        uint32_t hx = (uint32_t) b->qx[bit >> 3] | ((uint32_t) b->qx[(bit >> 3) + 1] << 8);
+        if ((bit & 7) > 5) {
+            hx |= (uint32_t) b->qx[(bit >> 3) + 2] << 16;
+        }
+        xb |= ((hx >> (bit & 7)) & 0x7FFu) << 8;
+        int u[8];
+        uint32_t f = xb & 0x3FFFu;
+        for (int n = 0; n < 6; n++) {
+            const uint32_t t = 5*f;
+            u[n] = (int) (t >> 14);
+            f = t & 0x3FFFu;
+        }
+        f = (xb >> 14) << 3;
+        for (int n = 0; n < 2; n++) {
+            const uint32_t t = 5*f;
+            u[6 + n] = (int) (t >> 8);
+            f = t & 0xFFu;
+        }
+        // P5_1's pairs: pair k holds weights 24 + k and 28 + k as P = ceil(32 p / 25), p = 5 u_a + u_b; its bits 0, 1
+        // are bit 0 of A's and B's byte k, bits 2..4 those of the 48-bit field at 12c + 3k
+        for (int k = 0; k < 4; k++) {
+            const int P = (32*(5*u[k] + u[4 + k]) + 24)/25;
+            o.qs[8*c + k]     = (uint8_t) ((w[k]     & 0xFE) | (P & 1));
+            o.qs[8*c + 4 + k] = (uint8_t) ((w[4 + k] & 0xFE) | ((P >> 1) & 1));
+            h |= (uint64_t) (P >> 2) << (12*c + 3*k);
+        }
+    }
+    for (int k = 0; k < 6; k++) {
+        o.qs[32 + k] = (uint8_t) (h >> (8*k));
+    }
+}
+
 static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * data, size_t data_size) {
     GGML_ASSERT(data_size == ggml_nbytes(t));
     const int64_t K     = t->ne[0];
@@ -458,8 +539,8 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
     const size_t  rsz   = ggml_row_size(t->type, K);
     const size_t  sc_bytes = scale_bytes(td.scale);
     const size_t  sb_bytes = sc_bytes + part_bytes(td.nparts) + pad_bytes(td.nparts);
-    // the repacked row: the source row, or more when the layout grows (a 2-D U27_1 in U27_2's groups, 82 bytes a
-    // block instead of 80: ggml_repack_fork_alloc_size gave the tensor the room)
+    // the repacked row: the source row, or more when the layout grows (is_grown: ggml_repack_fork_alloc_size gave the
+    // tensor the room)
     const size_t  rsz_dst = (size_t) nsub*sb_bytes/ROWS;
     // a row count that is not a multiple of 16 only in two dimensions: the last group is padded with zero rows (the
     // room is ggml_repack_fork_alloc_size's; their outputs are never written)
@@ -493,7 +574,18 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
                 memset(sb + sc_bytes + part_bytes(td.nparts), 0, pad_bytes(td.nparts));
                 for (int r = 0; r < ROWS; r++) {
                     sub_src ss;
-                    get_sub(t->type, tmp.data() + r*rsz, s, ss);
+                    // a sub-block of a 640-weight block, written out (read until the end of this row)
+                    block_p5_2 p52;
+                    block_t3_3 t33;
+                    if (t->type == GGML_TYPE_P5_4) {
+                        p5_4_sub(tmp.data() + r*rsz, s, p52);
+                        get_sub(GGML_TYPE_P5_2, (const uint8_t *) &p52, 0, ss);
+                    } else if (t->type == GGML_TYPE_T3_7) {
+                        t3_7_sub(tmp.data() + r*rsz, s, t33);
+                        get_sub(GGML_TYPE_T3_3, (const uint8_t *) &t33, 0, ss);
+                    } else {
+                        get_sub(t->type, tmp.data() + r*rsz, s, ss);
+                    }
                     switch (td.scale) {
                         case SC_GRID:
                             sb[r] = ss.scale[0];
@@ -2656,35 +2748,44 @@ static bool fork_repack_type(ggml_type type) {
         case GGML_TYPE_T3_2:
         case GGML_TYPE_T3_3:
         case GGML_TYPE_T3_4:
+        case GGML_TYPE_T3_7:
         case GGML_TYPE_U9_2:
         case GGML_TYPE_U27_1:
         case GGML_TYPE_U81_1:
         case GGML_TYPE_U27_2:
         case GGML_TYPE_P5_1:
+        case GGML_TYPE_P5_2:
+        case GGML_TYPE_P5_4:
             return true;
         default:
             return false;
     }
 }
 
-// a U27_1 that the layout fits is repacked into U27_2's groups (82 bytes a block of 128 instead of 80): a weight in two
-// dimensions, or a stack of matrices of whole groups (three dimensions: an expert stack, a weight in groups). Decided
-// by the tensor a view comes from, the one allocated
-static bool u27_1_is_grown(const struct ggml_tensor * cur) {
+// the bytes of 128 weights of a row whose repack makes it longer: a U27_1 in U27_2's groups (instead of 80), a P5_4 and a
+// T3_7 as P5_2 and T3_3 (instead of 41.6 and 29.6). 0: the other types
+static size_t grown_bytes(ggml_type type) {
+    return type == GGML_TYPE_U27_1 ? sizeof(block_u27_2) : type == GGML_TYPE_P5_4 ? sizeof(block_p5_2) : type == GGML_TYPE_T3_7 ? sizeof(block_t3_3) : 0;
+}
+
+// a weight of these types that the layout fits grows: a weight in two dimensions, or a stack of matrices of whole groups
+// (three dimensions: an expert stack, a weight in groups). Decided by the tensor a view comes from, the one allocated.
+// Otherwise a U27_1 keeps its three parts, and P5_4 and T3_7 are not repacked
+static bool is_grown(const struct ggml_tensor * cur) {
     const struct ggml_tensor * t = cur->view_src != nullptr ? cur->view_src : cur;
-    return t->type == GGML_TYPE_U27_1 && t->ne[3] == 1 && t->ne[0] % SUB == 0 && (t->ne[2] == 1 || t->ne[1] % ROWS == 0);
+    return grown_bytes(t->type) > 0 && t->ne[3] == 1 && t->ne[0] % SUB == 0 && (t->ne[2] == 1 || t->ne[1] % ROWS == 0);
 }
 
 }  // namespace ggml::cpu::repack_fork
 
 size_t ggml_repack_fork_alloc_size(const struct ggml_tensor * t) {
     using namespace ggml::cpu::repack_fork;
-    // a 2-D weight of these types: its rows padded to a multiple of 16 (the last group's zero rows), and a U27_1 grown,
+    // a 2-D weight of these types: its rows padded to a multiple of 16 (the last group's zero rows), and a type that grows,
     // in two dimensions or as a stack (whose matrices are whole groups)
     if (t->view_src == nullptr && fork_repack_type(t->type) && t->ne[0] % SUB == 0 && t->ne[3] == 1 &&
-            (t->ne[2] == 1 || u27_1_is_grown(t))) {
+            (t->ne[2] == 1 || is_grown(t))) {
         const size_t rows = (size_t) ((t->ne[1] + ROWS - 1)/ROWS*ROWS)*t->ne[2];
-        const size_t row  = u27_1_is_grown(t) ? (size_t) (t->ne[0]/SUB)*sizeof(block_u27_2) : ggml_row_size(t->type, t->ne[0]);
+        const size_t row  = is_grown(t) ? (size_t) (t->ne[0]/SUB)*grown_bytes(t->type) : ggml_row_size(t->type, t->ne[0]);
         return rows*row;
     }
     return ggml_nbytes(t);
@@ -2707,9 +2808,12 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
     static const tensor_traits<U5, SC_F16>  u27_2(GGML_TYPE_U27_2);
     static const tensor_traits<1, SC_GRID>  t3_4(GGML_TYPE_T3_4);
     static const tensor_traits<2, SC_GRID>  u9_2(GGML_TYPE_U9_2);
+    static const tensor_traits<1, SC_F16X2> t3_7(GGML_TYPE_T3_7);
     // a U27_1 in two dimensions or a stack of whole groups, in U27_2's groups: about 3 times faster to decode
     static const tensor_traits<U5, SC_F16>  u27_1_u5(GGML_TYPE_U27_1);
     static const tensor_traits<P5, SC_F16>   p5_1(GGML_TYPE_P5_1);
+    static const tensor_traits<P5, SC_F16X2> p5_2(GGML_TYPE_P5_2);
+    static const tensor_traits<P5, SC_F16X2> p5_4(GGML_TYPE_P5_4);
     if (cur->ne[0] % SUB != 0) {
         return nullptr;
     }
@@ -2733,10 +2837,10 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
             return nullptr;
         }
     }
-    // a grown U27_1 has no rows nb[1] apart: a view of it only from its first row, in two dimensions or with the
+    // a weight that has grown has no rows nb[1] apart: a view of it only from its first row, in two dimensions or with the
     // matrices of the stack it comes from (the same nb[2]: matrix_bytes steps by the groups it spans)
-    const bool u27_1_grown = u27_1_is_grown(cur);
-    if (cur->view_src != nullptr && u27_1_grown &&
+    const bool grown = is_grown(cur);
+    if (cur->view_src != nullptr && grown &&
             (cur->view_offs != 0 || cur->ne[3] != 1 || (cur->ne[2] != 1 && cur->nb[2] != cur->view_src->nb[2]))) {
         return nullptr;
     }
@@ -2744,7 +2848,7 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
         case GGML_TYPE_T3_2:  return &t3_2;
         case GGML_TYPE_T3_3:  return &t3_3;
         case GGML_TYPE_U27_1:
-            if (u27_1_grown) {
+            if (grown) {
                 return &u27_1_u5;
             }
             return &u27_1;
@@ -2753,6 +2857,9 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
         case GGML_TYPE_T3_4:  return &t3_4;
         case GGML_TYPE_U9_2:  return &u9_2;
         case GGML_TYPE_P5_1:  return &p5_1;
+        case GGML_TYPE_P5_2:  return &p5_2;
+        case GGML_TYPE_P5_4:  return grown ? &p5_4 : nullptr;
+        case GGML_TYPE_T3_7:  return grown ? &t3_7 : nullptr;
         default:              return nullptr;
     }
 }

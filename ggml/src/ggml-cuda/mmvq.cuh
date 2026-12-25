@@ -23,7 +23,7 @@ void ggml_cuda_mul_mat_vec_q_tier(ggml_backend_cuda_context & ctx, const ggml_te
     const ggml_tensor * lookup_lo = nullptr, const ggml_tensor * lookup_hi = nullptr);
 
 // fork: the same group at one token in the generic layout of mul_mat_vec_q (rows of any length), for a T3_3 or Q2_0 plain
-// stack beside a P5_0 rich one: the sums of the separate launches. GGML_CUDA_NO_TIER_GEN=1 turns it off.
+// stack beside a P5_0 or P5_2 rich one: the sums of the separate launches. GGML_CUDA_NO_TIER_GEN=1 turns it off.
 bool ggml_cuda_mul_mat_vec_q_tier_gen_supported(const ggml_tensor * up_lo, const ggml_tensor * up_hi,
     const ggml_tensor * gate_lo, const ggml_tensor * gate_hi, const ggml_tensor * dst);
 void ggml_cuda_mul_mat_vec_q_tier_gen(ggml_backend_cuda_context & ctx, const ggml_tensor * up_lo, const ggml_tensor * up_hi,
