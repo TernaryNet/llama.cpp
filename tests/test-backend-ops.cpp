@@ -6025,6 +6025,7 @@ struct test_hadamard_input : public test_case {
     const bool    reuse;
     const bool    signs_node;
     const bool    inplace; // the MUL in place and the input read again: no fusion
+    const int     silu;    // 1: the input goes through a SILU first; 2: and something else reads its result
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -6032,12 +6033,12 @@ struct test_hadamard_input : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR6(rot_n, n, n_tok, reuse, signs_node, inplace);
+        return VARS_TO_STR7(rot_n, n, n_tok, reuse, signs_node, inplace, silu);
     }
 
     test_hadamard_input(int64_t rot_n = 128, int64_t n = 512, int64_t n_tok = 1, bool reuse = false, bool signs_node = false,
-                        bool inplace = false)
-        : rot_n(rot_n), n(n), n_tok(n_tok), reuse(reuse), signs_node(signs_node), inplace(inplace) {}
+                        bool inplace = false, int silu = 0)
+        : rot_n(rot_n), n(n), n_tok(n_tok), reuse(reuse), signs_node(signs_node), inplace(inplace), silu(silu) {}
 
     // the whole graph at once, so that a backend that fuses the group runs it fused
     bool run_whole_graph() override { return true; }
@@ -6077,6 +6078,9 @@ struct test_hadamard_input : public test_case {
         }
         ggml_tensor * had = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rot_n, rot_n);
         ggml_set_name(had, "had");
+        if (silu > 0) {
+            x = ggml_silu(ctx, x);
+        }
         ggml_tensor * m   = inplace ? ggml_mul_inplace(ctx, x, signs) : ggml_mul(ctx, x, signs);
         ggml_tensor * rot = ggml_mul_mat(ctx, had, ggml_reshape_2d(ctx, m, rot_n, n * n_tok / rot_n));
         ggml_mul_mat_set_hint(rot, GGML_HINT_SRC0_IS_HADAMARD);
@@ -6084,8 +6088,8 @@ struct test_hadamard_input : public test_case {
         if (reuse) {
             out = ggml_add(ctx, out, m);
         }
-        if (inplace) {
-            // the input after the MUL wrote it
+        if (inplace || silu == 2) {
+            // the input of the MUL, with inplace after the MUL wrote it
             out = ggml_add(ctx, out, x);
         }
         ggml_set_name(out, "out");
@@ -13461,6 +13465,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_hadamard_input(128, 512, 3, true));         // the signed input read twice: no fusion
     test_cases.emplace_back(new test_hadamard_input(256, 1024, 3, false, true)); // the signs a node of the graph
     test_cases.emplace_back(new test_hadamard_input(128, 512, 3, false, false, true)); // the MUL in place: no fusion
+    test_cases.emplace_back(new test_hadamard_input(256, 256, 1, false, false, false, 1));
+    test_cases.emplace_back(new test_hadamard_input(1024, 2048, 3, false, false, false, 1));
+    test_cases.emplace_back(new test_hadamard_input(256, 512, 3, false, false, false, 2)); // the SILU read twice: fusion without it
+    test_cases.emplace_back(new test_hadamard_input(256, 512, 3, true, false, false, 1));
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U27_1, 128, 32, false, true, 256));
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_F32, 128, 32, false, true, 4096));
     test_cases.emplace_back(new test_qwen4_conv_step(4, 8192, true));
