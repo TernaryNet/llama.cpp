@@ -652,8 +652,13 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
 
 // plain_rows<TYPE>: a block of BYTES bytes of a row holds SUBS sub-blocks. pack: the blocks of 16 rows at p, rsz bytes apart, into
 // their sub-blocks at sb, as repack_tensor's scalar code does. Types without a pack here keep that code, and their plain rows the
-// plain kernels
-template <ggml_type TYPE> struct plain_rows { static constexpr bool HAS = false; static constexpr int SUBS = 0, PAIR_BYTES = 0; };
+// plain kernels.
+// FORM: how the copies that the x86 kernels read differ from that (pack<FORM>). A P5 type keeps the last eight weights of its
+// chunks behind each sub-block instead of the three masks, which take long to make and to read: PAIR_FIELDS, 64 bytes a chunk, the
+// fields' upper three bits, a byte a pair; LAST_DIGITS, 128 bytes a chunk, the digits themselves
+enum copy_form { AS_REPACKED = 0, PAIR_FIELDS = 1, LAST_DIGITS = 2 };
+static constexpr size_t form_bytes(int form) { return form*4*64; }
+template <ggml_type TYPE> struct plain_rows { static constexpr bool HAS = false; static constexpr int SUBS = 0, FORM = AS_REPACKED; };
 
 // Where the groups are copies of plain rows (plain_product), the rows that the thread copies next: it asks for them, instead of
 // what it reads, a sub-block's bytes with each sub-block. No rows: it does not
@@ -825,13 +830,13 @@ static FORK_INLINE const uint8_t * copy_of(const uint8_t * row0, size_t rsz, int
     using rows = plain_rows<TYPE>;
     if (s % rows::SUBS == 0) {
         const uint8_t * p = row0 + s/rows::SUBS*rows::BYTES;
-        if constexpr (rows::PAIR_BYTES > 0) {
-            rows::template pack<true>(p, rsz, copy);
+        if constexpr (rows::FORM != AS_REPACKED) {
+            rows::template pack<rows::FORM>(p, rsz, copy);
         } else {
             rows::pack(p, rsz, copy);
         }
     }
-    return copy + s % rows::SUBS*(sb_bytes + rows::PAIR_BYTES);
+    return copy + s % rows::SUBS*(sb_bytes + form_bytes(rows::FORM));
 }
 
 // The sums of a block of groups and columns are stored when the block is done, a few lines each to places that are far
@@ -1012,17 +1017,21 @@ static FORK_INLINE void p5_digits(__m512i v, __m512i * W) {
     }
 }
 
-// PAIRS: the pair fields' upper three bits lie behind the sub-block as bytes (plain_rows<P5_1>::pack), not in the masks
-template <int SCALE, bool PAIRS>
+// FORM: see copy_form
+template <int SCALE, int FORM>
 static FORK_INLINE void decode_p5(const uint8_t * sb, int k, __m512i W[2][8]) {
     for (int c = 0; c < 2; c++) {
         const uint8_t * cd = sb + scale_bytes(SCALE) + P5_CHUNK*(2*k + c);
         const __m512i a = load64(cd);
         const __m512i b = load64(cd + 64);
+        const uint8_t * last = sb + scale_bytes(SCALE) + P5_PART_BYTES + 64*FORM*(2*k + c);
         // the pair fields: bit 0 from the A byte, bit 1 from the B byte's bit 0, bits 2 .. 4 from the three masks
         __m512i g;
-        if constexpr (PAIRS) {
-            g = load64(sb + scale_bytes(SCALE) + P5_PART_BYTES + 64*(2*k + c));
+        if constexpr (FORM == LAST_DIGITS) {
+            W[c][6] = load64(last);
+            W[c][7] = load64(last + 64);
+        } else if constexpr (FORM == PAIR_FIELDS) {
+            g = load64(last);
         } else {
             uint64_t m[3];
             memcpy(m, cd + 128, sizeof(m));
@@ -1031,7 +1040,7 @@ static FORK_INLINE void decode_p5(const uint8_t * sb, int k, __m512i W[2][8]) {
             g = _mm512_mask_add_epi8(g, _cvtu64_mask64(m[2]), g, _mm512_set1_epi8(16));
         }
         // bit 0 of a and the bits above it of 2 b, then the bits above bit 1 from g
-        g = _mm512_ternarylogic_epi32(_mm512_ternarylogic_epi32(a, _mm512_add_epi8(b, b), _mm512_set1_epi8(1), 0xE4), g, _mm512_set1_epi8(3), 0xE4);
+        if constexpr (FORM != LAST_DIGITS) g = _mm512_ternarylogic_epi32(_mm512_ternarylogic_epi32(a, _mm512_add_epi8(b, b), _mm512_set1_epi8(1), 0xE4), g, _mm512_set1_epi8(3), 0xE4);
 #if defined(__AVX512VBMI__)
         // vpermi2b reads the low 7 bits of its index
         const __m512i ia = _mm512_srli_epi16(a, 1), ib = _mm512_srli_epi16(b, 1);
@@ -1040,14 +1049,18 @@ static FORK_INLINE void decode_p5(const uint8_t * sb, int k, __m512i W[2][8]) {
             W[c][n]     = _mm512_permutex2var_epi8(t0, ia, t1);
             W[c][3 + n] = _mm512_permutex2var_epi8(t0, ib, t1);
         }
-        W[c][6] = _mm512_permutexvar_epi8(g, load64(k_p5.pair[0]));
-        W[c][7] = _mm512_permutexvar_epi8(g, load64(k_p5.pair[1]));
+        if constexpr (FORM != LAST_DIGITS) {
+            W[c][6] = _mm512_permutexvar_epi8(g, load64(k_p5.pair[0]));
+            W[c][7] = _mm512_permutexvar_epi8(g, load64(k_p5.pair[1]));
+        }
 #else
         const __m512i kfe = _mm512_set1_epi8((char) 0xFE);
         p5_digits<3>(_mm512_and_si512(a, kfe), &W[c][0]);
         p5_digits<3>(_mm512_and_si512(b, kfe), &W[c][3]);
         // the fields are below 32: no bit crosses a byte
-        p5_digits<2>(_mm512_slli_epi16(g, 3), &W[c][6]);
+        if constexpr (FORM != LAST_DIGITS) {
+            p5_digits<2>(_mm512_slli_epi16(g, 3), &W[c][6]);
+        }
 #endif
     }
 }
@@ -1076,10 +1089,10 @@ static FORK_INLINE void decode_u5(const uint8_t * sb, int k, __m512i W[2][8]) {
 }
 
 // W[c] = the code vectors of chunk 2k + c of a sub-block
-template <int NPARTS, int SCALE, bool PAIRS = false>
+template <int NPARTS, int SCALE, int FORM = AS_REPACKED>
 static FORK_INLINE void decode_pair(const uint8_t * sb, int k, __m512i W[2][8]) {
     if constexpr (NPARTS == P5) {
-        decode_p5<SCALE, PAIRS>(sb, k, W);
+        decode_p5<SCALE, FORM>(sb, k, W);
     } else if constexpr (NPARTS == U5) {
         decode_u5<SCALE>(sb, k, W);
     } else {
@@ -1195,14 +1208,15 @@ static void digit_tile(const __m512i (*W)[4][8], const act_chunk * const * act, 
 // one group against one column (decode): a chunk pair's code vectors are used once, straight from the registers
 // ROWS_OF: grp is the first of 16 plain rows of that type, rsz bytes apart. The copy of a block is made when its turn comes: it
 // stays in L1 with the rows, where a whole group's, 7 to 20 KB, would not beside another thread on the same core
-template <int NPARTS, int SCALE, bool ASK, ggml_type ROWS_OF = GGML_TYPE_COUNT>
+// FORM: of the copies, also where the caller has made them
+template <int NPARTS, int SCALE, bool ASK, ggml_type ROWS_OF = GGML_TYPE_COUNT, int FORM = plain_rows<ROWS_OF>::FORM>
 static FORK_NOINLINE void group_dot1(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out, const read_order & order, size_t rsz = 0) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     using rows = plain_rows<ROWS_OF>;
-    alignas(64) uint8_t copy[rows::SUBS*(SB_BYTES + rows::PAIR_BYTES) + 1];
+    alignas(64) uint8_t copy[rows::SUBS*(SB_BYTES + form_bytes(FORM)) + 1];
     __m512 acc = _mm512_setzero_ps();
     for (int64_t s = 0; s < nsub; s++) {
-        const uint8_t * sb = grp + s*SB_BYTES;
+        const uint8_t * sb = grp + s*(SB_BYTES + form_bytes(FORM));
         lines_ahead<SB_BYTES, true> ahead;
         if constexpr (ASK) {
             ahead = { order, sb, 0, s };
@@ -1219,7 +1233,7 @@ static FORK_NOINLINE void group_dot1(const uint8_t * grp, int64_t nsub, const ac
             const act_chunk * a = act + 4*s + 2*k;
             __m512i W[1][2][8];
             ahead.template ask_part<4>(2*k);
-            decode_pair<NPARTS, SCALE, ROWS_OF != GGML_TYPE_COUNT>(sb, k, W[0]);
+            decode_pair<NPARTS, SCALE, FORM>(sb, k, W[0]);
             chunk_dot<1, 1, 2>(W, &a, 0, fsum);
             ahead.template ask_part<4>(2*k + 1);
             chunk_dot<1, 1, 2>(W, &a, 1, fsum);
@@ -1253,18 +1267,19 @@ static constexpr digit_tiles k_tiles;
 
 // ng groups (gbytes apart) against nc columns; out[j] + g*ROWS are group g's 16 rows of column j. The blocks: see
 // COL_BLOCK. Each (group, column) sum is formed in the same order whatever the block and tile sizes. then: see read_order;
-// ask: whether to ask for the weights ahead of time. PLAIN: only the NEON kernels have a use for it (PLAIN_FORM).
-template <int NPARTS, int SCALE, bool PLAIN = false>
+// ask: whether to ask for the weights ahead of time. FORM: see copy_form.
+template <int NPARTS, int SCALE, int FORM = AS_REPACKED>
 static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out,
                               const uint8_t * then = nullptr, bool ask = true, const next_rows & next = {}) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
+    constexpr size_t STEP     = SB_BYTES + form_bytes(FORM);
     if (nc == 1) {
         const read_order order(grp, gbytes, ng, 1, nsub, SB_BYTES, then, next);
         for (int64_t g = 0; g < ng; g++) {
             if (ask) {
-                group_dot1<NPARTS, SCALE, true>(grp + g*gbytes, nsub, act[0], out[0] + g*ROWS, order);
+                group_dot1<NPARTS, SCALE, true, GGML_TYPE_COUNT, FORM>(grp + g*gbytes, nsub, act[0], out[0] + g*ROWS, order);
             } else {
-                group_dot1<NPARTS, SCALE, false>(grp + g*gbytes, nsub, act[0], out[0] + g*ROWS, order);
+                group_dot1<NPARTS, SCALE, false, GGML_TYPE_COUNT, FORM>(grp + g*gbytes, nsub, act[0], out[0] + g*ROWS, order);
             }
         }
         return;
@@ -1292,7 +1307,7 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                     const int n_g = tile_step((int) (ge - g), ntg);
                     __m512 D[2][TILE_NG];
                     for (int i = 0; i < n_g; i++) {
-                        const uint8_t * sb = grp + (g + i)*gbytes + s*SB_BYTES;
+                        const uint8_t * sb = grp + (g + i)*gbytes + s*STEP;
                         lines_ahead<SB_BYTES, true> ahead;
                         if (kb == 0 && ask) {
                             ahead = { order, sb, g + i - gb, s };
@@ -1303,9 +1318,9 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                         D[1][i] = d[1];
                         ahead.ask();
                         ahead.template ask_part<2>(0);
-                        decode_pair<NPARTS, SCALE>(sb, 0, W[i]);
+                        decode_pair<NPARTS, SCALE, FORM>(sb, 0, W[i]);
                         ahead.template ask_part<2>(1);
-                        decode_pair<NPARTS, SCALE>(sb, 1, W[i] + 2);
+                        decode_pair<NPARTS, SCALE, FORM>(sb, 1, W[i] + 2);
                     }
                     const digit_tile_fn * fn = k_tiles.of(n_g);
                     for (int j = jb; j < je; ) {
@@ -3033,11 +3048,12 @@ static FORK_INLINE __m256i p5_pairs2(const uint8_t * cd, int h, __m256i a, __m25
 }
 
 // chunk c of a P5 sub-block, as 8 code vectors of two row halves (weights in order)
-// PAIRS: see the AVX-512 decode_p5
-template <int SCALE, bool PAIRS>
+// FORM: see copy_form
+template <int SCALE, int FORM>
 static FORK_INLINE void decode_chunk2_p5(const uint8_t * sb, int c, __m256i Wc[8][2]) {
     const uint8_t * cd = sb + scale_bytes(SCALE) + P5_CHUNK*c;
-    const uint8_t * pairs = PAIRS ? sb + scale_bytes(SCALE) + P5_PART_BYTES + 64*c : nullptr;
+    const uint8_t * last  = sb + scale_bytes(SCALE) + P5_PART_BYTES + 64*FORM*c;
+    const uint8_t * pairs = FORM == PAIR_FIELDS ? last : nullptr;
     const __m256i kfe = _mm256_set1_epi8((char) 0xFE);
 #if defined(__clang__)
     // else it keeps all code vectors on the stack; GCC unrolls the loop by itself
@@ -3048,7 +3064,12 @@ static FORK_INLINE void decode_chunk2_p5(const uint8_t * sb, int c, __m256i Wc[8
         const __m256i b = load_half(cd + 64, h);
         p5_digits2<3>(_mm256_and_si256(a, kfe), Wc, 0, h);
         p5_digits2<3>(_mm256_and_si256(b, kfe), Wc, 3, h);
-        p5_digits2<2>(p5_pairs2(cd, h, a, b, pairs), Wc, 6, h);
+        if constexpr (FORM == LAST_DIGITS) {
+            Wc[6][h] = _mm256_loadu_si256((const __m256i *) (last + 32*h));
+            Wc[7][h] = _mm256_loadu_si256((const __m256i *) (last + 64 + 32*h));
+        } else {
+            p5_digits2<2>(p5_pairs2(cd, h, a, b, pairs), Wc, 6, h);
+        }
     }
 }
 
@@ -3095,10 +3116,10 @@ static FORK_INLINE void trit_parts2(const uint8_t * sb, int c, __m256i W0[5], __
 }
 
 // chunk c of a sub-block, as 8 code vectors of two row halves
-template <int NPARTS, int SCALE, bool PAIRS = false>
+template <int NPARTS, int SCALE, int FORM = AS_REPACKED>
 static FORK_INLINE void decode_chunk2(const uint8_t * sb, int c, __m256i Wc[8][2]) {
     if constexpr (NPARTS == P5) {
-        decode_chunk2_p5<SCALE, PAIRS>(sb, c, Wc);
+        decode_chunk2_p5<SCALE, FORM>(sb, c, Wc);
     } else if constexpr (NPARTS == U5) {
         decode_chunk2_u5<SCALE>(sb, c, Wc);
     } else {
@@ -3246,16 +3267,16 @@ static FORK_INLINE void store_rows2(float * out, __m256 h0, __m256 h1) {
 }
 
 // one group against one column (decode): each chunk's code vectors are used once, straight from the registers
-// ROWS_OF: see the AVX-512 group_dot1
-template <int NPARTS, int SCALE, bool ASK, ggml_type ROWS_OF = GGML_TYPE_COUNT>
+// ROWS_OF, FORM: see the AVX-512 group_dot1
+template <int NPARTS, int SCALE, bool ASK, ggml_type ROWS_OF = GGML_TYPE_COUNT, int FORM = plain_rows<ROWS_OF>::FORM>
 static FORK_NOINLINE void group_dot1_2(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out, const read_order & order, size_t rsz = 0) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     using rows = plain_rows<ROWS_OF>;
-    alignas(32) uint8_t copy[rows::SUBS*(SB_BYTES + rows::PAIR_BYTES) + 1];
+    alignas(32) uint8_t copy[rows::SUBS*(SB_BYTES + form_bytes(FORM)) + 1];
     __m256 acc[2] = { _mm256_setzero_ps(), _mm256_setzero_ps() };
     for (int64_t s = 0; s < nsub; s++) {
         const act_chunk * a = act + 4*s;
-        const uint8_t * sb = grp + s*SB_BYTES;
+        const uint8_t * sb = grp + s*(SB_BYTES + form_bytes(FORM));
         lines_ahead<SB_BYTES, NPARTS == U5> ahead;
         if constexpr (ASK) {
             ahead = { order, sb, 0, s };
@@ -3270,7 +3291,7 @@ static FORK_NOINLINE void group_dot1_2(const uint8_t * grp, int64_t nsub, const 
         for (int c = 0; c < 4; c++) {
             __m256i Wc[8][2];
             ahead.template ask_part<4>(c);
-            decode_chunk2<NPARTS, SCALE, ROWS_OF != GGML_TYPE_COUNT>(sb, c, Wc);
+            decode_chunk2<NPARTS, SCALE, FORM>(sb, c, Wc);
             chunk_dot2<1, depth16(NPARTS)>(Wc, &a, c, fsum);
             if (c == 3 || (SCALE == SC_F16X2 && c == 1)) {
                 for (int h = 0; h < 2; h++) {
@@ -3305,7 +3326,7 @@ template <int G> static constexpr digit_tiles2<G> k_tiles2;
 
 // ng groups (gbytes apart) against nc columns; out[j] + g*ROWS are group g's 16 rows of column j (see the AVX-512
 // groups_dot_digits for the block order)
-template <int NPARTS, int SCALE, bool PLAIN = false>
+template <int NPARTS, int SCALE, int FORM = AS_REPACKED>
 static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out,
                               const uint8_t * then = nullptr, bool ask = true, const next_rows & next = {}) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
@@ -3316,9 +3337,9 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
         const read_order order(grp, gbytes, ng, 1, nsub, SB_BYTES, then, next);
         for (int64_t g = 0; g < ng; g++) {
             if (ask) {
-                group_dot1_2<NPARTS, SCALE, true>(grp + g*gbytes, nsub, act[0], out[0] + g*ROWS, order);
+                group_dot1_2<NPARTS, SCALE, true, GGML_TYPE_COUNT, FORM>(grp + g*gbytes, nsub, act[0], out[0] + g*ROWS, order);
             } else {
-                group_dot1_2<NPARTS, SCALE, false>(grp + g*gbytes, nsub, act[0], out[0] + g*ROWS, order);
+                group_dot1_2<NPARTS, SCALE, false, GGML_TYPE_COUNT, FORM>(grp + g*gbytes, nsub, act[0], out[0] + g*ROWS, order);
             }
         }
         return;
@@ -3342,7 +3363,7 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
             }
             for (int64_t s = 0; s < nsub; s++) {
                 for (int64_t g = gb; g < ge; g++) {
-                    const uint8_t * sb = grp + g*gbytes + s*SB_BYTES;
+                    const uint8_t * sb = grp + g*gbytes + s*(SB_BYTES + form_bytes(FORM));
                     lines_ahead<SB_BYTES, NPARTS == U5> ahead;
                     if (kb == 0 && ask) {
                         ahead = { order, sb, g - gb, s };
@@ -3352,7 +3373,7 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                     ahead.ask();
                     for (int c = 0; c < 4; c++) {
                         ahead.template ask_part<4>(c);
-                        decode_chunk2<NPARTS, SCALE>(sb, c, W[c]);
+                        decode_chunk2<NPARTS, SCALE, FORM>(sb, c, W[c]);
                     }
                     for (int j = jb; j < je; ) {
                         const int n = tile_step(je - j, DIGIT_TILE2);
@@ -3384,11 +3405,13 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
 // ----------------------------------------------------------------------------------------------------------------------
 // 16 plain rows into a group, by vectors
 
-// whether the copies have a form of their own, which the kernels have to know (their PLAIN)
+// the copies' form for the kernels: NEON's know one for all types (their PLAIN)
 #if defined(GGML_FORK_REPACK_NEON)
-static constexpr bool PLAIN_FORM = true;
+template <ggml_type TYPE> static constexpr int FORM_OF   = 1;
+template <ggml_type TYPE> static constexpr int PACK_FORM = AS_REPACKED;
 #else
-static constexpr bool PLAIN_FORM = false;
+template <ggml_type TYPE> static constexpr int FORM_OF   = plain_rows<TYPE>::FORM;
+template <ggml_type TYPE> static constexpr int PACK_FORM = plain_rows<TYPE>::FORM;
 #endif
 
 #if defined(GGML_FORK_REPACK_512) || defined(GGML_FORK_REPACK_AVX2)
@@ -3417,6 +3440,7 @@ static FORK_INLINE void rows_dwords(const uint8_t * p, size_t stride, row_lanes 
     v[3].v = _mm512_unpackhi_epi64(b, d);
 }
 static FORK_INLINE void store_dwords(uint8_t * p, row_lanes x) { _mm512_storeu_si512(p, x.v); }
+static FORK_INLINE void store_halves(uint8_t * p, row_lanes x) { _mm512_storeu_si512(p, x.v); }
 // the low words of the lanes to p, the high words to q
 static FORK_INLINE void store_words(uint8_t * p, uint8_t * q, row_lanes x) {
     const __m512i by_lane = _mm512_shuffle_epi8(x.v, _mm512_broadcast_i32x4(_mm_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15)));
@@ -3464,7 +3488,7 @@ static FORK_INLINE __m512i pair_bytes(__m512i f) {
     return _mm512_ternarylogic_epi32(_mm512_set1_epi32((int) 0xFFFF0000), s23, s01, 0xCA);
 }
 static FORK_INLINE row_lanes pair_bytes(row_lanes f) { return { pair_bytes(f.v) }; }
-// bits 0 .. 2 of the bytes x for decode_p5<PAIRS>
+// bits 0 .. 2 of the bytes x for decode_p5<PAIR_FIELDS>
 static FORK_INLINE void store_pair_bytes(uint8_t * p, row_lanes x) {
     _mm512_storeu_si512(p, _mm512_and_si512(_mm512_slli_epi32(x.v, 2), _mm512_set1_epi8(7 << 2)));
 }
@@ -3558,6 +3582,11 @@ static FORK_INLINE __m256i pair_bytes_half(__m256i f) {
     return _mm256_blend_epi16(s01, s23, 0xAA);
 }
 static FORK_INLINE row_lanes pair_bytes(row_lanes f) { return { pair_bytes_half(f.lo), pair_bytes_half(f.hi) }; }
+// row halves, as load_half gives them
+static FORK_INLINE void store_halves(uint8_t * p, row_lanes x) {
+    _mm256_storeu_si256((__m256i *) p,        _mm256_permute2x128_si256(x.lo, x.hi, 0x20));
+    _mm256_storeu_si256((__m256i *) (p + 32), _mm256_permute2x128_si256(x.lo, x.hi, 0x31));
+}
 // for p5_pairs2
 static FORK_INLINE void store_pair_bytes(uint8_t * p, row_lanes x) {
     const __m256i m = _mm256_set1_epi8((char) (7 << 5));
@@ -3599,7 +3628,7 @@ static FORK_INLINE void rows_dwords_n(const uint8_t * p, size_t stride, row_lane
 
 template <> struct plain_rows<GGML_TYPE_T3_2> {
     static constexpr bool   HAS   = true;
-    static constexpr int    PAIR_BYTES = 0;
+    static constexpr int    FORM  = AS_REPACKED;
     static constexpr int    SUBS  = 4;
     static constexpr size_t BYTES = sizeof(block_t3_2);
     static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
@@ -3623,7 +3652,7 @@ template <> struct plain_rows<GGML_TYPE_T3_2> {
 
 template <> struct plain_rows<GGML_TYPE_T3_3> {
     static constexpr bool   HAS   = true;
-    static constexpr int    PAIR_BYTES = 0;
+    static constexpr int    FORM  = AS_REPACKED;
     static constexpr int    SUBS  = 1;
     static constexpr size_t BYTES = sizeof(block_t3_3);
     static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
@@ -3639,7 +3668,7 @@ template <> struct plain_rows<GGML_TYPE_T3_3> {
 
 template <> struct plain_rows<GGML_TYPE_U27_1> {
     static constexpr bool   HAS   = true;
-    static constexpr int    PAIR_BYTES = 0;
+    static constexpr int    FORM  = AS_REPACKED;
     static constexpr int    SUBS  = 1;
     static constexpr size_t BYTES = sizeof(block_u27_1);
     static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
@@ -3657,7 +3686,7 @@ template <> struct plain_rows<GGML_TYPE_U27_1> {
 
 template <> struct plain_rows<GGML_TYPE_U81_1> {
     static constexpr bool   HAS   = true;
-    static constexpr int    PAIR_BYTES = 0;
+    static constexpr int    FORM  = AS_REPACKED;
     static constexpr int    SUBS  = 1;
     static constexpr size_t BYTES = sizeof(block_u81_1);
     static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
@@ -3680,11 +3709,10 @@ template <> struct plain_rows<GGML_TYPE_U81_1> {
 
 template <> struct plain_rows<GGML_TYPE_P5_1> {
     static constexpr bool   HAS   = true;
-    // pack<true>: the pair fields as bytes behind the sub-block, in the place of the masks (decode_p5)
-    static constexpr int    PAIR_BYTES = 4*64;
+    static constexpr int    FORM  = PAIR_FIELDS;
     static constexpr int    SUBS  = 1;
     static constexpr size_t BYTES = sizeof(block_p5_1);
-    template <bool BYTES_OF_PAIRS = false>
+    template <int F = AS_REPACKED>
     static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
         row_lanes v[12];
         rows_dwords_n<8>(p, rsz, v);
@@ -3701,7 +3729,7 @@ template <> struct plain_rows<GGML_TYPE_P5_1> {
         const row_lanes f[4] = { h0, shift_in<12>(h0, h1), shift_in<24>(h0, h1), shift_in<4>(h1, h1) };
         FORK_UNROLL
         for (int c = 0; c < 4; c++) {
-            if constexpr (BYTES_OF_PAIRS) {
+            if constexpr (F == PAIR_FIELDS) {
                 store_pair_bytes(pd + P5_PART_BYTES + 64*c, pair_bytes(f[c]));
             } else {
                 store_pair_masks(pd + 128 + P5_CHUNK*c, pair_bytes(f[c]));
@@ -3762,7 +3790,7 @@ static FORK_INLINE rows_vec field_trits(rows_vec x, int i) {
 
 template <> struct plain_rows<GGML_TYPE_T3_7> {
     static constexpr bool   HAS   = true;
-    static constexpr int    PAIR_BYTES = 0;
+    static constexpr int    FORM  = AS_REPACKED;
     static constexpr int    SUBS  = 5;
     static constexpr size_t BYTES = sizeof(block_t3_7);
     static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
@@ -3793,12 +3821,12 @@ template <> struct plain_rows<GGML_TYPE_T3_7> {
 
 template <> struct plain_rows<GGML_TYPE_P5_4> {
     static constexpr bool   HAS   = true;
-    static constexpr int    PAIR_BYTES = 4*64;
+    static constexpr int    FORM  = LAST_DIGITS;
     static constexpr int    SUBS  = 5;
     static constexpr size_t BYTES = sizeof(block_p5_4);
-    template <bool BYTES_OF_PAIRS = false>
+    template <int F = AS_REPACKED>
     static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
-        constexpr size_t SB = 4*ROWS + P5_PART_BYTES + (BYTES_OF_PAIRS ? PAIR_BYTES : 0);
+        constexpr size_t SB = 4*ROWS + P5_PART_BYTES + form_bytes(F);
         row_lanes v[52];  // d: dwords 0 .. 4, the code words A and B of chunk c: 5 + 2c, 6 + 2c, qx: 45 .. 51
         rows_dwords_n<52>(p, rsz, v);
         FORK_UNROLL
@@ -3817,6 +3845,25 @@ template <> struct plain_rows<GGML_TYPE_P5_4> {
                     const rows_vec x = v_pairs8(v_and(a, one), w), y = v_pairs8(v_and(b, one), w);
                     return v_pairs16(v_add16(x, v_mul16(y, v_all(0x00100010))), v_all(0x00010001));
                 }, A, B);
+                if constexpr (F == LAST_DIGITS) {
+                    // fractions of 16 bits: S twice, S and P. Digit n of one: (5 (5^n f mod 2^16)) >> 16
+                    const auto two = [](rows_vec y, uint32_t m0, uint32_t m1) { return v_high16(v_mul16(y, v_all(m0 | m1 << 16)), v_all(0x00050005)); };
+                    const auto first = [](rows_vec lo8, rows_vec hi11) { return v_and(v_shl(v_or(lo8, v_shl(hi11, 8)), 2), v_all(0xFFFC)); };
+                    const row_lanes S = each(first, low, f);
+                    const row_lanes D6 = each([&](rows_vec y) {
+                        const rows_vec z = v_or(y, v_shl(y, 16));
+                        return v_or(two(z, 1, 25), v_shl(two(z, 5, 125), 8));
+                    }, S);
+                    const row_lanes D7 = each([&](rows_vec y, rows_vec hi11) {
+                        const rows_vec z = v_or(y, v_and(v_shl(hi11, 21), v_all(0xF8000000)));
+                        return v_or(two(z, 625, 1), v_shl(two(z, 3125, 5), 8));
+                    }, S, f);
+                    store_dwords(pd + P5_CHUNK*c,      A);
+                    store_dwords(pd + P5_CHUNK*c + 64, B);
+                    store_halves(pd + P5_PART_BYTES + 128*c,      D6);
+                    store_halves(pd + P5_PART_BYTES + 128*c + 64, D7);
+                    continue;
+                }
                 // its six and two digits, weights 24 .. 29 and 30, 31, to the pairs of P5_2: byte k is
                 // P = ceil(32 (5 u_(24 + k) + u_(28 + k)) / 25)
                 const row_lanes P = each([](rows_vec lo8, rows_vec hi11) {
@@ -3839,11 +3886,7 @@ template <> struct plain_rows<GGML_TYPE_P5_4> {
                 store_dwords(pd + P5_CHUNK*c,      each(low_bit, A, P));
                 store_dwords(pd + P5_CHUNK*c + 64, each(low_bit, B, each([](rows_vec x) { return v_shr(x, 1); }, P)));
                 const row_lanes rest = each([](rows_vec x) { return v_shr(x, 2); }, P);
-                if constexpr (BYTES_OF_PAIRS) {
-                    store_pair_bytes(pd + P5_PART_BYTES + 64*c, rest);
-                } else {
-                    store_pair_masks(pd + 128 + P5_CHUNK*c, rest);
-                }
+                store_pair_masks(pd + 128 + P5_CHUNK*c, rest);
             }
         }
     }
@@ -4077,12 +4120,16 @@ static void repacked_form(const type_desc & td, int64_t nsub, uint8_t * grp) {
 
 #endif
 
-// nsub sub-blocks of 16 rows, one after the other
-template <ggml_type TYPE>
+// nsub sub-blocks of 16 rows, one after the other. FORM: see copy_form
+template <ggml_type TYPE, int FORM = AS_REPACKED>
 static void pack_rows(const uint8_t * row0, size_t rsz, int64_t nsub, size_t sb_bytes, uint8_t * grp) {
     using plain = plain_rows<TYPE>;
     for (int64_t s = 0; s < nsub; s += plain::SUBS) {
-        plain::pack(row0 + s/plain::SUBS*plain::BYTES, rsz, grp + s*sb_bytes);
+        if constexpr (FORM != AS_REPACKED) {
+            plain::template pack<FORM>(row0 + s/plain::SUBS*plain::BYTES, rsz, grp + s*sb_bytes);
+        } else {
+            plain::pack(row0 + s/plain::SUBS*plain::BYTES, rsz, grp + s*sb_bytes);
+        }
     }
 }
 
@@ -4111,9 +4158,9 @@ static bool pack_group(const type_desc & td, const uint8_t * row0, size_t rsz, i
 // ----------------------------------------------------------------------------------------------------------------------
 
 // one group against nc columns: out[j] are its 16 rows of column j
-template <int NPARTS, int SCALE, bool PLAIN = false>
+template <int NPARTS, int SCALE, int FORM = 0>
 static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chunk * const * act, float * const * out) {
-    groups_dot_digits<NPARTS, SCALE, PLAIN>(nc, 1, grp, 0, nsub, act, out);
+    groups_dot_digits<NPARTS, SCALE, FORM>(nc, 1, grp, 0, nsub, act, out);
 }
 
 // How the threads divide the groups of a product (those of all its matrices, one matrix after the other) and its columns.
@@ -4154,6 +4201,8 @@ template <int NPARTS, int SCALE, ggml_type TYPE = GGML_TYPE_COUNT>
 class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
     static constexpr bool   PLAIN    = TYPE != GGML_TYPE_COUNT;
     static constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
+    // a sub-block in the copy of 16 plain rows
+    static constexpr size_t COPY_BYTES = SB_BYTES + form_bytes(PACK_FORM<TYPE>);
     const type_desc td;
 
   public:
@@ -4166,7 +4215,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
     }
     // a thread's scratch: the copies, or one and the rows of a last group that is not whole
     static size_t scratch_size(int64_t K) {
-        const size_t gbytes = K/SUB*SB_BYTES;
+        const size_t gbytes = K/SUB*COPY_BYTES;
         return PLAIN ? GGML_PAD(std::max<int64_t>(2, copied_groups(2, gbytes))*gbytes, 64) : 0;
     }
 
@@ -4174,7 +4223,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
     static void groups_dot(int nc, int64_t ng, const uint8_t * w, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out,
                            const uint8_t * then, bool ask, uint8_t * scratch) {
         if constexpr (PLAIN) {
-            const size_t  rsz = gbytes/ROWS, copy = nsub*SB_BYTES;
+            const size_t  rsz = gbytes/ROWS, copy = nsub*COPY_BYTES;
 #if defined(GGML_FORK_REPACK_512) || defined(GGML_FORK_REPACK_AVX2)
             if (nc == 1) {
                 for (int64_t g = 0; g < ng; g++) {
@@ -4202,7 +4251,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
             for (int64_t g = 0, n; g < ng; g += n) {
                 n = std::min(GB, ng - g);
                 for (int64_t i = 0; i < n; i++) {
-                    pack_rows<TYPE>(w + (g + i)*gbytes, rsz, nsub, SB_BYTES, scratch + i*copy);
+                    pack_rows<TYPE, PACK_FORM<TYPE>>(w + (g + i)*gbytes, rsz, nsub, COPY_BYTES, scratch + i*copy);
                 }
                 for (int j = 0; j < nc; j++) {
                     outs[j] = out[j] + g*ROWS;
@@ -4213,7 +4262,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                 if (p != nullptr) {
                     next = { p, p + m*gbytes };
                 }
-                groups_dot_digits<NPARTS, SCALE, PLAIN_FORM>(nc, n, scratch, copy, nsub, act, outs, nullptr, next.p != nullptr, next);
+                groups_dot_digits<NPARTS, SCALE, FORM_OF<TYPE>>(nc, n, scratch, copy, nsub, act, outs, nullptr, next.p != nullptr, next);
             }
         } else {
             GGML_UNUSED(scratch);
@@ -4226,19 +4275,19 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                                uint8_t * scratch) {
         if constexpr (PLAIN) {
             const size_t rsz = nsub/plain_rows<TYPE>::SUBS*plain_rows<TYPE>::BYTES;
-            uint8_t * rows = scratch + nsub*SB_BYTES;
+            uint8_t * rows = scratch + nsub*COPY_BYTES;
             for (int64_t r = 0; r < nrow; r++) {
                 memcpy(rows + r*rsz, w + r*(gbytes/ROWS), rsz);
             }
             memset(rows + nrow*rsz, 0, (ROWS - nrow)*rsz);
-            pack_rows<TYPE>(rows, rsz, nsub, SB_BYTES, scratch);
+            pack_rows<TYPE, PACK_FORM<TYPE>>(rows, rsz, nsub, COPY_BYTES, scratch);
             w = scratch;
         } else {
             GGML_UNUSED(nrow);
             GGML_UNUSED(gbytes);
             GGML_UNUSED(scratch);
         }
-        group_dot_n<NPARTS, SCALE, PLAIN && PLAIN_FORM>(nc, w, nsub, act, out);
+        group_dot_n<NPARTS, SCALE, PLAIN ? FORM_OF<TYPE> : 0>(nc, w, nsub, act, out);
     }
 
     static size_t act_row_size(int64_t K) { return (size_t) act_stride(K)*sizeof(act_chunk); }
