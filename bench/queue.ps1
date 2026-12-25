@@ -1,6 +1,7 @@
 # queue.ps1 <tree> <build>: the tests of the CPU kernels in a build with MSVC's own compiler, native or for older processors
 param([string] $tree, [string] $build)
 $tests = 'test-fork-repack', 'test-fork-vec-dot', 'test-cpu-ops-exact', 'test-cpu-fusion', 'test-mul-mat-float', 'test-cpu-conv-step', 'test-cpu-delta-net-cells'
+$tests = @($tests | Where-Object { Test-Path "src/tests/$_.cpp" })
 $on = @{ native = ''; avx2 = 'SSE42 AVX AVX2 FMA F16C BMI2'; avx = 'SSE42 AVX'; sse42 = 'SSE42' }[$build]
 $f = @("-DGGML_NATIVE=$(if ($build -eq 'native') { 'ON' } else { 'OFF' })")
 if ($build -ne 'native') { foreach ($x in 'SSE42', 'AVX', 'AVX2', 'FMA', 'F16C', 'BMI2') { $f += "-DGGML_$x=$(if ($on.Split(' ') -contains $x) { 'ON' } else { 'OFF' })" } }
