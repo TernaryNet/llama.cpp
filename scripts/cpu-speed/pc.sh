@@ -24,7 +24,8 @@
 #          (its rows at a time and its requests ahead of time from the environment)
 #   n0     cpu-kernels-nemochonk-all c7f781846, for T-NemoChonk-Nano; nc: cpu-delta-net-cells-nemochonk d5d42db67, n0 with what dc has more than d0
 #   thr    qwen4-default-threads 488031763: the number of threads that the programs choose by themselves
-#   old    cpu-no-avx2 b41d843a3: all, and the packed types' kernels in builds without AVX2
+#   fa     cpu-flash-attn-few 5007593b7: base, and an attention that reads only the cells that a token sees
+#   old    cpu-no-avx2 5155b7250: all, and the packed types' kernels in builds without AVX2
 #   gz     base, and denormal numbers count as zero in GATED_DELTA_NET (denormals.patch); allz: all with the same
 # Steps:
 #   K. T-Qwen4, repacked: 48 generated tokens with 1 thread up to all hardware threads: rows, ask
@@ -60,6 +61,7 @@
 #   R2. T-Qwen4, repacked, a prompt of 4096 tokens, and generated tokens behind one of that length: allz, and ally (denormal numbers count as zero in the attention, too: attention.patch); about 5 minutes, STEPS="R2"
 #   R3. ordinary text of 4096 tokens and 64 single tokens behind it, T-Qwen4 and an ordinary model (Qwen3-4B, 2048 tokens): the attention's denormal numbers as they are (gzp) and as zero (gyp), with the time of FLASH_ATTN_EXT;
 #      about 10 minutes, STEPS="R3"
+#   LC. long contexts: T-Qwen4, repacked, a prompt of 512 tokens and 32 generated ones behind 4096 and behind 16384 tokens: base, fa, all; about 15 minutes, STEPS="LC"
 #   OLD. a processor without AVX2: T-Qwen4, repacked: 16 tokens of a prompt and 4 generated ones with base (minutes: there are no kernels for it) and with old, then old with 512 and 64 and one or two threads a core, and where its time
 #      goes; about 15 minutes, STEPS="OLD"
 #   T. how many threads to take where there are two kinds of cores: T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones from one thread a large core to all hardware threads, alone on the machine and beside two
@@ -79,7 +81,8 @@ SHA_block=51589542f5aefb954258bfeb0f76c9147f4a5e50
 SHA_all=ded7796581e40260c7506dbc4fcd5b266abdcbaf
 SHA_q8=4e575c48ed5049df9506e1c85fa5f25cdb75c727
 SHA_thr=488031763379e4dad7dfa3c8ab41a2c9db2b262b
-SHA_old=b41d843a359fa2e297172276cf467d74b43f6a76
+SHA_fa=5007593b796c9c282b83099cfc964a338acb2213
+SHA_old=5155b72500eb42e43ff3a5f03577f58719a57ed8
 SHA_d0=e080f41c663ade27c406ffb65e19f8057ef53319
 SHA_dp=0643878b3b879b2c1d1293b270c6aca330d0c20f
 SHA_dc=91d3716c0e039555566e395db5f7cb7fb44a133c
@@ -192,6 +195,7 @@ has R && want="$want gz all allz allp"
 has R2 && want="$want allz ally"
 has R3 && want="$want gzp gyp"
 has OLD && want="$want old oldp"
+has LC && want="$want fa all"
 has G && want="$want bar own"
 has X && want="$want noomp bar own"
 has N && want="$want thr"
@@ -556,6 +560,16 @@ step_R3() {
         done; done
     done
 }
+step_LC() {
+    local r x d
+    log ""; log "== LC. T-Qwen4, repacked, a prompt of 512 tokens and 32 generated ones behind a long context: tokens a second"
+    LONGEST=900
+    for d in ${DEPTHS:-4096 16384}; do
+        for r in $(rounds 2); do for x in $(order "$r" base fa all); do turn "LC$d" "$r" "$x" "$ONE" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 32 -d "$d" -ub 512 -r 1 --no-warmup; done; done
+        log "behind $d tokens"; table "LC$d" base fa all
+    done
+    LONGEST=280
+}
 step_OLD() {
     local r x th
     log ""; log "== OLD. T-Qwen4, repacked, on a processor without AVX2: tokens a second"
@@ -686,7 +700,7 @@ for s in $STEPS; do
     late && break
     : > "$OUT/logs/turns_$s.txt"
     case $s in
-        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F|Z|R|R2|R3|OLD) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F|Z|R|R2|R3|OLD|LC) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q|J|O) step_$s ;;
         M|S|A) step_$s ;;
         *) bad "no step $s" ;;
