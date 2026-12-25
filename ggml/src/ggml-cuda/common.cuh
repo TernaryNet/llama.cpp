@@ -2131,9 +2131,12 @@ struct ggml_backend_cuda_context {
         return v;
     }
 
-    static cublasMath_t cublas_math_mode() {
+#if !defined(GGML_USE_HIP)
+    // (HIP has no math mode: its cublasSetMathMode takes the argument unread)
+    static auto cublas_math_mode() {
         return no_tf32() ? CUBLAS_DEFAULT_MATH : CUBLAS_TF32_TENSOR_OP_MATH;
     }
+#endif
 
     cublasHandle_t cublas_handle() {
         if (cublas_handles[device][curr_stream_no] == nullptr) {
