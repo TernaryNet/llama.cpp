@@ -16,6 +16,7 @@
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
+#include "mul-mat-float.h" // fork: MUL_MAT with float weights
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -1446,6 +1447,12 @@ void ggml_compute_forward_mul_mat(
         return;
     }
 
+    // fork: float weights and two columns or more (on x86 also one), all matrices of the node in one pool of jobs
+    if (ggml_compute_forward_mul_mat_float(params, dst)) {
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
+
     GGML_TENSOR_BINARY_OP_LOCALS
 
     const int ith = params->ith;
@@ -1484,11 +1491,14 @@ void ggml_compute_forward_mul_mat(
 
     const bool src1_cont = ggml_is_contiguous(src1);
 
+    // fork: a single column is contiguous wherever the next matrix's column is
+    const bool src1_cols = src1_cont || ne11 == 1;
+
 #if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
     // fork: by weight type
-    if (!params->use_ref && src1_cont && ggml_mul_mat_takes_sgemm(src0->type)) {
+    if (!params->use_ref && src1_cols && ggml_mul_mat_takes_sgemm(src0->type)) {
 #else
-    if (!params->use_ref && src1_cont) {
+    if (!params->use_ref && src1_cols) {
 #endif
         for (int64_t i13 = 0; i13 < ne13; i13++)
             for (int64_t i12 = 0; i12 < ne12; i12++)

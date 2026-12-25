@@ -4577,7 +4577,9 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
     }
 
     case GGML_TYPE_BF16: {
-#if defined(__AVX512BF16__)
+        // fork: Intel's cores with AMX take the F32 kernel, as in mul-mat-float.cpp, which computes the products of more columns:
+        // a column has the same bits from both
+#if defined(__AVX512BF16__) && !defined(__AMX_TILE__)
         if (Btype == GGML_TYPE_BF16) {
             tinyBLAS<32, __m512, __m512bh, ggml_bf16_t, ggml_bf16_t, float> tb{ params, k,
                 (const ggml_bf16_t *)A, lda,
