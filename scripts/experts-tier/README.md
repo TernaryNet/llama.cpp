@@ -27,17 +27,22 @@ must allow packed weights: `--no-host`, no `--no-repack`. The first two answers 
 |---|---|
 | `compare.py` | the switches against each other on one PC with the model: speeds of answers and of a long prompt, GB read, and whether the texts are the same. It uses `scripts/speed-tests/drive.py` of the branch `speed-tests` |
 | `arrive.cpp` | how long it takes until one, three or nine missing parts of an expert are there, by the size of the reads and by who waits for them; needs a large file on the drive and no model |
+| `guess.cpp` | how many of the missing experts of the next layer its router names one layer earlier, from the input of the present layer's router; gives a table, no speeds |
 | `../../tests/test-experts-tier.cpp` | the products of toy layers with experts from a file against the same with all experts in memory, bit for bit |
 
 ```bash
 git clone --depth 1 -b experts-tier-trial https://github.com/TernaryNet/llama.cpp trial
 git clone --depth 1 -b speed-tests https://github.com/TernaryNet/llama.cpp tests
 cmake -S trial -B trial/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON
-ninja -C trial/build llama-server test-experts-tier && trial/build/bin/test-experts-tier
+ninja -C trial/build llama-server test-experts-tier experts-guess && trial/build/bin/test-experts-tier
 
 # the server is started in WORK/page/deepseek, which holds links to trial/build and to the model's files
 python3 trial/scripts/experts-tier/compare.py tests/scripts/speed-tests/drive.py WORK deepseek \
   "./build/bin/llama-server -m T-DeepSeek-V4.1-Flash-1214-00001-of-00005.gguf ..." 32:21000 64:52000
+
+# with the options of the server for the places of the weights; with less RAM than the experts take, GGML_EXPERTS_TIER_MIB in front
+head -c 7000 trial/docs/build.md > text.txt; head -c 7000 trial/src/llama-graph.cpp >> text.txt
+trial/build/bin/experts-guess -m T-DeepSeek-V4.1-Flash-1214-00001-of-00005.gguf -f text.txt -c 4096 -b 512 -ub 512 ... | tee guess.txt
 
 g++ -O2 -std=c++17 -pthread trial/scripts/experts-tier/arrive.cpp -o arrive && ./arrive MODEL_FILE
 ```
