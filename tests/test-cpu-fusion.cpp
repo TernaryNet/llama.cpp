@@ -150,11 +150,10 @@ struct tester {
         }
     }
 
-    // computes the graph through a scheduler, every node's memory filled with the pattern before. moved: nodes to put on the
-    // memory of others. work_size: of the work buffer, 0: as planned
-    void compute(ggml_cgraph * gf, seen_nodes * see, const std::vector<std::pair<ggml_tensor *, ggml_tensor *>> & moved = {}, size_t work_size = 0) {
-        ggml_backend_sched_t sched = ggml_backend_sched_new(&backend, nullptr, 1, 256, false, false);
-        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, gf));
+    using moves = std::vector<std::pair<ggml_tensor *, ggml_tensor *>>;
+
+    // puts nodes on the memory of others, and the views where their sources are
+    static void place(ggml_cgraph * gf, const moves & moved) {
         for (const auto & m : moved) {
             m.first->data = m.second->data;
         }
@@ -164,11 +163,36 @@ struct tester {
                 node->data = (char *) node->view_src->data + node->view_offs;
             }
         }
+    }
+
+    // computes the graph through a scheduler, every node's memory filled with the pattern before. moved: nodes to put on the
+    // memory of others. work_size: of the work buffer, 0: as planned. planned: where the nodes were when the plan was made, as
+    // for a backend that keeps it; null: where they are
+    void compute(ggml_cgraph * gf, seen_nodes * see, const moves & moved = {}, size_t work_size = 0, const moves * planned = nullptr) {
+        ggml_backend_sched_t sched = ggml_backend_sched_new(&backend, nullptr, 1, 256, false, false);
+        GGML_ASSERT(ggml_backend_sched_alloc_graph(sched, gf));
+        ggml_cplan old_plan = {};
+        if (planned) {
+            std::vector<void *> data;
+            for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+                data.push_back(ggml_graph_node(gf, i)->data);
+            }
+            place(gf, *planned);
+            old_plan = ggml_graph_plan(gf, n_threads, nullptr);
+            for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+                ggml_graph_node(gf, i)->data = data[i];
+            }
+        }
+        place(gf, moved);
         fill(gf);
         if (see) {
             ggml_backend_sched_set_eval_callback(sched, see_node, see);
         }
-        if (work_size > 0) {
+        if (planned) {
+            std::vector<uint8_t> work(old_plan.work_size);
+            old_plan.work_data = work.data();
+            GGML_ASSERT(ggml_graph_compute(gf, &old_plan) == GGML_STATUS_SUCCESS);
+        } else if (work_size > 0) {
             ggml_cplan plan = ggml_graph_plan(gf, n_threads, nullptr);
             GGML_ASSERT(plan.work_size >= work_size);
             std::vector<uint8_t> work(work_size);
@@ -1118,6 +1142,16 @@ static void test_expert_block(tester & t, const moe_case & c, const std::vector<
                        bytes_of(g.out) != bytes_of(ref.out) ? "the output differs" :
                        g.extra && bytes_of(g.extra) != bytes_of(ref.extra) ? "the other reader's output differs" :
                        fused != want && !any ? (fused ? "one step" : "not one step") : "");
+
+        // the plan was made when the nodes were elsewhere: a step that it has room for is not possible, or it has none for one that is
+        const bool addresses = c.form == MOE_SUM_ON_SCALE || c.form == MOE_IDS_ON_SIGNS || c.form == MOE_X_ON_SIGNS;
+        for (int before = 0; before < (addresses ? 2 : 0); before++) {
+            moe_nodes o = layer.build(ctx, false);
+            const tester::moves none;
+            t.n_threads = nth;
+            t.compute(o.gf, nullptr, before ? none : o.moved, 0, before ? &o.moved : &none);
+            t.record(name + (before ? ", planned when they were there" : ", planned before"), bytes_of(o.out) != bytes_of(ref.out) ? "the output differs" : "");
+        }
 
         // a callback that asks for a node of each part gets them, and so does one that asks for the last node before the output:
         // the scheduler computes the graph up to it first
