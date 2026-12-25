@@ -28,6 +28,24 @@ with many of the same ones (16; 0: the order of last use knows answers only). A 
 middle of a longer prompt. `GGML_EXPERTS_TIER_IO=N` is the number of threads that read (8), `GGML_EXPERTS_TIER_CHUNK_KIB=N` the
 size of one read (256).
 
+## Long prompts on the graphics card
+
+A release lets the graphics card compute the experts of every part of a prompt with 32 tokens or more, and copies them there out of
+the mapped file. When they are not in RAM, one thread waits for them page by page. Each part reads nearly all experts once, so a part
+should be as large as the card's memory allows: with `-b 4096 -ub 4096` half as much is read as with 2048. With the variables below
+threads read the experts around the file cache into pinned memory, in pieces, and the experts of the later products of a layer while
+the card computes the first ones. The form is that of the reader in upstream's MoE cache (ggml-org/llama.cpp#33698).
+
+| variable | |
+|---|---|
+| `GGML_EXPERTS_TIER_DEVICE=N` | with `GGML_EXPERTS_TIER_MIB`: the card computes the experts of parts with N tokens or more, for example 1500, the processor those of smaller ones and of answers (0, the default: the processor computes all) |
+| `LLAMA_EXPERTS_DIRECT_IO=1` | without it: for the experts of a mapped file that a release would copy through the file cache (`--no-repack`) |
+| `LLAMA_EXPERTS_AHEAD=0` | only the experts of the product that starts are read |
+| `LLAMA_EXPERTS_GUESS=1` | when all chosen experts are on their way, the first ones of the next layer are read before they are chosen, as many as the pinned memory holds: a large part uses most of them (0) |
+| `LLAMA_EXPERTS_PINNED_MIB=N`, `LLAMA_EXPERTS_PIECE_KIB=N`, `LLAMA_EXPERTS_IO=N` | pinned memory for each card (512), the size of one read (2048), threads that read (8) |
+
+For each part the server's log says how long it took, how much was read and how long nothing was on its way.
+
 | file | |
 |---|---|
 | `compare.py` | the switches against each other on one PC with the model: speeds of answers and of a long prompt, GB read, and whether the texts are the same. It uses `scripts/speed-tests/drive.py` of the branch `speed-tests` |
@@ -50,4 +68,9 @@ head -c 7000 trial/docs/build.md > text.txt; head -c 7000 trial/src/llama-graph.
 trial/build/bin/experts-guess -m T-DeepSeek-V4.1-Flash-1214-00001-of-00005.gguf -f text.txt -c 4096 -b 512 -ub 512 ... | tee guess.txt
 
 g++ -O2 -std=c++17 -pthread trial/scripts/experts-tier/arrive.cpp -o arrive && ./arrive MODEL_FILE
+
+# long prompts on the graphics card: one answer and the prompt with each of the ways, all in parts of 4096 tokens
+python3 trial/scripts/experts-tier/compare.py tests/scripts/speed-tests/drive.py WORK deepseek \
+  "./build/bin/llama-server -m T-DeepSeek-V4.1-Flash-1214-00001-of-00005.gguf ... --no-host -b 4096 -ub 4096" \
+  64:52000 --answers 1 --sets mapped,direct,pack,device,guess
 ```
