@@ -179,7 +179,7 @@ jobs:
           & "C:\Program Files\LLVM\bin\clang.exe" --version
       - name: Build and run
         shell: pwsh
-        run: ./kit/bench/model.ps1 "${{ inputs.only }}"
+        run: ./kit/bench/${{ matrix.set.script || 'model' }}.ps1 "${{ inputs.only }}"
 
   variants:
     if: ${{ inputs.script == 'variants' }}
