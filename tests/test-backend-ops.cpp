@@ -7535,6 +7535,64 @@ struct test_mul_mat : public test_case {
     }
 };
 
+// fork: MUL_MAT of the fork's ternary and nine-level types (here T3_1, T3_2 and U9_1) held to the CPU at an NMSE of 1e-10 (MUL_MAT's own is 5e-4).
+// Each 32-value block of the activations is whole numbers -127..127 (127 among them) times a scale d that fp16 holds
+// exactly (k 2^-14, k in 1025..2047, not a power of two): the CPU's Q8_0 and CUDA's q8_1 then hold the same integers,
+// and the scale is the same whether a path keeps it as fp16 (the CPU, q8_1's ds.x) or as a float (MMQ's D4 layout),
+// so the backends' sums are the same integers, apart in float rounding only. d * sum(q8) is not exact in fp16, so a
+// kernel that dots code + k and takes k d8 sum(q8) off through q8_1's fp16 ds.y keeps its rounding here: every other
+// block's values are of one sign (32..127, or their negatives), whose large sums that subtraction cancels against.
+// Such mat-vec kernels were ~3e-4 off a row of a real model; here they are an NMSE of ~1e-6 (a desk emulation of both
+// arithmetics on these inputs: 5e-7..1.6e-6, the exact sums 1e-14). With power-of-two scales and small sums, d8 sum(q8)
+// was exact in fp16, and the old kernels passed: these inputs are what make the test fail before the fix.
+struct test_mul_mat_exact : public test_mul_mat {
+    test_mul_mat_exact(ggml_type type_a, int64_t m, int64_t n, int64_t k)
+        : test_mul_mat(type_a, GGML_TYPE_F32, m, n, k, {1, 1}, {1, 1}) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_EXACT";
+    }
+
+    double max_nmse_err() override {
+        return 1e-10;
+    }
+
+    double max_nmse_err(ggml_backend_t backend) override {
+        GGML_UNUSED(backend);
+        return 1e-10;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat::initialize_tensors(ctx);
+        std::mt19937 rng(20261224);
+        std::uniform_int_distribution<int> code(-127, 127);
+        std::uniform_int_distribution<int> one_sign(32, 127);
+        std::uniform_int_distribution<int> scale_k(1025, 2047);
+        std::uniform_int_distribution<int> top(0, 31);
+        std::uniform_int_distribution<int> coin(0, 1);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "b") != 0) {
+                continue;
+            }
+            GGML_ASSERT(t->type == GGML_TYPE_F32 && t->ne[0] % 32 == 0 && ggml_is_contiguous(t));
+            const int64_t ne = ggml_nelements(t);
+            std::vector<float> data(ne);
+            for (int64_t i0 = 0; i0 < ne; i0 += 32) {
+                const float scale = ldexpf((float) scale_k(rng), -14);
+                const bool biased = (i0 / 32) % 2 == 1;
+                const int sign = coin(rng) ? 1 : -1;
+                const int j_top = top(rng);
+                for (int j = 0; j < 32; ++j) {
+                    const int q = j == j_top ? 127 * (biased ? sign : 1) : (biased ? sign * one_sign(rng) : code(rng));
+                    data[i0 + j] = (float) q * scale;
+                }
+            }
+            ggml_backend_tensor_set(t, data.data(), 0, ne * sizeof(float));
+        }
+    }
+};
+
 // GGML_HINT_SRC0_IS_HADAMARD
 struct test_mul_mat_hadamard : public test_mul_mat {
     test_mul_mat_hadamard(ggml_type type_a = GGML_TYPE_F32, ggml_type type_b = GGML_TYPE_F32,
@@ -15474,6 +15532,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     for (ggml_type type_a : all_types) {
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 4, 2, false, 64, 16, 3*ggml_blck_size(type_a)));
+    }
+
+    // fork: T3_1, T3_2 and U9_1 held to the CPU at 1e-10 (test_mul_mat_exact): mat-vec batch sizes (MMVQ) and two of
+    // MMQ's
+    for (ggml_type t : {GGML_TYPE_T3_1, GGML_TYPE_T3_2, GGML_TYPE_U9_1}) {
+        for (int n : {1, 2, 4, 8, 16, 33}) {
+            for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{7, 512}, {64, 2048}, {256, 4096}}) {
+                test_cases.emplace_back(new test_mul_mat_exact(t, mk.first, n, mk.second));
+            }
+        }
     }
 
     // fork: GGML_TYPE_T3_2 (512-weight blocks) has its own cases: the shared type lists feed loops with K = 256
