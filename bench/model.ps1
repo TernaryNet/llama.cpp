@@ -1,6 +1,6 @@
 # model.ps1: T-Qwen4 on this machine with four builds of the programs, tokens a second in turns, and where the time goes
 #   ./base and ./next: two trees. base_msvc, next_msvc: with Visual Studio's own compiler as docs/build.md has it; next_noomp: the same without OpenMP;
-#   next_clang: with clang and LLVM's OpenMP, also from docs/build.md; next_own: without OpenMP and with bench/own.patch (threads that wait read, and pause).
+#   next_clang: with clang and LLVM's OpenMP, for this processor; next_doc: the same as docs/build.md has it, which CMake takes for a cross build, so it has no more than x86-64 (minutes a turn!); next_own: without OpenMP and with bench/own.patch (threads that wait read, and pause).
 #   Every build has the clock of bench/prof.patch, which GGML_FORK_PROF turns on
 param([string] $only = '', [int] $rounds = 3)
 $n = [int] $env:NUMBER_OF_PROCESSORS
@@ -42,14 +42,15 @@ $builds = [ordered] @{
     next_msvc  = @('-S', 'next')
     next_noomp = @('-S', 'next', '-DGGML_OPENMP=OFF')
     next_own   = @('-S', 'own', '-DGGML_OPENMP=OFF')
-    next_clang = @('-S', 'next', '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_TOOLCHAIN_FILE=$PWD/next/cmake/x64-windows-llvm.cmake", '-DGGML_OPENMP_FETCH=ON')
+    next_clang = @('-S', 'next', '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_TOOLCHAIN_FILE=$PWD/next/cmake/x64-windows-llvm.cmake", '-DGGML_OPENMP_FETCH=ON', '-DGGML_NATIVE=ON')
+    next_doc   = @('-S', 'next', '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_TOOLCHAIN_FILE=$PWD/next/cmake/x64-windows-llvm.cmake", '-DGGML_OPENMP_FETCH=ON')
 }
 if ($only) { foreach ($b in @($builds.Keys)) { if ($only.Split(' ') -notcontains $b) { $builds.Remove($b) } } }
 $bench = @{}
 foreach ($b in @($builds.Keys)) {
     $s = Get-Date
     $a = $builds[$b]
-    if ($b -eq 'next_clang') {
+    if ($b -in 'next_clang', 'next_doc') {
         # the developer's command prompt, which docs/build.md asks for
         $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
         cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" x64 > nul && set" | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { Set-Item "env:$($matches[1])" $matches[2] } }

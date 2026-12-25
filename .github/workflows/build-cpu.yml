@@ -55,6 +55,13 @@ jobs:
             git commit -q -am "without __builtin_popcountll" || true; grep -c __builtin_popcount tests/test-backend-ops.cpp || true
           fi
           git log --oneline -8 --first-parent
+      - name: Ninja, and the clang that the releases are built with
+        if: ${{ startsWith(matrix.build, 'clang') }}
+        shell: pwsh
+        run: |
+          choco install ninja -y > $null
+          choco install llvm --version=22.1.8 -y > $null
+          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
       - name: Build and test
         shell: pwsh
         run: ./kit/bench/ready.ps1 ${{ matrix.build }}

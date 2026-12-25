@@ -1,5 +1,6 @@
-# ready.ps1 <build>: ./src (a branch with its ready pull requests merged) with MSVC's own compiler: the server and the tests, native or for a kind of processor
+# ready.ps1 <build>: ./src (a branch with its ready pull requests merged) with MSVC's own compiler: the server and the tests, native or for a kind of processor; clang-<build>: with the clang of the releases
 param([string] $build)
+$clang = $build -like 'clang-*'; $build = $build -replace '^clang-', ''
 $tests = 'test-fork-repack', 'test-fork-vec-dot', 'test-inkling-fuse', 'test-inkling-cpu-ops', 'test-cpu-ops-exact', 'test-cpu-fusion', 'test-mul-mat-float', 'test-cpu-conv-step', 'test-cpu-delta-net-cells', 'test-llama-archs', 'test-arg-parser', 'test-barrier', 'test-backend-ops'
 $tests = @($tests | Where-Object { Test-Path "src/tests/$_.cpp" })
 $on = @{ native = ''; noomp = ''; avx512 = 'SSE42 AVX AVX2 FMA F16C BMI2 AVX512 AVX512_VBMI AVX512_VNNI'; avxvnni = 'SSE42 AVX AVX2 FMA F16C BMI2 AVX_VNNI'; avx2 = 'SSE42 AVX AVX2 FMA F16C BMI2'; avx = 'SSE42 AVX'; sse42 = 'SSE42' }[$build]
@@ -9,7 +10,13 @@ if (-not $own) { foreach ($x in 'SSE42', 'AVX', 'AVX2', 'FMA', 'F16C', 'BMI2', '
 $n = [int] $env:NUMBER_OF_PROCESSORS
 $p = (Get-CimInstance Win32_Processor).Name.Trim()
 Write-Output "$(git -C src log -1 --format='%h %s'), $build, $p, $n hardware threads"
-cmake -S src -B build -A x64 @f -DLLAMA_BUILD_EXAMPLES=OFF > cfg.txt 2>&1
+$g = @('-A', 'x64')
+if ($clang) {
+    $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+    cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" x64 > nul && set" | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { Set-Item "env:$($matches[1])" $matches[2] } }
+    $g = @('-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_TOOLCHAIN_FILE=$PWD/src/cmake/x64-windows-llvm.cmake", '-DGGML_OPENMP_FETCH=ON')
+}
+cmake -S src -B build @g @f -DLLAMA_BUILD_EXAMPLES=OFF > cfg.txt 2>&1
 if ($LASTEXITCODE -ne 0) { Write-Output '!! configure fails'; Get-Content cfg.txt -Tail 30; exit 1 }
 Select-String -Path cfg.txt -Pattern 'C compiler identification|Adding CPU backend' | ForEach-Object { $_.Line }
 cmake --build build --config Release -j $n --target (@('llama-server') + $tests) > build.txt 2>&1
