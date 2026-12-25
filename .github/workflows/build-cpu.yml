@@ -116,6 +116,34 @@ jobs:
         shell: pwsh
         run: ./kit/bench/speed_of.ps1 "${{ matrix.set.types }}"
 
+  variants:
+    if: ${{ inputs.script == 'variants' }}
+    name: every variant of an arm64 release, ${{ matrix.tree }} ${{ matrix.n }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: ${{ fromJSON(inputs.trees) }}
+        n: [1, 2]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: kit
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.tree }}
+          path: src
+      - name: Build and test
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq gcc-14 g++-14 ninja-build > /dev/null
+          export CC=gcc-14 CXX=g++-14
+          echo "$(git -C src log -1 --format='%h %s'), $(lscpu | grep 'Model name' | tail -n 1 | sed 's/.*: *//'), $(nproc) processors"
+          cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_FATAL_WARNINGS=ON -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF > cfg.txt 2>&1 || { tail -n 30 cfg.txt; exit 1; }
+          grep 'Adding CPU backend' cfg.txt
+          ninja -C build $(ninja -C build -t targets all | grep -o '^ggml-cpu-[^/:]*: phony' | cut -d: -f1) ggml ggml-base > build.txt 2>&1 || { grep -m 40 'error\|FAILED' build.txt; exit 1; }
+          CC_OF_TESTS=gcc-14 CXX_OF_TESTS=g++-14 bash kit/bench/variants.sh src build
+
   cards:
     if: ${{ inputs.script == 'cards' }}
     name: ${{ matrix.set.name }}, ${{ matrix.kind }}
@@ -198,7 +226,7 @@ jobs:
         run: ./kit/bench/queue.ps1 ${{ matrix.tree }} ${{ matrix.build }}
 
   msvc:
-    if: ${{ inputs.script != 'full' && inputs.script != 'threads' && inputs.script != 'queue' && inputs.script != 'ready' && inputs.script != 'cards' && inputs.script != 'whole' && inputs.script != 'speed_of' }}
+    if: ${{ inputs.script != 'full' && inputs.script != 'threads' && inputs.script != 'queue' && inputs.script != 'ready' && inputs.script != 'cards' && inputs.script != 'whole' && inputs.script != 'speed_of' && inputs.script != 'variants' }}
     name: ${{ inputs.script }} ${{ matrix.n }}
     runs-on: windows-2025
     timeout-minutes: 120
