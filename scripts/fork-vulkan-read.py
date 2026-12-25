@@ -61,8 +61,8 @@ def main():
             for path in folder.glob(f"way.{stage}.*.txt"):
                 variables, graphs, _ = read(path)
                 ms = times(graphs["answer" if key == "vectors" else "prompt"])
-                # a rule left out is there for comparison only
-                if ms and "FORK_OFF" not in variables:
+                # a rule left out is there for comparison only, except the parts along K, which gain nothing
+                if ms and not re.search(r"FORK_OFF=(?!split( |$))", variables):
                     seen.append((ms[key], variables))
         assert seen, f"no graph of the stages {sys.argv[4:]}"
         print(min(seen)[1])
@@ -101,7 +101,7 @@ def main():
             for ms, name, _ in sorted(rows, key=lambda r: r[0]["all"]):
                 print(f"{name:34s}" + "".join(f"{ms[k]:10.2f}" for k in ("all", "experts", "dense", "vectors", "other")) + f"{ms['count']:12.0f}")
     # the products for each way of a stage, by shape: those of the prompt, or of the answer; the median of the graphs
-    for stage in ("forms", "tiles", "unpack", "split", "paths", "answer"):
+    for stage in ("forms", "tiles", "columns", "unpack", "split", "paths", "answer"):
         kind = "answer" if stage == "answer" else "prompt"
         shapes = collections.defaultdict(dict)
         names = [w[0] for w in stages[stage]]
