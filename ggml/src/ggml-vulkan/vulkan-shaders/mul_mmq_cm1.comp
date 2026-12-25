@@ -268,10 +268,15 @@ void main() {
     }
 
     // Double-buffering: prefetch registers
+#if defined(FORK_CODES)
+    // fork: whole chunks of 32 weights
+    const uint A_LOADS = (BM * BK_STEP + BLOCK_SIZE - 1) / BLOCK_SIZE;
+    block_a_prefetch pre_a[A_LOADS];
+#else
     const uint A_LOADS = (BM + loadstride_a - 1) / loadstride_a;
-    const uint B_LOADS = (BN + loadstride_b - 1) / loadstride_b;
-
     block_a_prefetch pre_a[A_LOADS * BK_STEP];
+#endif
+    const uint B_LOADS = (BN + loadstride_b - 1) / loadstride_b;
     block_b_prefetch pre_b[B_LOADS * BK_STEP];
 
     if (start_k < end_k) {
