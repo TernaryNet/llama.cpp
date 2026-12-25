@@ -4728,6 +4728,13 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
     }
 };
 
+// Whether Q8_0 is repacked: where there is vpdpbusd. With AVX2 alone one column of repacked weights that come from memory takes up to
+// 1.1 times as long as with the kernel that goes through the rows one after the other (EPYC 7B13, 1 to 16 threads), and for many
+// columns the copies of plain rows are nearly as fast as repacked ones. So the weights stay as they are there
+#if defined(GGML_FORK_REPACK_512) || (defined(GGML_FORK_REPACK_AVX2) && defined(__AVXVNNI__))
+#define FORK_REPACK_Q8_0
+#endif
+
 // the types this repack takes
 static bool fork_repack_type(ggml_type type) {
     switch (type) {
@@ -4739,6 +4746,8 @@ static bool fork_repack_type(ggml_type type) {
         case GGML_TYPE_P5_1:
 #if defined(GGML_FORK_REPACK_512) || defined(GGML_FORK_REPACK_AVX2)
         case GGML_TYPE_Q5_0:
+#endif
+#if defined(FORK_REPACK_Q8_0)
         case GGML_TYPE_Q8_0:
 #endif
             return true;
@@ -4880,6 +4889,8 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
     static const tensor_traits<P5, SC_F16>   p5_1(GGML_TYPE_P5_1);
 #if defined(GGML_FORK_REPACK_512) || defined(GGML_FORK_REPACK_AVX2)
     static const tensor_traits<Q5, SC_F16X4> q5_0(GGML_TYPE_Q5_0);
+#endif
+#if defined(FORK_REPACK_Q8_0)
     static const tensor_traits<Q8, SC_F16X4> q8_0(GGML_TYPE_Q8_0);
 #endif
     if (!row_fits(cur->type, cur->ne[0])) {
@@ -4929,6 +4940,8 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
         case GGML_TYPE_P5_1:  return &p5_1;
 #if defined(GGML_FORK_REPACK_512) || defined(GGML_FORK_REPACK_AVX2)
         case GGML_TYPE_Q5_0:  return &q5_0;
+#endif
+#if defined(FORK_REPACK_Q8_0)
         case GGML_TYPE_Q8_0:  return &q8_0;
 #endif
         default:              return nullptr;
