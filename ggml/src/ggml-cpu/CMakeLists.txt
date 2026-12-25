@@ -206,6 +206,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
                     check_arm_feature(sve     SVE         "#include <arm_sve.h>\nint main()  { svfloat32_t _a, _b; volatile svfloat32_t _c = svadd_f32_z(svptrue_b8(), _a, _b); return 0; }")
                 endif()
                 check_arm_feature(sme     SME         "#include <arm_sme.h>\n__arm_locally_streaming int main() { __asm__ volatile(\"smstart; smstop;\"); return 0; }")
+                # fork: the repack's kernels for the SME unit need SME2
+                check_arm_feature(sme2    SME2        "#include <arm_sme.h>\n__arm_locally_streaming int main() { __asm__ volatile(\"ptrue pn8.s\" : : : \"p8\"); return 0; }")
 
                 if (NOT GGML_ARM_MSVC)
                     list(APPEND ARCH_FLAGS "${ARM_NATIVE_FLAG}${ARM_NATIVE_FLAG_FIX}")
