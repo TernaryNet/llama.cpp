@@ -17,6 +17,7 @@
 #   prof   base with prof.patch; far: rows with prof.patch and distance.patch: the time of each operation (GGML_FORK_PROF), the distances of the requests from the environment
 #   bar    rows with prof.patch and barrier.patch: the kind of barrier from the environment; own: rows with prof.patch, built without OpenMP; allp: all with prof.patch
 #   noomp  base, built without OpenMP: the threads are ggml's own
+#   wait   base with barrier.patch
 #   thr    qwen4-default-threads 488031763: the number of threads that the programs choose by themselves
 # Steps:
 #   K. T-Qwen4, repacked: 48 generated tokens with 1 thread up to all hardware threads: rows, ask
@@ -30,6 +31,8 @@
 #   W. T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones, one thread a large core: base and all, each as it is, with GOMP_SPINCOUNT=300000 ("spin": the threads wait awake for each other. GCC's OpenMP library
 #      lets them sleep at once on Intel's processors with two kinds of cores since version 14), bound to the large cores, and both; base without OpenMP, free and bound; about 15 minutes, STEPS="W"
 #   X. the same with two other programs that keep two processors busy: base, base with "spin", noomp, and the barriers of step G, not bound; about 10 minutes, STEPS="X"
+#   Y. T-Qwen4, repacked: today's program with OpenMP's barrier and with a counter ("own": the rule of GCC's library for processors with cores all alike, awake for 300000 pauses, then asleep), one and two threads a core;
+#      then twice as many threads as processors, and one thread a core beside two programs that keep two processors busy; about 15 minutes, STEPS="Y"
 #   N. the number of threads that base and thr choose by themselves, and T-Qwen4 with it; about 5 minutes, STEPS="N"
 #   H. T-Qwen4, repacked, a prompt of 512 tokens: the time of each operation with the large cores and with all of them: allp
 #   and where the time of a generated token goes (STEPS="M P L", about 20 minutes):
@@ -104,6 +107,7 @@ tree() {  # <name>
         own)  v=SHA_rows ps="prof.patch" ;;
         allp) v=SHA_all ps="prof.patch" ;;
         noomp) v=SHA_base ;;
+        wait) v=SHA_base ps="barrier.patch" ;;
     esac
     local sha=${!v}
     [ -e "$W/$1/CMakeLists.txt" ] && return 0
@@ -131,6 +135,7 @@ has W && want="$want all noomp"
 has G && want="$want bar own"
 has X && want="$want noomp bar own"
 has N && want="$want thr"
+has Y && want="$want wait"
 has H && want="$want allp"
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
     tree $n || finish
@@ -159,7 +164,7 @@ turn() {
     late && return 0
     local e="GGML_AHEAD_NONE=0" b=""
     case $x in *_bound) b="taskset -c $CPUS_HERE" ;; *_mask) set -- "$@" -C "$MASK" --cpu-strict 1 ;; esac
-    case $x in *_flags*) e="GGML_BARRIER=1" ;; *_rounds*) e="GGML_BARRIER=2" ;; *_spin*) e="GOMP_SPINCOUNT=300000" ;; esac
+    case $x in *_flags*) e="GGML_BARRIER=1" ;; *_rounds*) e="GGML_BARRIER=2" ;; *_spin*) e="GOMP_SPINCOUNT=300000" ;; *_own*) e="GGML_BARRIER=4" ;; esac
     case $x in
         far_off)  e="GGML_AHEAD_L1=0 GGML_AHEAD_L2=0" ;;
         far_both) e="GGML_AHEAD_BOTH=1" ;;
@@ -277,13 +282,29 @@ step_W() {
 }
 step_X() {
     log ""; log "== X. T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones, $ONE threads, beside two programs that keep two processors busy: tokens a second"
-    local names="base base_spin noomp bar_spin bar_flags bar_rounds own" r x a b
+    local names="base base_spin noomp bar_spin bar_own bar_flags bar_rounds own" r x a b
     sh -c 'while :; do :; done' & a=$!; sh -c 'while :; do :; done' & b=$!
     # shellcheck disable=SC2086
     for r in $(rounds 4); do for x in $(order "$r" $names); do turn X "$r" "$x" "$ONE" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
     kill $a $b; wait $a $b 2> /dev/null
     # shellcheck disable=SC2086
     table X $names
+}
+step_Y() {
+    local r x a b
+    log ""; log "== Y. T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones, OpenMP's barrier and the counter: tokens a second"
+    for r in $(rounds 6); do for x in $(order "$r" wait wait_own); do turn Y "$r" "$x" "$TWO" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
+    table Y wait wait_own
+    log "$((2*NP)) threads on $NP hardware threads, a prompt of 128 tokens and 16 generated ones"
+    : > "$OUT/logs/turns_Y2.txt"
+    for r in $(rounds 3); do for x in $(order "$r" wait wait_own); do turn Y2 "$r" "$x" $((2*NP)) "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 128 -n 16 -ub 512 -r 1; done; done
+    table Y2 wait wait_own
+    log "beside two busy programs, $CORES threads, a prompt of 512 tokens and 64 generated ones"
+    : > "$OUT/logs/turns_Y3.txt"
+    sh -c 'while :; do :; done' & a=$!; sh -c 'while :; do :; done' & b=$!
+    for r in $(rounds 5); do for x in $(order "$r" wait wait_own); do turn Y3 "$r" "$x" "$CORES" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
+    kill $a $b; wait $a $b 2> /dev/null
+    table Y3 wait wait_own
 }
 step_N() {
     local x r b n
@@ -323,7 +344,7 @@ for s in $STEPS; do
     late && break
     : > "$OUT/logs/turns_$s.txt"
     case $s in
-        K|B|C|D|P|L|U|G|H|W|X|N) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        K|B|C|D|P|L|U|G|H|W|X|N|Y) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q) step_Q ;;
         M) step_M ;;
         *) bad "no step $s" ;;
