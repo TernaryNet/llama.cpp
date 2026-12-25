@@ -56,6 +56,7 @@
 #      many of its inputs are denormal, and the time of every piece of every node, computed twice, one time straight after the other; 3 minutes, STEPS="Z"
 #   R. T-Qwen4, repacked: base, gz, all, allz with a prompt of 512 tokens and 64 generated ones, and with prompts of ordinary text (prompt.cpp); and which operations meet denormal numbers at all, in a prompt and in generated
 #      tokens (allp); about 15 minutes, STEPS="R"
+#   R2. T-Qwen4, repacked, a prompt of 4096 tokens, and generated tokens behind one of that length: allz, and ally (denormal numbers count as zero in the attention, too: attention.patch); about 5 minutes, STEPS="R2"
 #   T. how many threads to take where there are two kinds of cores: T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones from one thread a large core to all hardware threads, alone on the machine and beside two
 #      programs that keep two processors busy: base and all, the threads waiting awake for each other (GOMP_SPINCOUNT=300000); about 10 minutes, STEPS="T"
 #   N. the number of threads that base and thr choose by themselves, and T-Qwen4 with it; about 5 minutes, STEPS="N"
@@ -145,6 +146,7 @@ tree() {  # <name>
         dz)   v=SHA_dc ps="delta_ahead.patch prof.patch" ;;
         gz)   v=SHA_base ps="denormals.patch" ;;
         allz) v=SHA_all ps="denormals.patch" ;;
+        ally) v=SHA_all ps="denormals.patch attention.patch" ;;
     esac
     # shellcheck disable=SC2086
     make_tree "$1" "$REPO" "${!v}" $ps
@@ -178,6 +180,7 @@ has S && want="$want dc"
 has A && want="$want f0 f1 fx"
 has Z && want="$want dz"
 has R && want="$want gz all allz allp"
+has R2 && want="$want allz ally"
 has G && want="$want bar own"
 has X && want="$want noomp bar own"
 has N && want="$want thr"
@@ -509,6 +512,16 @@ step_R() {
         log "denormal numbers with $x:"; grep "denormal numbers" "$OUT/logs/tiny_${x// /_}.txt" | cut -d' ' -f2- | tee -a "$T"
     done
 }
+step_R2() {
+    local r x
+    log ""; log "== R2. T-Qwen4, repacked, a prompt of 4096 tokens, and 32 generated tokens behind 4096: denormal numbers in the attention as they are and as zero: tokens a second"
+    for r in $(rounds 4); do for x in $(order "$r" allz ally); do
+        turn R2p "$r" "$x" "$ONE" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 4096 -n 0 -ub 512 -r 1
+        turn R2t "$r" "$x" "$ONE" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 0 -n 32 -d 4096 -ub 512 -r 1
+    done; done
+    table R2p allz ally
+    table R2t allz ally
+}
 step_Z() {
     local th r f l=$W/dz/build/bin
     log ""; log "== Z. T-Qwen4, repacked, a prompt of 512 tokens: where the time of GATED_DELTA_NET goes in the model"
@@ -624,7 +637,7 @@ for s in $STEPS; do
     late && break
     : > "$OUT/logs/turns_$s.txt"
     case $s in
-        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F|Z|R) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F|Z|R|R2) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q|J|O) step_$s ;;
         M|S|A) step_$s ;;
         *) bad "no step $s" ;;

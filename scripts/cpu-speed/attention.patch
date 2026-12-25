@@ -1,0 +1,20 @@
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 4ec25ec..1483370 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -9829,6 +9829,15 @@ void ggml_compute_forward_flash_attn_ext(
+         const ggml_compute_params * params,
+         ggml_tensor * dst) {
+     GGML_ASSERT(!ggml_flash_attn_ext_has_bias(dst) || ggml_flash_attn_ext_bias_is_indexed(dst));
++#if defined(__x86_64__)
++    // trial: denormal numbers count as zero here, too
++    struct denormals_as_zero {
++        const unsigned int csr = _mm_getcsr();
++        denormals_as_zero()  { _mm_setcsr(csr | 0x8040); }
++        ~denormals_as_zero() { _mm_setcsr(csr); }
++    } quick;
++    GGML_UNUSED(quick);
++#endif
+     switch (ggml_prec_get_acc(dst)) {
+         case GGML_PREC_UNDEFINED:
+         case GGML_PREC_F32:
