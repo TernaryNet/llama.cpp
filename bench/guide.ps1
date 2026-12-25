@@ -19,7 +19,7 @@ Write-Output '== the release: windows-cpu / x64'
 $cmds = @{}
 foreach ($t in 'base', 'next') {
     Set-Location "$root\$t"
-    cmake -S . -B rel -G 'Ninja Multi-Config' -D CMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake -DLLAMA_BUILD_BORINGSSL=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_OPENMP=ON -DGGML_OPENMP_FETCH=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON > "$root\rel_$t.txt" 2>&1
+    cmake -S . -B rel -G 'Ninja Multi-Config' -D CMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake -DLLAMA_BUILD_BORINGSSL=ON -DGGML_NATIVE=OFF -DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON -DGGML_OPENMP=ON -DGGML_OPENMP_FETCH=ON -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_TOOLS=ON -DLLAMA_BUILD_SERVER=ON -DGGML_RPC=ON -DLLAMA_CONNECT=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON > "$root\rel_$t.txt" 2>&1
     if ($LASTEXITCODE -ne 0) { Write-Output "!! $t`: configure fails"; Get-Content "$root\rel_$t.txt" -Tail 20; $bad = 1; continue }
     $v = @(Select-String -Path "$root\rel_$t.txt" -Pattern 'Adding CPU backend variant' | ForEach-Object { $_.Line })
     Write-Output "$t`: $(Select-String -Path rel/CMakeCache.txt -Pattern '^GGML_NATIVE:' | ForEach-Object { $_.Line }), $($v.Count) variants: $(($v | ForEach-Object { ($_ -split 'variant ')[1] -replace '^ggml-cpu-([^:]*):.*', '$1' }) -join ' ')"
