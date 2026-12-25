@@ -4,7 +4,7 @@
 #   Run:   MODEL=<T-Qwen4 ...-00001-of-00002.gguf> PLE=<...-00002-of-00002.gguf> WORK=<a directory for the trees> bash scripts/cpu-speed/pc.sh     about 40 minutes, alone on the machine; after
 #          55 minutes it starts nothing new, and it ends within 60
 #   Keeps: cpu_speed_pc.txt (the report; its last line starts with "cpu_speed_pc: done") and logs/ in the directory where it is started; the trees stay in WORK
-#   env: STEPS ("B C D Q"), MODEL_8 and MODEL_5 (Qwen3-4B in Q8_0 and Q5_0; fetched from the Hub into WORK, 7 GB, if they are not given), QUICK=1 (a few minutes, to see that everything runs),
+#   env: STEPS ("B C D Q"), LARGE, CORES, NP (found by themselves), MODEL_8 and MODEL_5 (Qwen3-4B in Q8_0 and Q5_0; fetched from the Hub into WORK, 7 GB, if they are not given), QUICK=1 (a few minutes, to see that everything runs),
 #        FAKE_BENCH=<program> (a rehearsal without a model), CMAKE_MORE, REPO
 # Libraries (Release, for this processor; the tools are base's):
 #   base   qwen4 05390988c
@@ -14,9 +14,9 @@
 #   all    cpu-fuse-expert-block ded779658: every kernel branch that waits, but for the weights that are not repacked
 #   q8     cpu-repack-q8-q5 4e575c48e: rows, and Q8_0 and Q5_0 weights with the repack's kernels
 # Steps:
-#   B. T-Qwen4, repacked: a prompt of 512 tokens and 64 generated ones; one thread a core and all hardware threads
+#   B. T-Qwen4, repacked: a prompt of 512 tokens and 64 generated ones; one thread a core and all hardware threads, and one for each large core where there are two kinds
 #   C. T-Qwen4 with --no-repack: a prompt of 128 tokens and 32 generated ones: base, rows
-#   D. T-Qwen4, repacked: all, with 1 thread up to all hardware threads
+#   D. T-Qwen4, repacked: rows and all, with 1 thread up to all hardware threads
 #   Q. an ordinary model, Qwen3-4B, in Q8_0 and in Q5_0: base, q8 repacked, q8 with --no-repack
 set -u
 REPO=${REPO:-https://github.com/TernaryNet/llama.cpp}
@@ -42,10 +42,26 @@ W=${WORK:?a directory for the trees}; mkdir -p "$W"; W=$(cd "$W" && pwd)
 for f in "$MODEL" "$PLE" "$MODEL_8" "$MODEL_5"; do [ -z "$f" ] || [ -r "$f" ] || { bad "$f is not readable"; finish; }; done
 for c in git cmake g++ python3 curl; do command -v $c > /dev/null || { bad "no $c"; finish; }; done
 NP=${NP:-$(nproc)}
-CORES=${CORES:-$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)}
-[ "$CORES" -gt "$NP" ] && CORES=$NP
-TWO=$CORES; [ "$NP" -gt "$CORES" ] && TWO=$CORES,$NP
-log "== cpu_speed_pc $(date -u +%FT%TZ): $NP hardware threads on $CORES cores; steps $STEPS; model ${MODEL##*/}"
+# the cores that this process may use, and how many of them are large ones where a processor has two kinds (0: all are alike)
+read -r CORES_HERE LARGE_HERE < <(CPU_CORE=${CPU_CORE:-/sys/devices/cpu_core/cpus} python3 -c 'import os, subprocess
+def cpus(t):
+    r = set()
+    for p in filter(None, t.split(",")):
+        a, _, b = p.partition("-"); r |= set(range(int(a), int(b or a) + 1))
+    return r
+try: large = cpus(open(os.environ["CPU_CORE"]).read().strip())
+except OSError: large = set()
+core = {}
+for l in subprocess.run(["lscpu", "-p=CPU,CORE,SOCKET"], capture_output=True, text=True).stdout.splitlines():
+    if not l.startswith("#"): c, *k = l.split(","); core[int(c)] = tuple(k)
+mine = set(os.sched_getaffinity(0)) & set(core)
+n, m = len({core[c] for c in mine}), len({core[c] for c in mine & large})
+print(n or 1, m if m < n else 0)')
+CORES=${CORES:-$CORES_HERE}; [ "$CORES" -gt "$NP" ] && CORES=$NP
+LARGE=${LARGE:-$LARGE_HERE}; [ "$LARGE" -ge "$CORES" ] && LARGE=0
+# the numbers of threads: the large cores if there are two kinds, all cores, all hardware threads
+TWO=$( { [ "$LARGE" -gt 0 ] && echo "$LARGE"; echo "$CORES"; echo "$NP"; } | sort -un | paste -sd,)
+log "== cpu_speed_pc $(date -u +%FT%TZ): $NP hardware threads on $CORES cores$([ "$LARGE" -gt 0 ] && echo ", $LARGE of them large"); steps $STEPS; model ${MODEL##*/}"
 lscpu | grep -E 'Model name|L1d|L2|L3|MHz' | tr -s ' ' | tee -a "$T"
 for f in avx2 fma f16c avx_vnni avx512f avx512_vnni; do printf '%s %s  ' $f "$(grep -m1 -c -w $f /proc/cpuinfo || true)"; done | tee -a "$T"; log ""
 { g++ --version | head -n 1; cmake --version | head -n 1; free -g | head -n 2; uptime; } | tee -a "$T"
@@ -68,7 +84,7 @@ build() {  # <name> <targets>
 want="base"
 has B && want="$want rows share block all"
 has C && want="$want rows"
-has D && want="$want all"
+has D && want="$want rows all"
 has Q && want="$want rows q8"
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
     tree $n || finish
@@ -120,7 +136,7 @@ PY
 rounds() { if [ "$QUICK" = 1 ]; then echo 0; else seq 0 $(($1 - 1)); fi; }
 step_B() {
     log ""; log "== B. T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones: tokens a second"
-    for r in $(rounds 5); do for x in $(order "$r" base rows share block all); do turn B "$r" "$x" $TWO "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
+    for r in $(rounds $([ "$LARGE" -gt 0 ] && echo 4 || echo 5)); do for x in $(order "$r" base rows share block all); do turn B "$r" "$x" $TWO "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 512 -n 64 -ub 512 -r 1; done; done
     table B base rows share block all
 }
 step_C() {
@@ -130,9 +146,9 @@ step_C() {
 }
 step_D() {
     log ""; log "== D. T-Qwen4, repacked, 1 to $NP threads, a prompt of 256 tokens and 32 generated ones: tokens a second"
-    local th; th=$( { seq 1 "$CORES"; seq $((CORES + 2)) 2 "$NP"; echo "$NP"; } | sort -un | paste -sd,)
-    for r in $(rounds 2); do turn D "$r" all "$th" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 256 -n 32 -ub 512 -r 1; done
-    table D all
+    local th; th=$( { seq 1 6; seq 8 4 "$NP"; echo "$CORES"; echo "$NP"; [ "$LARGE" -gt 0 ] && echo "$LARGE"; } | awk -v n="$NP" '$1 <= n' | sort -un | paste -sd,)
+    for r in $(rounds 2); do for x in $(order "$r" rows all); do turn D "$r" "$x" "$th" "$MODEL" ${PLE:+--ple "$PLE"} --repack 1 -p 256 -n 32 -ub 512 -r 1; done; done
+    table D rows all
 }
 step_Q() {
     local q m
