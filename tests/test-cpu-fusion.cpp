@@ -60,7 +60,7 @@ static bool is_fork_type(ggml_type type) {
 // whether the fork's repack takes weights of the type: Q8_0 where there is vpdpbusd, else upstream's does
 static bool in_fork_repack(ggml_type type) {
     return is_fork_type(type) ||
-        (type == GGML_TYPE_Q8_0 && (ggml_cpu_has_avx_vnni() || (ggml_cpu_has_avx512_vnni() && ggml_cpu_has_avx512_vbmi())));
+        (type == GGML_TYPE_Q8_0 && (ggml_cpu_has_avx_vnni() || ggml_cpu_has_avx512_vnni()));
 }
 
 // random weights: random bytes with random fp16 scales for the fork's types, quantized normal numbers for the others
