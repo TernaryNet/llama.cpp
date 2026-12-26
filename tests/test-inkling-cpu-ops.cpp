@@ -342,6 +342,57 @@ static void test_mul_mat_short(int64_t n0, int64_t m, int64_t n, int64_t n2, int
     }
 }
 
+// CONV_2D (KD = 0) and CONV_3D call MUL_MAT from inside, with their values in the work memory: a kernel of up to 32 values must not take
+// the path of the short rows, which needs that memory. Input [W, H, D, C, N], kernel [KW, KH, KD, C, OC], stride s, padding p
+static void test_conv(int64_t W, int64_t H, int64_t D, int64_t C, int64_t N, int64_t KW, int64_t KH, int64_t KD, int64_t OC, int s, int p) {
+    const std::string name = format("%s input=[%lld, %lld, %lld, %lld, %lld] kernel=[%lld, %lld, %lld, %lld] s=%d p=%d", KD ? "conv_3d" : "conv_2d",
+                                    (long long) W, (long long) H, (long long) D, (long long) C, (long long) N,
+                                    (long long) KW, (long long) KH, (long long) KD, (long long) OC, s, p);
+    case_begin(name);
+
+    const int64_t kd = KD ? KD : 1;
+    const std::vector<float> w = randn(KW*KH*kd*C*OC);
+    const std::vector<float> x = randn(W*H*D*C*N);
+
+    const int64_t OW = (W + 2*p - KW)/s + 1;
+    const int64_t OH = (H + 2*p - KH)/s + 1;
+    const int64_t OD = KD ? (D + 2*p - KD)/s + 1 : 1;
+    std::vector<float> ref(OW*OH*OD*OC*N);
+    std::vector<float> tol(ref.size());
+    for (int64_t k = 0; k < (int64_t) ref.size(); k++) {
+        const int64_t ox = k % OW, oy = k/OW % OH, oz = k/OW/OH % OD, oc = k/OW/OH/OD % OC, n = k/OW/OH/OD/OC;
+        double sum = 0.0;
+        double big = 0.0;
+        for (int64_t i = 0; i < KW*KH*kd*C; i++) {
+            const int64_t c = i/KW/KH/kd;
+            const int64_t ix = ox*s - p + i % KW, iy = oy*s - p + i/KW % KH, iz = KD ? oz*s - p + i/KW/KH % kd : 0;
+            if (ix >= 0 && ix < W && iy >= 0 && iy < H && iz >= 0 && iz < D) {
+                const double v = (double) w[i + KW*KH*kd*C*oc]*x[ix + W*(iy + H*(iz + D*(c + C*n)))];
+                sum += v;
+                big += fabs(v);
+            }
+        }
+        ref[k] = (float) sum;
+        tol[k] = (float) (4e-6*big);
+    }
+
+    for (int nth : THREADS) {
+        graph g(8*(w.size() + x.size() + ref.size()));
+        ggml_tensor * out;
+        if (KD) {
+            out = ggml_conv_3d_direct(g.ctx, g.tensor(w, KW, KH, KD, C*OC), g.tensor(x, W, H, D, C*N), s, s, s, p, p, p, 1, 1, 1, (int) C, (int) N, (int) OC);
+        } else {
+            out = ggml_conv_2d_direct(g.ctx, g.tensor(w, KW, KH, C, OC), g.tensor(x, W, H, C, N), s, s, p, p, 1, 1);
+        }
+        const std::vector<float> res = g.run(out, nth);
+        bool ok = res.size() == ref.size();
+        for (size_t k = 0; ok && k < ref.size(); k++) {
+            ok = fabsf(res[k] - ref[k]) <= tol[k];
+        }
+        check(ok, name + format(" threads=%d", nth));
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // REL_BIAS_MASK
 
@@ -916,6 +967,17 @@ int main(int argc, char ** argv) {
     test_mul_mat_short(16,  65, 24, 3, 2, 1, false, false, 3, 1);
     test_mul_mat_short(16,  65, 24, 3, 2, 1, false, false, 1, 2);
     test_mul_mat_short(16,  65, 24, 3, 2, 0, true,  false, 3, 2);
+
+    // kernels of 27, 9, 16, 32 and 48 values
+    test_conv(19, 17, 1,  3, 2, 3, 3, 0, 32, 1, 1);
+    test_conv(40, 30, 1,  1, 2, 3, 3, 0, 64, 2, 1);
+    test_conv(13, 11, 1, 16, 3, 1, 1, 0, 33, 1, 0);
+    test_conv(24, 24, 1,  2, 1, 4, 4, 0, 16, 4, 0);
+    test_conv(16, 16, 1,  3, 1, 4, 4, 0, 24, 4, 0);
+    // of 16, 24 and 36
+    test_conv( 9,  7, 3, 16, 3, 1, 1, 1, 33, 1, 0);
+    test_conv( 9,  5, 7,  8, 2, 1, 1, 3, 33, 2, 1);
+    test_conv(10,  9, 6,  3, 1, 2, 2, 3, 20, 1, 1);
 
     for (int bins : { 0, 1, 2, 3 }) {
         for (bool strided : { false, true }) {

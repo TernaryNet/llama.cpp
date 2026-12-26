@@ -244,11 +244,13 @@ static void short_turned(const char * x, const size_t nbx, const int64_t n, cons
     }
 }
 
-// whether the product is of this kind
+// Whether the product is of this kind. It has to be a node of the graph: CONV_2D and CONV_3D call MUL_MAT from inside, with their
+// values and the output in the work memory, where the turned rows would go on top of them. (Their dst has no op.)
 static bool short_product(const struct ggml_tensor * dst) {
     const struct ggml_tensor * w = dst->src[0];
     const struct ggml_tensor * x = dst->src[1];
-    return w->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && w->nb[0] == sizeof(float) && x->nb[0] == sizeof(float) &&
+    return dst->op == GGML_OP_MUL_MAT &&
+        w->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32 && w->nb[0] == sizeof(float) && x->nb[0] == sizeof(float) &&
         w->ne[0] >= 1 && w->ne[0] <= MAX_LEN && w->ne[1] >= MIN_ROWS && w->ne[2] == 1 && w->ne[3] == 1;
 }
 
