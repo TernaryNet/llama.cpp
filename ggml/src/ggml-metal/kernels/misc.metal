@@ -1030,3 +1030,37 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
 
 template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half>;
 template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float>;
+
+// see ggml_fp8_round. A simdgroup takes one group of values. The scale and the steps are powers of two, so they are found in the exponents:
+// a division by 448 need not be exact here
+kernel void kernel_fp8_round_f32(
+        constant ggml_metal_kargs_fp8_round & args,
+        device const char * src0,
+        device       char * dst,
+        uint3  tgpig[[threadgroup_position_in_grid]],
+        ushort tiisg[[thread_index_in_simdgroup]],
+        ushort sgsz [[threads_per_simdgroup]]) {
+    const int i1 = tgpig.y;
+    const int i2 = tgpig.z%args.ne02;
+    const int i3 = tgpig.z/args.ne02;
+
+    device const float * x = (device const float *) (src0 + i1*args.nb01 + i2*args.nb02 + i3*args.nb03) + tgpig.x*args.group;
+    device       float * y = (device       float *) (dst  + i1*args.nb1  + i2*args.nb2  + i3*args.nb3)  + tgpig.x*args.group;
+
+    // magnitudes compare as their bits
+    uint amax = as_type<uint>(args.amax_floor);
+    for (int i = tiisg; i < args.group; i += sgsz) {
+        amax = max(amax, as_type<uint>(x[i]) & 0x7FFFFFFFu);
+    }
+    amax = simd_max(amax);
+
+    // the exponent field of the least power of two s with amax <= 448 s, 448 = 1.75 2^8
+    const int es = max((int) ((amax + 0x1FFFFFu) >> 23) - 8, 1);
+
+    for (int i = tiisg; i < args.group; i += sgsz) {
+        // e4m3 keeps three bits behind the leading one, and its normal values begin at 2^-6 s
+        const int e = max(max((int) ((as_type<uint>(x[i]) >> 23) & 255u), es - 6) - 3, 1);
+
+        y[i] = rint(x[i]*as_type<float>((uint) (254 - e) << 23))*as_type<float>((uint) e << 23);
+    }
+}
