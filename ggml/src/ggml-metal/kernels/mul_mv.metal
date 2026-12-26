@@ -3702,8 +3702,10 @@ void kernel_mul_mv_fork_f32_disp(
         kernel_mul_mv_fork_f32_impl<Q, 1, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
     } else if (FC_mul_mv_nr0*FC_mul_mv_ntx == 64) {
         kernel_mul_mv_fork_f32_impl<Q, 2, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
-    } else {
+    } else if (FC_mul_mv_nr0*FC_mul_mv_ntx == 128) {
         kernel_mul_mv_fork_f32_impl<Q, 4, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+    } else {
+        kernel_mul_mv_fork_f32_impl<Q, 8, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
     }
 }
 

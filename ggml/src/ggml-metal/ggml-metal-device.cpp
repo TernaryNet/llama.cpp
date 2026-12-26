@@ -1173,12 +1173,21 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
 
 // the mat-vec of T3_1, P5_1 and U9_1: as many lanes of a simdgroup share a row as divide its chunks of 32 weights (4, 8, 16 or 32), so that
 // none is idle, and each group of lanes takes a few rows. nr0: rows per simdgroup, ntx: lanes per row
+// scratch: MV_LANES (most lanes a row), MV_ROWS (rows a group of lanes: 1, 2, 4, 8) and MV_GROUPS (simdgroups a threadgroup) from the environment
+static int ggml_metal_fork_env(const char * name, int def) {
+    const char * s = getenv(name);
+    return s ? atoi(s) : def;
+}
+
 static void ggml_metal_fork_mv_shape(int64_t ne00, int64_t n_rows, int & nr0, int & ntx) {
     const int64_t nb32 = ne00/32;
 
-    ntx = (int) std::min<int64_t>(32, nb32 & -nb32);
+    static const int lanes = ggml_metal_fork_env("MV_LANES", 32);
+    static const int rows  = ggml_metal_fork_env("MV_ROWS",  0);
 
-    const int nrl = ntx < 32 ? 2 : n_rows <= 512 ? 1 : n_rows <= 1024 ? 2 : 4;
+    ntx = (int) std::min<int64_t>(lanes, nb32 & -nb32);
+
+    const int nrl = rows ? rows : ntx < 32 ? 2 : n_rows <= 512 ? 1 : n_rows <= 1024 ? 2 : 4;
 
     nr0 = nrl*32/ntx;
 }
@@ -1404,7 +1413,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
         case GGML_TYPE_P5_1:
         case GGML_TYPE_U9_1:
             {
-                nsg = N_SG_FORK;
+                nsg = ggml_metal_fork_env("MV_GROUPS", N_SG_FORK);
                 ggml_metal_fork_mv_shape(ne00, ne01, nr0, ntx);
             } break;
         default:
@@ -1710,7 +1719,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
         case GGML_TYPE_P5_1:
         case GGML_TYPE_U9_1:
             {
-                nsg = N_SG_FORK;
+                nsg = ggml_metal_fork_env("MV_GROUPS", N_SG_FORK);
                 ggml_metal_fork_mv_shape(ne00, (int64_t) ne01*op->src[2]->ne[0]*op->src[2]->ne[1], nr0, ntx);
             } break;
         default:
