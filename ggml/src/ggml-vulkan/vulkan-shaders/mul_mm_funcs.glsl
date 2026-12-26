@@ -656,6 +656,33 @@ void load_a_to_shmem(const uint pos_a, const uint row, const uint col, const uin
 #endif
 }
 
+#ifdef MULMAT_QUANT
+// fork: the types of fork_types.glsl, a chunk of 32 weights (BK) of a row. pos_a counts 4 values.
+void load_fork_to_shmem(const uint pos_a, const uint col) {
+    const uint chunk = pos_a / 8 + col * p.stride_a / 32;
+
+    int32_t q[8];
+    float d = 0.0f;
+#define LOAD_FORK_TYPE(TYPE, BUF) \
+    if (MmTypeA == GGML_TYPE_##TYPE) { \
+        const uint ib = chunk / (QUANT_K_##TYPE / 32); \
+        const uint c  = chunk % (QUANT_K_##TYPE / 32); \
+        TYPE##_UNPACK(BUF.data[ib], c, q) \
+        d = TYPE##_SCALE(BUF.data[ib], 8u * c); \
+    }
+    LOAD_FORK_TYPE(P5_1,  a_p5_1)
+    LOAD_FORK_TYPE(U27_1, a_u27_1)
+    LOAD_FORK_TYPE(T3_2,  a_t3_2)
+    LOAD_FORK_TYPE(U81_1, a_u81_1)
+
+    [[unroll]] for (uint i = 0; i < 8; ++i) {
+        const vec4 v = d * vec4(unpack8(q[i]));
+        store_a(col, 2u * i,      FLOAT_TYPEV2(v.xy));
+        store_a(col, 2u * i + 1u, FLOAT_TYPEV2(v.zw));
+    }
+}
+#endif
+
 #if !defined(MUL_MAT_ID)
 void load_b_to_shmem(const uint pos_b, const uint row, const uint col, const uint idx_n, const uint block, const uint end_k) {
 #if LOAD_VEC_B == 8

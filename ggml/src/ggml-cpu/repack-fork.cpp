@@ -36,7 +36,8 @@
 // times d[1] (the order of the x86 vec_dot).
 // aarch64 with SME (Apple M4, Arm C1): from SME_MIN columns, one thread takes groups through the SME unit's fp32 outer
 // products (group_dot_sme: the group decoded to a panel of floats, the columns packed to blocks of 16 floats) while
-// the others take groups in the NEON digit form, from a shared counter. The SME sums are the same terms in fp32.
+// the others take groups in the NEON digit form, from a shared counter. The SME sums are the same terms in fp32. Only a
+// thread alone does so for now: see sme_takes.
 
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
@@ -67,6 +68,13 @@
 #define GGML_FORK_REPACK 1
 #define GGML_FORK_REPACK_AVX2 1
 #include <immintrin.h>
+#elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__SSE4_1__) || defined(__AVX__) || defined(GGML_SSE42))
+// the AVX2 section with two vectors of 128 bits in place of each of 256 (GGML_SSE42: CMake's word for SSE4.2, which Microsoft's
+// compiler does not define itself)
+#define GGML_FORK_REPACK 1
+#define GGML_FORK_REPACK_AVX2 1
+#define GGML_FORK_REPACK_SSE 1
+#include "repack-fork-sse.h"
 #elif defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
 // NEON with sdot
 #define GGML_FORK_REPACK 1
@@ -83,6 +91,14 @@
 // and the SME unit (Apple M4 and later, Arm C1): fp32 outer products for the prompt's many columns
 #define GGML_FORK_REPACK_SME 1
 #include <arm_sme.h>
+#endif
+#endif
+
+#if defined(GGML_FORK_REPACK_512) || defined(GGML_FORK_REPACK_AVX2)
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <cpuid.h>
 #endif
 #endif
 
@@ -556,12 +572,25 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
 #define FORK_UNROLL
 #endif
 
-// the compiler must have v in a register here: it neither loads it again at each use nor reorders a chain of additions
-// that passes through it
-#if defined(__GNUC__)
-#define FORK_IN_REG(v) __asm__("" : "+v"(v))
+#if defined(_MSC_VER)
+#define FORK_INLINE __forceinline
+#define FORK_NOINLINE __declspec(noinline)
 #else
+#define FORK_INLINE inline __attribute__((always_inline))
+#define FORK_NOINLINE __attribute__((noinline))
+#endif
+
+// the compiler must have v in a register here: it neither loads it again at each use nor reorders a chain of additions
+// that passes through it. (clang does not define __GNUC__ in a build for Windows with Microsoft's headers)
+#if defined(GGML_FORK_REPACK_SSE)
+#define FORK_IN_REG(v) fork256_in_reg(v)
+#elif defined(__GNUC__) || defined(__clang__)
+#define FORK_IN_REG(v) __asm__("" : "+v"(v))
+#elif defined(_MSC_VER)
+// Microsoft's compiler has no such means
 #define FORK_IN_REG(v) (void) 0
+#else
+#error "FORK_IN_REG: this compiler needs a way to keep a vector in a register"
 #endif
 
 // The next tile's size out of left groups or columns: the most a tile takes, and the last three tiles even (at 4 a tile,
@@ -569,6 +598,168 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
 static inline int tile_step(int left, int most) {
     return left >= 3*most ? most : left > 2*most ? (left + 2)/3 : left > most ? (left + 1)/2 : left;
 }
+
+// The weights of a product with few columns come from memory, and the kernels know what they read next: they ask for it
+// AHEAD_L1 bytes before they read it and, where they take weights faster than that alone brings them (AVX-512; with 256-bit
+// vectors the dense 27-level types), then for what they read AHEAD_L2 bytes later, into L2. Measured on a Golden Cove server
+// core, one to eight threads, 0.5 GB of weights: 2 to 8 KB are equally good for AHEAD_L1, and with the two requests in the
+// other order the pair is slower than the near one alone.
+static constexpr int64_t AHEAD_L1 = 2048;
+static constexpr int64_t AHEAD_L2 = 8192;
+
+static bool cpu_is_intel() {
+    static const bool intel = [] {
+#if defined(_MSC_VER)
+        int v[4];
+        __cpuid(v, 0);
+        return v[1] == 0x756e6547;  // "Genu"
+#else
+        unsigned a = 0, b = 0, c = 0, d = 0;
+        return __get_cpuid(0, &a, &b, &c, &d) != 0 && b == 0x756e6547;  // "Genu"
+#endif
+    }();
+    return intel;
+}
+
+// Whether a dense product of nc columns asks for its weights. A Zen 5 core reads one long stream with its own prefetchers as
+// fast as the memory gives it, and requests beside them cost it 2 to 7 % (one to eight threads). So a core that is not Intel's
+// asks only where the weights are taken slowly: up to so many bytes of a sub-block a column. The groups of an expert
+// (MUL_MAT_ID) are a short stream: every core asks for them.
+static bool asks_ahead(size_t sb_bytes, int64_t nc) {
+#if defined(GGML_FORK_REPACK_512)
+    constexpr int64_t SLOW = 512;
+#else
+    constexpr int64_t SLOW = 1024;
+#endif
+    return cpu_is_intel() || (int64_t) sb_bytes <= SLOW*nc;
+}
+
+// How a thread reads its weights: ng groups of nsub sub-blocks, nb groups at a time, a sub-block of each in turn; then the
+// groups at then (null: not known).
+struct read_order {
+    // from a sub-block of the i-th of the nb groups to the one that is read n sub-blocks later
+    struct lead {
+        int64_t bytes[GROUP_BLOCK];
+        int64_t subs [GROUP_BLOCK];  // how much further that one is in its own group
+        FORK_INLINE lead(int64_t n, int64_t gbytes, int64_t nb, int64_t sbytes) {
+            for (int64_t i = 0; i < nb; i++) {
+                subs [i] = (i + n)/nb;
+                bytes[i] = ((i + n) % nb - i)*gbytes + subs[i]*sbytes;
+            }
+        }
+    };
+    lead            l1, l2;
+    int64_t         nsub;
+    int64_t         skip;  // from the end of a group to the start of the one nb further
+    const uint8_t * end;
+    const uint8_t * then;
+
+    FORK_INLINE read_order(const uint8_t * grp, int64_t gbytes, int64_t ng, int64_t nb, int64_t nsub, int64_t sbytes, const uint8_t * then) :
+        l1((AHEAD_L1 + sbytes - 1)/sbytes, gbytes, nb, sbytes), l2((AHEAD_L2 + sbytes - 1)/sbytes, gbytes, nb, sbytes),
+        nsub(nsub), skip(nb*gbytes - nsub*sbytes), end(grp + ng*gbytes), then(then) {}
+
+    // sb: sub-block s of the i-th of the nb groups; null: not known
+    FORK_INLINE const uint8_t * after(const lead & l, const uint8_t * sb, int64_t i, int64_t s) const {
+        const uint8_t * p = sb + l.bytes[i] + (s + l.subs[i] < nsub ? 0 : skip);
+        return p < end ? p : then != nullptr ? then + (p - end) : nullptr;
+    }
+};
+
+// What a thread asks for while it reads sub-block s of the i-th of the nb groups, sb. A request holds one of the core's buffers
+// for lines on their way to L1 (16 in a Golden Cove core), and the loads behind it wait when all of them are taken. So the
+// kernels ask in each step of a sub-block's work for a part of the lines; up to 16 lines they ask for in the first step.
+template <size_t SB_BYTES, bool L2>
+struct lines_ahead {
+    const uint8_t * p1 = nullptr;
+    const uint8_t * p2 = nullptr;
+
+    FORK_INLINE lines_ahead() {}
+    FORK_INLINE lines_ahead(const read_order & o, const uint8_t * sb, int64_t i, int64_t s) :
+        p1(o.after(o.l1, sb, i, s)), p2(L2 ? o.after(o.l2, sb, i, s) : nullptr) {}
+
+    static constexpr int  LINES    = (int) ((SB_BYTES + 63)/64);
+    static constexpr bool IN_PARTS = LINES > 16;
+
+#if defined(_MSC_VER) && !defined(__clang__)
+    // Of a loop of fixed length that does nothing but ask, Microsoft's compiler makes ONE request. So N of them without a loop
+    template <size_t... L>
+    static FORK_INLINE void ask_l1(const char * p, std::index_sequence<L...>) { (_mm_prefetch(p + 64*L, _MM_HINT_T0), ...); }
+    template <size_t... L>
+    static FORK_INLINE void ask_l2(const char * p, std::index_sequence<L...>) { (_mm_prefetch(p + 64*L, _MM_HINT_T1), ...); }
+
+    template <int N>
+    FORK_INLINE void lines(int64_t first) const {
+        if (p1 != nullptr) {
+            ask_l1((const char *) p1 + 64*first, std::make_index_sequence<N>{});
+        }
+        if (p2 != nullptr) {
+            ask_l2((const char *) p2 + 64*first, std::make_index_sequence<N>{});
+        }
+    }
+#else
+    template <int N>
+    FORK_INLINE void lines(int64_t first) const {
+        // loops of a fixed length: with the bounds of a step in variables, clang's code for them cost the kernel up to a fifth of
+        // its time
+        if (p1 != nullptr) {
+            FORK_UNROLL
+            for (int l = 0; l < N; l++) {
+                _mm_prefetch((const char *) p1 + 64*(first + l), _MM_HINT_T0);
+            }
+        }
+        if (p2 != nullptr) {
+            FORK_UNROLL
+            for (int l = 0; l < N; l++) {
+                _mm_prefetch((const char *) p2 + 64*(first + l), _MM_HINT_T1);
+            }
+        }
+    }
+#endif
+
+    // before the first step
+    FORK_INLINE void ask() const {
+        if constexpr (!IN_PARTS) {
+            lines<LINES>(0);
+        }
+    }
+    // in step k of N, each as many lines: one may be asked for twice, or be the first behind the sub-block
+    template <int N>
+    FORK_INLINE void ask_part(int k) const {
+        if constexpr (IN_PARTS) {
+            constexpr int EACH = (LINES + N - 1)/N;
+            lines<EACH>((int64_t) k*((LINES - EACH + N - 2)/(N - 1)));
+        }
+    }
+};
+
+// The sums of a block of groups and columns are stored when the block is done, a few lines each to places that are far
+// apart. A tile (n_g groups from g, n columns) asks for its lines with sub-block outs_at of the block.
+// AVX-512: with the last one, and for writing. Asked for to be read, the lines cost time where several threads write a few
+// lines each of the same rows. (Every CPU with AVX-512 has PREFETCHW, but not every build's flags have it.)
+#if defined(GGML_FORK_REPACK_512)
+static FORK_INLINE int64_t outs_at(int64_t nsub) { return nsub - 1; }
+#else
+static FORK_INLINE int64_t outs_at(int64_t /* nsub */) { return 0; }
+#endif
+static FORK_INLINE void fetch_outs(float * const * out, int64_t g, int n_g, int n) {
+    for (int j = 0; j < n; j++) {
+        for (int i = 0; i < n_g; i++) {
+            const float * line = out[j] + (g + i)*ROWS;
+#if defined(GGML_FORK_REPACK_512) && defined(_MSC_VER) && !defined(__clang__)
+            _m_prefetchw(line);
+#elif defined(GGML_FORK_REPACK_512)
+            __asm__ volatile("prefetchw %0" : : "m" (*line));
+#else
+            _mm_prefetch((const char *) line, _MM_HINT_T0);
+#endif
+        }
+    }
+}
+
+#else
+
+// NEON's kernels ask in their own way (AHEAD)
+static bool asks_ahead(size_t /* sb_bytes */, int64_t /* nc */) { return true; }
 
 #endif
 
@@ -578,22 +769,22 @@ static inline int tile_step(int left, int most) {
 // then every column is 8 vpdpbusd a chunk. W[c][q] lane r holds row r's weights 32c + 4q .. 32c + 4q + 3 for q < 5, then
 // (20, 24, 21, 25), (22, 26, 23, 27), (28 .. 31) (act_chunk::y4[5..7]); P5 and U5 have all their weights in order.
 
-static inline __m512i load64(const void * p) { return _mm512_loadu_si512(p); }
+static FORK_INLINE __m512i load64(const void * p) { return _mm512_loadu_si512(p); }
 
 // Digits come several at a time. mul_bytes gives both halves of a byte vector as 16-bit products with m < 128
 // (vpmaddubsw takes it signed): l holds the even bytes', h the odd bytes'. A product with 3^n (5^n for P5) has the first
 // n digits of the fraction, as one number, in its high byte and the fraction after them in its low byte: mul_next reads
 // that low byte, the high byte is multiplied by 0.
 struct prod { __m512i l, h; };
-static inline prod mul_bytes(__m512i x, int m) {
+static FORK_INLINE prod mul_bytes(__m512i x, int m) {
     return { _mm512_maddubs_epi16(x, _mm512_set1_epi16((short) m)), _mm512_maddubs_epi16(x, _mm512_set1_epi16((short) (m << 8))) };
 }
-static inline prod mul_next(prod t, int m) {
+static FORK_INLINE prod mul_next(prod t, int m) {
     const __m512i k = _mm512_set1_epi16((short) m);
     return { _mm512_maddubs_epi16(t.l, k), _mm512_maddubs_epi16(t.h, k) };
 }
 // the high bytes of the products, in the order of the bytes multiplied: (l >> 8) | (h & 0xFF00)
-static inline __m512i high_bytes(prod t) {
+static FORK_INLINE __m512i high_bytes(prod t) {
     return _mm512_ternarylogic_epi32(_mm512_srli_epi16(t.l, 8), t.h, _mm512_set1_epi16((short) 0xFF00), 0xF8);
 }
 
@@ -618,13 +809,13 @@ struct trit_tables {
 template <int M> static constexpr trit_tables<M> k_trits;
 
 template <bool FIRST>
-static inline void put(__m512i & d, __m512i v) {
+static FORK_INLINE void put(__m512i & d, __m512i v) {
     d = FIRST ? v : _mm512_add_epi8(d, v);
 }
 
 // the five digits of every byte of b, times the part's multiplier M, set (the first part) or added to D[0 .. 4]
 template <int M, bool FIRST>
-static inline void trits(__m512i b, __m512i D[5]) {
+static FORK_INLINE void trits(__m512i b, __m512i D[5]) {
     const trit_tables<M> & T = k_trits<M>;
     prod t = mul_bytes(b, 9);
     __m512i p = high_bytes(t);
@@ -662,7 +853,7 @@ static constexpr pair_gather_idx k_pair_gather;
 // parts P .. NPARTS - 1 of chunks 2k and 2k + 1 of a base-3 sub-block, added up: the quads' digits W[c][0 .. 4], the
 // pair bytes' digits D[n] (chunk 2k in the low 32 bytes, 2k + 1 in the high) and the qh bytes' DQ (the same halves)
 template <int NPARTS, int P, size_t SCALE_BYTES>
-static inline void trit_parts(const uint8_t * sb, int k, __m512i W[2][8], __m512i D[5], __m512i & DQ) {
+static FORK_INLINE void trit_parts(const uint8_t * sb, int k, __m512i W[2][8], __m512i D[5], __m512i & DQ) {
     if constexpr (P < NPARTS) {
         constexpr int M = part_mult(NPARTS, P);
         const uint8_t * pd = sb + SCALE_BYTES + P*PART_BYTES;
@@ -683,7 +874,7 @@ static inline void trit_parts(const uint8_t * sb, int k, __m512i W[2][8], __m512
 
 // chunks 2k and 2k + 1 of a sub-block, as 8 code vectors each
 template <int NPARTS, int SCALE>
-static inline void decode_trits(const uint8_t * sb, int k, __m512i W[2][8]) {
+static FORK_INLINE void decode_trits(const uint8_t * sb, int k, __m512i W[2][8]) {
     __m512i D[5];
     __m512i DQ;
     trit_parts<NPARTS, 0, scale_bytes(SCALE)>(sb, k, W, D, DQ);
@@ -724,7 +915,7 @@ static constexpr p5_tables k_p5;
 
 // W[n] = digit n of every byte of the fractions v, n < ND
 template <int ND>
-static inline void p5_digits(__m512i v, __m512i * W) {
+static FORK_INLINE void p5_digits(__m512i v, __m512i * W) {
     prod t = mul_bytes(v, 5);
     W[0] = high_bytes(t);
     for (int n = 1; n < ND; n++) {
@@ -734,7 +925,7 @@ static inline void p5_digits(__m512i v, __m512i * W) {
 }
 
 template <int SCALE>
-static inline void decode_p5(const uint8_t * sb, int k, __m512i W[2][8]) {
+static FORK_INLINE void decode_p5(const uint8_t * sb, int k, __m512i W[2][8]) {
     for (int c = 0; c < 2; c++) {
         const uint8_t * cd = sb + scale_bytes(SCALE) + P5_CHUNK*(2*k + c);
         const __m512i a = load64(cd);
@@ -771,7 +962,7 @@ static inline void decode_p5(const uint8_t * sb, int k, __m512i W[2][8]) {
 // bit-4 bytes (bit q of each byte). 16-bit shifts are safe here: after the mask, bit 4 of a byte only ever comes from
 // its own byte for the shifts 4 - q (q <= 4) and q - 4 (q > 4).
 template <int SCALE>
-static inline void decode_u5(const uint8_t * sb, int k, __m512i W[2][8]) {
+static FORK_INLINE void decode_u5(const uint8_t * sb, int k, __m512i W[2][8]) {
     const __m512i lo4 = _mm512_set1_epi8(0x0F);
     const __m512i lo5 = _mm512_set1_epi8(0x1F);
     // the 32 bytes in both halves, the upper half shifted down by a nibble
@@ -792,7 +983,7 @@ static inline void decode_u5(const uint8_t * sb, int k, __m512i W[2][8]) {
 
 // W[c] = the code vectors of chunk 2k + c of a sub-block
 template <int NPARTS, int SCALE>
-static inline void decode_pair(const uint8_t * sb, int k, __m512i W[2][8]) {
+static FORK_INLINE void decode_pair(const uint8_t * sb, int k, __m512i W[2][8]) {
     if constexpr (NPARTS == P5) {
         decode_p5<SCALE>(sb, k, W);
     } else if constexpr (NPARTS == U5) {
@@ -805,7 +996,7 @@ static inline void decode_pair(const uint8_t * sb, int k, __m512i W[2][8]) {
 // The scales of 16 grid codes. The grid doubles every 32 codes (D[k + 32] = 2 D[k] exactly for k > 0), so D[k] is
 // D[32 + k % 32] with k / 32 - 1 added to its exponent, and D[0] = 0. A gather of 16 lanes takes 13 to 26 cycles on Zen 4,
 // Zen 5 and Rocket Lake.
-static inline __m512 grid_scales(__m128i k8) {
+static FORK_INLINE __m512 grid_scales(__m128i k8) {
     const __m512i k = _mm512_cvtepu8_epi32(k8);
     // vpermi2d reads the low 5 bits of its index
     const __m512i d = _mm512_permutex2var_epi32(load64(ggml_cpu_t3_2_grid + 32), k, load64(ggml_cpu_t3_2_grid + 48));
@@ -815,7 +1006,7 @@ static inline __m512 grid_scales(__m128i k8) {
 
 // the 16 rows' scales of a sub-block: D[0] applies to chunks 0, 1 and D[1] to chunks 2, 3 (the same unless SC_F16X2)
 template <int SCALE>
-static inline void sub_scales(const uint8_t * sb, __m512 D[2]) {
+static FORK_INLINE void sub_scales(const uint8_t * sb, __m512 D[2]) {
     if constexpr (SCALE == SC_GRID) {
         D[0] = grid_scales(_mm_loadu_si128((const __m128i *) sb));
     } else {
@@ -839,7 +1030,7 @@ static constexpr int tile_cols(int ng) { return 15/ng; }
 // and NT columns' activations a[j][c]. One broadcast of an activation word serves all the groups, one load of a code
 // vector all the columns.
 template <int NG, int NT, int NC>
-static inline void chunk_dot(const __m512i (*W)[NC][8], const act_chunk * const * a, int c, __m512 fsum[NT][NG]) {
+static FORK_INLINE void chunk_dot(const __m512i (*W)[NC][8], const act_chunk * const * a, int c, __m512 fsum[NT][NG]) {
     // with few sums, two a (group, column), of the even and the odd q: the products of one wait for each other
     constexpr int NS = NG*NT <= 4 ? 2 : 1;
     __m512i tot[NT][NG][NS];
@@ -908,21 +1099,28 @@ static void digit_tile(const __m512i (*W)[4][8], const act_chunk * const * act, 
 }
 
 // one group against one column (decode): a chunk pair's code vectors are used once, straight from the registers
-template <int NPARTS, int SCALE>
-static void group_dot1(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out) {
+template <int NPARTS, int SCALE, bool ASK>
+static FORK_NOINLINE void group_dot1(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out, const read_order & order) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     __m512 acc = _mm512_setzero_ps();
     for (int64_t s = 0; s < nsub; s++) {
         const uint8_t * sb = grp + s*SB_BYTES;
+        lines_ahead<SB_BYTES, true> ahead;
+        if constexpr (ASK) {
+            ahead = { order, sb, 0, s };
+        }
         __m512 D[2];
         sub_scales<SCALE>(sb, D);
         __m512 fsum[1][1] = { { _mm512_setzero_ps() } };
+        ahead.ask();
         FORK_UNROLL
         for (int k = 0; k < 2; k++) {
             const act_chunk * a = act + 4*s + 2*k;
             __m512i W[1][2][8];
+            ahead.template ask_part<4>(2*k);
             decode_pair<NPARTS, SCALE>(sb, k, W[0]);
             chunk_dot<1, 1, 2>(W, &a, 0, fsum);
+            ahead.template ask_part<4>(2*k + 1);
             chunk_dot<1, 1, 2>(W, &a, 1, fsum);
             if (k == 1 || SCALE == SC_F16X2) {
                 acc        = _mm512_fmadd_ps(fsum[0][0], D[k], acc);
@@ -953,13 +1151,20 @@ struct digit_tiles {
 static constexpr digit_tiles k_tiles;
 
 // ng groups (gbytes apart) against nc columns; out[j] + g*ROWS are group g's 16 rows of column j. The blocks: see
-// COL_BLOCK. Each (group, column) sum is formed in the same order whatever the block and tile sizes.
+// COL_BLOCK. Each (group, column) sum is formed in the same order whatever the block and tile sizes. then: see read_order;
+// ask: whether to ask for the weights ahead of time.
 template <int NPARTS, int SCALE>
-static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out) {
+static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out,
+                              const uint8_t * then = nullptr, bool ask = true) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     if (nc == 1) {
+        const read_order order(grp, gbytes, ng, 1, nsub, SB_BYTES, then);
         for (int64_t g = 0; g < ng; g++) {
-            group_dot1<NPARTS, SCALE>(grp + g*gbytes, nsub, act[0], out[0] + g*ROWS);
+            if (ask) {
+                group_dot1<NPARTS, SCALE, true>(grp + g*gbytes, nsub, act[0], out[0] + g*ROWS, order);
+            } else {
+                group_dot1<NPARTS, SCALE, false>(grp + g*gbytes, nsub, act[0], out[0] + g*ROWS, order);
+            }
         }
         return;
     }
@@ -973,6 +1178,7 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
     const int     ncb = (nc + COL_BLOCK - 1)/COL_BLOCK;
     for (int64_t ib = 0; ib < ngb; ib++) {
         const int64_t gb = ng*ib/ngb, ge = ng*(ib + 1)/ngb;
+        const read_order order(grp, gbytes, ng, ge - gb, nsub, SB_BYTES, then);
         for (int kb = 0; kb < ncb; kb++) {
             const int jb = (int) ((int64_t) nc*kb/ncb), je = (int) ((int64_t) nc*(kb + 1)/ncb);
             for (int64_t g = gb; g < ge; g++) {
@@ -986,11 +1192,18 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                     __m512 D[2][TILE_NG];
                     for (int i = 0; i < n_g; i++) {
                         const uint8_t * sb = grp + (g + i)*gbytes + s*SB_BYTES;
+                        lines_ahead<SB_BYTES, true> ahead;
+                        if (kb == 0 && ask) {
+                            ahead = { order, sb, g + i - gb, s };
+                        }
                         __m512 d[2];
                         sub_scales<SCALE>(sb, d);
                         D[0][i] = d[0];
                         D[1][i] = d[1];
+                        ahead.ask();
+                        ahead.template ask_part<2>(0);
                         decode_pair<NPARTS, SCALE>(sb, 0, W[i]);
+                        ahead.template ask_part<2>(1);
                         decode_pair<NPARTS, SCALE>(sb, 1, W[i] + 2);
                     }
                     const digit_tile_fn * fn = k_tiles.of(n_g);
@@ -1002,6 +1215,9 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                             fn[n - 1](W, act + j, s, 2, 4, D[1], o);
                         } else {
                             fn[n - 1](W, act + j, s, 0, 4, D[1], o);
+                        }
+                        if (s == outs_at(nsub)) {
+                            fetch_outs(out + j, g, n_g, n);
                         }
                         j += n;
                     }
@@ -1029,14 +1245,20 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
 
 // The tiles are compiled into their caller. As functions of their own they cost 5 to 6 % of a 512-token product on
 // Neoverse N2 with GCC 13.3 and 15.2 (clang 21.1 inlines them by itself).
-#if defined(__GNUC__)
+// FORK_NEON_ASM: the assembly below can be used. (clang does not define __GNUC__ in a build for Windows with Microsoft's headers)
+#if defined(__GNUC__) || defined(__clang__)
 #define FORK_INLINE   __attribute__((always_inline))
 #define FORK_NOINLINE __attribute__((noinline))
 #define FORK_TILE_FN  static inline FORK_INLINE
-#else
+#define FORK_NEON_ASM 1
+#elif defined(_MSC_VER)
+// Microsoft's compiler has no such assembly
 #define FORK_INLINE
-#define FORK_NOINLINE
+#define FORK_NOINLINE __declspec(noinline)
 #define FORK_TILE_FN  static inline
+#define FORK_NEON_ASM 0
+#else
+#error "FORK_NEON_ASM: say whether this compiler takes the assembly below"
 #endif
 
 // 1: the processor renames a copy of a vector register, so a copy costs no operation (Apple's cores). The one-column
@@ -1086,7 +1308,7 @@ static inline float32x4_t sum_f32(int32x4_t t) {
 // compiled pair tile had 9 to 10 of them a pair of chunks, a sixth of its operations). A load takes no vector unit.
 template <typename T>
 static inline const T * own_load(const T * p) {
-#if defined(__GNUC__)
+#if FORK_NEON_ASM
     __asm__ volatile("" : "+r"(p));
 #endif
     return p;
@@ -1147,10 +1369,12 @@ static inline int32x4_t start_get(const start_s32 & s) {
 #endif
 static constexpr int64_t AHEAD = FORK_NEON_AHEAD;
 
-// how a thread reads its weights: groups of nsub sub-blocks up to end, nb groups at a time, a sub-block of each in turn
+// how a thread reads its weights: groups of nsub sub-blocks up to end, nb groups at a time, a sub-block of each in turn;
+// then the groups at then (null: not known)
 struct read_order {
     int64_t         gbytes, nb, nsub;
     const uint8_t * end;
+    const uint8_t * then;
 };
 
 // The requests that go with one sub-block: K lines with each chunk, the others before the first. COLUMN: from a kernel
@@ -1159,14 +1383,14 @@ template <int NPARTS, size_t SB_BYTES, bool COLUMN = false>
 struct ask_lines {
     static constexpr bool ON = AHEAD > 0 && (NPARTS == U5 || NPARTS == 1);
     static constexpr int  N  = (SB_BYTES + 63)/64, K = N/4;
-    const uint8_t * p;  // where the sub-block is that comes so much later; past the end: the one at hand
+    const uint8_t * p;  // where the sub-block is that comes so much later; not known: the one at hand
     const bool one;     // one group after the other
 
     FORK_INLINE ask_lines(const read_order & o, const uint8_t * sb, int64_t s) : p(sb), one(COLUMN || o.nb == 1) {
         if constexpr (ON) {
             constexpr int64_t n = (AHEAD + SB_BYTES - 1)/SB_BYTES*SB_BYTES;
             const uint8_t * q = one ? sb + n : sb + SB_BYTES + (s + 1 < o.nsub ? 0 : (o.nb - 1)*o.gbytes);
-            p = q < o.end ? q : sb;
+            p = q < o.end ? q : o.then != nullptr ? o.then + (q - o.end) : sb;
             ask(4*K, N);
         }
     }
@@ -1207,7 +1431,7 @@ static inline uint8x16_t mul_u8() {
 // the place of three, and it works on the NEON registers: they are the low 16 bytes of the SVE registers, of whatever
 // length. GCC 13 has no way to write a NEON operand as an SVE register, so the instruction goes in as its code, umulh
 // z<0>.b, z<1>.b, z<2>.b, the operands' numbers by symbols for v0 .. v31.
-#if defined(__ARM_FEATURE_SVE2) && defined(__GNUC__) && !defined(FORK_NEON_NO_MUL_HIGH)
+#if defined(__ARM_FEATURE_SVE2) && FORK_NEON_ASM && !defined(FORK_NEON_NO_MUL_HIGH)
 static constexpr bool MUL_HIGH = true;
 static inline uint8x16_t mul_high(uint8x16_t x, uint8x16_t m) {
     uint8x16_t hi;
@@ -1264,7 +1488,7 @@ typedef uint8x16_t pair_codes[4][4][8];
 // pairs 6). Written out, because clang 21 makes other instructions of the zips and their stores; those are the better
 // ones on Apple's cores, whose stores have units of their own.
 static inline void store_two(uint8x16_t * p, uint8x16_t a, uint8x16_t b) {
-#if defined(__GNUC__) && !defined(__APPLE__)
+#if FORK_NEON_ASM && !defined(__APPLE__)
     __asm__("stp %q2, %q3, [%1]" : "=m"(*(uint8x16_t (*)[2]) p) : "r"(p), "w"(a), "w"(b));
 #else
     p[0] = a;
@@ -2218,10 +2442,11 @@ static void groups_dot1_neon(int64_t ng, const uint8_t * grp, size_t gbytes, int
 // COL_BLOCK. Each (group, column) sum is formed in the same order whatever the block sizes.
 #if defined(GGML_FORK_REPACK_MMLA)
 template <int NPARTS, int SCALE>
-static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out) {
+static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out,
+                              const uint8_t * then = nullptr, bool ask = true) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     const int64_t GB = nc == 1 ? 1 : group_block(std::min(nc, COL_BLOCK), nsub);
-    const read_order order = { (int64_t) gbytes, GB, nsub, grp + (ng - 1)*gbytes + nsub*SB_BYTES };
+    const read_order order = { (int64_t) gbytes, GB, nsub, ask ? grp + (ng - 1)*gbytes + nsub*SB_BYTES : grp, ask ? then : nullptr };
     if (nc == 1) {
         groups_dot1_neon<NPARTS, SCALE>(ng, grp, gbytes, nsub, act[0], out[0], order);
         return;
@@ -2287,10 +2512,11 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
 #endif
 static constexpr int DIGIT_TILE_NEON  = FORK_NEON_TILE;
 template <int NPARTS, int SCALE>
-static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out) {
+static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out,
+                              const uint8_t * then = nullptr, bool ask = true) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     const int64_t GB = nc == 1 ? 1 : group_block(std::min(nc, COL_BLOCK), nsub);
-    const read_order order = { (int64_t) gbytes, GB, nsub, grp + (ng - 1)*gbytes + nsub*SB_BYTES };
+    const read_order order = { (int64_t) gbytes, GB, nsub, ask ? grp + (ng - 1)*gbytes + nsub*SB_BYTES : grp, ask ? then : nullptr };
     if (nc == 1) {
         groups_dot1_neon<NPARTS, SCALE>(ng, grp, gbytes, nsub, act[0], out[0], order);
         return;
@@ -2369,6 +2595,12 @@ __arm_locally_streaming static uint64_t sme_vector_words() {
 static bool sme_ok() {
     static const bool ok = sme_vector_words() == 16;
     return ok;
+}
+// one thread alone takes the SME path. Several leave it: the share above is from before the digit form's present tiles, so the first
+// thread is the last to finish. Measured on an Apple M4 with these kernels and later ones, a prompt of 512 tokens with a model whose
+// experts get about 16 columns each: 129 tokens a second with 4 threads and the SME path, 146 without; 105 and 175 with 10
+static bool sme_takes(int nth) {
+    return nth == 1 && sme_ok();
 }
 
 // weight t of a chunk in the digit form's order (lane t of act_vecs's y0, y1) as 4 column floats a vector, 4 columns
@@ -2575,15 +2807,15 @@ static void group_dot_sme(int nc, const uint8_t * grp, int64_t nsub, const float
 
 // digits several at a time: see mul_bytes of the AVX-512 section
 struct prod2 { __m256i l, h; };
-static inline prod2 mul_bytes2(__m256i x, int m) {
+static FORK_INLINE prod2 mul_bytes2(__m256i x, int m) {
     return { _mm256_maddubs_epi16(x, _mm256_set1_epi16((short) m)), _mm256_maddubs_epi16(x, _mm256_set1_epi16((short) (m << 8))) };
 }
-static inline prod2 mul_next2(prod2 t, int m) {
+static FORK_INLINE prod2 mul_next2(prod2 t, int m) {
     const __m256i k = _mm256_set1_epi16((short) m);
     return { _mm256_maddubs_epi16(t.l, k), _mm256_maddubs_epi16(t.h, k) };
 }
 // the high bytes of the products, in the order of the bytes multiplied
-static inline __m256i high_bytes2(prod2 t) {
+static FORK_INLINE __m256i high_bytes2(prod2 t) {
     return _mm256_or_si256(_mm256_srli_epi16(t.l, 8), _mm256_and_si256(t.h, _mm256_set1_epi16((short) 0xFF00)));
 }
 
@@ -2599,7 +2831,7 @@ struct trit_tables2 {
 
 // the five digits of every byte of b, times the part's multiplier, set (the first part) or added to D[0 .. 4]
 template <bool FIRST>
-static inline void trits2(__m256i b, const trit_tables2 & T, __m256i D[5]) {
+static FORK_INLINE void trits2(__m256i b, const trit_tables2 & T, __m256i D[5]) {
     __m256i v[5];
     prod2 t = mul_bytes2(b, 9);
     __m256i p = high_bytes2(t);
@@ -2617,13 +2849,13 @@ static inline void trits2(__m256i b, const trit_tables2 & T, __m256i D[5]) {
 }
 
 // row half h of 16 rows of 4 bytes: rows 4h .. 4h+3, then 8+4h .. 11+4h
-static inline __m256i load_half(const uint8_t * p, int h) {
+static FORK_INLINE __m256i load_half(const uint8_t * p, int h) {
     return _mm256_loadu2_m128i((const __m128i *) (p + 32 + 16*h), (const __m128i *) (p + 16*h));
 }
 
 // Wc[q0 + n][h] = digit n of every byte of the P5 fractions v, n < ND
 template <int ND>
-static inline void p5_digits2(__m256i v, __m256i Wc[8][2], int q0, int h) {
+static FORK_INLINE void p5_digits2(__m256i v, __m256i Wc[8][2], int q0, int h) {
     prod2 t = mul_bytes2(v, 5);
     Wc[q0][h] = high_bytes2(t);
     for (int n = 1; n < ND; n++) {
@@ -2634,7 +2866,7 @@ static inline void p5_digits2(__m256i v, __m256i Wc[8][2], int q0, int h) {
 
 // the pair bytes P << 3 of row half h of the P5 chunk at cd, whose A and B bytes are a and b: bit 0 of the A byte to
 // bit 3, of the B byte to bit 4, the three masks' bits (half h: bits 32h ..) to bits 5 .. 7
-static inline __m256i p5_pairs2(const uint8_t * cd, int h, __m256i a, __m256i b) {
+static FORK_INLINE __m256i p5_pairs2(const uint8_t * cd, int h, __m256i a, __m256i b) {
     const __m256i one = _mm256_set1_epi8(1);
     const __m256i idx = _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
                                          2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3);
@@ -2652,9 +2884,13 @@ static inline __m256i p5_pairs2(const uint8_t * cd, int h, __m256i a, __m256i b)
 
 // chunk c of a P5 sub-block, as 8 code vectors of two row halves (weights in order)
 template <int SCALE>
-static inline void decode_chunk2_p5(const uint8_t * sb, int c, __m256i Wc[8][2]) {
+static FORK_INLINE void decode_chunk2_p5(const uint8_t * sb, int c, __m256i Wc[8][2]) {
     const uint8_t * cd = sb + scale_bytes(SCALE) + P5_CHUNK*c;
     const __m256i kfe = _mm256_set1_epi8((char) 0xFE);
+#if defined(__clang__)
+    // else it keeps all code vectors on the stack; GCC unrolls the loop by itself
+    FORK_UNROLL
+#endif
     for (int h = 0; h < 2; h++) {
         const __m256i a = load_half(cd, h);
         const __m256i b = load_half(cd + 64, h);
@@ -2667,7 +2903,7 @@ static inline void decode_chunk2_p5(const uint8_t * sb, int c, __m256i Wc[8][2])
 // U5: row half h of code vector q = the low nibbles of bytes 16h .. 16h+15 of its nibble array (rows 4h .. 4h+3), then their
 // high nibbles (rows 8+4h .. 11+4h), with bit 4 from bytes 16h .. and 32+16h .. of the bit-4 bytes (see decode_u5)
 template <int SCALE>
-static inline void decode_chunk2_u5(const uint8_t * sb, int c, __m256i Wc[8][2]) {
+static FORK_INLINE void decode_chunk2_u5(const uint8_t * sb, int c, __m256i Wc[8][2]) {
     const uint8_t * cd  = sb + scale_bytes(SCALE) + U5_CHUNK*c;
     const __m256i   lo4 = _mm256_set1_epi8(0x0F);
     const __m256i   b4  = _mm256_set1_epi8(0x10);
@@ -2688,7 +2924,7 @@ static inline void decode_chunk2_u5(const uint8_t * sb, int c, __m256i Wc[8][2])
 // parts P .. NPARTS - 1 of chunk c of a base-3 sub-block, added up: the quads' digits of the two row halves, the pair
 // bytes' digits and qh's digit c
 template <int NPARTS, int P, size_t SCALE_BYTES>
-static inline void trit_parts2(const uint8_t * sb, int c, __m256i W0[5], __m256i W1[5], __m256i D[5], __m256i & DQ) {
+static FORK_INLINE void trit_parts2(const uint8_t * sb, int c, __m256i W0[5], __m256i W1[5], __m256i D[5], __m256i & DQ) {
     if constexpr (P < NPARTS) {
         const trit_tables2 T(part_mult(NPARTS, P));
         const uint8_t * pd   = sb + SCALE_BYTES + P*PART_BYTES;
@@ -2708,7 +2944,7 @@ static inline void trit_parts2(const uint8_t * sb, int c, __m256i W0[5], __m256i
 
 // chunk c of a sub-block, as 8 code vectors of two row halves
 template <int NPARTS, int SCALE>
-static inline void decode_chunk2(const uint8_t * sb, int c, __m256i Wc[8][2]) {
+static FORK_INLINE void decode_chunk2(const uint8_t * sb, int c, __m256i Wc[8][2]) {
     if constexpr (NPARTS == P5) {
         decode_chunk2_p5<SCALE>(sb, c, Wc);
     } else if constexpr (NPARTS == U5) {
@@ -2733,7 +2969,7 @@ static inline void decode_chunk2(const uint8_t * sb, int c, __m256i Wc[8][2]) {
 // the 16 rows' sub-block scales, as the two row halves: D[k][h], k = 0 for chunks 0, 1 and 1 for chunks 2, 3 (the same
 // unless SC_F16X2)
 template <int SCALE>
-static inline void sub_scales2(const uint8_t * sb, __m256 D[2][2]) {
+static FORK_INLINE void sub_scales2(const uint8_t * sb, __m256 D[2][2]) {
     for (int k = 0; k < (SCALE == SC_F16X2 ? 2 : 1); k++) {
         for (int h = 0; h < 2; h++) {
             if constexpr (SCALE == SC_GRID) {
@@ -2769,10 +3005,22 @@ static constexpr int max_digits(int nparts) {
     return nparts == U5 ? 31 : 2*code_offset(nparts);
 }
 
+#if !defined(__AVXVNNI__)
+// Whether the 16-bit sums are held in registers by FORK_IN_REG. With one column, or one product a sum, clang needs the registers
+// for other things: held there, one column of U27_1 took 1.1 to 1.2 times as long on Zen 3 and Zen 4 (build for Windows)
+static constexpr bool pins_sums(int nt, int g) {
+#if defined(__clang__)
+    return nt > 1 && g > 1;
+#else
+    return nt >= 1 && g >= 1;
+#endif
+}
+#endif
+
 // fsum[j][h] += (the sum over a chunk's 32 weights of code times activation) * d8, for the code vectors Wc of the chunk
 // and NT columns' activations a[j][c]. G: the products of a 16-bit sum (depth16)
 template <int NT, int G>
-static inline void chunk_dot2(const __m256i Wc[8][2], const act_chunk * const * a, int c, __m256 fsum[NT][2]) {
+static FORK_INLINE void chunk_dot2(const __m256i Wc[8][2], const act_chunk * const * a, int c, __m256 fsum[NT][2]) {
     __m256i tot[NT][2];
     FORK_UNROLL
     for (int j = 0; j < NT; j++) {
@@ -2804,8 +3052,10 @@ static inline void chunk_dot2(const __m256i Wc[8][2], const act_chunk * const * 
                 s16[j][0] = q == q0 ? p0 : _mm256_add_epi16(s16[j][0], p0);
                 s16[j][1] = q == q0 ? p1 : _mm256_add_epi16(s16[j][1], p1);
                 // added in this order: GCC would widen the chain and spill the products
-                FORK_IN_REG(s16[j][0]);
-                FORK_IN_REG(s16[j][1]);
+                if constexpr (pins_sums(NT, G)) {
+                    FORK_IN_REG(s16[j][0]);
+                    FORK_IN_REG(s16[j][1]);
+                }
             }
         }
         FORK_UNROLL
@@ -2852,23 +3102,29 @@ static void digit_tile2(const __m256i (*W)[8][2], const act_chunk * const * act,
 }
 
 // row halves -> rows
-static inline void store_rows2(float * out, __m256 h0, __m256 h1) {
+static FORK_INLINE void store_rows2(float * out, __m256 h0, __m256 h1) {
     _mm256_storeu_ps(out,     _mm256_permute2f128_ps(h0, h1, 0x20));
     _mm256_storeu_ps(out + 8, _mm256_permute2f128_ps(h0, h1, 0x31));
 }
 
 // one group against one column (decode): each chunk's code vectors are used once, straight from the registers
-template <int NPARTS, int SCALE>
-static void group_dot1_2(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out) {
+template <int NPARTS, int SCALE, bool ASK>
+static FORK_NOINLINE void group_dot1_2(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out, const read_order & order) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     __m256 acc[2] = { _mm256_setzero_ps(), _mm256_setzero_ps() };
     for (int64_t s = 0; s < nsub; s++) {
         const act_chunk * a = act + 4*s;
+        lines_ahead<SB_BYTES, NPARTS == U5> ahead;
+        if constexpr (ASK) {
+            ahead = { order, grp + s*SB_BYTES, 0, s };
+        }
         __m256 D[2][2];
         sub_scales2<SCALE>(grp + s*SB_BYTES, D);
         __m256 fsum[1][2] = { { _mm256_setzero_ps(), _mm256_setzero_ps() } };
+        ahead.ask();
         for (int c = 0; c < 4; c++) {
             __m256i Wc[8][2];
+            ahead.template ask_part<4>(c);
             decode_chunk2<NPARTS, SCALE>(grp + s*SB_BYTES, c, Wc);
             chunk_dot2<1, depth16(NPARTS)>(Wc, &a, c, fsum);
             if (c == 3 || (SCALE == SC_F16X2 && c == 1)) {
@@ -2905,14 +3161,20 @@ template <int G> static constexpr digit_tiles2<G> k_tiles2;
 // ng groups (gbytes apart) against nc columns; out[j] + g*ROWS are group g's 16 rows of column j (see the AVX-512
 // groups_dot_digits for the block order)
 template <int NPARTS, int SCALE>
-static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out) {
+static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out,
+                              const uint8_t * then = nullptr, bool ask = true) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
 #if !defined(__AVXVNNI__)
     static_assert(depth16(NPARTS)*2*128*max_digits(NPARTS) < 32768, "a 16-bit sum of products fits");
 #endif
     if (nc == 1) {
+        const read_order order(grp, gbytes, ng, 1, nsub, SB_BYTES, then);
         for (int64_t g = 0; g < ng; g++) {
-            group_dot1_2<NPARTS, SCALE>(grp + g*gbytes, nsub, act[0], out[0] + g*ROWS);
+            if (ask) {
+                group_dot1_2<NPARTS, SCALE, true>(grp + g*gbytes, nsub, act[0], out[0] + g*ROWS, order);
+            } else {
+                group_dot1_2<NPARTS, SCALE, false>(grp + g*gbytes, nsub, act[0], out[0] + g*ROWS, order);
+            }
         }
         return;
     }
@@ -2924,6 +3186,7 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
     const int     ncb = (nc + COL_BLOCK - 1)/COL_BLOCK;
     for (int64_t ib = 0; ib < ngb; ib++) {
         const int64_t gb = ng*ib/ngb, ge = ng*(ib + 1)/ngb;
+        const read_order order(grp, gbytes, ng, ge - gb, nsub, SB_BYTES, then);
         for (int kb = 0; kb < ncb; kb++) {
             const int jb = (int) ((int64_t) nc*kb/ncb), je = (int) ((int64_t) nc*(kb + 1)/ncb);
             for (int64_t g = gb; g < ge; g++) {
@@ -2935,9 +3198,15 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
             for (int64_t s = 0; s < nsub; s++) {
                 for (int64_t g = gb; g < ge; g++) {
                     const uint8_t * sb = grp + g*gbytes + s*SB_BYTES;
+                    lines_ahead<SB_BYTES, NPARTS == U5> ahead;
+                    if (kb == 0 && ask) {
+                        ahead = { order, sb, g - gb, s };
+                    }
                     __m256 D[2][2];
                     sub_scales2<SCALE>(sb, D);
+                    ahead.ask();
                     for (int c = 0; c < 4; c++) {
+                        ahead.template ask_part<4>(c);
                         decode_chunk2<NPARTS, SCALE>(sb, c, W[c]);
                     }
                     for (int j = jb; j < je; ) {
@@ -2948,6 +3217,9 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                             fn[n - 1](W, act + j, s, 2, 4, D[1], o);
                         } else {
                             fn[n - 1](W, act + j, s, 0, 4, D[1], o);
+                        }
+                        if (s == outs_at(nsub)) {
+                            fetch_outs(out + j, g, 1, n);
                         }
                         j += n;
                     }
@@ -2972,6 +3244,37 @@ static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chu
     groups_dot_digits<NPARTS, SCALE>(nc, 1, grp, 0, nsub, act, out);
 }
 
+// How the threads divide the groups of a product (those of all its matrices, one matrix after the other) and its columns.
+// Groups that do not divide evenly, such as 17 for 16 threads, are shared by nc threads, a part of the columns each, if that
+// makes the largest part cheaper. Which thread computes an output does not change it.
+struct division {
+    struct part {
+        int64_t g0, g1, c0, c1;  // the groups g0 .. g1 - 1 for the columns c0 .. c1 - 1
+    };
+
+    const int64_t ngroup, ncol, nth;
+    int64_t       nc = 1;
+
+    division(int64_t ngroup, int64_t ncol, int64_t nth) : ngroup(ngroup), ncol(ncol), nth(nth) {
+        // twice the cost of the largest part, in products of a group and a column: to read and decode a group costs about as
+        // much as 8 columns of it, to read a column as much as half a group of it
+        auto largest = [&](int64_t n) {
+            const int64_t g = (ngroup*n + nth - 1)/nth, c = (ncol + n - 1)/n;
+            return 2*g*c + 16*g + c;
+        };
+        for (int64_t n = 2; n <= std::min(nth, ncol); n++) {
+            if (nth % n == 0 && largest(n) < largest(nc)) {
+                nc = n;
+            }
+        }
+    }
+
+    part of(int64_t ith) const {
+        const int64_t r = ith/nc, c = ith % nc;
+        return { r*ngroup*nc/nth, (r + 1)*ngroup*nc/nth, c*ncol/nc, (c + 1)*ncol/nc };
+    }
+};
+
 template <int NPARTS, int SCALE>
 class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
     const type_desc td;
@@ -2990,12 +3293,12 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
     // last group of a weight padded to 16 rows, a scratch block of 16 rows a column. Returns the rows to copy from the
     // scratch afterwards (flush_tail), 0 for none
     static int64_t group_outs(ggml_tensor * dst, int64_t i12, int64_t g, std::vector<float *> & outs,
-                              std::vector<float> & tail) {
+                              std::vector<float> & tail, int64_t j0 = 0) {
         const int64_t rem = dst->ne[0] - g*ROWS;
         const int64_t ne11 = (int64_t) outs.size();
         if (rem >= ROWS) {
             for (int64_t i11 = 0; i11 < ne11; i11++) {
-                outs[i11] = (float *) ((char *) dst->data + i11*dst->nb[1] + i12*dst->nb[2]) + g*ROWS;
+                outs[i11] = (float *) ((char *) dst->data + (j0 + i11)*dst->nb[1] + i12*dst->nb[2]) + g*ROWS;
             }
             return 0;
         }
@@ -3005,10 +3308,10 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         }
         return rem;
     }
-    static void flush_tail(ggml_tensor * dst, int64_t i12, int64_t g, int64_t rem, const std::vector<float> & tail) {
+    static void flush_tail(ggml_tensor * dst, int64_t i12, int64_t g, int64_t rem, const std::vector<float> & tail, int64_t j0 = 0) {
         const int64_t ne11 = (int64_t) tail.size()/ROWS;
         for (int64_t i11 = 0; i11 < ne11; i11++) {
-            memcpy((float *) ((char *) dst->data + i11*dst->nb[1] + i12*dst->nb[2]) + g*ROWS, tail.data() + i11*ROWS,
+            memcpy((float *) ((char *) dst->data + (j0 + i11)*dst->nb[1] + i12*dst->nb[2]) + g*ROWS, tail.data() + i11*ROWS,
                    (size_t) rem*sizeof(float));
         }
     }
@@ -3055,6 +3358,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
             case GGML_OP_MUL_MAT:
                 size = act;
 #if defined(GGML_FORK_REPACK_SME)
+                // (whatever the plan's threads: the product may get fewer of them)
                 if (src1->ne[1] >= SME_MIN && sme_ok()) {
                     size += sme_cols_floats(src1->ne[1], src1->ne[0])*src1->ne[2]*sizeof(float) + 64;
                 }
@@ -3064,8 +3368,8 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                 const int64_t n_as = op->src[0]->ne[2];
                 const int64_t ne12 = src1->ne[2];
                 const int64_t n_ids = op->src[2]->ne[0];
-                // per expert: a count, then (id, token) of each routed slot
-                size = act + sizeof(int64_t)*n_as + sizeof(int32_t)*2*n_as*ne12*n_ids + 64;
+                // where each expert's slots begin, two numbers a slot
+                size = act + sizeof(int32_t)*(n_as + 2 + 2*ne12*n_ids) + 64;
                 return true;
             }
             default:
@@ -3175,7 +3479,8 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
 #endif
 
     // the activations of every column of src1 (contiguous rows of floats), by the threads
-    static act_chunk * convert_src1(ggml_compute_params * params, const ggml_tensor * src1) {
+    template <typename F>
+    static act_chunk * convert_src1(ggml_compute_params * params, const ggml_tensor * src1, const F & in_use) {
         act_chunk * act = (act_chunk *) GGML_PAD((uintptr_t) params->wdata, 64);
         const int64_t K = src1->ne[0];
         const int64_t ncols = ggml_nrows(src1);
@@ -3189,7 +3494,9 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         };
         if (ncols >= params->nth) {
             for (int64_t col = params->ith; col < ncols; col += params->nth) {
-                act_row<NPARTS>(col_x(col), act + col*stride, K);
+                if (in_use(col)) {
+                    act_row<NPARTS>(col_x(col), act + col*stride, K);
+                }
             }
         } else {
             // fewer columns than threads (decode): every thread converts its slice of each column's chunks, instead of
@@ -3197,7 +3504,9 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
             const int64_t c0 = (params->ith*nchunk)/params->nth;
             const int64_t c1 = ((params->ith + 1)*nchunk)/params->nth;
             for (int64_t col = 0; col < ncols && c0 < c1; col++) {
-                act_row<NPARTS>(col_x(col) + c0*QK8_0, act + col*stride + c0, (c1 - c0)*QK8_0);
+                if (in_use(col)) {
+                    act_row<NPARTS>(col_x(col) + c0*QK8_0, act + col*stride + c0, (c1 - c0)*QK8_0);
+                }
             }
         }
         return act;
@@ -3213,9 +3522,9 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         GGML_ASSERT(nb0 == sizeof(float));
         GGML_ASSERT(ne03 == 1 && ne13 == 1 && ne12 % ne02 == 0);
 
-        act_chunk * act = convert_src1(params, src1);
+        act_chunk * act = convert_src1(params, src1, [](int64_t) { return true; });
 #if defined(GGML_FORK_REPACK_SME)
-        if (ne11 >= SME_MIN && sme_ok()) {
+        if (ne11 >= SME_MIN && sme_takes(params->nth)) {
             forward_mul_mat_sme(params, op, act);
             return;
         }
@@ -3228,27 +3537,29 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         // the last group of a 2-D weight padded to 16 rows included
         const int64_t ngroup = (ne01 + ROWS - 1)/ROWS;
         const int64_t r2     = ne12/ne02;
-        const int64_t g0 = (params->ith*ngroup)/params->nth;
-        const int64_t g1 = ((params->ith + 1)*ngroup)/params->nth;
-        // this thread's whole groups end at gw; a weight padded to 16 rows has one more group, the last thread's
-        const int64_t gw = std::min(g1, ne01/ROWS);
-        std::vector<const act_chunk *> acols(ne11);
-        std::vector<float *> outs(ne11);
+        const auto    part   = division(ne12*ngroup, ne11, params->nth).of(params->ith);
+        const int64_t nc     = part.c1 - part.c0;
+        std::vector<const act_chunk *> acols(nc);
+        std::vector<float *> outs(nc);
         std::vector<float> tail;
-        for (int64_t i12 = 0; i12 < ne12; i12++) {
+        for (int64_t i12 = part.g0/ngroup; i12*ngroup < part.g1; i12++) {
+            const int64_t g0 = std::max<int64_t>(part.g0 - i12*ngroup, 0), g1 = std::min(part.g1 - i12*ngroup, ngroup);
+            // the whole groups end at gw; a weight padded to 16 rows has one more group
+            const int64_t gw = std::min(g1, ne01/ROWS);
             const uint8_t * w = (const uint8_t *) src0->data + (i12/r2)*mbytes;
-            for (int64_t i11 = 0; i11 < ne11; i11++) {
-                acols[i11] = act + (i11 + i12*ne11)*act_stride(ne00);
-                outs[i11]  = (float *) ((char *) dst->data + i11*nb1 + i12*nb2) + g0*ROWS;
+            for (int64_t j = 0; j < nc; j++) {
+                acols[j] = act + (part.c0 + j + i12*ne11)*act_stride(ne00);
+                outs[j]  = (float *) ((char *) dst->data + (part.c0 + j)*nb1 + i12*nb2) + g0*ROWS;
             }
             if (g0 < gw) {
-                groups_dot_digits<NPARTS, SCALE>((int) ne11, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data());
+                groups_dot_digits<NPARTS, SCALE>((int) nc, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data(), nullptr,
+                                                 asks_ahead(gbytes/nsub, ne11));
             }
             if (gw < g1) {
-                const int64_t rem = group_outs(dst, i12, gw, outs, tail);
-                group_dot_n<NPARTS, SCALE>((int) ne11, w + gw*gbytes, nsub, acols.data(), outs.data());
+                const int64_t rem = group_outs(dst, i12, gw, outs, tail, part.c0);
+                group_dot_n<NPARTS, SCALE>((int) nc, w + gw*gbytes, nsub, acols.data(), outs.data());
                 if (rem) {
-                    flush_tail(dst, i12, gw, rem, tail);
+                    flush_tail(dst, i12, gw, rem, tail, part.c0);
                 }
             }
         }
@@ -3273,26 +3584,46 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         // the last group of a 2-D weight padded to 16 rows included (MUL_MAT_ID on it: one expert)
         const int64_t ngroup = (ne01 + ROWS - 1)/ROWS;
 
-        act_chunk * act = convert_src1(params, src1);
-        int64_t * counts = (int64_t *) GGML_PAD((uintptr_t) (act + ggml_nrows(src1)*act_stride(ne00)), 64);
-        int32_t * slots  = (int32_t *) (counts + n_as);  // [n_as][ne12*n_ids] of (id, token)
-        const int64_t cap = ne12*n_ids;
+        const int64_t nslot  = ids->ne[1]*n_ids;
+        GGML_ASSERT(nb2 == ne1*nb1);
+
+        auto expert = [&](int64_t t, int64_t id) {
+            return *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + id*ids->nb[0]);
+        };
+        // a skipped slot's own column is not read
+        act_chunk * act = convert_src1(params, src1, [&](int64_t col) { return ne11 < n_ids || expert(col/ne11, col % ne11) >= 0; });
+        // the slots by expert, as (column of src1, row of dst): expert e's are number first[e] .. first[e + 1] - 1, after the
+        // skipped ones from first[-1]
+        int32_t * first = (int32_t *) GGML_PAD((uintptr_t) (act + ggml_nrows(src1)*act_stride(ne00)), 64) + 1;
+        int32_t * slots = first + n_as + 1;
+
+        // every id < 0 skips the slot, as in the plain CPU product: a row of zeros. The threads share them: where the experts
+        // of a layer are split over two stacks, every slot is skipped in one of the two products
+        for (int64_t i = params->ith*nslot/params->nth; i < (params->ith + 1)*nslot/params->nth; i++) {
+            const int64_t t = i/n_ids, id = i % n_ids;
+            if (expert(t, id) < 0) {
+                memset((char *) dst->data + id*nb1 + t*nb2, 0, ne0*sizeof(float));
+            }
+        }
 
         if (params->ith == 0) {
-            memset(counts, 0, n_as*sizeof(int64_t));
+            // count, add up, fill from the back
+            memset(first - 1, 0, (n_as + 2)*sizeof(int32_t));
             for (int64_t t = 0; t < ids->ne[1]; t++) {
                 for (int64_t id = 0; id < n_ids; id++) {
-                    const int32_t e = *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + id*ids->nb[0]);
-                    // every id < 0 skips the slot, as in the plain CPU product
+                    const int32_t e = expert(t, id);
                     GGML_ASSERT(e < n_as);
-                    if (e < 0) {
-                        memset((char *) dst->data + id*nb1 + t*nb2, 0, ne0*sizeof(float));
-                        continue;
-                    }
-                    int32_t * sl = slots + 2*(e*cap + counts[e]);
-                    sl[0] = (int32_t) id;
-                    sl[1] = (int32_t) t;
-                    counts[e]++;
+                    first[std::max(e, -1)]++;
+                }
+            }
+            for (int64_t e = -1; e < n_as; e++) {
+                first[e + 1] += first[e];
+            }
+            for (int64_t t = ids->ne[1] - 1; t >= 0; t--) {
+                for (int64_t id = n_ids - 1, j = ne11 - 1; id >= 0; id--, j = j > 0 ? j - 1 : ne11 - 1) {
+                    int32_t * sl = slots + 2*--first[std::max(expert(t, id), -1)];
+                    sl[0] = (int32_t) (t*ne11 + j);
+                    sl[1] = (int32_t) (t*n_ids + id);
                 }
             }
         }
@@ -3304,13 +3635,14 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         // threads split the rest and the tasks of the smaller experts, in the digit form
         std::vector<int32_t> big, small;
         for (int64_t e = 0; e < n_as; e++) {
-            if (counts[e] >= SME_MIN) {
+            const int64_t cnt = first[e + 1] - first[e];
+            if (cnt >= SME_MIN) {
                 big.push_back((int32_t) e);
-            } else if (counts[e] > 0) {
+            } else if (cnt > 0) {
                 small.push_back((int32_t) e);
             }
         }
-        if (!big.empty() && sme_ok()) {
+        if (!big.empty() && sme_takes(params->nth)) {
             const int     nth   = params->nth;
             const int64_t nbig  = (int64_t) big.size()*ngroup;
             const int64_t nt    = nbig + (int64_t) small.size()*ngroup;
@@ -3326,21 +3658,19 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
             const float * A = nullptr;
             int64_t last_e = -1;
             for (int64_t cur = t0; cur < t1; cur++) {
-                const int64_t e = cur < nbig ? big[cur/ngroup] : small[(cur - nbig)/ngroup], g = cur % ngroup, cnt = counts[e];
+                const int64_t e = cur < nbig ? big[cur/ngroup] : small[(cur - nbig)/ngroup], g = cur % ngroup, cnt = first[e + 1] - first[e];
                 if (e != last_e) {
                     acols.resize(cnt);
                     outs.resize(cnt);
                     for (int64_t k = 0; k < cnt; k++) {
-                        const int32_t * sl = slots + 2*(e*cap + k);
-                        acols[k] = act + ((sl[0] % ne11) + sl[1]*ne11)*act_stride(ne00);
+                        acols[k] = act + slots[2*(first[e] + k)]*act_stride(ne00);
                     }
                     // the SME tasks are the first thread's before n_sme (with one thread: every big expert's)
                     A = params->ith == 0 && cur < n_sme ? pack_thread((int) cnt, acols.data(), ne00/QK8_0) : nullptr;
                     last_e = e;
                 }
                 for (int64_t k = 0; k < cnt; k++) {
-                    const int32_t * sl = slots + 2*(e*cap + k);
-                    outs[k] = (float *) ((char *) dst->data + sl[0]*nb1 + sl[1]*nb2) + g*ROWS;
+                    outs[k] = (float *) ((char *) dst->data + slots[2*(first[e] + k) + 1]*nb1) + g*ROWS;
                 }
                 const uint8_t * w = (const uint8_t *) src0->data + e*mbytes + g*gbytes;
                 const int64_t rem = slot_tail(ne01, g, outs, real, tail);
@@ -3361,29 +3691,41 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         }
 #endif
 
-        const int64_t g0 = (params->ith*ngroup)/params->nth;
-        const int64_t g1 = ((params->ith + 1)*ngroup)/params->nth;
-        // this thread's whole groups end at gw; a weight padded to 16 rows has one more group, the last thread's
-        const int64_t gw = std::min(g1, ne01/ROWS);
+        // Every expert's groups are divided among the threads, turned by one thread from one expert in use to the next: the
+        // larger parts of an uneven division are not always the same threads'
+        const int64_t nth = params->nth;
+        int64_t part = params->ith;
         std::vector<const act_chunk *> acols;
         std::vector<float *> outs, real;
         std::vector<float> tail;
         for (int64_t e = 0; e < n_as; e++) {
-            const int64_t cnt = counts[e];
-            if (cnt == 0 || g0 >= g1) {
+            const int64_t cnt = first[e + 1] - first[e];
+            if (cnt <= 0) {
                 continue;
             }
+            const int64_t g0 = part*ngroup/nth, g1 = (part + 1)*ngroup/nth;
+            part = (part + 1) % nth;
+            if (g0 >= g1) {
+                continue;
+            }
+            // the whole groups end at gw; a weight padded to 16 rows has one more group
+            const int64_t gw = std::min(g1, ne01/ROWS);
             acols.resize(cnt);
             outs.resize(cnt);
             const uint8_t * w = (const uint8_t *) src0->data + e*mbytes;
             for (int64_t k = 0; k < cnt; k++) {
-                const int32_t * sl = slots + 2*(e*cap + k);
-                const int64_t id = sl[0], t = sl[1];
-                acols[k] = act + ((id % ne11) + t*ne11)*act_stride(ne00);
-                outs[k]  = (float *) ((char *) dst->data + id*nb1 + t*nb2) + g0*ROWS;
+                const int32_t * sl = slots + 2*(first[e] + k);
+                acols[k] = act + sl[0]*act_stride(ne00);
+                outs[k]  = (float *) ((char *) dst->data + sl[1]*nb1) + g0*ROWS;
             }
             if (g0 < gw) {
-                groups_dot_digits<NPARTS, SCALE>((int) cnt, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data());
+                // the thread goes on with its part of the next expert in use
+                int64_t e1 = e + 1;
+                while (e1 < n_as && first[e1 + 1] == first[e1]) {
+                    e1++;
+                }
+                groups_dot_digits<NPARTS, SCALE>((int) cnt, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data(),
+                                                 e1 < n_as ? (const uint8_t *) src0->data + e1*mbytes + part*ngroup/nth*gbytes : nullptr);
             }
             if (gw < g1) {
                 for (int64_t k = 0; k < cnt; k++) {

@@ -4,6 +4,22 @@
 
 #include "types.glsl"
 
+// fork: the block types of fork_types.glsl. A block may have several scales, so the values come scaled.
+#if defined(FORK_CODES)
+// iqs: a multiple of 4
+vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
+    return FORK_SCALE(data_a[a_offset + ib], iqs / 4u) * vec4(unpack8(FORK_CODES(data_a[a_offset + ib], iqs / 4u)));
+}
+// iqs: a multiple of 2
+vec2 dequantize(uint ib, uint iqs, uint a_offset) {
+    const vec4 v = dequantize4(ib, iqs, a_offset);
+    return (iqs & 2u) == 0u ? v.xy : v.zw;
+}
+vec2 get_dm(uint ib, uint a_offset) {
+    return vec2(1, 0);
+}
+#endif
+
 #if defined(DATA_A_F32)
 FLOAT_TYPE dequantize1(uint ib, uint iqs, uint a_offset) {
     return data_a[a_offset + ib];
