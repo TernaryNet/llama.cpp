@@ -143,13 +143,18 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
         case GGML_TYPE_U81_1:
         case GGML_TYPE_T3_2:
         case GGML_TYPE_T3_1:
-        case GGML_TYPE_P5_4:
-        case GGML_TYPE_T3_7:
         case GGML_TYPE_P5_1:
             {
                 // for measurements
                 static const char * rows_min = getenv("GGML_METAL_FORK_MMA_MIN");
                 return rows_min ? atoi(rows_min) : 9;
+            }
+        case GGML_TYPE_P5_4:
+        case GGML_TYPE_T3_7:
+            {
+                // for measurements
+                static const char * rows_min = getenv("GGML_METAL_FORK_MMA_MIN");
+                return rows_min ? atoi(rows_min) : 3;
             }
         case GGML_TYPE_TQ2_0:
             return 5;
