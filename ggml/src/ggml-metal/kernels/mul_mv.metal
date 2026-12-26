@@ -3946,6 +3946,7 @@ kernel void kernel_mul_mv_fork_f32(
 typedef decltype(kernel_mul_mv_fork_f32<fork_t3_4>) kernel_mul_mv_fork_f32_t;
 
 template [[host_name("kernel_mul_mv_t3_4_f32")]] kernel kernel_mul_mv_fork_f32_t kernel_mul_mv_fork_f32<fork_t3_4>;
+template [[host_name("kernel_mul_mv_u9_2_f32")]] kernel kernel_mul_mv_fork_f32_t kernel_mul_mv_fork_f32<fork_u9_2>;
 
 //
 // matrix-vector multiplication
@@ -4122,3 +4123,4 @@ template [[host_name("kernel_mul_mv_id_p5_1_f32")]]    kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_u9_1_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_dq_f32_impl     <block_u9_1,  8,  dequantize_u9_1,  N_R0_U9_1>>>;
 template [[host_name("kernel_mul_mv_id_t3_1_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_u27_1_f32_disp<3, ggml_metal_kargs_mul_mv>>>;
 template [[host_name("kernel_mul_mv_id_t3_4_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_fork_f32_disp<fork_t3_4, ggml_metal_kargs_mul_mv>>>;
+template [[host_name("kernel_mul_mv_id_u9_2_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_fork_f32_disp<fork_u9_2, ggml_metal_kargs_mul_mv>>>;

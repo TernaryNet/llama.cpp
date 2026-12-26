@@ -1160,7 +1160,25 @@ struct fork_t3_4 {
     }
 };
 
+struct fork_u9_2 {
+    typedef block_u9_2 block;
+    typedef fork_base3 layout;
+    enum { chunks = QK_U9_2/32, parts = 2 };
+    static float scale(device const block * xb, short c) { return t3_2_grid[xb->k[c/4]]; }
+    static fork_base3::chunk load(device const block * xb, short c, short part) {
+        device const block_u9_2_sub * s = xb->s + c/4;
+        const short e = c%4;
+        return part == 0 ? fork_part(s->qsa + 4*e, s->qsa + 16 + 2*e, s->qha[e/2], e%2) :
+                           fork_part(s->qsb + 4*e, s->qsb + 16 + 2*e, s->qhb[e/2], e%2);
+    }
+};
+
 template <typename type4x4>
 void dequantize_t3_4(device const block_t3_4 * xb, short il, thread type4x4 & reg) {
     fork_dequantize<fork_t3_4>(xb, il, reg);
+}
+
+template <typename type4x4>
+void dequantize_u9_2(device const block_u9_2 * xb, short il, thread type4x4 & reg) {
+    fork_dequantize<fork_u9_2>(xb, il, reg);
 }
