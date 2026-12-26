@@ -62,7 +62,7 @@ kernel void kernel_add_id_add_id_swiglu_oai(
     for (int i0 = get_local_id(0); i0 < ne0; i0 += get_local_size(0)) {
         float x0 = g_row[i0];
         float x1 = u_row[i0];
-        if (i11 != -1) {
+        if (i11 >= 0) {
             global const float * gb_row = (global const float *)(src_gb + i11*nb11_g);
             global const float * ub_row = (global const float *)(src_ub + i11*nb11_u);
             x0 += gb_row[i0];
