@@ -158,6 +158,17 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
                 }
             }
         }
+        if (tensor->type == GGML_TYPE_P5_4 || tensor->type == GGML_TYPE_T3_7) {
+            // fork: random code bytes behind the ten scales of a block, so that a decoder that is right only for the numbers
+            // an encoder writes does not pass
+            const size_t block = ggml_type_size(tensor->type);
+            std::mt19937 gen(std::random_device{}());
+            for (size_t i = 0; i < dataq.size(); i++) {
+                if (i % block >= 10*sizeof(ggml_fp16_t)) {
+                    dataq[i] = (uint8_t) (gen() & 0xFF);
+                }
+            }
+        }
         ggml_backend_tensor_set(tensor, dataq.data(), 0, dataq.size());
     } else if (tensor->type == GGML_TYPE_I8 || tensor->type == GGML_TYPE_I16) {
         // This is going to create some weird integers though.

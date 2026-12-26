@@ -22,6 +22,13 @@ static const size_t CACHE_LINE_SIZE_F32 = CACHE_LINE_SIZE/sizeof(float);
 // Work buffer size for im2col operations in CONV2D
 #define GGML_IM2COL_WORK_SIZE (16 * 1024 * 1024)
 
+// GATED_DELTA_NET takes the tokens of a node through the state of a head in blocks of GGML_GATED_DELTA_NET_TOKENS,
+// GGML_GATED_DELTA_NET_ROWS rows of the state side by side. The work buffer of a thread holds the inputs and outputs
+// of a block and its rows, on a cache line: GGML_GATED_DELTA_NET_WORK floats for a head size of S_v.
+#define GGML_GATED_DELTA_NET_TOKENS 8
+#define GGML_GATED_DELTA_NET_ROWS   4
+#define GGML_GATED_DELTA_NET_WORK(S_v) ((5*GGML_GATED_DELTA_NET_TOKENS + GGML_GATED_DELTA_NET_ROWS)*(S_v) + 16)
+
 #ifdef __cplusplus
 extern "C" {
 #endif
