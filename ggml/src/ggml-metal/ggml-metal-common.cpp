@@ -148,6 +148,11 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_MXFP4:
             return 3;
+        // measured on an M4 and an M1
+        case GGML_TYPE_T3_1:
+        case GGML_TYPE_P5_1:
+        case GGML_TYPE_U9_1:
+            return 3;
         default:
             return 2;
     }
