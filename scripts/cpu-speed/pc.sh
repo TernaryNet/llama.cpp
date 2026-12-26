@@ -74,6 +74,7 @@
 #   FEW. T-Qwen4, 1 to 64 tokens at a time, as an answer with drafts checks them: how long such a batch takes against one token, with qwen4 and with every pull request of its queue merged; about 4 minutes, STEPS="FEW"
 #   COPY. an answer that is mostly a copy of the question (a file with one name changed, session.py) by llama-server: without drafts, with the draft head, with drafts out of the text itself (ngram-simple), with both;
 #      about 8 minutes, STEPS="COPY"
+#   ORD. the same four forms for ordinary answers, which copy nothing (a text, a program, a calculation): what the drafts cost where they do not help; about 8 minutes, STEPS="ORD"
 #   OLD. a processor without AVX2: T-Qwen4, repacked: 16 tokens of a prompt and 4 generated ones with base (minutes: there are no kernels for it) and with old, then old with 512 and 64 and one or two threads a core, and where its time
 #      goes; about 15 minutes, STEPS="OLD"
 #   T. how many threads to take where there are two kinds of cores: T-Qwen4, repacked, a prompt of 512 tokens and 64 generated ones from one thread a large core to all hardware threads, alone on the machine and beside two
@@ -217,7 +218,7 @@ has IMG && want="$want next nextp"
 has KL && want="$want next"
 has SMP && want="$want topk"
 has FEW && want="$want next"
-has COPY && want="$want next"
+{ has COPY || has ORD; } && want="$want next"
 has MIX && want="$want mix"
 has OLD2 && want="$want old next"
 has G && want="$want bar own"
@@ -227,7 +228,7 @@ has Y && want="$want wait noomp"
 has H && want="$want allp"
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
     tree $n || finish
-    if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench $({ has R || has R3; } && echo llama-results; has IMG && echo llama-mtmd-cli; has KL && echo llama-perplexity; { has SMP || has COPY; } && echo llama-server) || finish; elif [ $n = base ]; then build base ggml || finish; elif [ $n = thr ]; then build thr llama-bench || finish; elif [ $n = topk ]; then build topk llama-common || finish; elif [ $n = dc ] && has I; then build dc ggml test-fork-repack test-cpu-delta-net-cells llama-server llama-results || finish; elif [ $n = f1 ]; then build f1 ggml test-fork-repack test-mul-mat-float llama-results || finish; elif [ $n = n0 ] && [ -z "$FAKE_BENCH" ]; then build n0 ggml test-fork-repack llama-bench || finish; else build $n ggml test-fork-repack || finish; fi
+    if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench $({ has R || has R3; } && echo llama-results; has IMG && echo llama-mtmd-cli; has KL && echo llama-perplexity; { has SMP || has COPY || has ORD; } && echo llama-server) || finish; elif [ $n = base ]; then build base ggml || finish; elif [ $n = thr ]; then build thr llama-bench || finish; elif [ $n = topk ]; then build topk llama-common || finish; elif [ $n = dc ] && has I; then build dc ggml test-fork-repack test-cpu-delta-net-cells llama-server llama-results || finish; elif [ $n = f1 ]; then build f1 ggml test-fork-repack test-mul-mat-float llama-results || finish; elif [ $n = n0 ] && [ -z "$FAKE_BENCH" ]; then build n0 ggml test-fork-repack llama-bench || finish; else build $n ggml test-fork-repack || finish; fi
 done
 BENCH=${FAKE_BENCH:-$W/base/build/bin/llama-bench} BENCH_N=${FAKE_BENCH:-$W/n0/build/bin/llama-bench}
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
@@ -708,9 +709,9 @@ for x in ('base', 'next'):
     if n: print('  %-5s' % x, '  '.join('%d: %.1f (%.2f)' % (k, st.median(v[x, k]), st.median(v[x, k])/st.median(v[x, n[0]])) for k in n))
 PY
 }
-step_COPY() {
-    local r x l f="$OUT/logs/copy.txt"
-    log ""; log "== COPY. a file with one name changed, T-Qwen4 by llama-server on the processor, $ONE threads, with every pull request of the queue: tokens a second of the answer"
+# answers_with_drafts <step> <file, or - for ordinary questions>: four forms in turns
+answers_with_drafts() {
+    local r x l f="$OUT/logs/$1.txt"
     : > "$f"
     for r in $(rounds 2); do for x in $(order "$r" none mtp ngram both); do
         late && return
@@ -721,10 +722,18 @@ step_COPY() {
             both) l="--spec-type draft-mtp,ngram-simple --spec-draft-n-max 1 --spec-ngram-simple-size-n 8 --spec-ngram-simple-size-m 32" ;;
         esac
         # shellcheck disable=SC2086
-        LD_LIBRARY_PATH="$W/next/build/bin" timeout 1200 python3 -B "$HERE/edit.py" "$W/base/build/bin/llama-server" 18094 "$HERE/session.py" 1 -- -m "$MODEL" ${PLE:+--ple "$PLE"} -ngl 0 -t "$ONE" -c 8192 $l | sed "s/^/$x $r /" | tee -a "$f"
-        [ "${PIPESTATUS[0]}" = 0 ] || bad "step COPY: $x, round $r: $(tail -n 1 "$f" | cut -c1-200)"
+        LD_LIBRARY_PATH="$W/next/build/bin" timeout 1200 python3 -B "$HERE/edit.py" "$W/base/build/bin/llama-server" 18094 "$2" 1 -- -m "$MODEL" ${PLE:+--ple "$PLE"} -ngl 0 -t "$ONE" -c 8192 $l | sed "s/^/$x $r /" | tee -a "$f"
+        [ "${PIPESTATUS[0]}" = 0 ] || bad "step $1: $x, round $r: $(tail -n 1 "$f" | cut -c1-200)"
     done; done
-    log "form, round, prompt, answer (tokens a second), tokens, drafted, accepted, right lines:"; sed 's/^/  /' "$f" >> "$T"
+    log "form, round, prompt, answer (tokens a second), tokens, drafted, accepted, right lines or the question:"; sed 's/^/  /' "$f" >> "$T"
+}
+step_COPY() {
+    log ""; log "== COPY. a file with one name changed, T-Qwen4 by llama-server on the processor, $ONE threads, with every pull request of the queue: tokens a second of the answer"
+    answers_with_drafts COPY "$HERE/session.py"
+}
+step_ORD() {
+    log ""; log "== ORD. ordinary answers, T-Qwen4 by llama-server on the processor, $ONE threads, with every pull request of the queue: tokens a second of the answer"
+    answers_with_drafts ORD -
 }
 step_LC() {
     local r x d
@@ -866,7 +875,7 @@ for s in $STEPS; do
     late && break
     : > "$OUT/logs/turns_$s.txt"
     case $s in
-        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F|Z|R|R2|R3|OLD|OLD2|LC|NEXT|IMG|KL|SMP|FEW|COPY) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F|Z|R|R2|R3|OLD|OLD2|LC|NEXT|IMG|KL|SMP|FEW|COPY|ORD) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q|J|O) step_$s ;;
         M|S|A|MIX) step_$s ;;
         *) bad "no step $s" ;;
