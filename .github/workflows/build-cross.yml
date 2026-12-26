@@ -37,12 +37,33 @@ on:
         description: "The run's name after 'Windows on Arm: '"
         required: false
         default: ""
+      variants:
+        description: "Times instead of tests: builds separated by ';', name=ref or name=ref,cmake arguments (bench/windows/times.sh)"
+        required: false
+        default: ""
+      groups:
+        description: "Times: the case groups"
+        required: false
+        default: "products"
+      filter:
+        description: "Times: only the cases whose name contains one of these texts, separated by |"
+        required: false
+        default: ""
+      rounds:
+        description: "Times: rounds over all the builds, and the time of a case in a round in milliseconds"
+        required: false
+        default: "4 300"
+      threads:
+        description: "Times: thread counts, separated by ','"
+        required: false
+        default: "1,4"
 
 permissions:
   contents: read
 
 jobs:
   tests:
+    if: ${{ inputs.variants == '' }}
     name: windows-11-arm, ${{ matrix.flags }}
     strategy:
       fail-fast: false
@@ -112,6 +133,44 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: windows-arm64-${{ matrix.flags }}
+          path: out
+          if-no-files-found: ignore
+          retention-days: 5
+
+  times:
+    if: ${{ inputs.variants != '' }}
+    name: windows-11-arm, times
+    runs-on: windows-11-arm
+    timeout-minutes: 120
+    env:
+      VARIANTS: ${{ inputs.variants }}
+      CASE_GROUPS: ${{ inputs.groups }}
+      CASE_FILTER: ${{ inputs.filter }}
+      ROUNDS_AND_BUDGET: ${{ inputs.rounds }}
+      THREAD_COUNTS: ${{ inputs.threads }}
+      REPO_URL: https://github.com/${{ github.repository }}.git
+
+    steps:
+      - name: Clone the timing program
+        uses: actions/checkout@v6
+
+      - name: The compiler of the ready-made programs
+        shell: pwsh
+        run: ./bench/windows/clang.ps1
+
+      - name: Machine and environment
+        shell: pwsh
+        run: ./bench/windows/environment.ps1
+
+      - name: Build and time
+        shell: bash
+        run: ROUNDS="${ROUNDS_AND_BUDGET% *}" BUDGET_MS="${ROUNDS_AND_BUDGET#* }" bash bench/windows/times.sh
+
+      - name: Upload the times
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-arm64-times
           path: out
           if-no-files-found: ignore
           retention-days: 5
