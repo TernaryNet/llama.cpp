@@ -1,5 +1,5 @@
-// Fork block types (T3_2, T3_3, T3_4, T3_7, U9_2, U27_1, U81_1, U27_2, P5_1, P5_2, P5_4) in the CPU_REPACK buffer against the same weights in
-// a plain CPU buffer
+// Fork block types (T3_1, T3_2, T3_3, T3_4, T3_7, U9_1, U9_2, U27_1, U81_1, U27_2, P5_1, P5_2, P5_4) in the CPU_REPACK buffer against
+// the same weights in a plain CPU buffer
 // (the vec_dot path): MUL_MAT at 1..70 columns (the kernel's 4-column tiles and their remainders) and MUL_MAT_ID with
 // skipped slots (any id < 0), a broadcast or per-slot input, several tokens per expert and a per-channel per-expert
 // weight scale. Both copies are checked against a double reference: the base library's dequantized weights times the
@@ -11,12 +11,12 @@
 // MUL_MAT also takes a weight in groups: a stack of matrices (3-D) against b's matrices, one matrix of the weight for
 // each of b's or for several in a row, b's columns in memory order or not (a permuted view, as a model builds it).
 // An expert stack (3-D) whose row count is not a multiple of 16 must be refused by the repack buffer. A 2-D weight with
-// such a row count (40, 24, 7) is repacked with its last group padded by zero rows: its products must be right on every
-// path (one column, several, the SME path's 33 and more: at one thread the padded group too), repacked in place and
-// next to a neighbour, and so must those on a view of all of it or of its first 32 rows. A view of a repacked weight
-// that does not start on a group of 16 rows, has another row stride (twice the weight's, or 0) or is wider than the
-// weight's rows must be refused; views that keep the weight's rows (a row range from a group, a column prefix) must
-// give the plain product. A view the
+// such a row count (40, 24, 7), a stack of one expert too, is repacked with its last group padded by zero rows: its
+// products must be right on every path (one column, several, the SME path's 33 and more: at one thread the padded group
+// too), repacked in place and next to a neighbour, and so must those on a view of all of it or of its first 32 rows. A
+// view of a repacked weight that does not start on a group of 16 rows, has another row stride (twice the weight's, or
+// 0) or is wider than the weight's rows must be refused; views that keep the weight's rows (a row range from a group, a
+// column prefix) must give the plain product. A view the
 // repack refuses must not run on the plain kernel, which would read repacked bytes: `test-fork-repack --refused-view`
 // runs this program again to compute one on the CPU backend directly, and passes when that run aborts.
 // A U27_1 grows in its repack (U27_2's groups, 82 bytes a block instead of 80), in two dimensions or as a stack of
@@ -29,12 +29,17 @@
 // threads, where the slices of a column's chunks (decode) are uneven.
 // Every tile of the digit forms (groups of 16 rows by columns) runs once in an exact case, and every scale code of T3_2
 // in an output of its own.
+// Q5_0 and Q8_0 are upstream's types that the fork's repack takes too. Their blocks are 32 weights, so a row may end inside
+// its last sub-block, which is then filled up with zeros (K = 320); rows that would grow by more than a quarter are refused. Plain
+// weights of these types take the repack's kernels only from a few columns on: in every build from 8 on, experts from PLAIN_TOKENS
+// tokens on. A build with AMX leaves the Q8_0 weights that the repack takes to it.
 // Builds without the fork repack (neither AVX-512 VNNI, AVX2 + FMA + F16C nor aarch64 with dotprod) report SKIP.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
+#include "cpu-threads.h"
 
 #include <algorithm>
 #include <cmath>
@@ -45,6 +50,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if !defined(_WIN32)
@@ -52,10 +58,27 @@
 #include <sys/wait.h>
 #endif
 
+static void set_threads(ggml_backend_t backend, int n) {
+    ggml_backend_cpu_set_n_threads(backend, limit_threads(n));
+}
+
 static const double NMSE_TOL = 1e-10;
 
 // the repack's sub-block: 128 weights of a row
 static const int64_t SUB_K = 128;
+
+// upstream's types that the fork's repack takes
+static bool upstream_type(ggml_type type) {
+    return type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q8_0;
+}
+
+// from how many tokens on plain experts of these types take the repack's kernels in every build: from 8 on on x86; on aarch64 from 8 and
+// 16 on (Q5_0 and Q8_0) with the matrix multiply instruction, from 16 and 64 on without it
+#if defined(__aarch64__)
+static const int64_t PLAIN_TOKENS = 64;
+#else
+static const int64_t PLAIN_TOKENS = 8;
+#endif
 
 static ggml_backend_buffer_type_t find_repack_buft(ggml_backend_dev_t dev) {
     auto * reg = ggml_backend_dev_backend_reg(dev);
@@ -72,16 +95,23 @@ static ggml_backend_buffer_type_t find_repack_buft(ggml_backend_dev_t dev) {
 }
 
 // wmode: 0 random bytes and fp16 scales; 1 every byte 0xFF (every digit at its maximum: the largest code), 2 every
-// byte 0x00 (the smallest code), 3 0xFF or 0x00 per byte; 1..3 with every fp16 scale 1/16
+// byte 0x00 (the smallest code), 3 0xFF or 0x00 per byte (Q8_0, whose bytes are signed: 0x7F and 0x80); 1..3 with every fp16 scale 1/16
 // exact: every scale a power of two (T3_2: a grid code of a power of two, 2^-4 or 2^-3)
 static void fill_weights(std::vector<uint8_t> & w, ggml_type type, int wmode, std::mt19937 & rng, bool exact = false) {
     for (auto & b : w) {
         const uint32_t r = rng();
         b = wmode == 0 ? (uint8_t) r : wmode == 1 ? 0xFF : wmode == 2 ? 0x00 : ((r & 1) ? 0xFF : 0x00);
+        if (wmode != 0 && type == GGML_TYPE_Q8_0) {
+            b ^= 0x80;
+        }
+        if (exact && type == GGML_TYPE_Q8_0) {
+            // small weights: a sum over long rows stays exact in a float
+            b = (uint8_t) ((int8_t) b >> 3);
+        }
     }
     // byte offsets of the fp16 scales in a block
     std::vector<size_t> so;
-    if (type == GGML_TYPE_U27_1 || type == GGML_TYPE_U81_1) {
+    if (type == GGML_TYPE_T3_1 || type == GGML_TYPE_U9_1 || type == GGML_TYPE_U27_1 || type == GGML_TYPE_U81_1 || upstream_type(type)) {
         so = {0};
     } else if (type == GGML_TYPE_U27_2) {
         so = {80};
@@ -122,11 +152,12 @@ struct case_opts {
     int  amode = 0;     // 0 normal activations, 1 +-1 with one sign per 32 (all |q| = 127), 2 all +1
     bool xs    = false; // an activation scale: a scalar (MUL_MAT) or one per expert (MUL_MAT_ID)
     bool exact = false; // power-of-two scales: the outputs must equal the reference exactly (see the file comment)
-    int  rerun = 0;     // compute the graph this many more times: the repacked output must repeat bit for bit
+    int  rerun = 0;     // compute the repacked product this many more times: its output must repeat bit for bit
     bool inplace = false;   // repack from the weight's own bytes (copied raw into the repack buffer first)
     bool neighbour = false; // a second weight allocated just before, repacked after the weight under test
-    bool direct = false;    // the device may refuse the op (no graph places it), but computed directly it must be right
     bool view = false;      // grouped_case: the weight through a view of the stack without each matrix's last 16 rows
+    int64_t batch = 1;      // MUL_MAT: this many matrices of ntok columns
+    int64_t streams = 1;    // grouped_case: b in four dimensions, so many times the matrices of the weight
 };
 
 // the squared error over the squared sums of |w y| of each output (not the outputs themselves, which can cancel to
@@ -200,12 +231,187 @@ static std::vector<double> reference(ggml_type type, const std::vector<uint8_t> 
     return out;
 }
 
+// products with plain weights in forms that a repacked one does not have, against the reference kernels (use_ref): each output within
+// 1e-10 of its length squared
+enum plain_form {
+    PLAIN_BF16, PLAIN_X_4D, PLAIN_W_4D, PLAIN_EVERY_2ND, PLAIN_MIDDLE, PLAIN_PREFIX, PLAIN_ROWS_7, PLAIN_ROWS_17, PLAIN_NONE,
+    PLAIN_ID_BF16, PLAIN_ID_ROWS_40, PLAIN_ID_ONE, PLAIN_ID_VIEW, PLAIN_ID_NONE, PLAIN_FORMS,
+};
+static const char * plain_form_names[PLAIN_FORMS] = {
+    "BF16 activations", "4-D activations", "4-D weights", "every second row", "33 rows from the fifth on", "a prefix of the rows' weights", "7 rows", "17 rows", "rows of no weights",
+    "experts, BF16 activations", "experts of 40 rows", "a stack of one expert, 17 rows", "a view of a stack, experts of 40 rows", "experts of no weights",
+};
+
+// cols: of the MUL_MATs; a MUL_MAT_ID has one a slot
+static result plain_form_case(ggml_backend_t backend, ggml_type type, int64_t K, plain_form form, int64_t cols, std::mt19937 & rng) {
+    result res;
+    ggml_init_params ip = { 16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_context * ctx_g = ggml_init(ip);
+    const bool    id = form >= PLAIN_ID_BF16;
+    const int64_t M  = form == PLAIN_ROWS_7 ? 7 : form == PLAIN_ROWS_17 || form == PLAIN_ID_ONE ? 17 : form == PLAIN_MIDDLE ? 33 :
+                       form == PLAIN_ID_ROWS_40 || form == PLAIN_ID_VIEW ? 40 : 48;
+    const int64_t E  = form == PLAIN_ID_ONE ? 1 : 5;
+    // the view leaves out the first expert, and the first 8 rows of the others
+    ggml_tensor * w = id ? ggml_new_tensor_3d(ctx, type, K, form == PLAIN_ID_VIEW ? M + 8 : M, form == PLAIN_ID_VIEW ? E + 1 : E) :
+                           ggml_new_tensor_4d(ctx, type, K, form == PLAIN_EVERY_2ND ? 2*M : form == PLAIN_MIDDLE ? M + 8 : M, form == PLAIN_W_4D ? 2 : 1, form == PLAIN_W_4D ? 2 : 1);
+    ggml_tensor * x = ggml_new_tensor_4d(ctx, form == PLAIN_BF16 || form == PLAIN_ID_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F32, K, id ? 1 : cols,
+                                         id ? 4 : form == PLAIN_X_4D || form == PLAIN_W_4D ? 2 : 1, form == PLAIN_X_4D || form == PLAIN_W_4D ? 2 : 1);
+    ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 4);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    std::vector<uint8_t> wd(ggml_nbytes(w));
+    fill_weights(wd, type, 0, rng);
+    memcpy(w->data, wd.data(), wd.size());
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (int64_t i = 0; i < ggml_nelements(x); i++) {
+        const float v = nd(rng);
+        if (x->type == GGML_TYPE_BF16) {
+            ((ggml_bf16_t *) x->data)[i] = ggml_fp32_to_bf16(v);
+        } else {
+            ((float *) x->data)[i] = v;
+        }
+    }
+    for (int i = 0; i < 8; i++) {
+        ((int32_t *) ids->data)[i] = i == 3 ? -1 : (int32_t) (rng() % E);
+    }
+    ggml_tensor * a = form == PLAIN_EVERY_2ND ? ggml_view_2d(ctx_g, w, K, M, 2*w->nb[1], 0) :
+                      form == PLAIN_MIDDLE    ? ggml_view_2d(ctx_g, w, K, M, w->nb[1], 4*w->nb[1]) :
+                      form == PLAIN_PREFIX    ? ggml_view_2d(ctx_g, w, ggml_blck_size(type), M, w->nb[1], 0) :
+                      form == PLAIN_NONE      ? ggml_view_2d(ctx_g, w, 0, M, w->nb[1], 0) :
+                      form == PLAIN_ID_NONE   ? ggml_view_3d(ctx_g, w, 0, M, E, w->nb[1], w->nb[2], 0) :
+                      form == PLAIN_ID_VIEW   ? ggml_view_3d(ctx_g, w, K, M, E, w->nb[1], w->nb[2], w->nb[2] + 8*w->nb[1]) : w;
+    ggml_tensor * b = form == PLAIN_PREFIX    ? ggml_view_2d(ctx_g, x, ggml_blck_size(type), cols, x->nb[1], 0) :
+                      form == PLAIN_NONE      ? ggml_view_2d(ctx_g, x, 0, cols, x->nb[1], 0) :
+                      form == PLAIN_ID_NONE   ? ggml_view_3d(ctx_g, x, 0, 1, 4, x->nb[1], x->nb[2], 0) : x;
+    ggml_tensor * out = id ? ggml_mul_mat_id(ctx_g, a, b, ids) : ggml_mul_mat(ctx_g, a, b);
+    ggml_cgraph * gf = ggml_new_graph(ctx_g);
+    ggml_build_forward_expand(gf, out);
+    ggml_backend_buffer_t buf_g = ggml_backend_alloc_ctx_tensors(ctx_g, backend);
+    std::vector<float> v[2];
+    for (int ref = 0; ref < 2; ref++) {
+        memset(out->data, 0xFF, ggml_nbytes(out));
+        ggml_backend_cpu_set_use_ref(backend, ref == 1);
+        ggml_backend_graph_compute(backend, gf);
+        v[ref].assign((const float *) out->data, (const float *) out->data + ggml_nelements(out));
+    }
+    ggml_backend_cpu_set_use_ref(backend, false);
+    res.ok = true;
+    for (size_t r = 0; r < v[0].size(); r += (size_t) M) {
+        double num = 0.0, den = 0.0;
+        for (size_t i = r; i < r + (size_t) M; i++) {
+            num += ((double) v[0][i] - v[1][i])*((double) v[0][i] - v[1][i]);
+            den += (double) v[1][i]*v[1][i];
+        }
+        res.nmse = std::max(res.nmse, den > 0 ? num/den : num);
+        res.ok = res.ok && std::isfinite(num) && num <= NMSE_TOL*(den > 0 ? den : 1.0);
+    }
+    ggml_backend_buffer_free(buf_g);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx_g);
+    ggml_free(ctx);
+    return res;
+}
+
+// whether plain weights of the type take the repack's kernels too, 16 rows at a time, and so give the same bits as repacked ones.
+// P5_2 has the repacked form alone
+static bool plain_rows(ggml_type type) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__)
+    return type != GGML_TYPE_U27_2 && type != GGML_TYPE_P5_2 && !upstream_type(type);
+#else
+    (void) type;
+    return false;
+#endif
+}
+
+// whether a product with this many columns (a matrix's, or those of all experts together) gives the same bits with plain as with
+// repacked weights. In an SME build repacked weights take the SME unit from 32 columns, with another order of the float sums
+static bool same_bits(ggml_type type, int64_t rows, int64_t columns) {
+    return plain_rows(type) && rows >= 16 && (columns < 32 || !ggml_cpu_has_sme());
+}
+
+// whether n columns of a product with plain weights get the same bits as among more of them. Not a few columns of upstream's types,
+// which the kernels for a single row and column take: these add in another order. Upstream's Q8_0 kernel of the matrix instruction for
+// two rows and two columns adds as the repack's do
+static bool same_as_among_more(ggml_type type, int64_t n) {
+    if (!upstream_type(type)) {
+        return plain_rows(type);
+    }
+#if defined(__APPLE__)
+    return n > 3 || (type == GGML_TYPE_Q8_0 ? n == 2 && ggml_cpu_has_matmul_int8() : n > 1);
+#elif defined(__aarch64__)
+    return n > 3 || (n > 1 && (type == GGML_TYPE_Q5_0 || ggml_cpu_has_matmul_int8()));
+#else
+    return n >= (type == GGML_TYPE_Q8_0 ? 4 : 3);
+#endif
+}
+
+// the first n columns of nine alone, for every such n, against all nine
+static result columns_case(ggml_backend_t backend, ggml_type type, int64_t K, std::mt19937 & rng) {
+    result res;
+    const int64_t M = 48, N = 9;
+    ggml_init_params ip = { 32*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_context * ctx_g = ggml_init(ip);
+    ggml_tensor * w = ggml_new_tensor_2d(ctx, type, K, M);
+    ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    std::vector<uint8_t> wd(ggml_nbytes(w));
+    fill_weights(wd, type, 0, rng);
+    memcpy(w->data, wd.data(), wd.size());
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (int64_t i = 0; i < ggml_nelements(x); i++) {
+        ((float *) x->data)[i] = nd(rng);
+    }
+    ggml_cgraph * gf = ggml_new_graph(ctx_g);
+    std::vector<ggml_tensor *> outs;
+    for (int64_t n = 1; n <= N; n++) {
+        if (n == N || same_as_among_more(type, n)) {
+            outs.push_back(ggml_mul_mat(ctx_g, w, ggml_view_2d(ctx_g, x, K, n, x->nb[1], 0)));
+            ggml_build_forward_expand(gf, outs.back());
+        }
+    }
+    ggml_backend_buffer_t buf_g = ggml_backend_alloc_ctx_tensors(ctx_g, backend);
+    ggml_backend_graph_compute(backend, gf);
+    res.ok = true;
+    for (ggml_tensor * out : outs) {
+        if (memcmp(out->data, outs.back()->data, ggml_nbytes(out)) != 0) {
+            printf("  %d columns have other bits than among %d\n", (int) out->ne[1], (int) N);
+            res.ok = false;
+        }
+    }
+    ggml_backend_buffer_free(buf_g);
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx_g);
+    ggml_free(ctx);
+    return res;
+}
+
+// whether this build repacks the fork types (a weight of the type in the repack buffer gets traits). Of 10 rows: upstream's own
+// repack takes a Q8_0 whose rows are a multiple of 4
+static bool has_fork_repack(ggml_backend_buffer_type_t repack_buft, ggml_type type = GGML_TYPE_U27_1) {
+    ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * w = ggml_new_tensor_2d(ctx, type, 128, 10);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, repack_buft);
+    const bool has = w->extra != nullptr;
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return has;
+}
+
+// where the repacked weight of a case goes. The fork's repack takes Q8_0 only in builds with vpdpbusd: elsewhere both weights are
+// plain, for the kernels that copy their rows
+static ggml_backend_buffer_type_t buft_of(ggml_backend_buffer_type_t repack_buft, ggml_type type) {
+    const bool left_out = type == GGML_TYPE_Q8_0 && !has_fork_repack(repack_buft, type) && has_fork_repack(repack_buft);
+    return left_out ? ggml_backend_cpu_buffer_type() : repack_buft;
+}
+
 // one case: a weight tensor [K, M, E] (E = 0: MUL_MAT on [K, M]), the same op on a repacked and a plain copy
 static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K,
                        int64_t M, int64_t E, int64_t n_used, int64_t ne11, int64_t ntok, bool scale, std::mt19937 & rng,
                        const case_opts & opts = {}) {
     result res;
-    ggml_init_params ip = { 16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_init_params ip = { 16*ggml_tensor_overhead() + 2*ggml_graph_overhead(), nullptr, true };
     ggml_context * ctx_r = ggml_init(ip);
     ggml_context * ctx_p = ggml_init(ip);
     ggml_context * ctx_i = ggml_init(ip);
@@ -218,15 +424,16 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
     }
     ggml_tensor * wr = E ? ggml_new_tensor_3d(ctx_r, type, K, M, E) : ggml_new_tensor_2d(ctx_r, type, K, M);
     ggml_tensor * wp = E ? ggml_new_tensor_3d(ctx_p, type, K, M, E) : ggml_new_tensor_2d(ctx_p, type, K, M);
-    ggml_tensor * b  = E ? ggml_new_tensor_3d(ctx_i, GGML_TYPE_F32, K, ne11, ntok) : ggml_new_tensor_2d(ctx_i, GGML_TYPE_F32, K, ntok);
+    ggml_tensor * b  = E ? ggml_new_tensor_3d(ctx_i, GGML_TYPE_F32, K, ne11, ntok) : ggml_new_tensor_3d(ctx_i, GGML_TYPE_F32, K, ntok, opts.batch);
     ggml_tensor * ids = E ? ggml_new_tensor_2d(ctx_i, GGML_TYPE_I32, n_used, ntok) : nullptr;
     ggml_tensor * ws  = E && scale ? ggml_new_tensor_2d(ctx_i, GGML_TYPE_F32, M, E) : nullptr;
     ggml_tensor * xs  = opts.xs ? ggml_new_tensor_1d(ctx_i, GGML_TYPE_F32, E ? E : 1) : nullptr;
 
+    repack_buft = buft_of(repack_buft, type);
     ggml_backend_buffer_t buf_r = ggml_backend_alloc_ctx_tensors_from_buft(ctx_r, repack_buft);
     ggml_backend_buffer_t buf_p = ggml_backend_alloc_ctx_tensors_from_buft(ctx_p, ggml_backend_cpu_buffer_type());
     ggml_backend_buffer_t buf_i = ggml_backend_alloc_ctx_tensors_from_buft(ctx_i, ggml_backend_cpu_buffer_type());
-    if (wr->extra == nullptr) {
+    if (wr->extra == nullptr && repack_buft != ggml_backend_cpu_buffer_type()) {
         // the repack buffer has no traits for this tensor: this build has no fork repack
         res.skipped = true;
     } else {
@@ -313,11 +520,17 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
         ggml_cgraph * gf = ggml_new_graph(ctx_g);
         ggml_build_forward_expand(gf, or_);
         ggml_build_forward_expand(gf, op_);
+        // the repacked product alone, for the reruns
+        ggml_cgraph * gr = ggml_new_graph(ctx_g);
+        ggml_build_forward_expand(gr, or_);
         ggml_backend_buffer_t buf_g = ggml_backend_alloc_ctx_tensors_from_buft(ctx_g, ggml_backend_cpu_buffer_type());
         // the bytes from the output's end to the canary's (the alignment gap included) hold a pattern
         uint8_t * const out_end = (uint8_t *) or_->data + ggml_nbytes(or_);
         const size_t guard = (size_t) ((uint8_t *) canary->data + ggml_nbytes(canary) - out_end);
         memset(out_end, 0xA5, guard);
+        // NaN: a row that no thread writes shows
+        memset(or_->data, 0xFF, ggml_nbytes(or_));
+        memset(op_->data, 0xFF, ggml_nbytes(op_));
         ggml_backend_graph_compute(backend, gf);
         bool canary_ok = true;
         for (size_t i = 0; i < guard; i++) {
@@ -331,9 +544,13 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
         ggml_backend_tensor_get(or_, vr.data(), 0, ggml_nbytes(or_));
         ggml_backend_tensor_get(op_, vp.data(), 0, ggml_nbytes(op_));
         std::vector<double> mag;
-        const std::vector<double> ref = reference(type, w, K, M, E, bv, ne11, ntok, n_used, iv, sv, mag);
+        const std::vector<double> ref = reference(type, w, K, M, E, bv, ne11, ntok*opts.batch, n_used, iv, sv, mag);
         res.nmse = std::max(nmse_of(vr, ref, mag), nmse_of(vp, ref, mag));
-        res.ok = (accepted || opts.direct) && canary_ok && res.nmse <= NMSE_TOL;
+        res.ok = accepted && canary_ok && res.nmse <= NMSE_TOL;
+        if ((same_bits(type, M, E ? ntok*n_used : ntok) || (upstream_type(type) && ntok >= (E ? PLAIN_TOKENS : 8) && M >= 16)) && memcmp(vr.data(), vp.data(), vr.size()*sizeof(float)) != 0) {
+            printf("  the plain weights' output has other bits than the repacked ones'\n");
+            res.ok = false;
+        }
         if (opts.exact) {
             // one wrong weight in one output passes the nmse limit at large K; here every output is exact
             for (size_t i = 0; i < vr.size() && res.ok; i++) {
@@ -344,12 +561,12 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
                 }
             }
         }
-        if (!accepted && !opts.direct) {
+        if (!accepted) {
             printf("  the CPU device refuses the op on the repacked weight\n");
         }
         // the same inputs give the same bits (the SME builds split the groups between the SME and NEON paths)
         for (int i = 0; i < opts.rerun && res.ok; i++) {
-            ggml_backend_graph_compute(backend, gf);
+            ggml_backend_graph_compute(backend, gr);
             std::vector<float> v2(vr.size());
             ggml_backend_tensor_get(or_, v2.data(), 0, ggml_nbytes(or_));
             if (memcmp(v2.data(), vr.data(), vr.size()*sizeof(float)) != 0) {
@@ -370,18 +587,18 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
 }
 
 // a MUL_MAT on a view of a repacked weight (rows row0 .. row0 + rows of 64, the first ncols columns) and on the same
-// view of a plain copy, both against the double reference of those weights
+// view of a plain copy, both against the double reference of those weights. With `four`: the weight as two matrices of
+// M/2 rows along its fourth dimension
 static result view_result_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, ggml_type type,
                                int64_t K, int64_t row0, int64_t rows, int64_t ncols, std::mt19937 & rng,
-                               int64_t M = 64) {
+                               int64_t M = 64, int64_t ntok = 4, bool four = false) {
     result res;
-    const int64_t ntok = 4;
     ggml_init_params ip = { 16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
     ggml_context * ctx_r = ggml_init(ip);
     ggml_context * ctx_p = ggml_init(ip);
     ggml_context * ctx_g = ggml_init(ip);
-    ggml_tensor * wr = ggml_new_tensor_2d(ctx_r, type, K, M);
-    ggml_tensor * wp = ggml_new_tensor_2d(ctx_p, type, K, M);
+    ggml_tensor * wr = four ? ggml_new_tensor_4d(ctx_r, type, K, M/2, 1, 2) : ggml_new_tensor_2d(ctx_r, type, K, M);
+    ggml_tensor * wp = four ? ggml_new_tensor_4d(ctx_p, type, K, M/2, 1, 2) : ggml_new_tensor_2d(ctx_p, type, K, M);
     ggml_backend_buffer_t buf_r = ggml_backend_alloc_ctx_tensors_from_buft(ctx_r, repack_buft);
     ggml_backend_buffer_t buf_p = ggml_backend_alloc_ctx_tensors_from_buft(ctx_p, ggml_backend_cpu_buffer_type());
     if (wr->extra == nullptr) {
@@ -460,6 +677,49 @@ static result refused_case(ggml_backend_t backend, ggml_backend_buffer_type_t re
     return res;
 }
 
+// whether the AMX buffer, where the build and the machine have one, takes a Q8_0 weight of K x 64 only if the repack does not
+static result amx_case(ggml_backend_t backend, int64_t K, bool repacked) {
+    result res;
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    auto fn = (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_get_extra_bufts");
+    ggml_backend_buffer_type_t amx = nullptr;
+    for (ggml_backend_buffer_type_t * b = fn ? fn(dev) : nullptr; b && *b; ++b) {
+        if (strcmp(ggml_backend_buft_name(*b), "AMX") == 0) {
+            amx = *b;
+        }
+    }
+    res.ok = true;
+    if (amx == nullptr) {
+        return res;
+    }
+    ggml_init_params ip = { 4*ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx_w = ggml_init(ip);
+    ggml_context * ctx_i = ggml_init(ip);
+    ggml_tensor * w  = ggml_new_tensor_2d(ctx_w, GGML_TYPE_Q8_0, K, 64);
+    ggml_tensor * op = ggml_mul_mat(ctx_i, w, ggml_new_tensor_2d(ctx_i, GGML_TYPE_F32, K, 2));
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, amx);
+    res.ok = ggml_backend_dev_supports_op(dev, op) == !repacked;
+    res.nmse = res.ok ? 0.0 : INFINITY;
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx_w);
+    ggml_free(ctx_i);
+    return res;
+}
+
+// a weight in four dimensions gets no more room than its bytes, so its rows cannot be filled up: no traits
+static result filled_4d_case(ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K) {
+    result res;
+    ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    ggml_tensor * w = ggml_new_tensor_4d(ctx, type, K, 32, 1, 2);
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, repack_buft);
+    res.ok = w->extra == nullptr;
+    res.nmse = res.ok ? 0.0 : INFINITY;
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+    return res;
+}
+
 // MUL_MAT on a stack of matrices of a type that is not the fork's (Q4_0, whose 2-D weights the repack buffer serves
 // with kernels for two dimensions only): refused as before
 static result foreign_stack_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft) {
@@ -479,27 +739,10 @@ static result foreign_stack_case(ggml_backend_t backend, ggml_backend_buffer_typ
     return res;
 }
 
-// MUL_MAT on a repacked stack against a b in four dimensions (the forward path walks three): refused
-static result stack_b4d_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K) {
-    result res;
-    ggml_init_params ip = { 8*ggml_tensor_overhead(), nullptr, true };
-    ggml_context * ctx_w = ggml_init(ip);
-    ggml_context * ctx_i = ggml_init(ip);
-    ggml_tensor * w  = ggml_new_tensor_3d(ctx_w, type, K, 16, 3);
-    ggml_tensor * b  = ggml_new_tensor_4d(ctx_i, GGML_TYPE_F32, K, 2, 3, 2);
-    ggml_tensor * op = ggml_mul_mat(ctx_i, w, b);
-    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, repack_buft);
-    res.ok = w->extra != nullptr && !ggml_backend_dev_supports_op(ggml_backend_get_device(backend), op);
-    res.nmse = res.ok ? 0.0 : INFINITY;
-    ggml_backend_buffer_free(buf);
-    ggml_free(ctx_w);
-    ggml_free(ctx_i);
-    return res;
-}
-
 // MUL_MAT on a weight in groups: a stack of G matrices [K, M, G] against b [K, n, G*rep] (matrix i of b takes matrix
 // i / rep of the weight), on a repacked and a plain copy, both against the double reference. With `permuted`, b is a
-// permuted view of a tensor [K, G*rep, n]: its columns are not in memory order
+// permuted view of a tensor [K, G*rep, n]: its columns are not in memory order. With several streams b is
+// [K, n, G*rep, streams], as the streams of a cache give it (attn_v_b)
 static result grouped_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K,
                            int64_t M, int64_t G, int64_t rep, int64_t n, bool permuted, std::mt19937 & rng,
                            const case_opts & opts = {}) {
@@ -509,7 +752,7 @@ static result grouped_case(ggml_backend_t backend, ggml_backend_buffer_type_t re
     ggml_context * ctx_p = ggml_init(ip);
     ggml_context * ctx_i = ggml_init(ip);
     ggml_context * ctx_g = ggml_init(ip);
-    const int64_t nmat = G*rep;
+    const int64_t nmat = G*rep*opts.streams;
 
     ggml_tensor * wn = opts.neighbour ? ggml_new_tensor_3d(ctx_r, type, K, M, G) : nullptr;
     ggml_tensor * wr = ggml_new_tensor_3d(ctx_r, type, K, M, G);
@@ -517,10 +760,11 @@ static result grouped_case(ggml_backend_t backend, ggml_backend_buffer_type_t re
     ggml_tensor * b0 = permuted ? ggml_new_tensor_3d(ctx_i, GGML_TYPE_F32, K, nmat, n) : ggml_new_tensor_3d(ctx_i, GGML_TYPE_F32, K, n, nmat);
     ggml_tensor * xs = opts.xs ? ggml_new_tensor_1d(ctx_i, GGML_TYPE_F32, 1) : nullptr;
 
+    repack_buft = buft_of(repack_buft, type);
     ggml_backend_buffer_t buf_r = ggml_backend_alloc_ctx_tensors_from_buft(ctx_r, repack_buft);
     ggml_backend_buffer_t buf_p = ggml_backend_alloc_ctx_tensors_from_buft(ctx_p, ggml_backend_cpu_buffer_type());
     ggml_backend_buffer_t buf_i = ggml_backend_alloc_ctx_tensors_from_buft(ctx_i, ggml_backend_cpu_buffer_type());
-    if (wr->extra == nullptr) {
+    if (wr->extra == nullptr && repack_buft != ggml_backend_cpu_buffer_type()) {
         res.skipped = true;
     } else {
         std::vector<uint8_t> w(ggml_nbytes(wr));
@@ -558,7 +802,8 @@ static result grouped_case(ggml_backend_t backend, ggml_backend_buffer_type_t re
             ggml_backend_tensor_set(xs, &xv, 0, sizeof(xv));
         }
 
-        ggml_tensor * b   = permuted ? ggml_permute(ctx_g, b0, 0, 2, 1, 3) : b0;
+        ggml_tensor * b   = ggml_view_4d(ctx_g, b0, K, n, G*rep, opts.streams, b0->nb[permuted ? 2 : 1], b0->nb[permuted ? 1 : 2],
+                                         G*rep*b0->nb[permuted ? 1 : 2], 0);
         // with `view`: the weights through a view of the stack that leaves out the last 16 rows of every matrix (the
         // stack's own nb[2], so each matrix of the view starts where the stack's does)
         const int64_t Mv = opts.view ? M - 16 : M;
@@ -603,7 +848,7 @@ static result grouped_case(ggml_backend_t backend, ggml_backend_buffer_type_t re
                 ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float(col, q8.data(), K);
                 ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(q8.data(), yf.data(), K);
                 for (int64_t m = 0; m < Mv; m++) {
-                    const float * wrow = wf.data() + ((i12/rep)*M + m)*K;
+                    const float * wrow = wf.data() + ((i12 % (G*rep)/rep)*M + m)*K;
                     double acc = 0.0, am = 0.0;
                     for (int64_t k = 0; k < K; k++) {
                         const double p = (double) wrow[k]*yf[k];
@@ -617,6 +862,10 @@ static result grouped_case(ggml_backend_t backend, ggml_backend_buffer_type_t re
         }
         res.nmse = std::max(nmse_of(vr, ref, mag), nmse_of(vp, ref, mag));
         res.ok = accepted && canary_ok && res.nmse <= NMSE_TOL;
+        if ((same_bits(type, M, n) || (upstream_type(type) && n >= 8 && M >= 16)) && memcmp(vr.data(), vp.data(), vr.size()*sizeof(float)) != 0) {
+            printf("  the plain weights' output has other bits than the repacked ones'\n");
+            res.ok = false;
+        }
         if (opts.exact) {
             for (size_t i = 0; i < vr.size() && res.ok; i++) {
                 if ((double) vr[i] != ref[i] || (double) vp[i] != ref[i]) {
@@ -762,18 +1011,6 @@ static result twin_case(ggml_backend_t backend, ggml_backend_buffer_type_t repac
     ggml_free(ctx_w);
     ggml_free(ctx_g);
     return res;
-}
-
-// whether this build repacks the fork types (a U27_1 weight in the repack buffer gets traits)
-static bool has_fork_repack(ggml_backend_buffer_type_t repack_buft) {
-    ggml_init_params ip = { ggml_tensor_overhead(), nullptr, true };
-    ggml_context * ctx = ggml_init(ip);
-    ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_U27_1, 128, 16);
-    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, repack_buft);
-    const bool has = w->extra != nullptr;
-    ggml_backend_buffer_free(buf);
-    ggml_free(ctx);
-    return has;
 }
 
 // a child run without ggml's debugger backtrace (slow, and noise in a run meant to abort)
@@ -972,7 +1209,7 @@ static result tiles_case(ggml_backend_t backend, ggml_backend_buffer_type_t repa
     res.ok = true;
     case_opts o;
     o.exact = true;
-    ggml_backend_cpu_set_n_threads(backend, 1);
+    set_threads(backend, 1);
     for (int64_t groups : {1, 2, 3, 4, 19}) {
         for (int64_t n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 65, 130}) {
             const result r = run_case(backend, repack_buft, type, K, 16*groups, 0, 0, 0, n, false, rng, o);
@@ -984,7 +1221,7 @@ static result tiles_case(ggml_backend_t backend, ggml_backend_buffer_type_t repa
             }
         }
     }
-    ggml_backend_cpu_set_n_threads(backend, 4);
+    set_threads(backend, 4);
     return res;
 }
 
@@ -1028,9 +1265,45 @@ static int compute_refused_view(ggml_backend_t backend, ggml_backend_buffer_type
     return 1;
 }
 
+// A batch that asks for no output leaves a model's last layer without a column (MUL_MAT) or a slot (MUL_MAT_ID). The product has
+// nothing to compute; the node behind it has
+static result no_columns_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack_buft, ggml_type type, int64_t K, bool experts) {
+    result r;
+    ggml_init_params ip = { 16*ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+    ggml_context * ctx_w = ggml_init(ip);
+    ggml_context * ctx_g = ggml_init(ip);
+    ggml_tensor * w = experts ? ggml_new_tensor_3d(ctx_w, type, K, 32, 3) : ggml_new_tensor_2d(ctx_w, type, K, 32);
+    repack_buft = buft_of(repack_buft, type);
+    ggml_backend_buffer_t buf_w = ggml_backend_alloc_ctx_tensors_from_buft(ctx_w, repack_buft);
+    if (w->extra == nullptr && repack_buft != ggml_backend_cpu_buffer_type()) {
+        r.skipped = true;
+    } else {
+        ggml_tensor * some = ggml_new_tensor_1d(ctx_g, GGML_TYPE_F32, 100);
+        ggml_tensor * op   = experts ? ggml_mul_mat_id(ctx_g, w, ggml_new_tensor_3d(ctx_g, GGML_TYPE_F32, K, 1, 0), ggml_new_tensor_2d(ctx_g, GGML_TYPE_I32, 4, 0))
+                                     : ggml_mul_mat(ctx_g, w, ggml_new_tensor_2d(ctx_g, GGML_TYPE_F32, K, 0));
+        ggml_tensor * behind = ggml_sqr(ctx_g, some);
+        ggml_cgraph * gf = ggml_new_graph(ctx_g);
+        ggml_build_forward_expand(gf, op);
+        ggml_build_forward_expand(gf, behind);
+        ggml_backend_buffer_t buf_g = ggml_backend_alloc_ctx_tensors_from_buft(ctx_g, ggml_backend_cpu_buffer_type());
+        for (int i = 0; i < 100; i++) {
+            ((float *) some->data)[i] = (float) i;
+        }
+        r.ok = ggml_nelements(op) == 0 && ggml_backend_supports_op(backend, op) && ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
+        for (int i = 0; i < 100; i++) {
+            r.ok = r.ok && ((const float *) behind->data)[i] == (float) (i*i);
+        }
+        ggml_backend_buffer_free(buf_g);
+    }
+    ggml_backend_buffer_free(buf_w);
+    ggml_free(ctx_w);
+    ggml_free(ctx_g);
+    return r;
+}
+
 int main(int argc, char ** argv) {
     ggml_backend_t backend = ggml_backend_cpu_init();
-    ggml_backend_cpu_set_n_threads(backend, 4);
+    set_threads(backend, 4);
     ggml_backend_buffer_type_t repack_buft = find_repack_buft(ggml_backend_get_device(backend));
     if (!repack_buft) {
         printf("SKIP: no CPU_REPACK buffer type\n");
@@ -1068,11 +1341,13 @@ int main(int argc, char ** argv) {
     std::mt19937 rng(4321);
     struct tcase { ggml_type type; int64_t K; };
     const tcase types[] = {
+        { GGML_TYPE_T3_1, 2304 }, { GGML_TYPE_T3_1, 1024 }, { GGML_TYPE_T3_1, 128 },
         { GGML_TYPE_T3_2, 1024 }, { GGML_TYPE_T3_2, 5120 }, { GGML_TYPE_T3_2, 3584 }, { GGML_TYPE_T3_2, 3072 },
         { GGML_TYPE_T3_2, 1536 }, { GGML_TYPE_T3_2, 7168 }, { GGML_TYPE_T3_2, 4096 },
         { GGML_TYPE_T3_3, 2560 }, { GGML_TYPE_T3_3, 640 }, { GGML_TYPE_T3_3, 128 },
         { GGML_TYPE_T3_4, 2304 }, { GGML_TYPE_T3_4, 256 }, { GGML_TYPE_T3_4, 768 },
         { GGML_TYPE_T3_7, 2560 }, { GGML_TYPE_T3_7, 640 },
+        { GGML_TYPE_U9_1, 2304 }, { GGML_TYPE_U9_1, 640 }, { GGML_TYPE_U9_1, 128 },
         { GGML_TYPE_U9_2, 2304 }, { GGML_TYPE_U9_2, 5120 }, { GGML_TYPE_U9_2, 256 },
         { GGML_TYPE_U9_2, 1536 }, { GGML_TYPE_U9_2, 7168 }, { GGML_TYPE_U9_2, 768 },
         { GGML_TYPE_U27_1, 1024 }, { GGML_TYPE_U27_1, 128 }, { GGML_TYPE_U27_1, 7168 }, { GGML_TYPE_U27_1, 5632 },
@@ -1081,9 +1356,16 @@ int main(int argc, char ** argv) {
         { GGML_TYPE_P5_1, 2560 }, { GGML_TYPE_P5_1, 640 }, { GGML_TYPE_P5_1, 128 },
         { GGML_TYPE_P5_2, 2560 }, { GGML_TYPE_P5_2, 640 }, { GGML_TYPE_P5_2, 128 },
         { GGML_TYPE_P5_4, 2560 }, { GGML_TYPE_P5_4, 640 },
+        { GGML_TYPE_Q5_0, 1536 }, { GGML_TYPE_Q5_0, 320 }, { GGML_TYPE_Q5_0, 128 },
+        { GGML_TYPE_Q8_0, 10240 }, { GGML_TYPE_Q8_0, 1536 }, { GGML_TYPE_Q8_0, 320 }, { GGML_TYPE_Q8_0, 128 },
     };
     int fails = 0, cases = 0, skips = 0;
+    const bool fork_repack = has_fork_repack(repack_buft);
     for (const auto & tc : types) {
+        // in a build without the fork's repack upstream's own has them, or nothing has
+        if (upstream_type(tc.type) && !fork_repack) {
+            continue;
+        }
         int tf = 0, tn = 0;
         double worst = 0.0;
         auto record = [&](const char * what, const result & r) {
@@ -1102,6 +1384,8 @@ int main(int argc, char ** argv) {
         for (int64_t n : {1, 2, 3, 4, 5, 7, 8, 9, 16, 33, 40, 70, 84}) {
             record(("MUL_MAT n=" + std::to_string(n)).c_str(), run_case(backend, repack_buft, tc.type, tc.K, 48, 0, 0, 0, n, false, rng));
         }
+        record("MUL_MAT no column", no_columns_case(backend, repack_buft, tc.type, tc.K, false));
+        record("MUL_MAT_ID no slot", no_columns_case(backend, repack_buft, tc.type, tc.K, true));
         // more 16-row groups than threads (SME builds: some on the SME path, the rest in the digit form), and the same
         // bits on reruns
         {
@@ -1111,17 +1395,39 @@ int main(int argc, char ** argv) {
             record("MUL_MAT_ID tok=80 M=160 rerun", run_case(backend, repack_buft, tc.type, tc.K, 160, 6, 4, 4, 80, false, rng, o));
         }
         // one thread has every group: whole blocks of the groups that take turns on a column block's activations, then
-        // a part block (10 groups), for one column block and for two (70 columns)
+        // a part block (10 groups), for one column block and for two (70 columns; 128: whole ones)
         {
             case_opts o;
             o.exact = true;
-            ggml_backend_cpu_set_n_threads(backend, 1);
-            for (int64_t n : {9, 70}) {
+            set_threads(backend, 1);
+            for (int64_t n : {9, 70, 128}) {
                 record(("MUL_MAT n=" + std::to_string(n) + " M=160 exact 1 thread").c_str(),
                        run_case(backend, repack_buft, tc.type, tc.K, 160, 0, 0, 0, n, false, rng, o));
             }
             record("MUL_MAT_ID tok=80 M=160 exact 1 thread", run_case(backend, repack_buft, tc.type, tc.K, 160, 6, 4, 4, 80, false, rng, o));
-            ggml_backend_cpu_set_n_threads(backend, 4);
+            set_threads(backend, 4);
+            // a share is computed in pieces, by its thread and by others: in 2 of 31 products every share is. How it is
+            // divided does not depend on K, so a type's shortest row will do (33 products take long under emulation)
+            if (tc.K == 128 || (tc.type == GGML_TYPE_T3_2 && tc.K == 1024)) {
+                o.rerun = 32;
+                record("MUL_MAT_ID tok=9 M=160 exact 33 times", run_case(backend, repack_buft, tc.type, tc.K, 160, 6, 4, 4, 9, false, rng, o));
+                // 20 groups on 2 threads: runs of one and of two groups. Columns in several matrices
+                set_threads(backend, 2);
+                o.batch = 3;
+                for (int64_t n : {1, 9, 70, 128}) {
+                    record(("MUL_MAT n=" + std::to_string(n) + " x 3 M=312 exact 33 times").c_str(),
+                           run_case(backend, repack_buft, tc.type, tc.K, 312, 0, 0, 0, n, false, rng, o));
+                }
+                // 5 groups on 8 threads: pieces of a part of the columns
+                set_threads(backend, 8);
+                o.batch = 1;
+                for (int64_t n : {1, 70, 300}) {
+                    record(("MUL_MAT n=" + std::to_string(n) + " M=72 exact 33 times").c_str(),
+                           run_case(backend, repack_buft, tc.type, tc.K, 72, 0, 0, 0, n, false, rng, o));
+                }
+                record("MUL_MAT_ID tok=9 M=48 exact 33 times", run_case(backend, repack_buft, tc.type, tc.K, 48, 6, 4, 1, 9, false, rng, o));
+                set_threads(backend, 4);
+            }
         }
         // 80 tokens: experts with 32 columns or more (the SME path on SME builds)
         for (int64_t ntok : {1, 5, 9, 33, 80}) {
@@ -1158,12 +1464,64 @@ int main(int argc, char ** argv) {
                 record(("MUL_MAT_ID tok=" + std::to_string(ntok) + " exact").c_str(), run_case(backend, repack_buft, tc.type, tc.K, 32, 6, 4, 4, ntok, false, rng, o));
             }
             for (int nth : {3, 7}) {
-                ggml_backend_cpu_set_n_threads(backend, nth);
+                set_threads(backend, nth);
                 const std::string th = " exact " + std::to_string(nth) + " threads";
                 for (int64_t n : {1, 2, 3}) {
                     record(("MUL_MAT n=" + std::to_string(n) + th).c_str(), run_case(backend, repack_buft, tc.type, tc.K, 48, 0, 0, 0, n, false, rng, o));
                 }
                 record(("MUL_MAT_ID tok=1" + th).c_str(), run_case(backend, repack_buft, tc.type, tc.K, 32, 6, 4, 1, 1, false, rng, o));
+            }
+            set_threads(backend, 4);
+        }
+        // the division among the threads, which does not depend on K: 5 groups, the last one padded, where several threads share
+        // groups and divide the columns; the groups of three matrices in one line; 3 groups of each expert, fewer than threads too
+        if (tc.K <= 1024) {
+            case_opts o;
+            o.exact = true;
+            for (int nth : {2, 5, 6, 8, 16}) {
+                set_threads(backend, nth);
+                const std::string th = " exact " + std::to_string(nth) + " threads";
+                for (int64_t n : {1, 9, 70, 130}) {
+                    record(("MUL_MAT n=" + std::to_string(n) + " M=72" + th).c_str(),
+                           run_case(backend, repack_buft, tc.type, tc.K, 72, 0, 0, 0, n, false, rng, o));
+                }
+                o.batch = 3;
+                for (int64_t n : {1, 9, 34}) {
+                    record(("MUL_MAT n=" + std::to_string(n) + " x 3 M=72" + th).c_str(),
+                           run_case(backend, repack_buft, tc.type, tc.K, 72, 0, 0, 0, n, false, rng, o));
+                }
+                o.batch = 1;
+                for (int64_t ntok : {1, 9, 80}) {
+                    record(("MUL_MAT_ID tok=" + std::to_string(ntok) + " M=48" + th).c_str(),
+                           run_case(backend, repack_buft, tc.type, tc.K, 48, 6, 4, 1, ntok, false, rng, o));
+                }
+                // two columns a token, read by the slots in turn
+                record(("MUL_MAT_ID tok=9 ne11=2 M=48" + th).c_str(),
+                       run_case(backend, repack_buft, tc.type, tc.K, 48, 6, 4, 2, 9, false, rng, o));
+            }
+            if (tc.type == GGML_TYPE_T3_2) {
+                // more threads than the machine has, in every build
+                ggml_backend_cpu_set_n_threads(backend, std::max(16, std::min(256, 2*(int) std::thread::hardware_concurrency())));
+                record("MUL_MAT n=9 M=72 exact, more threads than processors", run_case(backend, repack_buft, tc.type, tc.K, 72, 0, 0, 0, 9, false, rng, o));
+            }
+            set_threads(backend, 4);
+        }
+        for (int nth = 1; nth <= 4 && fork_repack; nth += 3) {
+            ggml_backend_cpu_set_n_threads(backend, nth);
+            record(("plain weights, fewer columns, " + std::to_string(nth) + " threads").c_str(), columns_case(backend, tc.type, tc.K, rng));
+        }
+        // plain weights in forms of their own, where the build has the kernels
+        for (int f = 0; f < PLAIN_FORMS && has_fork_repack(repack_buft); f++) {
+            for (int nth : {1, 4}) {
+                ggml_backend_cpu_set_n_threads(backend, nth);
+                for (int64_t cols : {3, 1}) {
+                    if (f >= PLAIN_ID_BF16 && cols > 1) {
+                        continue;
+                    }
+                    record((std::string("plain weights, ") + plain_form_names[f] + ", " + std::to_string(cols) + (cols > 1 ? " columns, " : " column, ") +
+                            std::to_string(nth) + " threads").c_str(),
+                           plain_form_case(backend, tc.type, tc.K, (plain_form) f, cols, rng));
+                }
             }
             ggml_backend_cpu_set_n_threads(backend, 4);
         }
@@ -1204,13 +1562,13 @@ int main(int argc, char ** argv) {
             case_opts o;
             o.exact = true;
             for (int nth : {4, 1, 7}) {
-                ggml_backend_cpu_set_n_threads(backend, nth);
+                set_threads(backend, nth);
                 for (int64_t n : {1, 3, 40}) {
                     record(("MUL_MAT 3 groups M=160 n=" + std::to_string(n) + " permuted b exact " + std::to_string(nth) + " threads").c_str(),
                            grouped_case(backend, repack_buft, tc.type, tc.K, 160, 3, 1, n, true, rng, o));
                 }
             }
-            ggml_backend_cpu_set_n_threads(backend, 4);
+            set_threads(backend, 4);
             o.exact = false;
             o.rerun = 3;
             record("MUL_MAT 3 groups M=160 n=40 rerun", grouped_case(backend, repack_buft, tc.type, tc.K, 160, 3, 1, 40, true, rng, o));
@@ -1230,11 +1588,46 @@ int main(int argc, char ** argv) {
                        grouped_case(backend, repack_buft, tc.type, tc.K, 48, 3, 1, n, true, rng, o));
             }
         }
-        // rows not a multiple of 16 (only in builds with the fork repack: without it every tensor is refused)
-        if (tn) {
+        if (tn && buft_of(repack_buft, tc.type) != repack_buft) {
+            // not repacked: other numbers of rows, and lengths that are filled up in the copies
+            for (int64_t M : {40, 24, 7}) {
+                for (int64_t n : {1, 3, 9, 40}) {
+                    record(("MUL_MAT M=" + std::to_string(M) + " n=" + std::to_string(n)).c_str(),
+                           run_case(backend, repack_buft, tc.type, tc.K, M, 0, 0, 0, n, false, rng));
+                }
+            }
+            for (int64_t K : {224, 352, 416, 480, 512}) {
+                record(("MUL_MAT n=9 rows of " + std::to_string(K)).c_str(), run_case(backend, repack_buft, tc.type, K, 40, 0, 0, 0, 9, false, rng));
+                record(("MUL_MAT_ID tok=9 rows of " + std::to_string(K)).c_str(), run_case(backend, repack_buft, tc.type, K, 32, 6, 4, 1, 9, false, rng));
+            }
+        } else if (tn) {
+            // rows not a multiple of 16 (only in builds with the fork repack: without it every tensor is refused)
             record("MUL_MAT_ID M=8 refused", refused_case(backend, repack_buft, tc.type, tc.K, 8, 6));
+            if (upstream_type(tc.type) && tc.K == 320) {
+                record("MUL_MAT view, a column prefix that is filled up", view_result_case(backend, repack_buft, tc.type, tc.K, 0, 64, 224, rng));
+                record("rows to fill up in 4 dimensions: no traits", filled_4d_case(repack_buft, tc.type, tc.K));
+            }
+            if (tc.type == GGML_TYPE_Q8_0 && tc.K == 128) {
+                record("Q8_0 rows of 1536 with AMX", amx_case(backend, 1536, true));
+                record("Q8_0 rows of 160 with AMX", amx_case(backend, 160, false));
+            }
+            if (upstream_type(tc.type) && tc.K == 128) {
+                for (int64_t K : {32, 64, 96, 160, 192, 288}) {
+                    record(("MUL_MAT K=" + std::to_string(K) + " refused").c_str(), refused_case(backend, repack_buft, tc.type, K, 16, 0));
+                }
+                for (int64_t K : {224, 352, 416, 480, 512}) {
+                    record(("MUL_MAT n=9 rows of " + std::to_string(K)).c_str(), run_case(backend, repack_buft, tc.type, K, 40, 0, 0, 0, 9, false, rng));
+                    record(("MUL_MAT_ID tok=1 rows of " + std::to_string(K)).c_str(), run_case(backend, repack_buft, tc.type, K, 32, 6, 4, 1, 1, false, rng));
+                }
+            }
             record("MUL_MAT 3 groups M=8 refused", refused_case(backend, repack_buft, tc.type, tc.K, 8, 3, true));
-            record("MUL_MAT 3 groups, b in four dimensions, refused", stack_b4d_case(backend, repack_buft, tc.type, tc.K));
+            // b in four dimensions, as the streams of a cache give it
+            for (int64_t n : {1, 3, 40}) {
+                case_opts two;
+                two.streams = 2;
+                record(("MUL_MAT 3 groups, 2 streams n=" + std::to_string(n)).c_str(),
+                       grouped_case(backend, repack_buft, tc.type, tc.K, 48, 3, n == 3 ? 2 : 1, n, n != 40, rng, two));
+            }
             // a 2-D weight padded to whole groups of 16 rows
             for (int64_t M : {40, 24, 7}) {
                 for (int64_t n : {1, 3, 9, 40}) {
@@ -1246,18 +1639,18 @@ int main(int argc, char ** argv) {
                 case_opts o;
                 o.exact = true;
                 record("MUL_MAT M=40 n=2 exact", run_case(backend, repack_buft, tc.type, tc.K, 40, 0, 0, 0, 2, false, rng, o));
-                ggml_backend_cpu_set_n_threads(backend, 7);
+                set_threads(backend, 7);
                 record("MUL_MAT M=40 n=40 exact 7 threads", run_case(backend, repack_buft, tc.type, tc.K, 40, 0, 0, 0, 40, false, rng, o));
                 // one thread: every group, the padded one included, on the SME path in SME builds (with more threads the
                 // last NEON thread takes it)
-                ggml_backend_cpu_set_n_threads(backend, 1);
+                set_threads(backend, 1);
                 for (int64_t M : {40, 7}) {
                     record(("MUL_MAT M=" + std::to_string(M) + " n=64 exact 1 thread").c_str(),
                            run_case(backend, repack_buft, tc.type, tc.K, M, 0, 0, 0, 64, false, rng, o));
                 }
                 // blocks of groups, then the padded group
                 record("MUL_MAT M=150 n=70 exact 1 thread", run_case(backend, repack_buft, tc.type, tc.K, 150, 0, 0, 0, 70, false, rng, o));
-                ggml_backend_cpu_set_n_threads(backend, 4);
+                set_threads(backend, 4);
                 o.exact = false;
                 o.inplace = true;
                 record("MUL_MAT M=40 n=4 in place", run_case(backend, repack_buft, tc.type, tc.K, 40, 0, 0, 0, 4, false, rng, o));
@@ -1265,22 +1658,22 @@ int main(int argc, char ** argv) {
                 o.neighbour = true;
                 record("MUL_MAT M=40 n=4 neighbour", run_case(backend, repack_buft, tc.type, tc.K, 40, 0, 0, 0, 4, false, rng, o));
             }
-            // MUL_MAT_ID on a one-expert stack padded to whole groups (the stack is two-dimensional, so the device
-            // refuses the op and no graph places it; computed directly on the CPU backend it must be right), at 4
-            // threads and at one (the SME path on SME builds)
-            case_opts od;
-            od.direct = true;
+            // MUL_MAT_ID on a stack of one expert: a weight in two dimensions, so its last group is padded and a U27_1
+            // grown, which the device takes as it takes a stack of several; at 4 threads and at one (the SME path on SME
+            // builds). Of 4 slots at most one has the expert, as in a layer that keeps one expert in a second type
             for (int nth : {4, 1}) {
-                ggml_backend_cpu_set_n_threads(backend, nth);
-                for (int64_t M : {40, 7}) {
+                set_threads(backend, nth);
+                for (int64_t M : {48, 40, 7}) {
                     for (int64_t ntok : {5, 40}) {
-                        record(("MUL_MAT_ID E=1 M=" + std::to_string(M) + " tok=" + std::to_string(ntok) + " " +
-                                std::to_string(nth) + " threads").c_str(),
-                               run_case(backend, repack_buft, tc.type, tc.K, M, 1, 1, 1, ntok, false, rng, od));
+                        const std::string what = " M=" + std::to_string(M) + " tok=" + std::to_string(ntok) + " " + std::to_string(nth) + " threads";
+                        record(("MUL_MAT_ID E=1" + what).c_str(),
+                               run_case(backend, repack_buft, tc.type, tc.K, M, 1, 1, 1, ntok, false, rng));
+                        record(("MUL_MAT_ID E=1, 4 slots, scaled" + what).c_str(),
+                               run_case(backend, repack_buft, tc.type, tc.K, M, 1, 4, ntok == 5 ? 4 : 1, ntok, true, rng));
                     }
                 }
             }
-            ggml_backend_cpu_set_n_threads(backend, 4);
+            set_threads(backend, 4);
             record("MUL_MAT view of all 40 rows", view_result_case(backend, repack_buft, tc.type, tc.K, 0, 40, tc.K, rng, 40));
             record("MUL_MAT view rows 0 .. 31 of 40", view_result_case(backend, repack_buft, tc.type, tc.K, 0, 32, tc.K, rng, 40));
             record("MUL_MAT view at row 8 refused", view_case(backend, repack_buft, tc.type, tc.K, 8, 1, true));
@@ -1288,7 +1681,8 @@ int main(int argc, char ** argv) {
             record("MUL_MAT view, row stride 0, refused", view_case(backend, repack_buft, tc.type, tc.K, 0, 0, true));
             record("MUL_MAT view twice as wide as the rows, refused", view_case(backend, repack_buft, tc.type, tc.K, 0, 1, true, 2*tc.K));
             // a weight that grows in its repack has no rows nb[1] apart: a view of it only from its first row
-            const bool grown = tc.type == GGML_TYPE_U27_1 || tc.type == GGML_TYPE_P5_4 || tc.type == GGML_TYPE_T3_7;
+            const bool grown = tc.type == GGML_TYPE_U27_1 || tc.type == GGML_TYPE_U81_1 || tc.type == GGML_TYPE_P5_4 || tc.type == GGML_TYPE_T3_7 ||
+                               tc.K % SUB_K != 0;
             record(grown ? "MUL_MAT view at row 16 refused" : "MUL_MAT view at row 16 accepted",
                    view_case(backend, repack_buft, tc.type, tc.K, 16, 1, grown));
             record(grown ? "view in 3 dimensions: no traits" : "view in 3 dimensions: traits", view3d_case(repack_buft, tc.type, tc.K, grown));
@@ -1319,6 +1713,15 @@ int main(int argc, char ** argv) {
             record("MUL_MAT view rows 0 .. 31", view_result_case(backend, repack_buft, tc.type, tc.K, 0, 32, tc.K, rng));
             if (!grown) {
                 record("MUL_MAT view rows 16 .. 47", view_result_case(backend, repack_buft, tc.type, tc.K, 16, 32, tc.K, rng));
+            }
+            // rows of both matrices of a weight in four dimensions. A U27_1 does not grow there: its three base-3 parts
+            for (int64_t n : {1, 2, 3, 40}) {
+                // rows that are filled up, and those with blocks of 640 weights, are not repacked there
+                if (tc.K % SUB_K != 0 || tc.type == GGML_TYPE_P5_4 || tc.type == GGML_TYPE_T3_7) {
+                    break;
+                }
+                record(("MUL_MAT view rows 16 .. 47 of a weight in 4 dimensions, n=" + std::to_string(n)).c_str(),
+                       view_result_case(backend, repack_buft, tc.type, tc.K, 16, 32, tc.K, rng, 64, n, true));
             }
             // a column prefix: whole blocks (T3_2's are 512 weights) and sub-blocks of 128
             const int64_t half = tc.K/2;

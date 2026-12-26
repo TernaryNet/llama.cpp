@@ -204,6 +204,8 @@ static constexpr int GEMM_ROWS_RM = 4;
     static constexpr int GEMM_ROWS_RN[GEMM_ROWS_RM + 1] = { 0, 8, 4, 4, 2 };
 #endif
 static constexpr int GEMM_ROWS_PAD = 7; // pointers after those of B that the kernels may use
+static constexpr int GEMM_ROWS_EPR = GEMM_F32_EPR;
+static constexpr int GEMM_ROWS_STEP = 60; // a multiple of the rows side by side of all kernels below
 
 // how many of the next n rows of A run side by side, so that no single one is left over
 static inline int simd_gemm_rows_next(int n) {
@@ -279,35 +281,63 @@ static inline void simd_gemm_hsum4(GEMM_F32_VEC a, GEMM_F32_VEC b, GEMM_F32_VEC 
 #endif
 }
 
+// GEMM_IN_REG(v): v is loaded once and stays in its register for all products that take it. GCC tuned for Zen reads it from memory
+// for each of them. GEMM_BEFORE_NEXT(v): v is finished before the next value is loaded. clang with AVX2 loads the next one early
+// otherwise, has more values than registers, and keeps a sum in memory. (With AVX-512 clang does well alone, and badly with these.)
+#if (defined(__AVX2__) || defined(__AVX512F__)) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && !defined(__AVX512F__)))
+#define GEMM_IN_REG(v)      __asm__ volatile("" : "+v"(v))
+#define GEMM_BEFORE_NEXT(v) __asm__ volatile("" : : "v"(v))
+#else
+#define GEMM_IN_REG(v)      (void) 0
+#define GEMM_BEFORE_NEXT(v) (void) 0
+#endif
+
 // acc[i][r] += a(i)*b(r): the smaller side stays in registers
 template <int RM, int RN, typename FA, typename FB>
 static inline void simd_gemm_rows_fma(GEMM_F32_VEC (& acc)[RM][RN], const FA & a, const FB & b) {
+#if defined(__clang__)
+    // only where the sums, the smaller side and one more value fill the 16 registers: clang unrolls the loop of a smaller tile, and
+    // would not with these statements in it
+    static constexpr bool PIN = RM*RN + (RN < RM ? RN : RM) + 1 >= 16;
+#else
+    static constexpr bool PIN = true;
+#endif
+    static constexpr bool REG_A = PIN && RN > 1; // (a value of a goes into RN products)
+    static constexpr bool REG_B = PIN && RM > 1;
     if constexpr (RN < RM) {
         GEMM_F32_VEC v[RN];
         GEMM_UNROLL
         for (int r = 0; r < RN; r++) {
-            v[r] = b(r);
+            GEMM_F32_VEC y = b(r);
+            if constexpr (REG_B) { GEMM_IN_REG(y); }
+            v[r] = y;
         }
         GEMM_UNROLL
         for (int i = 0; i < RM; i++) {
-            const GEMM_F32_VEC x = a(i);
+            GEMM_F32_VEC x = a(i);
+            if constexpr (REG_A) { GEMM_IN_REG(x); }
             GEMM_UNROLL
             for (int r = 0; r < RN; r++) {
                 acc[i][r] = GEMM_F32_VEC_FMA(acc[i][r], x, v[r]);
+                if constexpr (REG_A && REG_B) { GEMM_BEFORE_NEXT(acc[i][r]); }
             }
         }
     } else {
         GEMM_F32_VEC v[RM];
         GEMM_UNROLL
         for (int i = 0; i < RM; i++) {
-            v[i] = a(i);
+            GEMM_F32_VEC y = a(i);
+            if constexpr (REG_A) { GEMM_IN_REG(y); }
+            v[i] = y;
         }
         GEMM_UNROLL
         for (int r = 0; r < RN; r++) {
-            const GEMM_F32_VEC x = b(r);
+            GEMM_F32_VEC x = b(r);
+            if constexpr (REG_B) { GEMM_IN_REG(x); }
             GEMM_UNROLL
             for (int i = 0; i < RM; i++) {
                 acc[i][r] = GEMM_F32_VEC_FMA(acc[i][r], v[i], x);
+                if constexpr (REG_A && REG_B) { GEMM_BEFORE_NEXT(acc[i][r]); }
             }
         }
     }
@@ -457,6 +487,247 @@ static void simd_gemm_rows_join(float * c, const float * x, float a, float b, in
     }
 }
 
+// fork: C[M x N] (+)= A[M x K] * B[K x N] for rows of B that lie one after the other, stride floats apart. For the products
+// of attention without a mask: the scores of a tile (B: the cells of K as columns) and its sums of V. An element of C is one
+// chain of multiply-adds in the order of K, whatever the shape of the kernel that has it, so its bits depend on its own row of
+// A alone. The kernels keep 20 to 25 sums in registers (12 with 16 registers): enough chains for four units with a latency of
+// four cycles.
+//
+// The most sums of a kernel and the most vectors of a row of B in it. Beside the sums a kernel needs a register for each row of A or
+// for each vector of B, and one for the other side: 6 rows by 4 vectors, 5 by 5 or 4 by 6 with 32 registers, 6 by 2 or 4 by 3 with
+// 16. aarch64 has 32 too, but takes 5 by 4 or 4 by 5: more sums are no faster there, and leave no register to a compiler that
+// moves the loads up.
+#if defined(__AVX512F__)
+    static constexpr int GEMM_BLOCK_SUMS = 25;
+    static constexpr int GEMM_BLOCK_RN   = 6;
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    static constexpr int GEMM_BLOCK_SUMS = 20;
+    static constexpr int GEMM_BLOCK_RN   = 5;
+#else
+    static constexpr int GEMM_BLOCK_SUMS = 12;
+    static constexpr int GEMM_BLOCK_RN   = 3;
+#endif
+
+template <int RM, int RN>
+static inline void simd_gemm_block_ukernel(float * const * C, const float * const * A, const float * B, int64_t stride, bool first, int K, int64_t jv) {
+    static constexpr int KN = GEMM_F32_EPR;
+
+    GEMM_F32_VEC acc[RM][RN];
+    GEMM_UNROLL
+    for (int i = 0; i < RM; i++) {
+        GEMM_UNROLL
+        for (int r = 0; r < RN; r++) {
+            acc[i][r] = first ? GEMM_F32_VEC_SET1(0.0f) : GEMM_F32_VEC_LOAD(C[i] + (jv + r) * KN);
+        }
+    }
+
+    B += jv * KN;
+    int64_t kk = 0;
+#if defined(__ARM_NEON) && defined(__aarch64__) && defined(__clang__)
+    // Four rows of B with one vector of each row of A. Of the loop below clang makes loads that copy a value into all lanes, and
+    // such a copy costs as much as a multiply-add on many cores (GCC loads the value alone and multiplies by a lane)
+    for (; kk + 4 <= K; kk += 4) {
+        float32x4_t a[RM];
+        GEMM_UNROLL
+        for (int i = 0; i < RM; i++) {
+            a[i] = vld1q_f32(A[i] + kk);
+        }
+        #define GEMM_BLOCK_STEP(l) \
+            GEMM_UNROLL \
+            for (int r = 0; r < RN; r++) { \
+                const float32x4_t b = vld1q_f32(B + (kk + l) * stride + r * 4); \
+                GEMM_UNROLL \
+                for (int i = 0; i < RM; i++) { \
+                    acc[i][r] = vfmaq_laneq_f32(acc[i][r], b, a[i], l); \
+                } \
+            }
+        GEMM_BLOCK_STEP(0)
+        GEMM_BLOCK_STEP(1)
+        GEMM_BLOCK_STEP(2)
+        GEMM_BLOCK_STEP(3)
+        #undef GEMM_BLOCK_STEP
+    }
+#endif
+    for (; kk < K; kk++) {
+        simd_gemm_rows_fma(acc,
+            [&](const int i) { return GEMM_F32_VEC_SET1(A[i][kk]); },
+            [&](const int r) { return GEMM_F32_VEC_LOAD(B + kk * stride + r * KN); });
+    }
+
+    GEMM_UNROLL
+    for (int i = 0; i < RM; i++) {
+        GEMM_UNROLL
+        for (int r = 0; r < RN; r++) {
+            GEMM_F32_VEC_STORE(C[i] + (jv + r) * KN, acc[i][r]);
+        }
+    }
+}
+
+// the rows of A side by side for rows of C of nv vectors, and how many of the vectors that are left the next kernel takes
+static inline int simd_gemm_block_rows(int nv) {
+    if constexpr (GEMM_BLOCK_RN == 6) {
+        return nv < 4 || nv % 4 == 0 ? 6 : nv % 4 <= nv / 4 ? 5 : 4;
+    } else if constexpr (GEMM_BLOCK_RN == 5) {
+        return nv < 4 || nv % 4 == 0 ? 5 : 4;
+    } else {
+        return nv % 3 == 0 || nv % 2 != 0 ? 4 : 6;
+    }
+}
+
+static inline int simd_gemm_block_next(int rm, int left) {
+    if constexpr (GEMM_BLOCK_RN == 6) {
+        return left < 4 ? left : rm == 6 || left % 4 == 0 || left == 7 ? 4 : rm == 5 || left == 5 ? 5 : 6;
+    } else if constexpr (GEMM_BLOCK_RN == 5) {
+        return left < 4 ? left : rm == 5 || left % 4 == 0 || left == 6 || left == 7 ? 4 : 5;
+    } else {
+        return left < 2 ? left : rm == 6 || (left % 3 != 0 && left % 3 != 1) || left == 4 || left == 2 ? 2 : 3;
+    }
+}
+
+// C[i][l] = B[l][i] for a vector's number of rows of B, m of its columns
+static inline void simd_gemm_transpose(float * C, int64_t stride, const float * const * B, int m) {
+#if defined(__AVX512F__)
+    // four rows of B in the quarters of a vector, then 4 x 4 in every quarter
+    for (int q = 0; q < 16 && q < m; q += 4) {
+        __m512 x[4];
+        for (int l = 0; l < 4; l++) {
+            __m512 v = _mm512_castps128_ps512(_mm_loadu_ps(B[l] + q));
+            v = _mm512_insertf32x4(v, _mm_loadu_ps(B[l + 4]  + q), 1);
+            v = _mm512_insertf32x4(v, _mm_loadu_ps(B[l + 8]  + q), 2);
+            x[l] = _mm512_insertf32x4(v, _mm_loadu_ps(B[l + 12] + q), 3);
+        }
+        const __m512 a = _mm512_unpacklo_ps(x[0], x[1]);
+        const __m512 b = _mm512_unpackhi_ps(x[0], x[1]);
+        const __m512 c = _mm512_unpacklo_ps(x[2], x[3]);
+        const __m512 d = _mm512_unpackhi_ps(x[2], x[3]);
+        const __m512 y[4] = { _mm512_shuffle_ps(a, c, 0x44), _mm512_shuffle_ps(a, c, 0xee), _mm512_shuffle_ps(b, d, 0x44), _mm512_shuffle_ps(b, d, 0xee) };
+        for (int i = 0; i < 4 && q + i < m; i++) {
+            _mm512_storeu_ps(C + (q + i) * stride, y[i]);
+        }
+    }
+#elif defined(__AVX__)
+    for (int q = 0; q < 8 && q < m; q += 4) {
+        __m256 x[4];
+        for (int l = 0; l < 4; l++) {
+            x[l] = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps(B[l] + q)), _mm_loadu_ps(B[l + 4] + q), 1);
+        }
+        const __m256 a = _mm256_unpacklo_ps(x[0], x[1]);
+        const __m256 b = _mm256_unpackhi_ps(x[0], x[1]);
+        const __m256 c = _mm256_unpacklo_ps(x[2], x[3]);
+        const __m256 d = _mm256_unpackhi_ps(x[2], x[3]);
+        const __m256 y[4] = { _mm256_shuffle_ps(a, c, 0x44), _mm256_shuffle_ps(a, c, 0xee), _mm256_shuffle_ps(b, d, 0x44), _mm256_shuffle_ps(b, d, 0xee) };
+        for (int i = 0; i < 4 && q + i < m; i++) {
+            _mm256_storeu_ps(C + (q + i) * stride, y[i]);
+        }
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    const float32x4x2_t ab = vtrnq_f32(vld1q_f32(B[0]), vld1q_f32(B[1]));
+    const float32x4x2_t cd = vtrnq_f32(vld1q_f32(B[2]), vld1q_f32(B[3]));
+    const float32x4_t y[4] = {
+        vcombine_f32(vget_low_f32(ab.val[0]),  vget_low_f32(cd.val[0])),
+        vcombine_f32(vget_low_f32(ab.val[1]),  vget_low_f32(cd.val[1])),
+        vcombine_f32(vget_high_f32(ab.val[0]), vget_high_f32(cd.val[0])),
+        vcombine_f32(vget_high_f32(ab.val[1]), vget_high_f32(cd.val[1])),
+    };
+    for (int i = 0; i < m; i++) {
+        vst1q_f32(C + i * stride, y[i]);
+    }
+#else
+    for (int i = 0; i < m; i++) {
+        for (int l = 0; l < GEMM_F32_EPR; l++) {
+            C[i * stride + l] = B[l][i];
+        }
+    }
+#endif
+}
+
+template <int RM>
+static inline void simd_gemm_block_width(float * const * C, const float * const * A, const float * B, int64_t stride, bool first, int K, int64_t jv, int rn) {
+    #define GEMM_BLOCK_CASE(RN) \
+        case RN: \
+            if constexpr (RN <= GEMM_BLOCK_RN && RM * RN <= GEMM_BLOCK_SUMS) { \
+                simd_gemm_block_ukernel<RM, RN>(C, A, B, stride, first, K, jv); \
+                return; \
+            } \
+            break;
+    switch (rn) {
+        GEMM_BLOCK_CASE(1)
+        GEMM_BLOCK_CASE(2)
+        GEMM_BLOCK_CASE(3)
+        GEMM_BLOCK_CASE(4)
+        GEMM_BLOCK_CASE(5)
+        GEMM_BLOCK_CASE(6)
+    }
+    #undef GEMM_BLOCK_CASE
+    GGML_ABORT("fatal error");
+}
+
+// C[M x N] (+)= A[M x K] * B[K x N], N a multiple of GEMM_F32_EPR; first: C starts from 0
+static void simd_gemm_block(float * const * C, const float * const * A, const float * B, int64_t stride, bool first, int M, int K, int N) {
+    const int nv = N / GEMM_F32_EPR;
+    const int rm = simd_gemm_block_rows(nv);
+    for (int i = 0; i < M; i += rm) {
+        for (int j = 0, rn; j < nv; j += rn) {
+            rn = simd_gemm_block_next(rm, nv - j);
+            switch (MIN(rm, M - i)) { // (6 at most)
+                case 1: simd_gemm_block_width<1>(C + i, A + i, B, stride, first, K, j, rn); break;
+                case 2: simd_gemm_block_width<2>(C + i, A + i, B, stride, first, K, j, rn); break;
+                case 3: simd_gemm_block_width<3>(C + i, A + i, B, stride, first, K, j, rn); break;
+                case 4: simd_gemm_block_width<4>(C + i, A + i, B, stride, first, K, j, rn); break;
+                case 5: simd_gemm_block_width<5>(C + i, A + i, B, stride, first, K, j, rn); break;
+                case 6: simd_gemm_block_width<6>(C + i, A + i, B, stride, first, K, j, rn); break;
+                default: GGML_ABORT("fatal error");
+            }
+        }
+    }
+}
+
+// n elements of a row of F32 or F16 as F32, padded with zeros to whole vectors
+static inline void simd_gemm_copy(float * y, const void * x, bool f16, int n) {
+    static constexpr int KN = GEMM_F32_EPR;
+    if (f16 && !GEMM_ROWS_F16) {
+        ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) x, y, n);
+        for (int j = n; j % KN != 0; j++) {
+            y[j] = 0.0f;
+        }
+        return;
+    }
+    int j = 0;
+    for (; j + KN <= n; j += KN) {
+        GEMM_F32_VEC_STORE(y + j, f16 ? simd_gemm_load<true>(x, j / KN) : simd_gemm_load<false>(x, j / KN));
+    }
+    if (j < n) {
+        const int size = f16 ? sizeof(ggml_fp16_t) : sizeof(float);
+        float last[KN] = {};
+        memcpy(last, (const char *) x + j * size, (n - j) * size);
+        GEMM_F32_VEC_STORE(y + j, f16 ? simd_gemm_load<true>(last, 0) : simd_gemm_load<false>(last, 0));
+    }
+}
+
+// C[kk][j] = B[j][kk] * scale for the n rows of B, which lie stride_b floats apart and hold K elements padded to whole vectors,
+// and 0 for the other columns below stride (a multiple of GEMM_F32_EPR)
+static void simd_gemm_columns(float * C, int64_t stride, const float * B, int64_t stride_b, int n, int K, float scale) {
+    static constexpr int KN = GEMM_F32_EPR;
+    static const float zeros[KN] = {};
+
+    const GEMM_F32_VEC vs = GEMM_F32_VEC_SET1(scale);
+    const GEMM_F32_VEC v0 = GEMM_F32_VEC_SET1(0.0f);
+    for (int64_t kk = 0; kk < K; kk += KN) {
+        const int m = (int) MIN(KN, K - kk);
+        for (int64_t j = 0; j < stride; j += KN) {
+            const float * b[KN];
+            for (int l = 0; l < KN; l++) {
+                b[l] = j + l < n ? B + (j + l) * stride_b + kk : zeros;
+            }
+            simd_gemm_transpose(C + kk * stride + j, stride, b, m);
+        }
+        for (int64_t j = 0; j < m * stride; j += KN) {
+            float * c = C + kk * stride + j;
+            GEMM_F32_VEC_STORE(c, GEMM_F32_VEC_FMA(v0, GEMM_F32_VEC_LOAD(c), vs));
+        }
+    }
+}
+
 #elif defined(GGML_SIMD) && defined(__riscv_v)
 // RM accumulators + 1 B vector = RM + 1 <= 8  =>  RM <= 7
 // Microkernel: C[RM x vl] += A[RM x K] * B[K x N]
@@ -590,6 +861,8 @@ static void simd_gemm_rows_dot(float * const * C, const float * const * A, const
 }
 
 static constexpr int  GEMM_ROWS_PAD = 0;
+static constexpr int  GEMM_ROWS_EPR = 1;
+static constexpr int  GEMM_ROWS_STEP = 1;
 
 static inline int simd_gemm_rows_next(int /*n*/) {
     return 1;
@@ -614,6 +887,36 @@ static void simd_gemm_rows_join(float * c, const float * x, float a, float b, in
     for (int64_t j = 0; j < N; j++) {
         const float ca = c[j] * a;
         c[j] = ca + x[j] * b;
+    }
+}
+
+static void simd_gemm_block(float * const * C, const float * const * A, const float * B, int64_t stride, bool first, int M, int K, int N) {
+    for (int64_t i = 0; i < M; i++) {
+        float * GGML_RESTRICT c = C[i];
+        for (int64_t j = 0; first && j < N; j++) {
+            c[j] = 0.0f;
+        }
+        for (int64_t kk = 0; kk < K; kk++) {
+            for (int64_t j = 0; j < N; j++) {
+                c[j] += A[i][kk] * B[kk * stride + j];
+            }
+        }
+    }
+}
+
+static inline void simd_gemm_copy(float * y, const void * x, bool f16, int n) {
+    if (f16) {
+        ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) x, y, n);
+    } else {
+        memcpy(y, x, n * sizeof(float));
+    }
+}
+
+static void simd_gemm_columns(float * C, int64_t stride, const float * B, int64_t stride_b, int n, int K, float scale) {
+    for (int64_t kk = 0; kk < K; kk++) {
+        for (int64_t j = 0; j < stride; j++) {
+            C[kk * stride + j] = j < n ? B[j * stride_b + kk] * scale : 0.0f;
+        }
     }
 }
 

@@ -15,6 +15,7 @@
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
+#include "mul-mat-float.h" // fork: MUL_MAT with float weights
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -131,15 +132,20 @@ static void atomic_store(atomic_int * ptr, LONG val) {
     InterlockedExchange(ptr, val);
 }
 static void atomic_store_explicit(atomic_int * ptr, LONG val, memory_order mo) {
-    // TODO: add support for explicit memory order
-    InterlockedExchange(ptr, val);
+    // fork: a store that need not be ordered with later loads
+    if (mo == memory_order_seq_cst) {
+        InterlockedExchange(ptr, val);
+    } else {
+        WriteRelease(ptr, val);
+    }
 }
+// fork: a load is a read. As an exchange, each turn of a thread that waits in a loop takes the cache line away from the others
 static LONG atomic_load(atomic_int * ptr) {
-    return InterlockedCompareExchange(ptr, 0, 0);
+    return ReadAcquire(ptr);
 }
 static LONG atomic_load_explicit(atomic_int * ptr, memory_order mo) {
-    // TODO: add support for explicit memory order
-    return InterlockedCompareExchange(ptr, 0, 0);
+    (void) mo;
+    return ReadAcquire(ptr);
 }
 static LONG atomic_fetch_add(atomic_int * ptr, LONG inc) {
     return InterlockedExchangeAdd(ptr, inc);
@@ -638,6 +644,10 @@ static inline void ggml_thread_cpu_relax(void) {
         /* Encoding of the pause instruction */
         __asm__ __volatile__ (".4byte 0x100000F");
     #endif
+}
+#elif defined(_MSC_VER)
+static inline void ggml_thread_cpu_relax(void) {
+    YieldProcessor(); // fork
 }
 #else
 static inline void ggml_thread_cpu_relax(void) {;}
@@ -1514,6 +1524,18 @@ void ggml_compute_forward_mul_mat(
         return;
     }
 
+    // fork: rows of a few elements (a depthwise convolution)
+    if (!params->use_ref && ggml_compute_forward_mul_mat_few(params, dst)) {
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
+
+    // fork: weights that are not repacked, 16 rows at a time
+    if (!params->use_ref && ggml_compute_forward_mul_mat_plain_rows(params, dst)) {
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
+
     // If tiled is supported, it will execute the full op here and we return
     if (ggml_compute_forward_mul_mat_tiled(params, dst)) {
         ggml_compute_forward_mul_mat_scale(params, dst);
@@ -1521,6 +1543,12 @@ void ggml_compute_forward_mul_mat(
     }
 
     if (!params->use_ref && ggml_compute_forward_mul_mat_small_k(params, dst)) {
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
+
+    // fork: float weights and two columns or more (on x86 also one), all matrices of the node in one pool of jobs
+    if (ggml_compute_forward_mul_mat_float(params, dst)) {
         ggml_compute_forward_mul_mat_scale(params, dst);
         return;
     }
@@ -1563,11 +1591,14 @@ void ggml_compute_forward_mul_mat(
 
     const bool src1_cont = ggml_is_contiguous(src1);
 
+    // fork: a single column is contiguous wherever the next matrix's column is
+    const bool src1_cols = src1_cont || ne11 == 1;
+
 #if defined(__ARM_FEATURE_SVE) || defined(__ARM_FEATURE_MATMUL_INT8)
     // fork: by weight type
-    if (!params->use_ref && src1_cont && ggml_mul_mat_takes_sgemm(src0->type)) {
+    if (!params->use_ref && src1_cols && ggml_mul_mat_takes_sgemm(src0->type)) {
 #else
-    if (!params->use_ref && src1_cont) {
+    if (!params->use_ref && src1_cols) {
 #endif
         for (int64_t i13 = 0; i13 < ne13; i13++)
             for (int64_t i12 = 0; i12 < ne12; i12++)
@@ -1845,6 +1876,8 @@ static void ggml_compute_forward_mul_mat_id_scale(
     const char * sd = (const char *) scale->data;
     const bool per_ch_exp = scale->ne[0] == ne0 && scale->ne[1] == ne02;
     const bool per_expert = ggml_nelements(scale) == ne02;
+    // fork: keep_skipped leaves out the sum with the other stack's row of zeros, which turns -0.0 into +0.0; x + -0.0f is x
+    const float   zero = params->keep_skipped ? 0.0f : -0.0f;
     const int64_t nr = ne1 * ne2;
     for (int64_t ir = ith; ir < nr; ir += nth) {
         const int64_t i1 = ir % ne1;
@@ -1857,12 +1890,12 @@ static void ggml_compute_forward_mul_mat_id_scale(
         if (per_ch_exp) {
             const char * sp = sd + expert*scale->nb[1];
             for (int64_t i0 = 0; i0 < ne0; i0++) {
-                dp[i0] *= *(const float *) (sp + i0*scale->nb[0]);
+                dp[i0] = dp[i0] * *(const float *) (sp + i0*scale->nb[0]) + zero;
             }
         } else {
             const float s = *(const float *) (sd + (per_expert ? expert*scale->nb[0] : 0));
             for (int64_t i0 = 0; i0 < ne0; i0++) {
-                dp[i0] *= s;
+                dp[i0] = dp[i0] * s + zero;
             }
         }
     }
@@ -1875,6 +1908,12 @@ static void ggml_compute_forward_mul_mat_id(
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
     const struct ggml_tensor * ids = dst->src[2];
+
+    // fork: 16 rows at a time
+    if (!params->use_ref && ggml_compute_forward_mul_mat_plain_rows(params, dst)) {
+        ggml_compute_forward_mul_mat_id_scale(params, dst);
+        return;
+    }
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -1979,7 +2018,9 @@ static void ggml_compute_forward_mul_mat_id(
                 assert(i02 < n_as); // skipped slots: every id < 0 skips the slot, as -1 does
 
                 if (i02 < 0) {
-                    memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
+                    if (!params->keep_skipped) {
+                        memset((char *) dst->data + id*nb1 + iid1*nb2, 0, ne0*sizeof(float));
+                    }
                     continue;
                 }
 
@@ -3152,10 +3193,14 @@ void ggml_threadpool_resume(struct ggml_threadpool * threadpool) {
 #endif
 }
 
-struct ggml_cplan ggml_graph_plan(
+static bool ggml_cpu_disable_fusion; // see ggml_cpu_try_fuse_ops
+
+// fork: with the argument fused
+struct ggml_cplan ggml_graph_plan_ext(
           const struct ggml_cgraph * cgraph,
                                int   n_threads,
-            struct ggml_threadpool * threadpool) {
+            struct ggml_threadpool * threadpool,
+                              bool   fused) {
 
     if (threadpool == NULL) {
         //GGML_PRINT_DEBUG("Threadpool is not specified. Will create a disposable threadpool : n_threads %d\n", n_threads);
@@ -3232,6 +3277,8 @@ struct ggml_cplan ggml_graph_plan(
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
+                        // fork: 16 rows at a time
+                        cur = MAX(cur, ggml_mul_mat_plain_rows_size(n_tasks, node));
                     } break;
                 case GGML_OP_MUL_MAT_ID:
                     {
@@ -3254,6 +3301,8 @@ struct ggml_cplan ggml_graph_plan(
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
+                        // fork: 16 rows at a time
+                        cur = MAX(cur, ggml_mul_mat_plain_rows_size(n_tasks, node));
                     } break;
                 case GGML_OP_OUT_PROD:
                     {
@@ -3324,9 +3373,11 @@ struct ggml_cplan ggml_graph_plan(
                         cur += ggml_type_size(node->src[0]->type) * ne00 * ne01 * ne02 * ne03;
 
                     } break;
+                case GGML_OP_ARGSORT: // fork
                 case GGML_OP_TOP_K:
                     {
-                        cur += sizeof(int32_t)*node->src[0]->ne[0]*n_tasks;
+                        // fork: a thread sorts one row at a time
+                        cur += ggml_compute_forward_sort_work(node)*MIN(n_tasks, ggml_nrows(node));
                     } break;
                 case GGML_OP_FLASH_ATTN_EXT:
                     {
@@ -3384,13 +3435,19 @@ struct ggml_cplan ggml_graph_plan(
                     }
                 case GGML_OP_LIGHTNING_INDEXER:
                     {
-                        // temp buffer for dequantizing lightning indexer keys
+                        // for each thread a chunk of lightning indexer keys as floats and the heads that have a weight
+                        const int64_t ne01 = node->src[0]->ne[1];
                         const int64_t ne10 = node->src[1]->ne[0];
-                        cur += sizeof(float)*ne10*n_tasks;
+                        cur += GGML_LIGHTNING_INDEXER_WORK_SIZE(ne10, ne01, n_tasks);
                     } break;
                 default:
                     break;
             }
+        }
+
+        // fork: a step that takes this node and nodes after it
+        if (fused && node->op == GGML_OP_MUL_MAT_ID && !ggml_cpu_disable_fusion) {
+            cur = MAX(cur, ggml_cpu_extra_fused_size(n_threads, cgraph, i));
         }
 
         work_size = MAX(work_size, cur);
@@ -3408,15 +3465,88 @@ struct ggml_cplan ggml_graph_plan(
     return cplan;
 }
 
+struct ggml_cplan ggml_graph_plan(
+          const struct ggml_cgraph * cgraph,
+                               int   n_threads,
+            struct ggml_threadpool * threadpool) {
+    return ggml_graph_plan_ext(cgraph, n_threads, threadpool, true);
+}
+
+
+// fork: MUL_MAT_ID + MUL_MAT_ID + ADD, the experts of a layer split over two stacks (llm_graph_context::build_lora_mm_id):
+// an expert is in one of the stacks, so each slot is computed by one of the products and skipped, a row of zeros, by the
+// other. Both products can then write into the sum's memory, each the rows of its own slots, without the zeros.
+static bool ggml_cpu_can_fuse_expert_stacks(const struct ggml_cgraph * cgraph, const int node_n) {
+    const enum ggml_op fuse_ops[] = { GGML_OP_MUL_MAT_ID, GGML_OP_ADD };
+    if (!ggml_can_fuse(cgraph, node_n + 1, fuse_ops, 2)) {
+        return false;
+    }
+
+    const struct ggml_tensor * lo  = cgraph->nodes[node_n];
+    const struct ggml_tensor * hi  = cgraph->nodes[node_n + 1];
+    const struct ggml_tensor * sum = cgraph->nodes[node_n + 2];
+
+    // the sum lies on the first product, and nothing else reads that product
+    if (sum->src[0] != lo || sum->data != lo->data || !ggml_node_has_n_uses(cgraph, node_n, 1) ||
+        !ggml_is_contiguous(sum) || !ggml_are_same_stride(sum, lo) || !ggml_are_same_shape(lo, hi)) {
+        return false;
+    }
+
+    const struct ggml_tensor * ids_lo = lo->src[2];
+    const struct ggml_tensor * ids_hi = hi->src[2];
+    if (!ggml_is_contiguous(ids_lo) || !ggml_is_contiguous(ids_hi) ||
+        !ggml_cpu_extra_keeps_skipped(lo) || !ggml_cpu_extra_keeps_skipped(hi)) {
+        return false;
+    }
+
+    // a slot with an expert in both stacks is the sum of two rows
+    const int32_t * a = (const int32_t *) ids_lo->data;
+    const int32_t * b = (const int32_t *) ids_hi->data;
+    const int64_t   n = ggml_nelements(ids_lo);
+
+    int32_t both = 0;
+    for (int64_t i = 0; i < n; i++) {
+        both |= ~(a[i] | b[i]);
+    }
+    return both >= 0;
+}
+
+static void ggml_compute_forward_expert_stacks(
+        const struct ggml_compute_params * params,
+              struct ggml_tensor * lo,
+        const struct ggml_tensor * hi) {
+
+    // the slots that both products skip
+    const int32_t * a = (const int32_t *) lo->src[2]->data;
+    const int32_t * b = (const int32_t *) hi->src[2]->data;
+    const int64_t   n = ggml_nelements(lo->src[2]);
+
+    for (int64_t i = params->ith*n/params->nth; i < (params->ith + 1)*n/params->nth; i++) {
+        if (a[i] < 0 && b[i] < 0) {
+            memset((char *) lo->data + i*lo->nb[1], 0, lo->ne[0]*sizeof(float));
+        }
+    }
+
+    struct ggml_compute_params p = *params;
+    p.keep_skipped = true;
+    ggml_compute_forward(&p, lo);
+    ggml_barrier(params->threadpool);
+
+    struct ggml_tensor dst = *hi;
+    dst.data = lo->data;
+    ggml_compute_forward(&p, &dst);
+}
 
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
+// fork: whether the two stacks of a layer's experts are fused, set there too. On Arm that is not faster (Neoverse N2)
+static bool ggml_cpu_fuse_experts = true;
 
 static int ggml_cpu_try_fuse_ops(
         const struct ggml_cgraph * cgraph,
         const int node_n,
-        const struct ggml_compute_params * params,
+              struct ggml_compute_params * params,
         const struct ggml_cplan * cplan) {
 
     if (ggml_cpu_disable_fusion || cplan->use_ref) {
@@ -3444,6 +3574,20 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
+    if (node->op == GGML_OP_MUL_MAT_ID) {
+        // fork: the experts of a layer in one step, where the traits of their weights say so
+        const int n_fused = ggml_cpu_extra_fused_compute(params, cgraph, node_n, ggml_compute_forward);
+        if (n_fused > 0) {
+            return n_fused;
+        }
+
+        // fork: MUL_MAT_ID + MUL_MAT_ID + ADD fusion
+        if (ggml_cpu_fuse_experts && ggml_cpu_can_fuse_expert_stacks(cgraph, node_n)) {
+            ggml_compute_forward_expert_stacks(params, node, cgraph->nodes[node_n + 1]);
+            return 2;
+        }
+    }
+
     return 0;
 }
 
@@ -3467,6 +3611,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         /*.wdata      =*/ cplan->work_data,
         /*.threadpool =*/ tp,
         /*.use_ref    =*/ cplan->use_ref,
+        /*.keep_skipped =*/ false,
     };
 
 #ifdef GGML_USE_OPENMP
@@ -4284,6 +4429,17 @@ void ggml_cpu_init(void) {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
         }
+#if defined(__aarch64__) || defined(_M_ARM64)
+        {
+            const char * env = getenv("GGML_CPU_FUSE_EXPERTS"); // fork
+#if defined(__APPLE__)
+            // fork: two stacks at a time are faster on Apple's cores, not on Neoverse
+            ggml_cpu_fuse_experts = (env == NULL || atoi(env) == 1);
+#else
+            ggml_cpu_fuse_experts = (env != NULL && atoi(env) == 1);
+#endif
+        }
+#endif
 
         is_first_call = false;
     }
