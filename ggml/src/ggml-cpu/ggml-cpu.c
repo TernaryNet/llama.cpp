@@ -574,6 +574,12 @@ struct ggml_threadpool {
     enum ggml_status ec;
 };
 
+// for experts-tier.h
+const struct ggml_cgraph * ggml_threadpool_graph(const struct ggml_threadpool * tp);
+const struct ggml_cgraph * ggml_threadpool_graph(const struct ggml_threadpool * tp) {
+    return tp->cgraph;
+}
+
 // Per-thread state
 struct ggml_compute_state {
 #ifndef GGML_USE_OPENMP

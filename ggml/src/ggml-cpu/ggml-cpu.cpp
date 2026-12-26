@@ -2,6 +2,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cpu.h"
 #include "repack.h"
+#include "repack-fork.h"
 #include "traits.h"
 #include "ggml-impl.h"
 #include "amx/amx.h"
@@ -769,6 +770,12 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_backend_cpu_set_use_ref") == 0) {
         return (void *)ggml_backend_cpu_set_use_ref;
+    }
+    if (strcmp(name, "ggml_backend_cpu_experts_place") == 0) {
+        return (void *)ggml_repack_fork_experts_place;
+    }
+    if (strcmp(name, "ggml_backend_cpu_experts_read") == 0) {
+        return (void *)ggml_repack_fork_experts_read;
     }
 
     // threadpool - TODO:  move to ggml-base

@@ -42,6 +42,8 @@ struct llama_memory_buffer {
 
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
+struct moe_cache_reader;
+
 struct llama_context {
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
@@ -432,6 +434,25 @@ private:
     };
 
     copy_experts_info copy_experts;
+
+    // an experiment: the experts of large batches are read from the model files with direct I/O, see llama-experts-reader.h
+    struct expert_product {
+        const ggml_tensor * node;
+        const ggml_tensor * w;
+        const ggml_tensor * ids;
+        int i_node;
+        int i_ids; // the node that computes the ids, -1 if there is none
+    };
+
+    std::vector<expert_product> expert_products; // of the current graph
+    int64_t experts_min_tokens = 0; // experts that are in a file only (experts tier): a device computes them for batches from this size on, 0: never
+    struct experts_reader_deleter { void operator()(moe_cache_reader * reader) const; };
+    std::unique_ptr<moe_cache_reader, experts_reader_deleter> experts_reader;
+
+    static bool sched_source_experts(const ggml_tensor * weight, const ggml_tensor * op, void * user_data);
+    void find_expert_products(ggml_cgraph * gf);
+    void announce_experts(ggml_backend_t backend, const ggml_tensor * node);
+    void guess_experts(ggml_backend_t backend, const ggml_tensor * node);
 
     // graph reallocations during inference where the backend assignments did not change, split by whether the
     // graph size is the same as the previously scheduled one (unexpected) or different

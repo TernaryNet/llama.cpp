@@ -1247,6 +1247,12 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur) const;
 
+    // the routed ids mapped by one tier map (see moe_tier_ids_cache); ids_flat: the ids in one row, kept by the caller for the next map
+    ggml_tensor * build_tier_ids(
+              ggml_tensor *  map,
+              ggml_tensor *  ids,
+              ggml_tensor ** ids_flat) const;
+
     // do mat_mul_id, while optionally apply lora and the weight scale
     // if slots is set, the experts are selected by slots instead of ids, from the MoE cache if cached (see llama_moe_cache::build_lookup)
     ggml_tensor * build_lora_mm_id(

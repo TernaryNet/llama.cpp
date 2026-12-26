@@ -19,6 +19,11 @@
 #include "repack.h"
 #include "repack-fork.h"
 
+#if defined(__linux__)
+#include <cstdlib>
+#include <sys/mman.h>
+#endif
+
 #if defined(__GNUC__)
 #pragma GCC diagnostic ignored "-Woverlength-strings"
 #endif
@@ -5190,7 +5195,22 @@ static const char * ggml_backend_cpu_repack_buffer_type_get_name(ggml_backend_bu
 }
 
 static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
-    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+    ggml_backend_buffer_t buffer = nullptr;
+#if defined(__linux__)
+    // fork: an experiment (experts-tier.h): most of this buffer is never written, since the experts are read when they are needed.
+    // Linux refuses a block larger than the memory and the swap space together, unless it is asked for without a reserve.
+    if (getenv("GGML_EXPERTS_TIER_MIB") && atoll(getenv("GGML_EXPERTS_TIER_MIB")) > 0) {
+        void * p = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (p == MAP_FAILED) {
+            GGML_LOG_ERROR("%s: no addresses for %.1f GiB\n", __func__, size/1073741824.0);
+            return nullptr;
+        }
+        buffer = ggml_backend_cpu_buffer_from_ptr(p, size); // never given back
+    } else
+#endif
+    {
+        buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+    }
 
     if (buffer == nullptr) {
         return nullptr;
