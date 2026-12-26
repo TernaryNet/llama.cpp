@@ -20,7 +20,7 @@
 //                    k: 4r + j (AVX-512 builds) or the AVX2 row-half byte lane of row r (AVX2 builds)
 //   Pair j (5 bits) is the fraction byte P << 3 of weights 32c + 24 + j (digit 0) and 32c + 28 + j (digit 1).
 // P5_2 is P5_1 with two scales, of weights 0..63 and 64..127 (64 scale bytes, as T3_3's). P5_4 and T3_7 are repacked as
-// P5_2 and T3_3 (see is_640).
+// P5_2 and T3_3 (see t3_7_sub).
 // A group is 16 times the bytes of a row and every row keeps its scale and codes, so the tensor keeps its size and
 // strides (an expert of a 3-d tensor starts where it did); but for U27_1, P5_4 and T3_7, which grow (is_grown).
 //
@@ -442,10 +442,6 @@ static void repack_u5_row(uint8_t * pd, int r, const uint8_t codes[128]) {
 // P5_4 and T3_7 have blocks of 640 weights. Sub-block s of a row (chunks 4j .. 4j + 3 of block s / 5, j = s % 5, scales d[2j],
 // d[2j + 1]) is first written out as a block of P5_2 or T3_3 with the same codes and scales, and the row is repacked as one of
 // those types. It gets a little longer: 42 bytes a 128 weights against 41.6, 30 against 29.6
-static bool is_640(ggml_type type) {
-    return type == GGML_TYPE_P5_4 || type == GGML_TYPE_T3_7;
-}
-
 static void t3_7_sub(const uint8_t * row, int64_t s, block_t3_3 & o) {
     const block_t3_7 * b = (const block_t3_7 *) (row + (s/5)*sizeof(block_t3_7));
     const int j = (int) (s % 5);
