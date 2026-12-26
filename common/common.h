@@ -1293,7 +1293,9 @@ const char * const LLM_KV_SPLIT_TENSORS_COUNT = "split.tensors.count";
 // FFN offload utils
 //
 
-const char * const LLM_FFN_EXPS_REGEX = "\\.ffn_(up|down|gate|gate_up)_(ch|)exps";
+// with the maps of experts in two stacks (ffn_gu_map_lo, ffn_down_map_hi, ...): the rows of the experts are looked up in them before
+// each product, so they lie where the experts lie, or the graph is cut at every lookup
+const char * const LLM_FFN_EXPS_REGEX = "\\.ffn_(up|down|gate|gate_up|gu)_((ch|)exps|map)";
 
 const char * const LLM_FFN_DENSE_REGEX = "\\.ffn_(up|down|gate)\\.";
 

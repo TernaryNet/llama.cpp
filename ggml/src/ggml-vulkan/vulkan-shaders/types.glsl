@@ -1127,4 +1127,7 @@ float ue4m3_to_fp32(uint8_t x) {
 
 #endif
 
+// fork: this fork's block types
+#include "fork_types.glsl"
+
 #endif // !defined(GGML_TYPES_COMP)

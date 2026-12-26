@@ -94,6 +94,7 @@ void ggml_compute_forward_tri(const struct ggml_compute_params * params, struct 
 void ggml_compute_forward_fill(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_sleep(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_flash_attn_ext(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+size_t ggml_compute_forward_flash_attn_ext_grouped_work_size(struct ggml_tensor * dst, int nth);
 void ggml_compute_forward_flash_attn_back(
         const struct ggml_compute_params * params,
         const bool masked,

@@ -36,7 +36,8 @@
 // times d[1] (the order of the x86 vec_dot).
 // aarch64 with SME (Apple M4, Arm C1): from SME_MIN columns, one thread takes groups through the SME unit's fp32 outer
 // products (group_dot_sme: the group decoded to a panel of floats, the columns packed to blocks of 16 floats) while
-// the others take groups in the NEON digit form, from a shared counter. The SME sums are the same terms in fp32.
+// the others take groups in the NEON digit form, from a shared counter. The SME sums are the same terms in fp32. Only a
+// thread alone does so for now: see sme_takes.
 
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
@@ -593,11 +594,14 @@ struct next_rows {
 #endif
 
 // the compiler must have v in a register here: it neither loads it again at each use nor reorders a chain of additions
-// that passes through it
-#if defined(__GNUC__)
+// that passes through it. (clang does not define __GNUC__ in a build for Windows with Microsoft's headers)
+#if defined(__GNUC__) || defined(__clang__)
 #define FORK_IN_REG(v) __asm__("" : "+v"(v))
-#else
+#elif defined(_MSC_VER)
+// Microsoft's compiler has no such means
 #define FORK_IN_REG(v) (void) 0
+#else
+#error "FORK_IN_REG: this compiler needs a way to keep a vector in a register"
 #endif
 
 // The next tile's size out of left groups or columns: the most a tile takes, and the last three tiles even (at 4 a tile,
@@ -720,6 +724,23 @@ struct lines_ahead {
     static constexpr int  LINES    = (int) ((SB_BYTES + 63)/64);
     static constexpr bool IN_PARTS = LINES > 16;
 
+#if defined(_MSC_VER) && !defined(__clang__)
+    // Of a loop of fixed length that does nothing but ask, Microsoft's compiler makes ONE request. So N of them without a loop
+    template <size_t... L>
+    static FORK_INLINE void ask_l1(const char * p, std::index_sequence<L...>) { (_mm_prefetch(p + 64*L, _MM_HINT_T0), ...); }
+    template <size_t... L>
+    static FORK_INLINE void ask_l2(const char * p, std::index_sequence<L...>) { (_mm_prefetch(p + 64*L, _MM_HINT_T1), ...); }
+
+    template <int N>
+    FORK_INLINE void lines(int64_t first) const {
+        if (p1 != nullptr) {
+            ask_l1((const char *) p1 + 64*first, std::make_index_sequence<N>{});
+        }
+        if (p2 != nullptr) {
+            ask_l2((const char *) p2 + 64*first, std::make_index_sequence<N>{});
+        }
+    }
+#else
     template <int N>
     FORK_INLINE void lines(int64_t first) const {
         // loops of a fixed length: with the bounds of a step in variables, clang's code for them cost the kernel up to a fifth of
@@ -737,6 +758,8 @@ struct lines_ahead {
             }
         }
     }
+#endif
+
     // before the first step
     FORK_INLINE void ask() const {
         if constexpr (!IN_PARTS) {
@@ -769,11 +792,25 @@ static FORK_INLINE const uint8_t * copy_of(const uint8_t * row0, size_t rsz, int
 }
 
 // The sums of a block of groups and columns are stored when the block is done, a few lines each to places that are far
-// apart. A tile (n_g groups from g, n columns) asks for its lines when it computes the block's first sub-block
+// apart. A tile (n_g groups from g, n columns) asks for its lines with sub-block outs_at of the block.
+// AVX-512: with the last one, and for writing. Asked for to be read, the lines cost time where several threads write a few
+// lines each of the same rows. (Every CPU with AVX-512 has PREFETCHW, but not every build's flags have it.)
+#if defined(GGML_FORK_REPACK_512)
+static FORK_INLINE int64_t outs_at(int64_t nsub) { return nsub - 1; }
+#else
+static FORK_INLINE int64_t outs_at(int64_t /* nsub */) { return 0; }
+#endif
 static FORK_INLINE void fetch_outs(float * const * out, int64_t g, int n_g, int n) {
     for (int j = 0; j < n; j++) {
         for (int i = 0; i < n_g; i++) {
-            _mm_prefetch((const char *) (out[j] + (g + i)*ROWS), _MM_HINT_T0);
+            const float * line = out[j] + (g + i)*ROWS;
+#if defined(GGML_FORK_REPACK_512) && defined(_MSC_VER) && !defined(__clang__)
+            _m_prefetchw(line);
+#elif defined(GGML_FORK_REPACK_512)
+            __asm__ volatile("prefetchw %0" : : "m" (*line));
+#else
+            _mm_prefetch((const char *) line, _MM_HINT_T0);
+#endif
         }
     }
 }
@@ -1252,7 +1289,7 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                         } else {
                             fn[n - 1](W, act + j, s, 0, 4, D[1], o);
                         }
-                        if (s == 0) {
+                        if (s == outs_at(nsub)) {
                             fetch_outs(out + j, g, n_g, n);
                         }
                         j += n;
@@ -1281,14 +1318,20 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
 
 // The tiles are compiled into their caller. As functions of their own they cost 5 to 6 % of a 512-token product on
 // Neoverse N2 with GCC 13.3 and 15.2 (clang 21.1 inlines them by itself).
-#if defined(__GNUC__)
+// FORK_NEON_ASM: the assembly below can be used. (clang does not define __GNUC__ in a build for Windows with Microsoft's headers)
+#if defined(__GNUC__) || defined(__clang__)
 #define FORK_INLINE   __attribute__((always_inline))
 #define FORK_NOINLINE __attribute__((noinline))
 #define FORK_TILE_FN  static inline FORK_INLINE
-#else
+#define FORK_NEON_ASM 1
+#elif defined(_MSC_VER)
+// Microsoft's compiler has neither
 #define FORK_INLINE
 #define FORK_NOINLINE
 #define FORK_TILE_FN  static inline
+#define FORK_NEON_ASM 0
+#else
+#error "FORK_NEON_ASM: say whether this compiler takes the assembly below"
 #endif
 
 // 1: the processor renames a copy of a vector register, so a copy costs no operation (Apple's cores). The one-column
@@ -1338,7 +1381,7 @@ static inline float32x4_t sum_f32(int32x4_t t) {
 // compiled pair tile had 9 to 10 of them a pair of chunks, a sixth of its operations). A load takes no vector unit.
 template <typename T>
 static inline const T * own_load(const T * p) {
-#if defined(__GNUC__)
+#if FORK_NEON_ASM
     __asm__ volatile("" : "+r"(p));
 #endif
     return p;
@@ -1478,7 +1521,7 @@ static inline uint8x16_t mul_u8() {
 // the place of three, and it works on the NEON registers: they are the low 16 bytes of the SVE registers, of whatever
 // length. GCC 13 has no way to write a NEON operand as an SVE register, so the instruction goes in as its code, umulh
 // z<0>.b, z<1>.b, z<2>.b, the operands' numbers by symbols for v0 .. v31.
-#if defined(__ARM_FEATURE_SVE2) && defined(__GNUC__) && !defined(FORK_NEON_NO_MUL_HIGH)
+#if defined(__ARM_FEATURE_SVE2) && FORK_NEON_ASM && !defined(FORK_NEON_NO_MUL_HIGH)
 static constexpr bool MUL_HIGH = true;
 static inline uint8x16_t mul_high(uint8x16_t x, uint8x16_t m) {
     uint8x16_t hi;
@@ -1535,7 +1578,7 @@ typedef uint8x16_t pair_codes[4][4][8];
 // pairs 6). Written out, because clang 21 makes other instructions of the zips and their stores; those are the better
 // ones on Apple's cores, whose stores have units of their own.
 static inline void store_two(uint8x16_t * p, uint8x16_t a, uint8x16_t b) {
-#if defined(__GNUC__) && !defined(__APPLE__)
+#if FORK_NEON_ASM && !defined(__APPLE__)
     __asm__("stp %q2, %q3, [%1]" : "=m"(*(uint8x16_t (*)[2]) p) : "r"(p), "w"(a), "w"(b));
 #else
     p[0] = a;
@@ -2683,6 +2726,12 @@ static bool sme_ok() {
     static const bool ok = sme_vector_words() == 16;
     return ok;
 }
+// one thread alone takes the SME path. Several leave it: the share above is from before the digit form's present tiles, so the first
+// thread is the last to finish. Measured on an Apple M4 with these kernels and later ones, a prompt of 512 tokens with a model whose
+// experts get about 16 columns each: 129 tokens a second with 4 threads and the SME path, 146 without; 105 and 175 with 10
+static bool sme_takes(int nth) {
+    return nth == 1 && sme_ok();
+}
 
 // weight t of a chunk in the digit form's order (lane t of act_vecs's y0, y1) as 4 column floats a vector, 4 columns
 // at a time: A[(b*K + t)*16 + j % 16] for the columns of block b; columns nc .. of the last block are zero. Columns
@@ -3092,6 +3141,18 @@ static constexpr int max_digits(int nparts) {
     return nparts == U5 ? 31 : 2*code_offset(nparts);
 }
 
+#if !defined(__AVXVNNI__)
+// Whether the 16-bit sums are held in registers by FORK_IN_REG. With one column, or one product a sum, clang needs the registers
+// for other things: held there, one column of U27_1 took 1.1 to 1.2 times as long on Zen 3 and Zen 4 (build for Windows)
+static constexpr bool pins_sums(int nt, int g) {
+#if defined(__clang__)
+    return nt > 1 && g > 1;
+#else
+    return nt >= 1 && g >= 1;
+#endif
+}
+#endif
+
 // fsum[j][h] += (the sum over a chunk's 32 weights of code times activation) * d8, for the code vectors Wc of the chunk
 // and NT columns' activations a[j][c]. G: the products of a 16-bit sum (depth16)
 template <int NT, int G>
@@ -3127,8 +3188,10 @@ static FORK_INLINE void chunk_dot2(const __m256i Wc[8][2], const act_chunk * con
                 s16[j][0] = q == q0 ? p0 : _mm256_add_epi16(s16[j][0], p0);
                 s16[j][1] = q == q0 ? p1 : _mm256_add_epi16(s16[j][1], p1);
                 // added in this order: GCC would widen the chain and spill the products
-                FORK_IN_REG(s16[j][0]);
-                FORK_IN_REG(s16[j][1]);
+                if constexpr (pins_sums(NT, G)) {
+                    FORK_IN_REG(s16[j][0]);
+                    FORK_IN_REG(s16[j][1]);
+                }
             }
         }
         FORK_UNROLL
@@ -3298,7 +3361,7 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                         } else {
                             fn[n - 1](W, act + j, s, 0, 4, D[1], o);
                         }
-                        if (s == 0) {
+                        if (s == outs_at(nsub)) {
                             fetch_outs(out + j, g, 1, n);
                         }
                         j += n;
@@ -4152,6 +4215,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
             case GGML_OP_MUL_MAT:
                 size = act;
 #if defined(GGML_FORK_REPACK_SME)
+                // (whatever the plan's threads: the product may get fewer of them)
                 if (!PLAIN && src1->ne[1] >= SME_MIN && sme_ok()) {
                     size += sme_cols_floats(src1->ne[1], src1->ne[0])*src1->ne[2]*sizeof(float) + 64;
                 }
@@ -4317,7 +4381,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
 
         act_chunk * act = convert_src1(params, src1, [](int64_t) { return true; });
 #if defined(GGML_FORK_REPACK_SME)
-        if (!PLAIN && ne11 >= SME_MIN && sme_ok()) {
+        if (!PLAIN && ne11 >= SME_MIN && sme_takes(params->nth)) {
             forward_mul_mat_sme(params, op, act);
             return;
         }
@@ -4346,7 +4410,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                 outs[j]  = (float *) ((char *) dst->data + (part.c0 + j)*nb1 + i12*nb2) + g0*ROWS;
             }
             if (g0 < gw) {
-                groups_dot((int) nc, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data(), nullptr, asks_ahead(gbytes/nsub, nc), scratch);
+                groups_dot((int) nc, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data(), nullptr, asks_ahead(gbytes/nsub, ne11), scratch);
             }
             if (gw < g1) {
                 const int64_t rem = group_outs(dst, i12, gw, outs, tail, part.c0);
@@ -4435,7 +4499,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                 small.push_back((int32_t) e);
             }
         }
-        if (!PLAIN && !big.empty() && sme_ok()) {
+        if (!PLAIN && !big.empty() && sme_takes(params->nth)) {
             const int     nth   = params->nth;
             const int64_t nbig  = (int64_t) big.size()*ngroup;
             const int64_t nt    = nbig + (int64_t) small.size()*ngroup;
