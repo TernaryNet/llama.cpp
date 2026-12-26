@@ -39,6 +39,10 @@
 // through the vector functions (ggml_vec_dot_f32, ggml_vec_mad_f32, ...) one row at a time. The two must agree in
 // the order of their additions: a case padded with one zero element per row and column takes the other path and
 // has to give the same bits.
+// Heads that forget quickly (gates of -A*softplus(x) with an A of up to 16, as models have them) multiply the state by
+// 1e-30 to 1e-45. Their outputs have to be those of the double reference and the same at every thread count and token
+// by token, also over 300 tokens from a state of zeros. In x86-64 builds denormal numbers have to count as zero there, in
+// every thread, and every thread has to have its floating-point control word back in the next operation.
 // A node may take its tokens through the state in blocks (several tokens through a few rows at a time). The same
 // tokens run one node at a time, each from the state the one before returned, must give the bits of the single
 // node: token counts below, at and above the block size and its multiples, with and without a gate per channel,
@@ -72,6 +76,10 @@
 #include <random>
 #include <string>
 #include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 
 static int n_fail = 0;
 static int n_pass = 0;
@@ -644,7 +652,18 @@ static std::vector<double> gdn_reference(const gdn_case & c) {
     return out;
 }
 
-static std::vector<float> gdn_run(const gdn_case & c, int nth) {
+// the control word of the thread's float operations, without the flags that any of them may set
+static unsigned int control_word() {
+#if defined(__x86_64__) || defined(_M_X64)
+    return _mm_getcsr() & 0xffc0;
+#else
+    return 0;
+#endif
+}
+static const unsigned int CONTROL_WORD = control_word();  // as the program found it
+
+// words: the control word of every thread in an operation behind the node
+static std::vector<float> gdn_run(const gdn_case & c, int nth, std::vector<unsigned int> * words = nullptr) {
     size_t n = c.q.size() + c.k.size() + c.v.size() + c.g.size() + c.beta.size() + 3*c.state.size() + c.pk.size() + c.pv.size() + c.pgb.size();
     graph g(8*n);
     ggml_tensor * q  = g.tensor(c.q, c.S, c.Hk, c.T, c.B);
@@ -677,6 +696,12 @@ static std::vector<float> gdn_run(const gdn_case & c, int nth) {
 #endif
     } else {
         out = ggml_gated_delta_net_ext(g.ctx, q, k, v, gt, bt, st, nullptr, nullptr, nullptr, nullptr, false);
+    }
+    if (words != nullptr) {
+        words->assign(nth, ~0u);
+        out = ggml_map_custom1_inplace(g.ctx, out, [](ggml_tensor *, const ggml_tensor *, int ith, int, void * data) {
+            (*(std::vector<unsigned int> *) data)[ith] = control_word();
+        }, GGML_N_TASKS_MAX, words);
     }
     // with fewer tokens than snapshots the older snapshots are not written
     return g.run(out, nth, c.K > 1);
@@ -936,6 +961,77 @@ static void test_gdn_token_by_token(int64_t S, int64_t Hk, int64_t Hv, int64_t T
         }
         memcpy(want.data() + S*Hv*B, state.data(), n_state*sizeof(float));
         check(same_bits(gdn_run(r, 3), want), gdn_name(c, "token by token, bits of a replay of all but the last"));
+    }
+}
+
+// heads that forget quickly
+static void test_gdn_forgetful(int64_t S, int64_t Hk, int64_t Hv, int64_t T, int64_t B, bool kda, bool from_zero) {
+    gdn_case c = gdn_make(S, Hk, Hv, T, B, kda, 0, false, false);
+    case_begin(gdn_name(c, from_zero ? "forgetful from zero" : "forgetful"));
+    if (from_zero) {
+        std::fill(c.state.begin(), c.state.end(), 0.0f);
+    }
+    const int64_t G = c.g0();
+    for (size_t e = 0; e < c.g.size(); e++) {
+        const float A = 1.0f + 15.0f*(float) (e/G % Hv)/(float) std::max((int64_t) 1, Hv - 1);
+        c.g[e] = -A*log1pf(expf(1.0f + 2.0f*rand_bell()));
+    }
+
+    const std::vector<float>  out = gdn_run(c, 1);
+    const std::vector<double> ref = gdn_reference(c);
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < ref.size(); i++) {
+        num += (out[i] - ref[i])*(out[i] - ref[i]);
+        den += ref[i]*ref[i];
+    }
+    check(num/den < 1e-9, gdn_name(c, "forgetful, NMSE against the double reference"));
+
+    for (int nth : THREADS) {
+        check(same_bits(gdn_run(c, nth), out), gdn_name(c, "forgetful, bits against one thread") + " threads=" + std::to_string(nth));
+    }
+
+    // the last token from the state of the others
+    const std::vector<float> a = gdn_run(gdn_slice(c, 0, T - 1, c.state), 3);
+    const std::vector<float> b = gdn_run(gdn_slice(c, T - 1, T, std::vector<float>(a.begin() + S*Hv*(T - 1)*B, a.end())), 2);
+    check(same_bits(std::vector<float>(b.begin() + S*Hv*B, b.end()), std::vector<float>(out.begin() + S*Hv*T*B, out.end())), gdn_name(c, "forgetful, bits of the last token by itself"));
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+// denormal numbers as operands and as results count as zero
+static void test_gdn_denormal(int64_t S, int64_t T, bool kda) {
+    const int64_t Hv   = 4;
+    const float   tiny = std::numeric_limits<float>::min()/8;
+    const auto fill = [](std::vector<float> & v, float x) { std::fill(v.begin(), v.end(), x); };
+    gdn_case c = gdn_make(S, 2, Hv, T, 1, kda, 0, false, false);
+    case_begin(gdn_name(c, "denormal"));
+
+    for (int form = 0; form < 4; form++) {
+        const char * what[] = { "a denormal state", "a state that becomes denormal", "a denormal query", "a denormal addition to a state of zeros" };
+        fill(c.q,     form == 2 ? tiny : 1.0f);
+        fill(c.k,     form == 3 ? 1e-20f : 0.0f);
+        fill(c.v,     form == 3 ? 1e-19f : 0.0f);
+        fill(c.g,     form == 1 ? -20.0f/(float) T : 0.0f);
+        fill(c.state, form == 0 ? tiny : form == 1 ? 1e-30f : form == 2 ? 1e5f : 0.0f);
+        for (int nth : { 1, 3 }) {
+            const std::vector<float> out = gdn_run(c, nth);
+            // the outputs with a denormal query, else the new state
+            const auto from = out.begin() + (form == 2 ? 0 : S*Hv*T);
+            const auto to   = form == 2 ? out.begin() + S*Hv*T : out.end();
+            check(std::all_of(from, to, [](float x) { return x == 0.0f; }), gdn_name(c, "denormal, ") + what[form] + " threads=" + std::to_string(nth));
+        }
+    }
+}
+#endif
+
+// every thread has the control word that the program started with, in the operation behind the node and after the graph
+static void test_gdn_control_word(int64_t T) {
+    const gdn_case c = gdn_make(64, 2, 4, T, 1, false, 0, false, false);
+    case_begin(gdn_name(c, "control word"));
+    for (int nth : THREADS) {
+        std::vector<unsigned int> words;
+        gdn_run(c, nth, &words);
+        check(std::all_of(words.begin(), words.end(), [](unsigned int w) { return w == CONTROL_WORD; }), gdn_name(c, "control word behind the node") + " threads=" + std::to_string(nth));
+        check(control_word() == CONTROL_WORD, gdn_name(c, "control word after the graph") + " threads=" + std::to_string(nth));
     }
 }
 
@@ -1283,6 +1379,26 @@ int main(int argc, char ** argv) {
         test_gdn_padded(64,  2, 4, 3, 2, kda);
         test_gdn_padded(256, 1, 2, 2, 1, kda);
     }
+
+    // (the cases below keep their random values)
+    const std::mt19937 rng_below = rng;
+    test_gdn_control_word(1);
+    test_gdn_control_word(9);
+    for (bool kda : { false, true }) {
+        test_gdn_forgetful(128, 4, 8,  35, 1, kda, false);
+        test_gdn_forgetful( 64, 2, 6,   9, 2, kda, false);
+        test_gdn_forgetful(100, 1, 3,   6, 1, kda, false);
+        test_gdn_forgetful( 64, 4, 8, 300, 1, kda, true);
+    }
+#if defined(__x86_64__) || defined(_M_X64)
+    for (bool kda : { false, true }) {
+        for (int64_t T : { 1, 9, 300 }) {
+            test_gdn_denormal(64, T, kda);
+            test_gdn_denormal(20, T, kda);
+        }
+    }
+#endif
+    rng = rng_below;
 
     // (after every other case: the cases above keep their random values, and their hashes, from build to build)
     //              D  H Hkv   N  NKV B  f16    mask softcap
