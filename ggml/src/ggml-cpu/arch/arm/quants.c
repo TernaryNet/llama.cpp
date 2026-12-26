@@ -4550,7 +4550,7 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
 #endif
 }
 
-// Fork block types (T3_3, P5_2, U27_1) x Q8_0, NEON dotprod.
+// Fork block types (T3_2, T3_3, P5_1, P5_2, U27_1, U81_1) x Q8_0, NEON dotprod.
 //
 // Trits: T3_3 and U27_1 are built from 128-weight parts of 24 five-trit bytes qs and 2 four-trit bytes qh (see
 // ggml-common.h): weight 32c + 4i + l of chunk c is qs[4c+l] digit i (i <= 4), qs[16+2c] / qs[17+2c] digit l (weights
@@ -4561,7 +4561,7 @@ void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
 // 256 * sum (d - 1) y = 3 A - B exactly in every lane. A code 3^(P-1) a + ... + z - (3^P - 1)/2 is
 // sum 3^(P-1-p) (d_p - 1): the chains of the parts go in by Horner.
 //
-// Five-level digits: P5_2's code bytes are P5_1's. Digit n of a fraction byte f (a code byte & 0xFE, or a pair byte
+// Five-level digits: P5_1's and P5_2's code bytes. Digit n of a fraction byte f (a code byte & 0xFE, or a pair byte
 // P << 3) is (5 x_n) >> 8 with x_n = 5^n f mod 256, so 256 (d_n - 2) = 5 (x_n - 128) - (x_{n+1} - 128) the same way,
 // and 256 * sum (d - 2) y = 5 A - B.
 #if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
@@ -4750,6 +4750,147 @@ static inline float32x4_t fork_dw2(const ggml_half * GGML_RESTRICT d) {
 }
 
 #endif // __aarch64__ && __ARM_FEATURE_DOTPROD
+
+void ggml_vec_dot_t3_3_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_T3_3 == 0);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    const block_t3_3 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_T3_3;
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (int i = 0; i < nb; i++) {
+        const uint8x16x2_t t = fork_part_tbl(x[i].qs, x[i].qh);
+        const block_q8_0 * GGML_RESTRICT yi = y + 4*i;
+        acc = fork_sub_acc(acc, fork_sub_sumi(&t, 1, yi), yi, fork_dw2(x[i].d));
+    }
+    *s = vaddvq_f32(acc);
+#else
+    ggml_vec_dot_t3_3_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_p5_1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_P5_1 == 0);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    const block_p5_1 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_P5_1;
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (int i = 0; i < nb; i++) {
+        const block_q8_0 * GGML_RESTRICT yi = y + 4*i;
+        acc = fork_sub_acc(acc, fork_p5_sumi(fork_p5_tbl(x[i].qs), yi), yi, vdupq_n_f32(GGML_CPU_FP16_TO_FP32(x[i].d) * (1.0f/256.0f)));
+    }
+    *s = vaddvq_f32(acc);
+#else
+    ggml_vec_dot_p5_1_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_u27_1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_U27_1 == 0);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    const block_u27_1 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_U27_1;
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (int i = 0; i < nb; i++) {
+        const uint8x16x2_t t[3] = { fork_part_tbl(x[i].qsa, x[i].qha), fork_part_tbl(x[i].qsb, x[i].qhb), fork_part_tbl(x[i].qsc, x[i].qhc) };
+        const block_q8_0 * GGML_RESTRICT yi = y + 4*i;
+        acc = fork_sub_acc(acc, fork_sub_sumi(t, 3, yi), yi, vdupq_n_f32(GGML_CPU_FP16_TO_FP32(x[i].d) * (1.0f/256.0f)));
+    }
+    *s = vaddvq_f32(acc);
+#else
+    ggml_vec_dot_u27_1_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_u81_1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_U81_1 == 0);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    const block_u81_1 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_U81_1;
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (int i = 0; i < nb; i++) {
+        // parts a, b, c, e: code 27 a + 9 b + 3 c + e, Horner's rule over the parts in fork_sub_sumi
+        const uint8x16x2_t t[4] = { fork_part_tbl(x[i].qsa, x[i].qha), fork_part_tbl(x[i].qsb, x[i].qhb),
+                                    fork_part_tbl(x[i].qsc, x[i].qhc), fork_part_tbl(x[i].qse, x[i].qhe) };
+        const block_q8_0 * GGML_RESTRICT yi = y + 4*i;
+        acc = fork_sub_acc(acc, fork_sub_sumi(t, 4, yi), yi, vdupq_n_f32(GGML_CPU_FP16_TO_FP32(x[i].d) * (1.0f/256.0f)));
+    }
+    *s = vaddvq_f32(acc);
+#else
+    ggml_vec_dot_u81_1_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_t3_2_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_T3_2 == 0);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    const block_t3_2 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_T3_2;
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (int i = 0; i < nb; i++) {
+        // four 128-weight sub-blocks, each a T3_1 part with its grid scale
+        for (int j = 0; j < 4; j++) {
+            const uint8x16x2_t t = fork_part_tbl(x[i].qs[j], x[i].qh[j]);
+            const block_q8_0 * GGML_RESTRICT yj = y + 16*i + 4*j;
+            acc = fork_sub_acc(acc, fork_sub_sumi(&t, 1, yj), yj, vdupq_n_f32(ggml_cpu_t3_2_grid[x[i].k[j]] * (1.0f/256.0f)));
+        }
+    }
+    *s = vaddvq_f32(acc);
+#else
+    ggml_vec_dot_t3_2_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
+void ggml_vec_dot_p5_2_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    assert(n % QK_P5_2 == 0);
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    const block_p5_2 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_P5_2;
+    float32x4_t acc = vdupq_n_f32(0.0f);
+    for (int i = 0; i < nb; i++) {
+        const block_q8_0 * GGML_RESTRICT yi = y + 4*i;
+        acc = fork_sub_acc(acc, fork_p5_sumi(fork_p5_tbl(x[i].qs), yi), yi, fork_dw2(x[i].d));
+    }
+    *s = vaddvq_f32(acc);
+#else
+    ggml_vec_dot_p5_2_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
 
 // P5_4 / T3_7 (640-weight blocks), NEON dotprod: a 640-weight block is five 128-weight sub-blocks of 4 chunks, each run
 // as T3_3's / P5_2's two sdot chains (see above); sub-block j takes scales d[2j], d[2j+1].
@@ -4968,70 +5109,3 @@ void ggml_vec_dot_t3_7_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
 }
 
-void ggml_vec_dot_t3_3_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
-    assert(nrc == 1);
-    assert(n % QK_T3_3 == 0);
-#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
-    UNUSED(nrc);
-    UNUSED(bx);
-    UNUSED(by);
-    UNUSED(bs);
-    const block_t3_3 * GGML_RESTRICT x = vx;
-    const block_q8_0 * GGML_RESTRICT y = vy;
-    const int nb = n / QK_T3_3;
-    float32x4_t acc = vdupq_n_f32(0.0f);
-    for (int i = 0; i < nb; i++) {
-        const uint8x16x2_t t = fork_part_tbl(x[i].qs, x[i].qh);
-        const block_q8_0 * GGML_RESTRICT yi = y + 4*i;
-        acc = fork_sub_acc(acc, fork_sub_sumi(&t, 1, yi), yi, fork_dw2(x[i].d));
-    }
-    *s = vaddvq_f32(acc);
-#else
-    ggml_vec_dot_t3_3_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
-#endif
-}
-
-void ggml_vec_dot_p5_2_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
-    assert(nrc == 1);
-    assert(n % QK_P5_2 == 0);
-#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
-    UNUSED(nrc);
-    UNUSED(bx);
-    UNUSED(by);
-    UNUSED(bs);
-    const block_p5_2 * GGML_RESTRICT x = vx;
-    const block_q8_0 * GGML_RESTRICT y = vy;
-    const int nb = n / QK_P5_2;
-    float32x4_t acc = vdupq_n_f32(0.0f);
-    for (int i = 0; i < nb; i++) {
-        const block_q8_0 * GGML_RESTRICT yi = y + 4*i;
-        acc = fork_sub_acc(acc, fork_p5_sumi(fork_p5_tbl(x[i].qs), yi), yi, fork_dw2(x[i].d));
-    }
-    *s = vaddvq_f32(acc);
-#else
-    ggml_vec_dot_p5_2_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
-#endif
-}
-
-void ggml_vec_dot_u27_1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
-    assert(nrc == 1);
-    assert(n % QK_U27_1 == 0);
-#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
-    UNUSED(nrc);
-    UNUSED(bx);
-    UNUSED(by);
-    UNUSED(bs);
-    const block_u27_1 * GGML_RESTRICT x = vx;
-    const block_q8_0 * GGML_RESTRICT y = vy;
-    const int nb = n / QK_U27_1;
-    float32x4_t acc = vdupq_n_f32(0.0f);
-    for (int i = 0; i < nb; i++) {
-        const uint8x16x2_t t[3] = { fork_part_tbl(x[i].qsa, x[i].qha), fork_part_tbl(x[i].qsb, x[i].qhb), fork_part_tbl(x[i].qsc, x[i].qhc) };
-        const block_q8_0 * GGML_RESTRICT yi = y + 4*i;
-        acc = fork_sub_acc(acc, fork_sub_sumi(t, 3, yi), yi, vdupq_n_f32(GGML_CPU_FP16_TO_FP32(x[i].d) * (1.0f/256.0f)));
-    }
-    *s = vaddvq_f32(acc);
-#else
-    ggml_vec_dot_u27_1_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
-#endif
-}

@@ -4924,7 +4924,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 }  // namespace ggml::cpu::repack
 
 static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
-    // fork: T3_2, T3_3, U27_1, P5_2, P5_4, T3_7 (repack-fork.cpp)
+    // fork: T3_2, T3_3, T3_7, U27_1, U81_1, P5_1, P5_2, P5_4 (repack-fork.cpp)
     if (const ggml::cpu::tensor_traits * fork = ggml_repack_fork_get_traits(cur)) {
         return fork;
     }
@@ -5205,7 +5205,7 @@ static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer(gg
 }
 
 static size_t ggml_backend_cpu_repack_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const struct ggml_tensor * tensor) {
-    // fork: P5_4 / T3_7 grow in their repack (repack-fork.h)
+    // fork: a 2-D U27_1, a P5_4 and a T3_7 grow in their repack (repack-fork.h)
     return ggml_repack_fork_alloc_size(tensor);
 
     GGML_UNUSED(buft);
@@ -5224,9 +5224,10 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
         // (MUL_MAT src[3], MUL_MAT_ID src[4]) only says how b is quantized (divided by it before, the product multiplied
         // by it after), so with b quantized per block here it leaves the product as it is: the plain CPU product
         // ignores it and so does the repack, and the loader's placement probe (built without it) agrees with the op
+        // fork: MUL_MAT also on a stack of matrices of the fork's types (a weight in groups: repack-fork.h)
         if (    op->op == GGML_OP_MUL_MAT &&
                 op->src[0]->buffer &&
-                (ggml_n_dims(op->src[0]) == 2) &&
+                (ggml_n_dims(op->src[0]) == 2 || ggml_repack_fork_mul_mat_stack(op)) &&
                 op->src[0]->buffer->buft == ggml_backend_cpu_repack_buffer_type() &&
                 ggml_repack_get_optimal_repack_type(op->src[0])
                 ) {
@@ -5262,6 +5263,9 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
     ggml::cpu::tensor_traits * get_tensor_traits(const struct ggml_tensor * op) override {
         if (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) {
             if (op->src[0]->buffer && op->src[0]->buffer->buft == ggml_backend_cpu_repack_buffer_type()) {
+                // fork: a tensor here holds repacked bytes, or is a view of one: one the repack cannot serve (no traits,
+                // its op refused) must not fall through to the plain kernel, which would read them as blocks
+                GGML_ASSERT(op->src[0]->extra != nullptr && "a view of a repacked weight that the repack cannot serve");
                 return (ggml::cpu::tensor_traits *) op->src[0]->extra;
             }
         }
