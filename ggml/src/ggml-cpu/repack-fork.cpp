@@ -671,6 +671,23 @@ struct lines_ahead {
     static constexpr int  LINES    = (int) ((SB_BYTES + 63)/64);
     static constexpr bool IN_PARTS = LINES > 16;
 
+#if defined(_MSC_VER) && !defined(__clang__)
+    // Of a loop of fixed length that does nothing but ask, Microsoft's compiler makes ONE request. So N of them without a loop
+    template <size_t... L>
+    static FORK_INLINE void ask_l1(const char * p, std::index_sequence<L...>) { (_mm_prefetch(p + 64*L, _MM_HINT_T0), ...); }
+    template <size_t... L>
+    static FORK_INLINE void ask_l2(const char * p, std::index_sequence<L...>) { (_mm_prefetch(p + 64*L, _MM_HINT_T1), ...); }
+
+    template <int N>
+    FORK_INLINE void lines(int64_t first) const {
+        if (p1 != nullptr) {
+            ask_l1((const char *) p1 + 64*first, std::make_index_sequence<N>{});
+        }
+        if (p2 != nullptr) {
+            ask_l2((const char *) p2 + 64*first, std::make_index_sequence<N>{});
+        }
+    }
+#else
     template <int N>
     FORK_INLINE void lines(int64_t first) const {
         // loops of a fixed length: with the bounds of a step in variables, clang's code for them cost the kernel up to a fifth of
@@ -688,6 +705,8 @@ struct lines_ahead {
             }
         }
     }
+#endif
+
     // before the first step
     FORK_INLINE void ask() const {
         if constexpr (!IN_PARTS) {
