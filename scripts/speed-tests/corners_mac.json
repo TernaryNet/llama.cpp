@@ -7,7 +7,7 @@
   "qwen4": {
    "file": "T-Qwen4-35B-A3B-8.9GB-00001-of-00002.gguf",
    "table": null,
-   "tag": "t-qwen4-v1.1-7e92780",
+   "tag": "qwen4",
    "repo": "TernaryNet/T-Qwen4-35B-A3B-GGUF",
    "GB": 31.9
   },
@@ -21,21 +21,21 @@
   "inkling": {
    "file": "T-Inkling2-Mini.gguf",
    "table": null,
-   "tag": "inkling-v1.2-c653d2e",
+   "tag": "inkling",
    "repo": "TernaryNet/T-Inkling2-Mini-GGUF",
    "GB": 7.8
   },
   "qwen38": {
    "file": "T-Qwen3.8-Flash-Next.gguf",
    "table": "T-Qwen3.8-Flash-Next-ngram-IQ4_NL.gguf_file",
-   "tag": "cpu-port-qwen38",
+   "tag": "t-qwen3.8-v2-4fa92f1",
    "repo": "TernaryNet/T-Qwen3.8-Flash-Next-GGUF",
    "GB": 66.6
   },
   "qwen4-98": {
    "file": "T-Qwen4-35B-A3B-9.8GB-00001-of-00002.gguf",
    "table": null,
-   "tag": "t-qwen4-v1.1-7e92780",
+   "tag": "qwen4",
    "repo": "TernaryNet/T-Qwen4-35B-A3B-GGUF",
    "GB": 31.9
   }
@@ -261,19 +261,6 @@
    "args": "-m {model} --ple {table} -ngl 0 -dev none --repack 0 -t {threads} -p 128 -n 32 -r 2 -o jsonl",
    "row": {
     "kernels": "plain",
-    "experts": "ssd",
-    "ram_limit_gb": 24
-   },
-   "limit": 2400
-  },
-  {
-   "id": "m4-qwen38-processor-packed",
-   "on": "m4",
-   "model": "qwen38",
-   "tool": "llama-bench",
-   "args": "-m {model} --ple {table} -ngl 0 -dev none -t {threads} -p 128 -n 32 -r 2 -o jsonl",
-   "row": {
-    "kernels": "packed",
     "experts": "ssd",
     "ram_limit_gb": 24
    },

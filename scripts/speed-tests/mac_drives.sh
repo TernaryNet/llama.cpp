@@ -22,7 +22,7 @@ CORES=$(sysctl -n hw.perflevel0.physicalcpu)
 for m in ${MODELS:-nano qwen38 flash deepseek ${TO:+qwen4}}; do
   chars=4000; answers=4; more="--jinja --temp 1.0 --top-p 1.0"
   case $m in
-    qwen4) tag=t-qwen4-v1.1-7e92780; run="-m T-Qwen4-35B-A3B-8.9GB-00001-of-00002.gguf --ple T-Qwen4-35B-A3B-8.9GB-00002-of-00002.gguf"; answers=8; chars=16000 ;;
+    qwen4) tag=qwen4; run="-m T-Qwen4-35B-A3B-8.9GB-00001-of-00002.gguf --ple T-Qwen4-35B-A3B-8.9GB-00002-of-00002.gguf"; answers=8; chars=16000 ;;
     nano) tag=t-nemochonk-v1.0-ce0c72e; run="-m T-NemoChonk-Nano-95B-A7B-Preview.gguf"; answers=8 ;;
     qwen38) tag=t-qwen3.8-v2-4fa92f1; run="-m T-Qwen3.8-Flash-Next.gguf --ple T-Qwen3.8-Flash-Next-ngram-IQ4_NL.gguf_file"; answers=8 ;;
     flash) tag=t-nemochonk-v1.0-ce0c72e; run="-m T-NemoChonk-Flash-422B-A24B-Preview-00001-of-00003.gguf" ;;
