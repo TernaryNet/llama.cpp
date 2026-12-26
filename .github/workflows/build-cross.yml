@@ -1,0 +1,117 @@
+name: tests of the CPU backend on Windows on Arm
+
+# Builds a tree of this repository on a hosted Windows machine with an Arm processor, with the compiler and the flags of
+# the ready-made programs (cmake/arm64-windows-llvm.cmake), and runs the tests of the CPU backend there. The CI only
+# compiles this build, on an x64 machine. The second build leaves out -ffp-model=fast, to tell what comes from the
+# flags and what from the system.
+#
+# Started by hand only. The file has the name of another workflow because a workflow can be started by hand only under a
+# file name that exists on the repository's default branch; nothing here starts on a push.
+
+run-name: "Windows on Arm: ${{ inputs.title || inputs.base }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "The branch or commit to build"
+        required: true
+        default: "qwen4"
+      pulls:
+        description: "Numbers of pull requests to merge into it, separated by blanks"
+        required: false
+        default: ""
+      picks:
+        description: "Commits to take from other branches, separated by blanks"
+        required: false
+        default: ""
+      flags:
+        description: "The builds, as a JSON list: release (the flags of the ready-made programs), exact (without -ffp-model=fast)"
+        required: true
+        default: '["release", "exact"]'
+      tests:
+        description: "The test programs, separated by blanks. Empty: the tests of the CPU backend that the tree has"
+        required: false
+        default: ""
+      title:
+        description: "The run's name after 'Windows on Arm: '"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: windows-11-arm, ${{ matrix.flags }}
+    strategy:
+      fail-fast: false
+      matrix:
+        flags: ${{ fromJSON(inputs.flags) }}
+    runs-on: windows-11-arm
+    timeout-minutes: 240
+    env:
+      BASE: ${{ inputs.base }}
+      PULLS: ${{ inputs.pulls }}
+      PICKS: ${{ inputs.picks }}
+      TESTS: ${{ inputs.tests }}
+      FLAGS: ${{ matrix.flags }}
+      REPO_URL: https://github.com/${{ github.repository }}.git
+
+    steps:
+      - name: Clone the scripts
+        uses: actions/checkout@v6
+        with:
+          path: kit
+
+      - name: Clone the tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          # the inputs end up in command lines: letters, digits and a few signs only
+          for x in "$BASE" "$PULLS" "$PICKS" "$TESTS"; do
+            case "$x" in
+              *[!-A-Za-z0-9_./\ ]*)
+                echo "unexpected character in: $x"
+                exit 1
+                ;;
+            esac
+          done
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+          git clone -q --filter=blob:none --no-checkout "$REPO_URL" src
+          cd src
+          git config user.name scratch
+          git config user.email scratch@localhost
+          git fetch -q origin "$BASE"
+          git checkout -q FETCH_HEAD
+          for p in $PULLS; do
+            git fetch -q origin "pull/$p/head"
+            git merge -q --no-edit -m "with #$p" FETCH_HEAD
+          done
+          for c in $PICKS; do
+            git fetch -q origin "$c"
+            git cherry-pick FETCH_HEAD > /dev/null
+          done
+          git log --oneline -14 --first-parent
+
+      - name: The compiler of the ready-made programs
+        shell: pwsh
+        run: ./kit/bench/windows/clang.ps1
+
+      - name: Build
+        shell: pwsh
+        run: ./kit/bench/windows/build.ps1
+
+      - name: Test
+        shell: pwsh
+        run: ./kit/bench/windows/tests.ps1
+
+      - name: Upload the output
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-arm64-${{ matrix.flags }}
+          path: out
+          if-no-files-found: ignore
+          retention-days: 5
