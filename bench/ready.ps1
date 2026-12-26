@@ -1,7 +1,8 @@
 # ready.ps1 <build>: ./src (a branch with its ready pull requests merged) with MSVC's own compiler: the server and the tests, native or for a kind of processor; clang-<build>: with the clang of the releases
-param([string] $build)
+param([string] $build, [string] $only = '')
 $clang = $build -like 'clang-*'; $build = $build -replace '^clang-', ''
 $tests = 'test-fork-repack', 'test-fork-vec-dot', 'test-inkling-fuse', 'test-inkling-cpu-ops', 'test-cpu-ops-exact', 'test-cpu-fusion', 'test-mul-mat-float', 'test-cpu-conv-step', 'test-cpu-delta-net-cells', 'test-llama-archs', 'test-arg-parser', 'test-barrier', 'test-backend-ops'
+if ($only) { $tests = $only.Split(' ') }
 $tests = @($tests | Where-Object { Test-Path "src/tests/$_.cpp" })
 $on = @{ native = ''; noomp = ''; avx512 = 'SSE42 AVX AVX2 FMA F16C BMI2 AVX512 AVX512_VBMI AVX512_VNNI'; avxvnni = 'SSE42 AVX AVX2 FMA F16C BMI2 AVX_VNNI'; avx2 = 'SSE42 AVX AVX2 FMA F16C BMI2'; avx = 'SSE42 AVX'; sse42 = 'SSE42' }[$build]
 $own = $build -in 'native', 'noomp'
@@ -37,7 +38,9 @@ foreach ($t in $tests) {
     if (-not $exe) { Write-Output "$t`: not built"; $bad = 1; continue }
     $a = @(); if ($t -eq 'test-backend-ops') { $a = 'test', '-b', 'CPU', '-j', "$n" }
     $s = Get-Date
-    $o = & $exe @a 2>&1; $e = $LASTEXITCODE; if ($e -ne 0) { $bad = 1 }
+    # these two read files of the tree by their names in it
+    Push-Location $(if ($t -in 'test-chat', 'test-chat-auto-parser') { 'src' } else { '.' })
+    $o = & $exe @a 2>&1; $e = $LASTEXITCODE; Pop-Location; if ($e -ne 0) { $bad = 1 }
     Write-Output "$t`: exit $e, $([int] ((Get-Date) - $s).TotalSeconds) s, $($o | Select-Object -Last 1)"
     if ($e -ne 0) { $o | Select-String -Pattern 'FAIL|ASSERT|error' | Select-Object -First 15 | ForEach-Object { $_.Line }; $o | Select-Object -Last 4 }
 }
