@@ -59,7 +59,12 @@ foreach ($b in @($builds.Keys)) {
         $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
         cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" x64 > nul && set" | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { Set-Item "env:$($matches[1])" $matches[2] } }
     }
-    cmake @a -B $b @off > "$b.cfg.txt" 2>&1
+    foreach ($try in 1..4) {
+        cmake @a -B $b @off > "$b.cfg.txt" 2>&1
+        # the OpenMP library is downloaded here, and the server does not always answer
+        if ($LASTEXITCODE -eq 0 -or $try -eq 4 -or -not (Select-String -Path "$b.cfg.txt" -Pattern 'HTTP response code' -Quiet)) { break }
+        Write-Output "$b`: a download failed (try $try)"; Remove-Item -Recurse -Force $b; Start-Sleep 60
+    }
     if ($LASTEXITCODE -ne 0) { Write-Output "!! $b`: configure fails"; Get-Content "$b.cfg.txt" -Tail 30; continue }
     Select-String -Path "$b.cfg.txt" -Pattern 'C compiler identification|Adding CPU backend|OpenMP' | ForEach-Object { "$b`: $($_.Line)" }
     cmake --build $b --config Release -j $n --target llama-bench > "$b.build.txt" 2>&1

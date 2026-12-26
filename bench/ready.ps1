@@ -16,7 +16,12 @@ if ($clang) {
     cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" x64 > nul && set" | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { Set-Item "env:$($matches[1])" $matches[2] } }
     $g = @('-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_TOOLCHAIN_FILE=$PWD/src/cmake/x64-windows-llvm.cmake", '-DGGML_OPENMP_FETCH=ON')
 }
-cmake -S src -B build @g @f -DLLAMA_BUILD_EXAMPLES=OFF > cfg.txt 2>&1
+foreach ($try in 1..4) {
+    cmake -S src -B build @g @f -DLLAMA_BUILD_EXAMPLES=OFF > cfg.txt 2>&1
+    # the OpenMP library is downloaded here, and the server does not always answer
+    if ($LASTEXITCODE -eq 0 -or $try -eq 4 -or -not (Select-String -Path cfg.txt -Pattern 'HTTP response code' -Quiet)) { break }
+    Write-Output "a download failed (try $try)"; Remove-Item -Recurse -Force build; Start-Sleep 60
+}
 if ($LASTEXITCODE -ne 0) { Write-Output '!! configure fails'; Get-Content cfg.txt -Tail 30; exit 1 }
 Select-String -Path cfg.txt -Pattern 'C compiler identification|Adding CPU backend' | ForEach-Object { $_.Line }
 cmake --build build --config Release -j $n --target (@('llama-server') + $tests) > build.txt 2>&1
