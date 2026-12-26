@@ -81,6 +81,19 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
     }
 
     size_t nels = ggml_nelements(tensor);
+    if (getenv("FORK_METAL_SPEED") && ggml_is_quantized(tensor->type)) {
+        // any bytes do for a time
+        std::vector<uint64_t> bytes(ggml_nbytes(tensor)/8 + 1);
+        uint64_t x = 88172645463325252ull;
+        for (auto & b : bytes) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            b = x;
+        }
+        ggml_backend_tensor_set(tensor, bytes.data(), 0, ggml_nbytes(tensor));
+        return;
+    }
     std::vector<float> data(nels);
     {
         // parallel initialization
@@ -17341,6 +17354,23 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // for measurements of the Metal kernels: the packed types with 42 million weights, and experts of 2.6 million
+    if (getenv("FORK_METAL_SPEED")) {
+        for (ggml_type type_a : {GGML_TYPE_U27_1, GGML_TYPE_U81_1, GGML_TYPE_T3_2, GGML_TYPE_P5_1, GGML_TYPE_U9_1, GGML_TYPE_T3_1,
+                                 GGML_TYPE_P5_0, GGML_TYPE_T3_3, GGML_TYPE_T3_4, GGML_TYPE_U9_2, GGML_TYPE_T3_6, GGML_TYPE_U9_3,
+                                 GGML_TYPE_Q2_0, GGML_TYPE_Q4_0}) {
+            for (int64_t n : {1, 2, 4, 8, 9, 16, 32, 512}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 16384, n, 2560, {1, 1}, {1, 1}));
+            }
+            // few rows, and short ones
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,   512, 1, 2560, {1, 1}, {1, 1}));
+            for (int64_t n : {1, 32, 512}) {
+                test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 1024, n, 2560));
+            }
+        }
+        return test_cases;
+    }
 
     // MUL_MAT_ID at the Inkling-2-Mini expert shapes (128 experts, top-8; gate/up 2304 -> 1152, down 1152 -> 2304) and the
     // 200058-row head, for the row-tail fix; pattern 0 skips about 2/3 of the slots
