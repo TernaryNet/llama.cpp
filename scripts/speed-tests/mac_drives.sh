@@ -6,8 +6,9 @@
 #   FOLDER   on another drive: each model is copied there, runs from there, and its copy is deleted before the next one.
 #            The tables of T-DeepSeek stay in WORK: 111 GB of which an answer reads little
 #   MODELS   which ones, for example "nano qwen38"; the default is all four, and qwen4 for a FOLDER
+#   BUILD    release (default: the tags that the model cards name) or branch (the heads of the release branches, built if they are missing)
+#   WAYS     cpu (default: the processor alone) and metal (everything but the routed experts on the graphics part), or both: "cpu metal"
 #
-# Only the processor computes: these releases have no Metal kernels for the ternary weights of the large models.
 # Written for the bash 3.2 that macOS brings.
 set -uo pipefail
 [ $# -ge 2 ] || { echo "usage: mac_drives.sh WORK NAME [FOLDER]" >&2; exit 2; }
@@ -19,6 +20,7 @@ bad() { BAD=$((BAD + 1)); say "!! $*"; }
 caffeinate -dims -w $$ &
 [ -d trial ] || git clone -q --depth 1 -b experts-tier-trial https://github.com/TernaryNet/llama.cpp trial || { echo "no clone of the counters" >&2; exit 3; }
 CORES=$(sysctl -n hw.perflevel0.physicalcpu)
+[ ! -d tools/bin ] || export PATH=$W/tools/bin:$PATH
 for m in ${MODELS:-nano qwen38 flash deepseek ${TO:+qwen4}}; do
   chars=4000; answers=4; more="--jinja --temp 1.0 --top-p 1.0"
   case $m in
@@ -29,7 +31,16 @@ for m in ${MODELS:-nano qwen38 flash deepseek ${TO:+qwen4}}; do
     deepseek) tag=t-ds4.1-v1.1-e527761; run="-m T-DeepSeek-V4.1-Flash-1214-00001-of-00005.gguf" ;;
     *) bad "no model $m"; continue ;;
   esac
+  if [ "${BUILD:-release}" = branch ]; then
+    case $m in qwen4*) tag=qwen4 ;; nano|flash) tag=nemochonk-upstream-1 ;; qwen38) tag=qwen38 ;; deepseek) tag=deepseek ;; esac
+    if [ ! -x "bin/$tag/llama-server" ]; then
+      { [ -d "src/$tag" ] || git clone -q --depth 1 -b "$tag" https://github.com/TernaryNet/llama.cpp "src/$tag"; } &&
+        cmake -S "src/$tag" -B "src/$tag/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF > "out/logs/build_$tag.txt" 2>&1 &&
+        ninja -C "src/$tag/build" llama-bench llama-batched-bench llama-completion llama-server >> "out/logs/build_$tag.txt" 2>&1 && ln -sfn "$PWD/src/$tag/build/bin" "bin/$tag" || bad "build of $tag"
+    fi
+  fi
   [ -x "bin/$tag/llama-server" ] || { bad "$m: no program bin/$tag"; continue; }
+  say "$m with $tag at $(git -C "src/$tag" rev-parse --short=9 HEAD)"
   P=page/$m; rm -rf "$P"; mkdir -p "$P"; ln -s "$(dirname "$(cd "bin/$tag" && pwd -P)")" "$P/build"
   ok=1
   for f in "models/$m"/*.gguf*; do
@@ -43,9 +54,16 @@ for m in ${MODELS:-nano qwen38 flash deepseek ${TO:+qwen4}}; do
   done
   [ $ok = 1 ] && { sync; sleep 20; } || bad "$m: the copy failed"
   if [ $ok = 1 ]; then
-    [ "$m" = qwen4 ] && way="-ngl 999 -ot per_layer_token_embd=CPU -fa on" || way="-ngl 0 -dev none --no-repack --threads ${THREADS:-$CORES}"
-    python3 "$HERE/drive_models_mac.py" trial . "$m" "$NAME" "$answers" "$chars" "./build/bin/llama-server $run $way -c 16384 -np 1 --cache-ram 512 $more" > "out/logs/drives_${NAME}_$m.txt" 2>&1 &&
-      say "$(tail -n 1 "out/logs/drives_${NAME}_$m.txt")" || bad "$m: $(tail -n 1 "out/logs/drives_${NAME}_$m.txt")"
+    for w in ${WAYS:-cpu}; do
+      case $w-$m in
+        *-qwen4) way="-ngl 999 -ot per_layer_token_embd=CPU -fa on" ;;
+        metal-*) way="-ngl 999 -ot per_layer_token_embd=CPU -ot 'ffn_.*_(exps|map)=CPU' -fa on --no-repack --threads ${THREADS:-$CORES}" ;;
+        *) way="-ngl 0 -dev none --no-repack --threads ${THREADS:-$CORES}" ;;
+      esac
+      l=out/logs/drives_${NAME}_${m}_${w}_${BUILD:-release}.txt
+      python3 "$HERE/drive_models_mac.py" trial . "$m" "$NAME-$w-${BUILD:-release}" "$answers" "$chars" "./build/bin/llama-server $run $way -c 16384 -np 1 --cache-ram 512 $more" > "$l" 2>&1 &&
+        say "$(tail -n 1 "$l")" || bad "$m $w: $(tail -n 1 "$l")"
+    done
   fi
   [ -z "$TO" ] || rm -f "$TO"/*.gguf "$TO"/*.gguf_file
 done

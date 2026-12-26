@@ -34,7 +34,7 @@ cd .. && bash tests/scripts/speed-tests/mac_host.sh work                        
 | `drive_test.c` | the same question for Linux, macOS and Windows, by the number of readers: `drive_test FILE...` with files that are larger than the RAM together. It only reads |
 | `fork_tests_mac.sh` | builds the branches one after the other and runs their own tests: CPU kernels, operators, model graphs |
 | `mac_host.sh` | builds each release with Metal, downloads its model and runs the list below; then a short chat with and without the draft model |
-| `mac_drives.sh` | the models that are larger than the Mac's memory, with their experts on a drive, and the same from a second drive; `drive_models_mac.py` asks the questions |
+| `mac_drives.sh` | the models that are larger than the Mac's memory, with their experts on a drive, and the same from a second drive, for the release or the merged branch, with the processor alone or with Metal; `drive_models_mac.py` asks the questions |
 | `corners_mac.json` | the list: prompts, answers, long contexts, cache types, several users, the CPU alone |
 | `run_corners.py` | runs such a list and writes one JSON line for each speed |
 | `serve_test.py` | asks a running server six short questions and keeps its own timings |
