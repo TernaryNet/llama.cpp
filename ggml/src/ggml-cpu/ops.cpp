@@ -12689,9 +12689,10 @@ void ggml_compute_forward_dsv4_hc_post(
 // ggml_vec_expert_sum_f32
 
 // a product as it is, rounded: the compiler may join it with the add that follows it in a fused multiply-add
-#if defined(GGML_MADD_VEC) && defined(__GNUC__) && defined(__x86_64__)
+// (clang does not define __GNUC__ in a build for Windows with Microsoft's headers)
+#if defined(GGML_MADD_VEC) && (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
 #define GGML_F32_VEC_ROUNDED(v) __asm__("" : "+v"(v))
-#elif defined(GGML_MADD_VEC) && defined(__GNUC__) && defined(__aarch64__)
+#elif defined(GGML_MADD_VEC) && (defined(__GNUC__) || defined(__clang__)) && defined(__aarch64__)
 #define GGML_F32_VEC_ROUNDED(v) __asm__("" : "+w"(v))
 #endif
 
