@@ -47,6 +47,12 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
     const int64_t ne02 = op->src[0]->ne[2];
     const int64_t ne21 = op->src[2]->ne[1];
 
+    // for measurements: the fewest rows of src1 an expert has in the mean
+    static const char * mean_min = getenv("GGML_METAL_FORK_ID_MEAN");
+    if (mean_min && op->src[2]->ne[0]*ne21 < atoi(mean_min)*ne02) {
+        return false;
+    }
+
     return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
 }
 
