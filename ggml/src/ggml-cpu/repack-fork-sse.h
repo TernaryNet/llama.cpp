@@ -70,7 +70,7 @@ FORK_X2 fork_f256 fork256_cvtph_ps(__m128i h) {
 
 // see FORK_IN_REG in repack-fork.cpp
 FORK_X2 void fork256_in_reg(fork_i256 & v) {
-#if defined(__GNUC__)
+#if defined(__GNUC__) || defined(__clang__)
     __asm__("" : "+x"(v.lo));
     __asm__("" : "+x"(v.hi));
 #else
