@@ -1,0 +1,61 @@
+--- a/ggml/src/ggml-cpu/simd-gemm.h
++++ b/ggml/src/ggml-cpu/simd-gemm.h
+@@ -281,6 +281,17 @@
+ #endif
+ }
+ 
++// GEMM_IN_REG(v): v is loaded once and stays in its register for all products that take it. GCC tuned for Zen reads it from memory
++// for each of them. GEMM_BEFORE_NEXT(v): v is finished before the next value is loaded. clang with AVX2 loads the next one early
++// otherwise, has more values than registers, and keeps a sum in memory. (With AVX-512 clang does well alone, and badly with these.)
++#if (defined(__AVX2__) || defined(__AVX512F__)) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && !defined(__AVX512F__)))
++#define GEMM_IN_REG(v)      __asm__ volatile("" : "+v"(v))
++#define GEMM_BEFORE_NEXT(v) __asm__ volatile("" : : "v"(v))
++#else
++#define GEMM_IN_REG(v)      (void) 0
++#define GEMM_BEFORE_NEXT(v) (void) 0
++#endif
++
+ // acc[i][r] += a(i)*b(r): the smaller side stays in registers
+ template <int RM, int RN, typename FA, typename FB>
+ static inline void simd_gemm_rows_fma(GEMM_F32_VEC (& acc)[RM][RN], const FA & a, const FB & b) {
+@@ -288,28 +299,36 @@
+         GEMM_F32_VEC v[RN];
+         GEMM_UNROLL
+         for (int r = 0; r < RN; r++) {
+-            v[r] = b(r);
++            GEMM_F32_VEC y = b(r);
++            GEMM_IN_REG(y);
++            v[r] = y;
+         }
+         GEMM_UNROLL
+         for (int i = 0; i < RM; i++) {
+-            const GEMM_F32_VEC x = a(i);
++            GEMM_F32_VEC x = a(i);
++            GEMM_IN_REG(x);
+             GEMM_UNROLL
+             for (int r = 0; r < RN; r++) {
+                 acc[i][r] = GEMM_F32_VEC_FMA(acc[i][r], x, v[r]);
++                GEMM_BEFORE_NEXT(acc[i][r]);
+             }
+         }
+     } else {
+         GEMM_F32_VEC v[RM];
+         GEMM_UNROLL
+         for (int i = 0; i < RM; i++) {
+-            v[i] = a(i);
++            GEMM_F32_VEC y = a(i);
++            GEMM_IN_REG(y);
++            v[i] = y;
+         }
+         GEMM_UNROLL
+         for (int r = 0; r < RN; r++) {
+-            const GEMM_F32_VEC x = b(r);
++            GEMM_F32_VEC x = b(r);
++            GEMM_IN_REG(x);
+             GEMM_UNROLL
+             for (int i = 0; i < RM; i++) {
+                 acc[i][r] = GEMM_F32_VEC_FMA(acc[i][r], v[i], x);
++                GEMM_BEFORE_NEXT(acc[i][r]);
+             }
+         }
+     }
