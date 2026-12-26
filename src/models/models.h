@@ -3398,6 +3398,7 @@ struct llama_model_mistral_large5 : public llama_model_base {
         ggml_tensor * wres_read(ggml_tensor * streams, ggml_tensor * read_logit, ggml_tensor * norm, int il);
         ggml_tensor * wres_write(ggml_tensor * streams, ggml_tensor * update, ggml_tensor * write_logit,
                                  ggml_tensor * retain_logit);
+        void          cb_streams(ggml_tensor * streams, const char * name, int il);
         ggml_tensor * act(ggml_tensor * x);
         ggml_tensor * build_gdp(ggml_tensor * x, const llama_layer & layer, llm_graph_input_rs * inp_rs, int il);
         ggml_tensor * build_sparse(ggml_tensor * x, const llama_layer & layer, llm_graph_input_attn_kv * inp_attn,

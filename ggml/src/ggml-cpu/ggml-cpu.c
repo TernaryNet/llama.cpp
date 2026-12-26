@@ -1410,6 +1410,52 @@ static void ggml_compute_forward_mul_mat_scale(
     }
 }
 
+// F32 products with an inner dimension of 1 to 3 and few rows over many columns (Mistral Large 5's residual streams:
+// the read [3, 1], the update's gains [1, 3]): the generic path makes one dot product call a result. Here each thread
+// takes a run of columns. A result is summed from 0 in the order of k, each product fused into the sum where the
+// target has a fused multiply-add: the generic path's result where its dot product adds the elements past its SIMD
+// steps one by one and the compiler fuses them (x86, NEON); SVE and RVV sum them as vectors, the same to the rounding.
+static bool ggml_compute_forward_mul_mat_small_k(
+        const struct ggml_compute_params * params,
+              struct ggml_tensor * dst) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+
+    if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            src0->ne[0] < 1 || src0->ne[0] > 3 || src0->ne[1] > 16 ||
+            src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[2] != 1 || src1->ne[3] != 1 ||
+            src0->nb[0] != sizeof(float) || src1->nb[0] != sizeof(float) || dst->nb[0] != sizeof(float)) {
+        return false;
+    }
+
+    const int64_t K = src0->ne[0];
+    const int64_t M = src0->ne[1];
+    const int64_t N = src1->ne[1];
+
+    const int64_t per = (N + params->nth - 1)/params->nth;
+    const int64_t n0  = MIN(N, per*params->ith);
+    const int64_t n1  = MIN(N, n0 + per);
+
+    for (int64_t n = n0; n < n1; ++n) {
+        const float * y = (const float *) ((const char *) src1->data + n*src1->nb[1]);
+        float       * d = (float *)       ((char *)       dst->data  + n*dst->nb[1]);
+        for (int64_t m = 0; m < M; ++m) {
+            const float * x = (const float *) ((const char *) src0->data + m*src0->nb[1]);
+            float sum = 0.0f;
+            for (int64_t k = 0; k < K; ++k) {
+#if defined(__FMA__) || defined(__ARM_FEATURE_FMA)
+                sum = fmaf(x[k], y[k], sum);
+#else
+                sum += x[k]*y[k];
+#endif
+            }
+            d[m] = sum;
+        }
+    }
+
+    return true;
+}
+
 void ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1425,6 +1471,11 @@ void ggml_compute_forward_mul_mat(
 
     // If tiled is supported, it will execute the full op here and we return
     if (ggml_compute_forward_mul_mat_tiled(params, dst)) {
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
+
+    if (!params->use_ref && ggml_compute_forward_mul_mat_small_k(params, dst)) {
         ggml_compute_forward_mul_mat_scale(params, dst);
         return;
     }
