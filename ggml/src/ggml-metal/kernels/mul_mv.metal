@@ -3565,9 +3565,9 @@ kernel void kernel_mul_mv_u27_2_f32(
 }
 
 // mat-vec of the types that are read by rounding (see fork_v in dequantize.h). The threads take the chunks of 32 weights and the rows as in
-// kernel_mul_mv_u27_2_f32_impl: lane ix of a simdgroup the chunks ix, ix + ntx, ... of nr0 rows, for one row of src1.
+// kernel_mul_mv_u27_2_f32_impl: lane ix of a simdgroup the chunks ix, ix + ntx, ... of nr0 rows, for nr1 rows of src1 (1, 2).
 // The values of src1 are brought into the form of the layout once for all rows of weights.
-template<typename Q, int nr0, typename args_t>
+template<typename Q, int nr0, int nr1, typename args_t>
 void kernel_mul_mv_fork_f32_impl(
         args_t args,
         device const char * src0,
@@ -3600,21 +3600,27 @@ void kernel_mul_mv_fork_f32_impl(
     const short row1 = (nr0 * (irep + 1)) / nrep;
 
     const uint64_t offset0 = (first_row + row0)*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
-    const uint64_t offset1 =         r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
+    const uint64_t offset1 =   (r1*nr1)*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
+
+    // the rows of src1 of this thread; a row past the last one reads the last one again and is not written
+    const short n1 = min((int) nr1, (int) args.ne11 - r1*nr1);
 
     device const char   * x  = src0 + offset0;
     device const float4 * y4 = (device const float4 *) (src1 + offset1) + 8*ix;
+    // the second row, as far from the first in every chunk
+    const uint64_t y4d = n1 > 1 ? args.nb11/16 : 0;
 
-    float sumf[nr0] = {0.f};
+    float sumf[nr0*nr1] = {0.f};
 
     for (int ib32 = ix; ib32 < nb32; ib32 += ntx) {
-        float4 y[8];
-        FOR_UNROLL (short i = 0; i < 8; ++i) {
-            y[i] = y4[i];
+        float4 z[9*nr1];
+        FOR_UNROLL (short j = 0; j < nr1; ++j) {
+            float4 y[8];
+            FOR_UNROLL (short i = 0; i < 8; ++i) {
+                y[i] = y4[j*y4d + i];
+            }
+            Q::layout::inputs(y, z + 9*j);
         }
-
-        float4 z[9];
-        Q::layout::inputs(y, z);
 
         const int   ib = ib32/Q::chunks;
         const short c  = ib32%Q::chunks;
@@ -3627,7 +3633,10 @@ void kernel_mul_mv_fork_f32_impl(
             float4 p[9];
             fork_prefixes<Q>(xb, c, p);
 
-            sumf[row] += Q::scale(xb, c)*Q::layout::product(p, z);
+            const float d = Q::scale(xb, c);
+            FOR_UNROLL (short j = 0; j < nr1; ++j) {
+                sumf[nr1*row + j] += d*Q::layout::product(p, z + 9*j);
+            }
 
             b += args.nb01;
         }
@@ -3635,13 +3644,36 @@ void kernel_mul_mv_fork_f32_impl(
         y4 += 8*ntx;
     }
 
-    device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
+    device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)(r1*nr1)*args.ne0;
 
     for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
-        float sum_all = simd_sum(sumf[row]);
-        if (tiisg == 0) {
-            dst_f32[first_row + row] = sum_all;
+        for (short j = 0; j < n1; ++j) {
+            float sum_all = simd_sum(sumf[nr1*row + j]);
+            if (tiisg == 0) {
+                dst_f32[(uint64_t)j*args.ne0 + first_row + row] = sum_all;
+            }
         }
+    }
+}
+
+template<typename Q, int nr1, typename args_t>
+void kernel_mul_mv_fork_f32_disp_r1(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    if (FC_mul_mv_split) {
+        kernel_mul_mv_fork_f32_impl<Q, N_R0_U27_1_SPLIT, nr1, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+    } else if (FC_mul_mv_nr0 == 1) {
+        kernel_mul_mv_fork_f32_impl<Q, 1, nr1, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+    } else if (FC_mul_mv_nr0 == 2) {
+        kernel_mul_mv_fork_f32_impl<Q, 2, nr1, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+    } else {
+        kernel_mul_mv_fork_f32_impl<Q, N_R0_U27_1, nr1, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
     }
 }
 
@@ -3655,15 +3687,7 @@ void kernel_mul_mv_fork_f32_disp(
         uint3  tgpig,
         ushort tiisg,
         ushort sgitg) {
-    if (FC_mul_mv_split) {
-        kernel_mul_mv_fork_f32_impl<Q, N_R0_U27_1_SPLIT, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
-    } else if (FC_mul_mv_nr0 == 1) {
-        kernel_mul_mv_fork_f32_impl<Q, 1, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
-    } else if (FC_mul_mv_nr0 == 2) {
-        kernel_mul_mv_fork_f32_impl<Q, 2, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
-    } else {
-        kernel_mul_mv_fork_f32_impl<Q, N_R0_U27_1, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
-    }
+    kernel_mul_mv_fork_f32_disp_r1<Q, 1, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
 }
 
 template<typename Q>
@@ -3675,7 +3699,11 @@ kernel void kernel_mul_mv_fork_f32(
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
-    kernel_mul_mv_fork_f32_disp<Q, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+    if (FC_mul_mv_nr1 == 2) {
+        kernel_mul_mv_fork_f32_disp_r1<Q, 2, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+    } else {
+        kernel_mul_mv_fork_f32_disp_r1<Q, 1, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+    }
 }
 
 typedef decltype(kernel_mul_mv_fork_f32<fork_u27_1>) kernel_mul_mv_fork_f32_t;

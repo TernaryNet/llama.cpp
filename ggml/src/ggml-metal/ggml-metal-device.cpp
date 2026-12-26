@@ -1315,10 +1315,16 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
     const int16_t r3 = (int16_t) (ne13 / ne03);
 
     snprintf(base, 256, "kernel_mul_mv_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
-    // this kernel takes two rows of src1 a thread (the weights of a chunk are decoded once)
+    // these kernels take two rows of src1 a thread (the weights of a chunk are decoded once)
     switch (tsrc0) {
         case GGML_TYPE_U27_2:
             nr1 = ne11 >= 2 ? 2 : 1;
+            break;
+        // a weight of these two has three and four parts to decode: on an M1 two rows a thread are 18 to 37 % faster than one row, twice,
+        // on an M4 they are 5 to 10 % slower. The types with one and two parts lose up to 45 % that way on an M4
+        case GGML_TYPE_U27_1:
+        case GGML_TYPE_U81_1:
+            nr1 = ne11 % 2 == 0 ? 2 : 1;
             break;
         default:
             break;
