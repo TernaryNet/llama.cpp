@@ -7,7 +7,7 @@
 # Builds, all with Release, without Metal, BLAS and OpenMP:
 #   base   qwen4 05390988c                  rows   cpu-plain-rows 85edb38b3 (faster NEON kernels, the even shares, products with weights that are not repacked)
 #   share  cpu-repack-share-out 88c0b7bee: rows, and a slow thread hands out a part of its share
-#   next   cpu-queue-rehearsal a12065074: everything that waits for qwen4; next_on: with the experts of a layer in one step (off on Arm; GGML_CPU_FUSE_EXPERTS=1 switches it on)
+#   next   cpu-queue-rehearsal e3f423926: everything that waits for qwen4; next_on: with the experts of a layer in one step (off on Arm; GGML_CPU_FUSE_EXPERTS=1 switches it on)
 #   each for -mcpu=apple-m2, which is what the owner of an M2 or M3 gets (no SME); base and next also for this machine (name_s: the prompt's products take the SME unit too), in steps B and V
 #   rel_s  the release t-qwen4-v1.1, built for this machine
 # Steps:
@@ -24,7 +24,7 @@ SHA_base=05390988ca02784af6a4b252f19313c97701fc9d
 SHA_rows=85edb38b3b6ccf6335529fcdcce74cc63c1deff2
 SHA_share=88c0b7bee085f1b1cd05d5f31ce6d8e7eac30b9a
 SHA_rel=7e927804233956317cd350fb9cc5d4f6e2ee5cb4
-SHA_next=a1206507498adcbebbff8d55c6914b08e49b2f1d
+SHA_next=e3f423926ed2e5b887ea617b60eacd860e113b29
 STEPS=${STEPS:-"A B C D E V"}
 MODEL=${MODEL:-} PLE=${PLE:-} QUICK=${QUICK:-0} LIMIT_S=${LIMIT_S:-900} FAKE_BENCH=${FAKE_BENCH:-}
 OUT=$PWD T=$PWD/cpu_speed_mac.txt
