@@ -87,6 +87,9 @@
 // without SME2 (Qualcomm's Oryon 3) take the NEON kernels: nobody has timed the unit there
 #define GGML_FORK_REPACK_SME 1
 #include <arm_sme.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 #endif
 #endif
 
@@ -2696,10 +2699,26 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
 static constexpr int SME_MIN = 32;
 // so many columns are packed and in use at a time: 4 MB of floats at K = 2048
 static constexpr int64_t SME_COLS = 512;
-// to decode a group for SME costs as much as SME_DECODE of its columns, and a column takes 1/SME_SPEED of a thread's time in the
-// digit form
-static constexpr double SME_DECODE = 48;
-static constexpr double SME_SPEED  = 7;
+// to decode a group for SME costs as much as SME_DECODE of its columns, and a column takes 1/SME_SPEED of the time of a fast core
+// in the digit form (Apple M4: 82 .. 116 and 3.6 .. 4.2 by the weight type)
+static constexpr double SME_DECODE = 84;
+static constexpr double SME_SPEED  = 3.7;
+
+// the work of the threads but the first, in fast cores: a thread a core, the fast ones first
+static double sme_others(int nth) {
+#if defined(__APPLE__)
+    // of a fast core's work in the digit form (Apple M4)
+    static constexpr double SLOW_CORE = 0.35;
+    static const int fast = [] {
+        int n = 0;
+        size_t size = sizeof(n);
+        return sysctlbyname("hw.perflevel0.physicalcpu", &n, &size, nullptr, 0) == 0 && n > 0 ? n : GGML_MAX_N_THREADS;
+    }();
+    return std::min(nth, fast) - 1 + SLOW_CORE*std::max(0, nth - fast);
+#else
+    return nth - 1;
+#endif
+}
 
 // this code takes a 512-bit streaming vector (16 floats: the 16-row tiles, the 16-column blocks); the architecture allows 128 ..
 // 2048 bits. sme_ok() reads the length once, on the first thread that asks, and any other length takes the NEON paths. On Linux
@@ -4338,7 +4357,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
     // Groups for the SME unit. tasks(t) are the groups of one weight (an expert) that has cols(t) columns, those with the most
     // columns first; per_task groups a task. The result: the first thread takes so many groups from the front. It is fixed for a
     // number of threads, so the outputs are the same bit for bit in every run; with another number of threads other groups take
-    // the SME path and its order of the float sums. The costs are in products of a group and a column by a thread in the digit
+    // the SME path and its order of the float sums. The costs are in products of a group and a column by a fast core in the digit
     // form (SME_SPEED, SME_DECODE)
     template <typename F>
     static int64_t sme_tasks(int64_t ntask, int64_t per_task, int nth, const F & cols) {
@@ -4351,26 +4370,28 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         }
         auto digits = [&](int64_t t) { return (double) cols(t) + 8.0*((cols(t) + COL_BLOCK - 1)/COL_BLOCK); };
         auto sme    = [&](int64_t t) { return (sme_columns(cols(t)) + SME_DECODE*((cols(t) + SME_COLS - 1)/SME_COLS))/SME_SPEED; };
-        double rest = 0;
+        const double others = sme_others(nth);
+        double rest = 0, mine = 0;
         for (int64_t t = 0; t < ntask; t++) {
             rest += digits(t);
         }
-        double mine = 0;
-        for (int64_t t = 0; t < ntask && cols(t) >= SME_MIN; t++) {
-            // x of this task's groups: mine + x sme = (rest - x digits)/(nth - 1)
-            const double x = (rest/(nth - 1) - mine)/(sme(t) + digits(t)/(nth - 1));
+        int64_t t = 0;
+        for (; t < ntask && cols(t) >= SME_MIN; t++) {
+            // x of this task's groups: mine + x sme = (rest - x digits)/others
+            const double x = (rest/others - mine)/(sme(t) + digits(t)/others);
             if (x < 1) {
                 return t*per_task + (int64_t) (x*per_task);
             }
             mine += sme(t);
             rest -= digits(t);
         }
-        return ntask*per_task;
+        // the tasks from t on have too few columns
+        return t*per_task;
     }
 
     // MUL_MAT with at least SME_MIN columns: the threads pack the columns, the first thread takes its groups by SME, and what is
     // left goes in the digit form to whoever is free, in runs of groups against blocks of columns
-    void forward_mul_mat_sme(ggml_compute_params * params, ggml_tensor * op, act_chunk * act) {
+    void forward_mul_mat_sme(ggml_compute_params * params, ggml_tensor * op, act_chunk * act, int64_t n_sme) {
         const ggml_tensor * src0 = op->src[0];
         const ggml_tensor * src1 = op->src[1];
         ggml_tensor *       dst  = op;
@@ -4412,8 +4433,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         }
         ggml_barrier(params->threadpool);
 
-        const int64_t nt    = ne12*ngroup;
-        const int64_t n_sme = sme_tasks(1, nt, nth, [&](int64_t) { return ne11; });
+        const int64_t nt = ne12*ngroup;
         auto group_at = [&](int64_t u) { return (const uint8_t *) src0->data + (u/ngroup/r2)*mbytes + (u % ngroup)*gbytes; };
         if (params->ith == 0) {
             for (int64_t u = 0, n; u < n_sme; u += n) {
@@ -4510,8 +4530,11 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         act_chunk * act = convert_src1(params, src1, [](int64_t) { return true; });
 #if defined(GGML_FORK_REPACK_SME)
         if (!PLAIN && ne11 >= SME_MIN && sme_ok()) {
-            forward_mul_mat_sme(params, op, act);
-            return;
+            const int64_t n_sme = sme_tasks(1, ne12*((ne01 + ROWS - 1)/ROWS), params->nth, [&](int64_t) { return ne11; });
+            if (n_sme > 0) {
+                forward_mul_mat_sme(params, op, act, n_sme);
+                return;
+            }
         }
 #endif
         const int64_t nsub   = ne00/SUB;
@@ -4652,12 +4675,13 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
 #if defined(GGML_FORK_REPACK_SME)
         // the columns of expert number i in use
         auto count = [&](int64_t i) { return (int64_t) (first[used[1 + i] + 1] - first[used[1 + i]]); };
-        if (!PLAIN && sme_ok() && used[0] > 0 && count(0) >= SME_MIN) {
-            // the experts' groups in runs, one expert after the other: the first thread takes its runs by SME, what is left goes in
-            // the digit form to whoever is free
-            constexpr int64_t RUN = GROUP_BLOCK;
-            const int64_t runs  = (ngroup + RUN - 1)/RUN, nused = used[0];
-            const int64_t n_sme = sme_tasks(nused, runs, params->nth, count);
+        // the experts' groups in runs, one expert after the other: the first thread takes its runs by SME, what is left goes in the
+        // digit form to whoever is free
+        constexpr int64_t RUN = GROUP_BLOCK;
+        const int64_t runs  = (ngroup + RUN - 1)/RUN;
+        const int64_t n_sme = !PLAIN && sme_ok() ? sme_tasks(used[0], runs, params->nth, count) : 0;
+        if (n_sme > 0) {
+            const int64_t nused = used[0];
             std::vector<const act_chunk *> acols;
             std::vector<float *> outs, real;
             std::vector<float> tail;

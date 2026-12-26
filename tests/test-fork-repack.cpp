@@ -123,6 +123,7 @@ struct case_opts {
     bool direct = false;    // the device may refuse the op (no graph places it), but computed directly it must be right
     bool view = false;      // grouped_case: the weight through a view of the stack without each matrix's last 16 rows
     int64_t batch = 1;      // MUL_MAT: this many matrices of ntok columns
+    bool one_large = false; // MUL_MAT_ID: every token uses expert 0, so that the others have few columns
 };
 
 // the squared error over the squared sums of |w y| of each output (not the outputs themselves, which can cancel to
@@ -362,6 +363,10 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
                 for (int64_t u = 0; u < n_used; u++) {
                     int32_t e;
                     bool dup;
+                    if (opts.one_large && u == 0) {
+                        iv[t*n_used] = 0;
+                        continue;
+                    }
                     do {
                         // about one slot in four skipped, as a tiered stack sees
                         e = (rng() % 4 == 0) ? neg[rng() % 4] : (int32_t) (rng() % E);
@@ -431,6 +436,26 @@ static result run_case(ggml_backend_t backend, ggml_backend_buffer_type_t repack
         if (same_bits(type, M, E ? ntok*n_used : ntok) && memcmp(vr.data(), vp.data(), vr.size()*sizeof(float)) != 0) {
             printf("  the plain weights' output has other bits than the repacked ones'\n");
             res.ok = false;
+        }
+        if (opts.one_large && plain_rows(type) && M >= 16) {
+            // the experts with few columns stay with the kernels that plain weights take, whatever the others have
+            std::vector<int64_t> count(E);
+            for (int32_t e : iv) {
+                if (e >= 0) {
+                    count[e]++;
+                }
+            }
+            int64_t other = 0, few = 0;
+            for (size_t i = 0; i < iv.size(); i++) {
+                if (iv[i] >= 0 && count[iv[i]] < 32) {
+                    few++;
+                    other += memcmp(vr.data() + i*M, vp.data() + i*M, M*sizeof(float)) != 0;
+                }
+            }
+            if (few == 0 || other > 0) {
+                printf("  %d of %d outputs of experts with few columns have other bits than with plain weights\n", (int) other, (int) few);
+                res.ok = false;
+            }
         }
         if (opts.exact) {
             // one wrong weight in one output passes the nmse limit at large K; here every output is exact
@@ -1203,6 +1228,18 @@ int main(int argc, char ** argv) {
                 }
             }
         }
+        // one expert with many columns, the others with few; one thread and several
+        for (int nth : {1, 4, 7}) {
+            ggml_backend_cpu_set_n_threads(backend, nth);
+            for (int64_t ntok : {36, 200}) {
+                case_opts o;
+                o.one_large = true;
+                o.rerun     = 1;
+                const std::string what = "MUL_MAT_ID tok=" + std::to_string(ntok) + " one expert in every token, " + std::to_string(nth) + " threads";
+                record(what.c_str(), run_case(backend, repack_buft, tc.type, tc.K, 32, ntok == 36 ? 6 : 24, 2, 1, ntok, false, rng, o));
+            }
+        }
+        ggml_backend_cpu_set_n_threads(backend, 4);
         // extremes: the int16 sums of the AVX2 path at their largest
         for (int wmode : {1, 2, 3}) {
             for (int amode : {1, 2}) {
