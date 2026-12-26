@@ -621,6 +621,11 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+    if (copied_experts.n_all > 0) {
+        LLAMA_LOG_INFO("%s: parts of %" PRId64 " tokens used %.1f %% of the experts in host memory (%.2f of %.2f GB)\n", __func__,
+            copied_experts.n_tokens, 100.0*copied_experts.n_bytes/copied_experts.n_all, copied_experts.n_bytes/1e9, copied_experts.n_all/1e9);
+    }
+
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -3244,6 +3249,15 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
 
         st.ids = ids;
+    }
+
+    auto & copied = lctx->copied_experts;
+    if (ids->ne[1] > copied.n_tokens) {
+        copied = { ids->ne[1], 0, 0 };
+    }
+    if (ids->ne[1] == copied.n_tokens) {
+        copied.n_bytes += std::count(st.used.begin(), st.used.end(), true)*expert_size;
+        copied.n_all   += n_expert*expert_size;
     }
 
     // group consecutive experts and copy them together

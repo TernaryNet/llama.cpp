@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <fstream>
 #include <iterator>
 #include <map>
 #include <numeric>
@@ -2147,12 +2148,33 @@ struct ctx_state {
     std::vector<uint8_t> buf; // the llama_context state buffer
 };
 
+// LLAMA_BENCH_TEXT: prompts of this file's text, from its start again if it is too short, instead of random tokens
+// a text uses other experts of a model than random tokens do, and another number of them
+static const std::vector<llama_token> & text_tokens(const llama_vocab * vocab) {
+    static const std::vector<llama_token> tokens = [&] {
+        std::vector<llama_token> res;
+        if (const char * path = getenv("LLAMA_BENCH_TEXT")) {
+            std::ifstream file(path, std::ios::binary);
+            const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+            res = common_tokenize(vocab, text, false);
+            if (res.empty()) {
+                fprintf(stderr, "no text in LLAMA_BENCH_TEXT=%s\n", path);
+                exit(1);
+            }
+        }
+        return res;
+    }();
+    return tokens;
+}
+
 static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_threads) {
     llama_set_n_threads(ctx, n_threads, n_threads);
 
     const llama_model * model   = llama_get_model(ctx);
     const llama_vocab * vocab   = llama_model_get_vocab(model);
     const int32_t       n_vocab = llama_vocab_n_tokens(vocab);
+
+    const std::vector<llama_token> & text = text_tokens(vocab);
 
     std::vector<llama_token> tokens(n_batch);
 
@@ -2163,6 +2185,9 @@ static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_th
         tokens[0]    = n_processed == 0 && llama_vocab_get_add_bos(vocab) ? llama_vocab_bos(vocab) : std::rand() % n_vocab;
         for (int i = 1; i < n_tokens; i++) {
             tokens[i] = std::rand() % n_vocab;
+        }
+        for (int i = n_processed == 0 && llama_vocab_get_add_bos(vocab) ? 1 : 0; i < n_tokens && !text.empty(); i++) {
+            tokens[i] = text[(n_processed + i) % text.size()];
         }
         common_batch batch = common_batch_get_one(ctx, tokens.data(), n_tokens);
         int res = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());

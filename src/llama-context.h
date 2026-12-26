@@ -433,6 +433,13 @@ private:
 
     copy_experts_info copy_experts;
 
+    // the largest parts of prompts whose experts lie in host memory: which share of the experts was copied for them
+    struct {
+        int64_t  n_tokens = 0;
+        uint64_t n_bytes  = 0;
+        uint64_t n_all    = 0;
+    } copied_experts;
+
     // graph reallocations during inference where the backend assignments did not change, split by whether the
     // graph size is the same as the previously scheduled one (unexpected) or different
     int32_t n_reallocs_same = 0;
