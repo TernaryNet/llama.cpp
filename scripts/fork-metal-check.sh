@@ -57,6 +57,9 @@ if has test; then
                 "$(grep -aE "=$t," "$OUT/test.$f.txt" | grep -ac 'not supported')"
         done | tee -a "$OUT/summary.txt"
     done
+    if grep -q GGML_OP_FP8_ROUND ggml/include/ggml.h; then
+        step test.fp8 600 "$BIN/test-backend-ops" test -b "$DEVICE" -o FP8_ROUND
+    fi
     # the types with kernels of their own, as they are without the switch
     step test.own 3600 "$BIN/test-backend-ops" test -b "$DEVICE" -o MUL_MAT,MUL_MAT_ID,GET_ROWS,CPY -p "type(_a|_src)?=($OLD)[,)]?"
 fi
