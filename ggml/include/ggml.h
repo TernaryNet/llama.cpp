@@ -2615,9 +2615,8 @@ extern "C" {
     // xx = [past, x^T] along time (ggml_concat(past, transpose(x), 0)): xx[i, c, s] = past[i, c, s] for i < n_conv - 1,
     // x[c, s*n_t + i - (n_conv - 1)] after. For channel c, token t = s*n_t + j and head h = c/(C/H):
     //   y  = sum_{k=0..n_conv-1} xx[k + j, c, s]*w[k, c]      the ggml_ssm_conv sum: the backend's own accumulation
-    //                                                          (CPU: sumf = 0; sumf += xx*w for k in order, as the
-    //                                                          compiler contracts it there: an FMA chain with -march
-    //                                                          FMA on GCC)
+    //                                                          (CPU: one multiply-add a tap from 0, k in order, fused
+    //                                                          where the build has the instruction)
     //   y  = fl(y + fl(xx[n_conv - 1 - l + j, c, s]*tap[l, h]))  taps only, l = 0 .. n_conv-1 in order: ggml_mul then
     //                                                          ggml_add, two roundings (never one fused multiply-add)
     //   v  = fl(fl(x[c, t] + y)*scale)                         ggml_add(x, y), ggml_scale
@@ -2645,18 +2644,15 @@ extern "C" {
     //   s_j       = rms_norm(states[j][:, t], eps)      ggml_rms_norm: sum = sum_i (double) fl(x_i*x_i) in i order,
     //                                                   mean = (float) (sum/d), r = 1.0f/sqrtf(mean + eps), s = fl(x*r)
     //   z[j, q]   = dot(s_j, query[:, q])               a dot product of length d, the order of the backend's mul_mat for
-    //                                                   [d, k] x [d, Q] (CPU: tinyBLAS when Q >= 2 and d is a multiple of
-    //                                                   its vector width, else ggml_vec_dot_f32)
+    //                                                   [d, k] x [d, Q] (CPU: ggml_vec_dot_f32, whatever Q is)
     //   p[:, q]   = softmax_j(fl(z[:, q]*scale))         ggml_soft_max_ext(z, NULL, scale, 0): the max, expf(x - max), the
     //                                                   sum in double, then each value times (float) (1/sum)
     //   out[:, q, t] = sum_j s_j*p[j, q]                a dot product of length k, the order of the backend's mul_mat for
-    //                                                   [k, d] x [k, Q] (CPU: tinyBLAS when Q >= 2 and k is a multiple of
-    //                                                   its vector width, else ggml_vec_dot_f32: for k below the width an
-    //                                                   FMA chain in j order from 0)
+    //                                                   [k, d] x [k, Q] (CPU: one multiply-add a state from 0, j in order,
+    //                                                   fused where the build has the instruction)
     // Inkling: eps = 1e-6, scale = 1/sqrt(d), d = 2304, k = 1 .. 5, Q = 1, 3 or 4.
-    // The CPU forward runs the chain's own kernels in the chain's order: bit for bit. Other backends: their chain sums the
-    // two dot products in their matmul's order (cuBLAS for some shapes), which a kernel cannot copy in general: within a
-    // tolerance, not bit for bit (FUSE_SPEC.md).
+    // No backend has the chain's bits in general, which sums the two dot products in the order of its matmul for the shape:
+    // within a tolerance (FUSE_SPEC.md). On the CPU a token has the same bits alone and in a batch.
     GGML_API struct ggml_tensor * ggml_depth_mix(
             struct ggml_context * ctx,
             struct ggml_tensor ** states,
@@ -2681,8 +2677,8 @@ extern "C" {
     //   b   = lb > 0 ? fl(tanh(fl(u*fl(1/lb)))*lb) : u          ggml_scale, ggml_tanh, ggml_scale (lb <= 0: none)
     //   y   = fl(a*b)                                           ggml_mul
     //   res = signs ? fl(y*signs[i0]) : y                       build_rot's ggml_mul
-    // tanh and exp are the backend's own, as its chain computes them (CPU: libm tanhf and expf); no step feeds a
-    // multiply into an add, so there is no contraction to avoid. Inkling: beta = 4, lb = 25, n_ff = 1152, n_used = 8.
+    // tanh and exp are the backend's own (CPU: vector functions, within 3 and 4 ulp of the exact values; its chain takes
+    // libm's tanhf and expf, so the last bits differ); no step feeds a multiply into an add, so there is no contraction to avoid. Inkling: beta = 4, lb = 25, n_ff = 1152, n_used = 8.
     GGML_API struct ggml_tensor * ggml_situ(
             struct ggml_context * ctx,
             struct ggml_tensor  * gate_up,
@@ -2716,7 +2712,7 @@ extern "C" {
     // per element, every fl() one rounding (the chain ggml_tanh x 2, ggml_mul, ggml_sub, ggml_mul, ggml_add):
     //   res = fl( fl(c - fl(tanh(f)*c)) + fl(tanh(g)*m) )
     // never as a fused multiply-add: fma(-tanh(f), c, c) or fma(tanh(g), m, .) would round differently. tanh is the
-    // backend's own (CPU: libm tanhf)
+    // backend's own (CPU: a vector function, within 3 ulp of the exact value; its chain takes libm's tanhf)
     GGML_API struct ggml_tensor * ggml_gated_update(
             struct ggml_context * ctx,
             struct ggml_tensor  * c,

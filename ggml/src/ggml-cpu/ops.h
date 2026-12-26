@@ -113,6 +113,7 @@ void ggml_compute_forward_rel_bias_mask(const struct ggml_compute_params * param
 void ggml_compute_forward_clip_rows(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_short_conv(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_depth_mix(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+size_t ggml_compute_forward_depth_mix_work_size(const struct ggml_tensor * dst, int nth);
 void ggml_compute_forward_situ(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_rms_norm_cat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_gated_update(const struct ggml_compute_params * params, struct ggml_tensor * dst);
