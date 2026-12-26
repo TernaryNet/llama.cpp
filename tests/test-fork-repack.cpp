@@ -1,5 +1,5 @@
-// Fork block types (T3_2, T3_3, T3_4, T3_7, U9_2, U27_1, U81_1, U27_2, P5_1, P5_2, P5_4) in the CPU_REPACK buffer against the same weights in
-// a plain CPU buffer
+// Fork block types (T3_1, T3_2, T3_3, T3_4, T3_7, U9_1, U9_2, U27_1, U81_1, U27_2, P5_1, P5_2, P5_4) in the CPU_REPACK buffer against
+// the same weights in a plain CPU buffer
 // (the vec_dot path): MUL_MAT at 1..70 columns (the kernel's 4-column tiles and their remainders) and MUL_MAT_ID with
 // skipped slots (any id < 0), a broadcast or per-slot input, several tokens per expert and a per-channel per-expert
 // weight scale. Both copies are checked against a double reference: the base library's dequantized weights times the
@@ -111,7 +111,7 @@ static void fill_weights(std::vector<uint8_t> & w, ggml_type type, int wmode, st
     }
     // byte offsets of the fp16 scales in a block
     std::vector<size_t> so;
-    if (type == GGML_TYPE_U27_1 || type == GGML_TYPE_U81_1 || upstream_type(type)) {
+    if (type == GGML_TYPE_T3_1 || type == GGML_TYPE_U9_1 || type == GGML_TYPE_U27_1 || type == GGML_TYPE_U81_1 || upstream_type(type)) {
         so = {0};
     } else if (type == GGML_TYPE_U27_2) {
         so = {80};
@@ -1341,11 +1341,13 @@ int main(int argc, char ** argv) {
     std::mt19937 rng(4321);
     struct tcase { ggml_type type; int64_t K; };
     const tcase types[] = {
+        { GGML_TYPE_T3_1, 2304 }, { GGML_TYPE_T3_1, 1024 }, { GGML_TYPE_T3_1, 128 },
         { GGML_TYPE_T3_2, 1024 }, { GGML_TYPE_T3_2, 5120 }, { GGML_TYPE_T3_2, 3584 }, { GGML_TYPE_T3_2, 3072 },
         { GGML_TYPE_T3_2, 1536 }, { GGML_TYPE_T3_2, 7168 }, { GGML_TYPE_T3_2, 4096 },
         { GGML_TYPE_T3_3, 2560 }, { GGML_TYPE_T3_3, 640 }, { GGML_TYPE_T3_3, 128 },
         { GGML_TYPE_T3_4, 2304 }, { GGML_TYPE_T3_4, 256 }, { GGML_TYPE_T3_4, 768 },
         { GGML_TYPE_T3_7, 2560 }, { GGML_TYPE_T3_7, 640 },
+        { GGML_TYPE_U9_1, 2304 }, { GGML_TYPE_U9_1, 640 }, { GGML_TYPE_U9_1, 128 },
         { GGML_TYPE_U9_2, 2304 }, { GGML_TYPE_U9_2, 5120 }, { GGML_TYPE_U9_2, 256 },
         { GGML_TYPE_U9_2, 1536 }, { GGML_TYPE_U9_2, 7168 }, { GGML_TYPE_U9_2, 768 },
         { GGML_TYPE_U27_1, 1024 }, { GGML_TYPE_U27_1, 128 }, { GGML_TYPE_U27_1, 7168 }, { GGML_TYPE_U27_1, 5632 },
