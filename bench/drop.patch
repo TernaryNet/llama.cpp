@@ -1,0 +1,83 @@
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+index 287da1033..d5f2ef1b7 100644
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -802,6 +802,18 @@ struct llama_mmap::impl {
+         mapped_fragments = std::move(new_mapped_fragments);
+     }
+ 
++    void release(size_t first, size_t last) {
++#ifdef __linux__
++        align_range(&first, &last, sysconf(_SC_PAGESIZE));
++        if (first < last && madvise((char *) addr + first, last - first, MADV_DONTNEED)) {
++            LLAMA_LOG_WARN("warning: madvise(.., MADV_DONTNEED) failed: %s\n", strerror(errno));
++        }
++#else
++        GGML_UNUSED(first);
++        GGML_UNUSED(last);
++#endif
++    }
++
+     ~impl() {
+         for (const auto & frag : mapped_fragments) {
+             if (munmap((char *) addr + frag.first, frag.second - frag.first)) {
+@@ -866,6 +878,11 @@ struct llama_mmap::impl {
+         GGML_UNUSED(last);
+     }
+ 
++    void release(size_t first, size_t last) {
++        // pages that are not locked leave the working set by this, and it returns FALSE
++        VirtualUnlock((char *) addr + first, last - first);
++    }
++
+     ~impl() {
+         if (hMapping) {
+             if (addr) {
+@@ -896,6 +913,11 @@ struct llama_mmap::impl {
+ 
+         throw std::runtime_error("mmap not supported");
+     }
++
++    void release(size_t first, size_t last) {
++        GGML_UNUSED(first);
++        GGML_UNUSED(last);
++    }
+ #endif
+ 
+     void * addr;
+@@ -910,6 +932,7 @@ size_t llama_mmap::size() const { return pimpl->size; }
+ void * llama_mmap::addr() const { return pimpl->addr; }
+ 
+ void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
++void llama_mmap::release(size_t first, size_t last) { pimpl->release(first, last); }
+ 
+ #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
+ const bool llama_mmap::SUPPORTED  = true;
+diff --git a/src/llama-mmap.h b/src/llama-mmap.h
+index 5f6e17fe1..25722d122 100644
+--- a/src/llama-mmap.h
++++ b/src/llama-mmap.h
+@@ -66,6 +66,9 @@ struct llama_mmap {
+ 
+     void unmap_fragment(size_t first, size_t last);
+ 
++    // fork: these bytes are not needed for now: their memory is free for other uses, and a later read brings them back from the file
++    void release(size_t first, size_t last);
++
+     static const bool SUPPORTED;
+ 
+ private:
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index d6b032858..aa9b8ad0f 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1958,6 +1958,9 @@ bool llama_model_loader::load_all_data(
+                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+             } else {
+                 ggml_backend_tensor_set(cur, data, 0, n_size);
++                // fork: the buffer has its own copy now. Without this the file and the copies are in memory together while a model
++                // loads, and where both do not fit the system puts copies into its page file and keeps pages of the file
++                mapping->release(weight->offs, weight->offs + n_size);
+             }
+         } else {
+             const auto & file = files.at(weight->idx);

@@ -23,15 +23,14 @@ foreach ($b in $builds.Keys) {
         $kit = $clang
         # the developer's command prompt, which docs/build.md asks for
         cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" x64 > nul && set" | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { Set-Item "env:$($matches[1])" $matches[2] } }
-    } else {
-        # a listing beside every object
-        $env:CL = '/FAs'
     }
     $a = $builds[$b]
     if (-not $b.StartsWith('clang')) { $a = @('-A', 'x64') + $a }
     cmake -S src -B $b @a @off > "$b.cfg.txt" 2>&1
     if ($LASTEXITCODE -ne 0) { Write-Output "!! $b`: configure fails"; Get-Content "$b.cfg.txt" -Tail 30; exit 1 }
     Select-String -Path "$b.cfg.txt" -Pattern 'C compiler identification|Adding CPU backend' | ForEach-Object { "$b`: $($_.Line)" }
+    # Visual Studio's compiler writes a listing beside every object (not while CMake asks for its version)
+    if (-not $b.StartsWith('clang')) { $env:CL = '/FAs' }
     cmake --build $b --config Release -j $n --target ggml > "$b.build.txt" 2>&1
     if ($LASTEXITCODE -ne 0) { Write-Output "!! $b`: build fails"; Select-String -Path "$b.build.txt" -Pattern 'error' | Select-Object -First 25 | ForEach-Object { $_.Line }; exit 1 }
     Remove-Item env:CL -ErrorAction SilentlyContinue
