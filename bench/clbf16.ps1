@@ -12,6 +12,11 @@ git -C src apply "$PWD/kit/bench/prof.patch"
 if ($LASTEXITCODE -ne 0) { Write-Output '!! the clock does not fit'; exit 1 }
 $c = "$PWD/src/ggml/src/ggml-cpu/ggml-cpu.c"
 [IO.File]::WriteAllText($c, ([IO.File]::ReadAllText($c) -replace '(?s)static double fork_prof_now\(void\) \{.*?\n\}', "static double fork_prof_now(void) {`n    return 1e-6*ggml_time_us();`n}"))
+# upstream's pull request 22568: two casts that this compiler does not take
+$s = "$PWD/src/ggml/src/ggml-cpu/llamafile/sgemm.cpp"; $x = [IO.File]::ReadAllText($s)
+$y = $x.Replace('(__m512bh)_mm512_loadu_ps((const float *)p)', '(__m512bh)_mm512_castps_si512(_mm512_loadu_ps((const float *)p))').Replace('(__m256bh)_mm256_loadu_ps((const float *)p)', '(__m256bh)_mm256_castps_si256(_mm256_loadu_ps((const float *)p))')
+if ($x -eq $y) { Write-Output '!! the casts are not there'; exit 1 }
+[IO.File]::WriteAllText($s, $y)
 $exe = [ordered] @{}
 foreach ($t in 'old', 'new') {
     $s = "msvc_native_$t"
