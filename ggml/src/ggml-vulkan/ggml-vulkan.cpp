@@ -1899,11 +1899,11 @@ static bool ggml_vk_is_fork_type(ggml_type type) {
     }
 }
 
-// fork: without decode vectors the coopmat2 shader decodes A one weight at a time, and a weight of this fork's types takes several
-// reads. Their products use the KHR matrices of the same device instead, where an invocation unpacks 32 weights at once.
+// fork: the coopmat2 shader decodes A one weight at a time, or four with decode vectors, and a weight of this fork's types takes
+// several reads. Their products use the KHR matrices of the same device instead, where an invocation unpacks 32 weights at once.
 static bool ggml_vk_fork_type_uses_cm1(const vk_device & device, ggml_type type) {
 #if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
-    return device->coopmat2 && !device->coopmat2_decode_vector && device->coopmat_support && ggml_vk_is_fork_type(type);
+    return device->coopmat2 && device->coopmat_support && ggml_vk_is_fork_type(type);
 #else
     GGML_UNUSED(device);
     GGML_UNUSED(type);
