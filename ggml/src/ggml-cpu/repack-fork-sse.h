@@ -46,6 +46,9 @@ FORK_X2 fork_i256 fork256_srli_epi16(fork_i256 a, int n) { return { _mm_srli_epi
 FORK_X2 fork_i256 fork256_slli_epi32(fork_i256 a, int n) { return { _mm_slli_epi32(a.lo, n), _mm_slli_epi32(a.hi, n) }; }
 FORK_X2 fork_i256 fork256_srli_epi32(fork_i256 a, int n) { return { _mm_srli_epi32(a.lo, n), _mm_srli_epi32(a.hi, n) }; }
 FORK_X2 fork_i256 fork256_sll_epi32(fork_i256 a, __m128i n) { return { _mm_sll_epi32(a.lo, n), _mm_sll_epi32(a.hi, n) }; }
+FORK_X2 fork_i256 fork256_sll_epi16(fork_i256 a, __m128i n) { return { _mm_sll_epi16(a.lo, n), _mm_sll_epi16(a.hi, n) }; }
+FORK_X2 fork_i256 fork256_adds_epu8(fork_i256 a, fork_i256 b) { return { _mm_adds_epu8(a.lo, b.lo), _mm_adds_epu8(a.hi, b.hi) }; }
+FORK_X2 fork_i256 fork256_mullo_epi16(fork_i256 a, fork_i256 b) { return { _mm_mullo_epi16(a.lo, b.lo), _mm_mullo_epi16(a.hi, b.hi) }; }
 FORK_X2 fork_i256 fork256_srl_epi32(fork_i256 a, __m128i n) { return { _mm_srl_epi32(a.lo, n), _mm_srl_epi32(a.hi, n) }; }
 // a count for each half, not for each 64-bit number: all that the section asks for
 FORK_X2 fork_i256 fork256_srlv_epi64(fork_i256 a, fork_i256 n) { return { _mm_srl_epi64(a.lo, n.lo), _mm_srl_epi64(a.hi, n.hi) }; }
@@ -139,6 +142,9 @@ FORK_X2 void fork256_in_reg(fork_i256 & v) {
 #define _mm256_slli_epi32              fork256_slli_epi32
 #define _mm256_srli_epi32              fork256_srli_epi32
 #define _mm256_sll_epi32               fork256_sll_epi32
+#define _mm256_sll_epi16               fork256_sll_epi16
+#define _mm256_adds_epu8               fork256_adds_epu8
+#define _mm256_mullo_epi16             fork256_mullo_epi16
 #define _mm256_srl_epi32               fork256_srl_epi32
 #define _mm256_movemask_epi8           fork256_movemask_epi8
 #define _mm256_blend_epi16(a, b, k)        fork256_blend_epi16<k>(a, b)

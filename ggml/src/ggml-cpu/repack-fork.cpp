@@ -125,6 +125,11 @@ static constexpr int PART_BYTES = 416;  // one base-3 part of a sub-block, 16 ro
 static constexpr int P5            = 0;
 static constexpr int P5_CHUNK      = 152;
 static constexpr int P5_PART_BYTES = 4*P5_CHUNK;
+// Weights 24 .. 31 of a P5 chunk. In a group: as pairs, whose bits lie in the A and B bytes and in masks. In a copy of plain rows for
+// one column, which is read once, behind the sub-block: the pairs' upper bits as bytes (P5_1), or the codes themselves (P5_4)
+enum p5_form { P5_MASKS = 0, P5_PAIRS = 1, P5_CODES = 2 };
+static constexpr p5_form copy_form(ggml_type type)   { return type == GGML_TYPE_P5_1 ? P5_PAIRS : type == GGML_TYPE_P5_4 ? P5_CODES : P5_MASKS; }
+static constexpr size_t  copy_extra(ggml_type type)  { return (size_t) copy_form(type)*4*64; }  // bytes behind each sub-block
 
 // U27_2 is NPARTS U5: one 5-bit code a weight (level + 13, 0..26; a damaged file's field can hold 27..31, which every
 // path decodes as code - 13, as the reference does, and which the AVX2 int16 bound covers). Its sub-block is the 32
@@ -788,9 +793,11 @@ struct next_rows {
 #if defined(_MSC_VER)
 #define FORK_INLINE __forceinline
 #define FORK_NOINLINE __declspec(noinline)
+#define FORK_LAMBDA
 #else
 #define FORK_INLINE inline __attribute__((always_inline))
 #define FORK_NOINLINE __attribute__((noinline))
+#define FORK_LAMBDA __attribute__((always_inline))
 #endif
 
 // the compiler must have v in a register here: it neither loads it again at each use nor reorders a chain of additions
@@ -965,13 +972,13 @@ static FORK_INLINE const uint8_t * copy_of(const uint8_t * row0, size_t rsz, int
     using rows = plain_rows<TYPE>;
     if (s % rows::SUBS == 0) {
         const uint8_t * p = row0 + s/rows::SUBS*rows::BYTES;
-        if constexpr (TYPE == GGML_TYPE_P5_1) {
+        if constexpr (copy_form(TYPE) != P5_MASKS) {
             rows::template pack<true>(p, rsz, copy);
         } else {
             rows::pack(p, rsz, copy);
         }
     }
-    return copy + s % rows::SUBS*sb_bytes;
+    return copy + s % rows::SUBS*(sb_bytes + copy_extra(TYPE));
 }
 
 // The sums of a block of groups and columns are stored when the block is done, a few lines each to places that are far
@@ -1166,16 +1173,19 @@ static FORK_INLINE void p5_digits(__m512i v, __m512i * W) {
     }
 }
 
-// PAIRS: the pair fields' upper three bits lie behind the sub-block as bytes (plain_rows<P5_1>::pack), not in the masks
-template <int SCALE, bool PAIRS>
+// FORM: how weights 24 .. 31 of a chunk are there (p5_form)
+template <int SCALE, int FORM>
 static FORK_INLINE void decode_p5(const uint8_t * sb, int k, __m512i W[2][8]) {
     for (int c = 0; c < 2; c++) {
         const uint8_t * cd = sb + scale_bytes(SCALE) + P5_CHUNK*(2*k + c);
         const __m512i a = load64(cd);
         const __m512i b = load64(cd + 64);
         // the pair fields: bit 0 from the A byte, bit 1 from the B byte's bit 0, bits 2 .. 4 from the three masks
-        __m512i g;
-        if constexpr (PAIRS) {
+        __m512i g = _mm512_setzero_si512();
+        if constexpr (FORM == P5_CODES) {
+            W[c][6] = load64(sb + scale_bytes(SCALE) + P5_PART_BYTES + 128*(2*k + c));
+            W[c][7] = load64(sb + scale_bytes(SCALE) + P5_PART_BYTES + 128*(2*k + c) + 64);
+        } else if constexpr (FORM == P5_PAIRS) {
             g = load64(sb + scale_bytes(SCALE) + P5_PART_BYTES + 64*(2*k + c));
         } else {
             uint64_t m[3];
@@ -1184,8 +1194,10 @@ static FORK_INLINE void decode_p5(const uint8_t * sb, int k, __m512i W[2][8]) {
             g = _mm512_mask_add_epi8(g, _cvtu64_mask64(m[1]), g, _mm512_set1_epi8(8));
             g = _mm512_mask_add_epi8(g, _cvtu64_mask64(m[2]), g, _mm512_set1_epi8(16));
         }
-        // bit 0 of a and the bits above it of 2 b, then the bits above bit 1 from g
-        g = _mm512_ternarylogic_epi32(_mm512_ternarylogic_epi32(a, _mm512_add_epi8(b, b), _mm512_set1_epi8(1), 0xE4), g, _mm512_set1_epi8(3), 0xE4);
+        if constexpr (FORM != P5_CODES) {
+            // bit 0 of a and the bits above it of 2 b, then the bits above bit 1 from g
+            g = _mm512_ternarylogic_epi32(_mm512_ternarylogic_epi32(a, _mm512_add_epi8(b, b), _mm512_set1_epi8(1), 0xE4), g, _mm512_set1_epi8(3), 0xE4);
+        }
 #if defined(__AVX512VBMI__)
         // vpermi2b reads the low 7 bits of its index
         const __m512i ia = _mm512_srli_epi16(a, 1), ib = _mm512_srli_epi16(b, 1);
@@ -1194,14 +1206,18 @@ static FORK_INLINE void decode_p5(const uint8_t * sb, int k, __m512i W[2][8]) {
             W[c][n]     = _mm512_permutex2var_epi8(t0, ia, t1);
             W[c][3 + n] = _mm512_permutex2var_epi8(t0, ib, t1);
         }
-        W[c][6] = _mm512_permutexvar_epi8(g, load64(k_p5.pair[0]));
-        W[c][7] = _mm512_permutexvar_epi8(g, load64(k_p5.pair[1]));
+        if constexpr (FORM != P5_CODES) {
+            W[c][6] = _mm512_permutexvar_epi8(g, load64(k_p5.pair[0]));
+            W[c][7] = _mm512_permutexvar_epi8(g, load64(k_p5.pair[1]));
+        }
 #else
         const __m512i kfe = _mm512_set1_epi8((char) 0xFE);
         p5_digits<3>(_mm512_and_si512(a, kfe), &W[c][0]);
         p5_digits<3>(_mm512_and_si512(b, kfe), &W[c][3]);
-        // the fields are below 32: no bit crosses a byte
-        p5_digits<2>(_mm512_slli_epi16(g, 3), &W[c][6]);
+        if constexpr (FORM != P5_CODES) {
+            // the fields are below 32: no bit crosses a byte
+            p5_digits<2>(_mm512_slli_epi16(g, 3), &W[c][6]);
+        }
 #endif
     }
 }
@@ -1230,10 +1246,10 @@ static FORK_INLINE void decode_u5(const uint8_t * sb, int k, __m512i W[2][8]) {
 }
 
 // W[c] = the code vectors of chunk 2k + c of a sub-block
-template <int NPARTS, int SCALE, bool PAIRS = false>
+template <int NPARTS, int SCALE, int FORM = P5_MASKS>
 static FORK_INLINE void decode_pair(const uint8_t * sb, int k, __m512i W[2][8]) {
     if constexpr (NPARTS == P5) {
-        decode_p5<SCALE, PAIRS>(sb, k, W);
+        decode_p5<SCALE, FORM>(sb, k, W);
     } else if constexpr (NPARTS == U5 || NPARTS == Q5) {
         decode_u5<SCALE>(sb, k, W);
     } else if constexpr (NPARTS == Q8) {
@@ -1370,7 +1386,7 @@ template <int NPARTS, int SCALE, bool ASK, ggml_type ROWS_OF = GGML_TYPE_COUNT, 
 static FORK_NOINLINE void group_dot1(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out, const read_order & order, size_t rsz = 0) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     using rows = plain_rows<ROWS_OF>;
-    alignas(64) uint8_t copy[rows::SUBS*SB_BYTES + 4*64];
+    alignas(64) uint8_t copy[rows::SUBS*(SB_BYTES + copy_extra(ROWS_OF)) + 1];
     __m512 acc = _mm512_setzero_ps();
     for (int64_t s = 0; s < nsub; s++) {
         const uint8_t * sb = grp + s*SB_BYTES;
@@ -1391,7 +1407,7 @@ static FORK_NOINLINE void group_dot1(const uint8_t * grp, int64_t nsub, const ac
             const act_chunk * a = act + 4*s + 2*k;
             __m512i W[1][2][8];
             ahead.template ask_part<4>(2*k);
-            decode_pair<NPARTS, SCALE, ROWS_OF != GGML_TYPE_COUNT>(sb, k, W[0]);
+            decode_pair<NPARTS, SCALE, copy_form(ROWS_OF)>(sb, k, W[0]);
             chunk_dot<1, 1, 2, EACH>(W, &a, 0, fsum, D + (EACH ? 2*k : 0));
             ahead.template ask_part<4>(2*k + 1);
             chunk_dot<1, 1, 2, EACH>(W, &a, 1, fsum, D + (EACH ? 2*k + 1 : 0));
@@ -3329,11 +3345,11 @@ static FORK_INLINE __m256i p5_pairs2(const uint8_t * cd, int h, __m256i a, __m25
 }
 
 // chunk c of a P5 sub-block, as 8 code vectors of two row halves (weights in order)
-// PAIRS: see the AVX-512 decode_p5
-template <int SCALE, bool PAIRS>
+// FORM: see the AVX-512 decode_p5
+template <int SCALE, int FORM>
 static FORK_INLINE void decode_chunk2_p5(const uint8_t * sb, int c, __m256i Wc[8][2]) {
     const uint8_t * cd = sb + scale_bytes(SCALE) + P5_CHUNK*c;
-    const uint8_t * pairs = PAIRS ? sb + scale_bytes(SCALE) + P5_PART_BYTES + 64*c : nullptr;
+    const uint8_t * pairs = FORM == P5_PAIRS ? sb + scale_bytes(SCALE) + P5_PART_BYTES + 64*c : nullptr;
     const __m256i kfe = _mm256_set1_epi8((char) 0xFE);
 #if defined(__clang__)
     // else it keeps all code vectors on the stack; GCC unrolls the loop by itself
@@ -3344,7 +3360,13 @@ static FORK_INLINE void decode_chunk2_p5(const uint8_t * sb, int c, __m256i Wc[8
         const __m256i b = load_half(cd + 64, h);
         p5_digits2<3>(_mm256_and_si256(a, kfe), Wc, 0, h);
         p5_digits2<3>(_mm256_and_si256(b, kfe), Wc, 3, h);
-        p5_digits2<2>(p5_pairs2(cd, h, a, b, pairs), Wc, 6, h);
+        if constexpr (FORM == P5_CODES) {
+            const uint8_t * codes = sb + scale_bytes(SCALE) + P5_PART_BYTES + 128*c + 32*h;
+            Wc[6][h] = _mm256_loadu_si256((const __m256i *) codes);
+            Wc[7][h] = _mm256_loadu_si256((const __m256i *) (codes + 64));
+        } else {
+            p5_digits2<2>(p5_pairs2(cd, h, a, b, pairs), Wc, 6, h);
+        }
     }
 }
 
@@ -3391,10 +3413,10 @@ static FORK_INLINE void trit_parts2(const uint8_t * sb, int c, __m256i W0[5], __
 }
 
 // chunk c of a sub-block, as 8 code vectors of two row halves
-template <int NPARTS, int SCALE, bool PAIRS = false>
+template <int NPARTS, int SCALE, int FORM = P5_MASKS>
 static FORK_INLINE void decode_chunk2(const uint8_t * sb, int c, __m256i Wc[8][2]) {
     if constexpr (NPARTS == P5) {
-        decode_chunk2_p5<SCALE, PAIRS>(sb, c, Wc);
+        decode_chunk2_p5<SCALE, FORM>(sb, c, Wc);
     } else if constexpr (NPARTS == U5 || NPARTS == Q5) {
         decode_chunk2_u5<SCALE>(sb, c, Wc);
     } else if constexpr (NPARTS == Q8) {
@@ -3591,7 +3613,7 @@ template <int NPARTS, int SCALE, bool ASK, ggml_type ROWS_OF = GGML_TYPE_COUNT>
 static FORK_NOINLINE void group_dot1_2(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out, const read_order & order, size_t rsz = 0) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
     using rows = plain_rows<ROWS_OF>;
-    alignas(32) uint8_t copy[rows::SUBS*SB_BYTES + 4*64];
+    alignas(32) uint8_t copy[rows::SUBS*(SB_BYTES + copy_extra(ROWS_OF)) + 1];
     __m256 acc[2] = { _mm256_setzero_ps(), _mm256_setzero_ps() };
     for (int64_t s = 0; s < nsub; s++) {
         const act_chunk * a = act + 4*s;
@@ -3611,7 +3633,7 @@ static FORK_NOINLINE void group_dot1_2(const uint8_t * grp, int64_t nsub, const 
         for (int c = 0; c < 4; c++) {
             __m256i Wc[8][2];
             ahead.template ask_part<4>(c);
-            decode_chunk2<NPARTS, SCALE, ROWS_OF != GGML_TYPE_COUNT>(sb, c, Wc);
+            decode_chunk2<NPARTS, SCALE, copy_form(ROWS_OF)>(sb, c, Wc);
             chunk_dot2<1, depth16(NPARTS), EACH>(Wc, &a, c, fsum, D[EACH ? c : 0]);
             if (EACH) {
                 acc[0] = fsum[0][0];
@@ -4232,6 +4254,269 @@ template <> struct plain_rows<GGML_TYPE_P5_1> {
     }
 };
 
+// Blocks of 640 weights (T3_7, P5_4): the vector form of t3_7_sub and p5_4_sub, 16 rows at a time. One text for both vector
+// lengths: `lanes` are the rows of a register, a dword each
+#if defined(GGML_FORK_REPACK_512)
+typedef __m512i lanes;
+static FORK_INLINE lanes all8(int x)                      { return _mm512_set1_epi8((char) x); }
+static FORK_INLINE lanes all16(int x)                     { return _mm512_set1_epi16((short) x); }
+static FORK_INLINE lanes all32(int x)                     { return _mm512_set1_epi32(x); }
+static FORK_INLINE lanes both(lanes a, lanes b)           { return _mm512_and_si512(a, b); }
+static FORK_INLINE lanes either(lanes a, lanes b)         { return _mm512_or_si512(a, b); }
+static FORK_INLINE lanes choose(lanes m, lanes a, lanes b) { return _mm512_ternarylogic_epi32(m, a, b, 0xCA); }  // m ? a : b
+static FORK_INLINE lanes add8(lanes a, lanes b)           { return _mm512_add_epi8(a, b); }
+static FORK_INLINE lanes add8_sat(lanes a, lanes b)       { return _mm512_adds_epu8(a, b); }
+static FORK_INLINE lanes add16(lanes a, lanes b)          { return _mm512_add_epi16(a, b); }
+static FORK_INLINE lanes madd8(lanes a, lanes b)          { return _mm512_maddubs_epi16(a, b); }
+static FORK_INLINE lanes madd16(lanes a, lanes b)         { return _mm512_madd_epi16(a, b); }
+static FORK_INLINE lanes mul16_high(lanes a, lanes b)     { return _mm512_mulhi_epu16(a, b); }
+static FORK_INLINE lanes mul16_low(lanes a, lanes b)      { return _mm512_mullo_epi16(a, b); }
+template <int N> static FORK_INLINE lanes left16(lanes a) { return _mm512_slli_epi16(a, N); }
+template <int N> static FORK_INLINE lanes right16(lanes a) { return _mm512_srli_epi16(a, N); }
+static FORK_INLINE lanes left32(lanes a, int n)           { return _mm512_sll_epi32(a, _mm_cvtsi32_si128(n)); }
+template <int N> static FORK_INLINE lanes left32(lanes a) { return _mm512_slli_epi32(a, N); }
+static FORK_INLINE lanes right32(lanes a, int n)          { return _mm512_srl_epi32(a, _mm_cvtsi32_si128(n)); }
+template <int N> static FORK_INLINE lanes right32(lanes a) { return _mm512_srli_epi32(a, N); }
+static FORK_INLINE lanes look(__m128i table, lanes i)     { return _mm512_shuffle_epi8(_mm512_broadcast_i32x4(table), i); }
+static FORK_INLINE lanes shuffle8(lanes a, __m128i i)     { return _mm512_shuffle_epi8(a, _mm512_broadcast_i32x4(i)); }
+typedef prod lanes_prod;
+static FORK_INLINE lanes_prod mul8(lanes a, int m)        { return mul_bytes(a, m); }
+static FORK_INLINE lanes_prod mul8_next(lanes_prod a, int m) { return mul_next(a, m); }
+static FORK_INLINE lanes high8(lanes_prod a)              { return high_bytes(a); }
+template <typename F, typename... X>
+static FORK_INLINE row_lanes each_lanes(const F & f, const X & ... x) { return { f(x.v...) }; }
+// weights 30 and 31 of a P5_4 chunk, in bytes 2 and 3, from P = 0 .. 31 (the bits above it are not read)
+struct p5_4_last_table {
+    alignas(64) int32_t of[32];
+    constexpr p5_4_last_table() : of{} {
+        for (int P = 0; P < 32; P++) {
+            const int x = P << 3;
+            of[P] = (5*x >> 8) << 16 | (5*(5*x & 255) >> 8) << 24;
+        }
+    }
+};
+static constexpr p5_4_last_table k_p5_4_last;
+static FORK_INLINE lanes p5_4_last(lanes P) { return _mm512_permutex2var_epi32(load64(k_p5_4_last.of), P, load64(k_p5_4_last.of + 16)); }
+// the five-level pairs P (a byte each): their upper three bits as three masks
+static FORK_INLINE void store_pairs_as_masks(uint8_t * p, row_lanes x) {
+    FORK_UNROLL
+    for (int k = 0; k < 3; k++) {
+        const uint64_t m = _cvtmask64_u64(_mm512_test_epi8_mask(x.v, all8(4 << k)));
+        memcpy(p + 8*k, &m, 8);
+    }
+}
+#else
+typedef __m256i lanes;
+static FORK_INLINE lanes all8(int x)                      { return _mm256_set1_epi8((char) x); }
+static FORK_INLINE lanes all16(int x)                     { return _mm256_set1_epi16((short) x); }
+static FORK_INLINE lanes all32(int x)                     { return _mm256_set1_epi32(x); }
+static FORK_INLINE lanes both(lanes a, lanes b)           { return _mm256_and_si256(a, b); }
+static FORK_INLINE lanes either(lanes a, lanes b)         { return _mm256_or_si256(a, b); }
+static FORK_INLINE lanes choose(lanes m, lanes a, lanes b) { return _mm256_or_si256(_mm256_and_si256(m, a), _mm256_andnot_si256(m, b)); }
+static FORK_INLINE lanes add8(lanes a, lanes b)           { return _mm256_add_epi8(a, b); }
+static FORK_INLINE lanes add8_sat(lanes a, lanes b)       { return _mm256_adds_epu8(a, b); }
+static FORK_INLINE lanes add16(lanes a, lanes b)          { return _mm256_add_epi16(a, b); }
+static FORK_INLINE lanes madd8(lanes a, lanes b)          { return _mm256_maddubs_epi16(a, b); }
+static FORK_INLINE lanes madd16(lanes a, lanes b)         { return _mm256_madd_epi16(a, b); }
+static FORK_INLINE lanes mul16_high(lanes a, lanes b)     { return _mm256_mulhi_epu16(a, b); }
+static FORK_INLINE lanes mul16_low(lanes a, lanes b)      { return _mm256_mullo_epi16(a, b); }
+template <int N> static FORK_INLINE lanes left16(lanes a) { return _mm256_slli_epi16(a, N); }
+template <int N> static FORK_INLINE lanes right16(lanes a) { return _mm256_srli_epi16(a, N); }
+static FORK_INLINE lanes left32(lanes a, int n)           { return _mm256_sll_epi32(a, _mm_cvtsi32_si128(n)); }
+template <int N> static FORK_INLINE lanes left32(lanes a) { return _mm256_slli_epi32(a, N); }
+static FORK_INLINE lanes right32(lanes a, int n)          { return _mm256_srl_epi32(a, _mm_cvtsi32_si128(n)); }
+template <int N> static FORK_INLINE lanes right32(lanes a) { return _mm256_srli_epi32(a, N); }
+static FORK_INLINE lanes look(__m128i table, lanes i)     { return _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(table), i); }
+static FORK_INLINE lanes shuffle8(lanes a, __m128i i)     { return _mm256_shuffle_epi8(a, _mm256_broadcastsi128_si256(i)); }
+typedef prod2 lanes_prod;
+static FORK_INLINE lanes_prod mul8(lanes a, int m)        { return mul_bytes2(a, m); }
+static FORK_INLINE lanes_prod mul8_next(lanes_prod a, int m) { return mul_next2(a, m); }
+static FORK_INLINE lanes high8(lanes_prod a)              { return high_bytes2(a); }
+template <typename F, typename... X>
+static FORK_INLINE row_lanes each_lanes(const F & f, const X & ... x) { return { f(x.lo...), f(x.hi...) }; }
+static FORK_INLINE lanes p5_4_last(lanes P) {
+    const lanes k = all16(5), f = left32<11>(P);
+    return either(left32<16>(mul16_high(f, k)), left32<24>(mul16_high(mul16_low(f, k), k)));
+}
+static FORK_INLINE void store_pairs_as_masks(uint8_t * p, row_lanes x) {
+    const lanes h0 = _mm256_permute2x128_si256(x.lo, x.hi, 0x20), h1 = _mm256_permute2x128_si256(x.lo, x.hi, 0x31);
+    FORK_UNROLL
+    for (int k = 0; k < 3; k++) {
+        const int32_t m0 = _mm256_movemask_epi8(_mm256_sll_epi16(h0, _mm_cvtsi32_si128(5 - k))), m1 = _mm256_movemask_epi8(_mm256_sll_epi16(h1, _mm_cvtsi32_si128(5 - k)));
+        memcpy(p + 8*k,     &m0, 4);
+        memcpy(p + 8*k + 4, &m1, 4);
+    }
+}
+#endif
+// bytes A .. D of each row's dword, -1: 0
+template <int A, int B, int C, int D>
+static FORK_INLINE lanes pick(lanes x) {
+    constexpr auto at = [](int row, int i) { return (char) (i < 0 ? -128 : 4*row + i); };
+    return shuffle8(x, _mm_setr_epi8(at(0, A), at(0, B), at(0, C), at(0, D), at(1, A), at(1, B), at(1, C), at(1, D),
+                                     at(2, A), at(2, B), at(2, C), at(2, D), at(3, A), at(3, B), at(3, C), at(3, D)));
+}
+
+// T3_7: weights 30 and 31 of the block's 20 chunks are the trits m = 2c and 2c + 1 of qx's 40, five a byte. A sub-block's qh in
+// the group has the numbers 27 t_0 + 9 t_1 + 3 t_2 + t_3 of its chunks' weights 30 (OF = 0) and 31 (OF = 1), as qh_chunks makes
+// them. Of digit N of the bytes in half H of qx: which go into sub-blocks 2G (low words) and 2G + 1 (high words), and with what
+struct trit_step { int at[4]; int by[4]; bool any; };
+static constexpr trit_step qx_step(int g, int of, int h, int n) {
+    trit_step r = { { -1, -1, -1, -1 }, { 0, 0, 0, 0 }, false };
+    for (int w = 0; w < 2 && 2*g + w < 5; w++) {
+        int k = 2*w, by = 27;
+        for (int c = 0; c < 4; c++, by /= 3) {
+            const int m = 8*(2*g + w) + 2*c + of;
+            if (m/20 == h && m % 5 == n) {
+                r.at[k] = m/5 % 4;
+                r.by[k] = by;
+                r.any   = true;
+                k++;
+            }
+        }
+    }
+    return r;
+}
+template <int G, int OF, int H, int N>
+static FORK_INLINE void qx_add(lanes & q, const lanes d[2][5]) {
+    constexpr trit_step S = qx_step(G, OF, H, N);
+    if constexpr (S.any) {
+        q = add16(q, madd8(pick<S.at[0], S.at[1], S.at[2], S.at[3]>(d[H][N]), all32(S.by[0] | S.by[1] << 8 | S.by[2] << 16 | S.by[3] << 24)));
+    }
+}
+template <int G, int OF, size_t... I>
+static FORK_INLINE lanes qx_number(const lanes d[2][5], std::index_sequence<I...>) {
+    lanes q = all8(0);
+    (qx_add<G, OF, (int) I/5, (int) I % 5>(q, d), ...);
+    // ceil(256 q / 81) for q = 0 .. 80
+    return right16<5>(mul16_high(add16(left16<8>(q), all16(80)), all16(25891)));
+}
+// qh of sub-blocks 2G and 2G + 1, in the low and high words
+template <int G>
+static FORK_INLINE lanes qx_words(lanes x0, lanes x1) {
+    lanes d[2][5];
+    lanes_prod t0 = mul8(x0, 3), t1 = mul8(x1, 3);
+    FORK_UNROLL
+    for (int n = 0; n < 5; n++) {
+        d[0][n] = high8(t0);
+        d[1][n] = high8(t1);
+        t0 = mul8_next(t0, 3);
+        t1 = mul8_next(t1, 3);
+    }
+    return either(qx_number<G, 0>(d, std::make_index_sequence<10>{}), left16<8>(qx_number<G, 1>(d, std::make_index_sequence<10>{})));
+}
+
+template <> struct plain_rows<GGML_TYPE_T3_7> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 5;
+    static constexpr size_t BYTES = sizeof(block_t3_7);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        constexpr size_t SB = 4*ROWS + PART_BYTES;
+        row_lanes d[8], x[4];
+        rows_dwords(p, rsz, d);
+        rows_dwords(p + 4, rsz, d + 4);
+        d[4] = d[7];  // dword 4
+        rows_dwords(p + BYTES - 16, rsz, x);  // qx in the last two
+        uint8_t * qh = sb + 4*ROWS;
+        store_words(qh,        qh + SB,   each_lanes([](lanes a, lanes b) FORK_LAMBDA { return qx_words<0>(a, b); }, x[2], x[3]));
+        store_words(qh + 2*SB, qh + 3*SB, each_lanes([](lanes a, lanes b) FORK_LAMBDA { return qx_words<1>(a, b); }, x[2], x[3]));
+        store_low_words(qh + 4*SB,        each_lanes([](lanes a, lanes b) FORK_LAMBDA { return qx_words<2>(a, b); }, x[2], x[3]));
+        FORK_UNROLL
+        for (int s = 0; s < 5; s++) {
+            store_words(sb + s*SB, sb + s*SB + 2*ROWS, d[s]);
+            row_lanes qs[8];
+            rows_dwords(p + offsetof(block_t3_7, qq) + 16*s, rsz, qs);
+            rows_dwords(p + offsetof(block_t3_7, qp) + 8*s,  rsz, qs + 4);  // (the first two)
+            store_part_qs(sb + s*SB + 4*ROWS, qs);
+        }
+    }
+};
+
+// P5_4: weights 24 .. 27 (u) and 28 .. 31 (v) of a chunk as codes 0 .. 4, from its words A and B and the 11 bits x of qx (p5_4_sub).
+// A digit of a fraction f in 16 bits is the high half of 5 f, and the low half is the fraction of the next one
+static FORK_INLINE void p5_4_codes(lanes a, lanes b, lanes x, lanes & u, lanes & v) {
+    // the 19 bits: bit 0 of the 8 code bytes, then x
+    const lanes low = madd16(madd8(either(both(a, all8(1)), both(left32<4>(b), all8(16))), all32(1 | 2 << 8 | 4 << 16 | 8 << 24)), all16(1));
+    const lanes all = either(low, left32<8>(both(x, all32(0x7FF))));
+    // S's six digits, two at a time: 125 S begins with the fourth
+    const lanes S = both(all, all32(0x3FFF));
+    lanes f = either(left32<2>(S), left32<18>(madd16(S, all32(125))));
+    const lanes k = all16(5);
+    const lanes d03 = mul16_high(f, k);
+    f = mul16_low(f, k);
+    const lanes d14 = mul16_high(f, k);
+    f = mul16_low(f, k);
+    const lanes d25 = mul16_high(f, k);
+    const lanes e = either(d03, left32<8>(d14));  // digits 0, 1, 3, 4
+    u = either(pick<0, 1, -1, 2>(e), pick<-1, -1, 0, -1>(d25));
+    v = either(either(pick<3, -1, -1, -1>(e), pick<-1, 2, -1, -1>(d25)), p5_4_last(right32<14>(all)));
+}
+// the pairs P of the chunk, P5_1's, a byte each: ceil(32 p / 25), p = 5 u + v = 0 .. 24
+static FORK_INLINE lanes p5_4_pairs(lanes u, lanes v) {
+    const lanes p = add8(add8(u, left32<2>(u)), v);
+    return either(look(_mm_setr_epi8(0, 2, 3, 4, 6, 7, 8, 9, 11, 12, 13, 15, 16, 17, 18, 20), add8_sat(p, all8(112))),
+                  look(_mm_setr_epi8(21, 22, 24, 25, 26, 27, 29, 30, 31, 0, 0, 0, 0, 0, 0, 0), add8(p, all8(-16))));
+}
+
+#if defined(GGML_FORK_REPACK_512)
+static FORK_INLINE void p5_4_codes_of(row_lanes a, row_lanes b, row_lanes x, row_lanes & u, row_lanes & v) { p5_4_codes(a.v, b.v, x.v, u.v, v.v); }
+static FORK_INLINE void store_row_halves(uint8_t * p, row_lanes x) { store_dwords(p, x); }
+#else
+static FORK_INLINE void p5_4_codes_of(row_lanes a, row_lanes b, row_lanes x, row_lanes & u, row_lanes & v) {
+    p5_4_codes(a.lo, b.lo, x.lo, u.lo, v.lo);
+    p5_4_codes(a.hi, b.hi, x.hi, u.hi, v.hi);
+}
+// the row halves of a code vector (load_half)
+static FORK_INLINE void store_row_halves(uint8_t * p, row_lanes x) {
+    _mm256_storeu_si256((__m256i *) p,        _mm256_permute2x128_si256(x.lo, x.hi, 0x20));
+    _mm256_storeu_si256((__m256i *) (p + 32), _mm256_permute2x128_si256(x.lo, x.hi, 0x31));
+}
+#endif
+
+template <> struct plain_rows<GGML_TYPE_P5_4> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 5;
+    static constexpr size_t BYTES = sizeof(block_p5_4);
+    // CODES: weights 24 .. 31 of each chunk as codes, behind the sub-block they belong to, in the place of the pairs (decode_p5)
+    template <bool CODES = false>
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        constexpr size_t SB = 4*ROWS + P5_PART_BYTES + (CODES ? copy_extra(GGML_TYPE_P5_4) : 0);
+        row_lanes d[8], x[8];
+        rows_dwords(p, rsz, d);
+        rows_dwords(p + 4, rsz, d + 4);
+        d[4] = d[7];  // dword 4
+        rows_dwords(p + BYTES - 28, rsz, x);
+        rows_dwords(p + BYTES - 16, rsz, x + 3);
+        x[7] = x[6];
+        FORK_UNROLL
+        for (int s = 0; s < 5; s++) {
+            uint8_t * pd = sb + s*SB + 4*ROWS;
+            store_words(sb + s*SB, sb + s*SB + 2*ROWS, d[s]);
+            row_lanes w[8];
+            rows_dwords(p + offsetof(block_p5_4, qs) + 32*s,      rsz, w);
+            rows_dwords(p + offsetof(block_p5_4, qs) + 32*s + 16, rsz, w + 4);
+            FORK_UNROLL
+            for (int c = 0; c < 4; c++) {
+                const int bit = 11*(4*s + c), i = bit/32, n = bit % 32;
+                // (a shift by 32 or more gives 0)
+                const row_lanes f = each_lanes([n](lanes lo, lanes hi) FORK_LAMBDA { return either(right32(lo, n), left32(hi, 32 - n)); }, x[i], x[i + 1]);
+                row_lanes u, v;
+                p5_4_codes_of(w[2*c], w[2*c + 1], f, u, v);
+                if constexpr (CODES) {
+                    store_dwords(pd + P5_CHUNK*c,                    w[2*c]);
+                    store_dwords(pd + P5_CHUNK*c + 64,               w[2*c + 1]);
+                    store_row_halves(pd + P5_PART_BYTES + 128*c,      u);
+                    store_row_halves(pd + P5_PART_BYTES + 128*c + 64, v);
+                } else {
+                    const row_lanes P = each_lanes([](lanes y, lanes z) FORK_LAMBDA { return p5_4_pairs(y, z); }, u, v);
+                    store_dwords(pd + P5_CHUNK*c,      each_lanes([](lanes a, lanes y) FORK_LAMBDA { return choose(all8(1), y, a); }, w[2*c], P));
+                    store_dwords(pd + P5_CHUNK*c + 64, each_lanes([](lanes b, lanes y) FORK_LAMBDA { return choose(all8(1), right32<1>(y), b); }, w[2*c + 1], P));
+                    store_pairs_as_masks(pd + 128 + P5_CHUNK*c, P);
+                }
+            }
+        }
+    }
+};
+
 #elif defined(GGML_FORK_REPACK_NEON)
 
 // NEON: a copy keeps the qh bytes as the rows have them, and of the five-level type a row's pair field. The decoders take them
@@ -4672,7 +4957,8 @@ static bool pack_group(const type_desc & td, const uint8_t * row0, size_t rsz, i
            pack(std::integral_constant<ggml_type, GGML_TYPE_T3_2>(), 1) || pack(std::integral_constant<ggml_type, GGML_TYPE_T3_3>(), 1) ||
            pack(std::integral_constant<ggml_type, GGML_TYPE_T3_1>(), 1) || pack(std::integral_constant<ggml_type, GGML_TYPE_U9_1>(), 2) ||
            pack(std::integral_constant<ggml_type, GGML_TYPE_U27_1>(), 3) || pack(std::integral_constant<ggml_type, GGML_TYPE_U81_1>(), 4) ||
-           pack(std::integral_constant<ggml_type, GGML_TYPE_P5_1>(), P5);
+           pack(std::integral_constant<ggml_type, GGML_TYPE_P5_1>(), P5) || pack(std::integral_constant<ggml_type, GGML_TYPE_T3_7>(), 1) ||
+           pack(std::integral_constant<ggml_type, GGML_TYPE_P5_4>(), P5);
 }
 
 // ----------------------------------------------------------------------------------------------------------------------
@@ -6427,6 +6713,8 @@ static ggml::cpu::tensor_traits * plain_product(const struct ggml_tensor * op) {
         FORK_PLAIN(GGML_TYPE_U27_1, 3,  SC_F16);
         FORK_PLAIN(GGML_TYPE_U81_1, 4,  SC_F16);
         FORK_PLAIN(GGML_TYPE_P5_1,  P5, SC_F16);
+        FORK_PLAIN(GGML_TYPE_T3_7,  1,  SC_F16X2);
+        FORK_PLAIN(GGML_TYPE_P5_4,  P5, SC_F16X2);
         FORK_PLAIN(GGML_TYPE_Q8_0,  Q8, SC_F16X4);
         FORK_PLAIN(GGML_TYPE_Q5_0,  Q5, SC_F16X4);
         default: return nullptr;

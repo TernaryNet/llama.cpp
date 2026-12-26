@@ -313,9 +313,11 @@ static result plain_form_case(ggml_backend_t backend, ggml_type type, int64_t K,
 }
 
 // whether plain weights of the type take the repack's kernels too, 16 rows at a time, and so give the same bits as repacked ones.
-// P5_2 and the types with blocks of 640 weights have the repacked form alone
+// P5_2 has the repacked form alone, and on Arm the types with blocks of 640 weights
 static bool plain_rows(ggml_type type) {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__)
+#if defined(__x86_64__) || defined(_M_X64)
+    return type != GGML_TYPE_U27_2 && type != GGML_TYPE_P5_2 && !upstream_type(type);
+#elif defined(__aarch64__)
     return type != GGML_TYPE_U27_2 && type != GGML_TYPE_P5_2 && type != GGML_TYPE_P5_4 && type != GGML_TYPE_T3_7 && !upstream_type(type);
 #else
     (void) type;
