@@ -1402,6 +1402,10 @@ int main(int argc, char ** argv) {
             }
             // rows of both matrices of a weight in four dimensions. A U27_1 does not grow there: its three base-3 parts
             for (int64_t n : {1, 2, 3, 40}) {
+                // the types with blocks of 640 weights are not repacked there
+                if (tc.type == GGML_TYPE_P5_4 || tc.type == GGML_TYPE_T3_7) {
+                    break;
+                }
                 record(("MUL_MAT view rows 16 .. 47 of a weight in 4 dimensions, n=" + std::to_string(n)).c_str(),
                        view_result_case(backend, repack_buft, tc.type, tc.K, 16, 32, tc.K, rng, 64, n, true));
             }
