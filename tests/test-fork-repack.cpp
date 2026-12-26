@@ -1681,7 +1681,12 @@ int main(int argc, char ** argv) {
             record("MUL_MAT view, row stride 0, refused", view_case(backend, repack_buft, tc.type, tc.K, 0, 0, true));
             record("MUL_MAT view twice as wide as the rows, refused", view_case(backend, repack_buft, tc.type, tc.K, 0, 1, true, 2*tc.K));
             // a weight that grows in its repack has no rows nb[1] apart: a view of it only from its first row
-            const bool grown = tc.type == GGML_TYPE_U27_1 || tc.type == GGML_TYPE_U81_1 || tc.type == GGML_TYPE_P5_4 || tc.type == GGML_TYPE_T3_7 ||
+#if defined(__aarch64__) || defined(_M_ARM64)
+            const bool pairs = tc.type == GGML_TYPE_P5_1 || tc.type == GGML_TYPE_P5_2;  // five levels in pairs of 5 bits
+#else
+            const bool pairs = false;
+#endif
+            const bool grown = tc.type == GGML_TYPE_U27_1 || tc.type == GGML_TYPE_U81_1 || tc.type == GGML_TYPE_P5_4 || tc.type == GGML_TYPE_T3_7 || pairs ||
                                tc.K % SUB_K != 0;
             record(grown ? "MUL_MAT view at row 16 refused" : "MUL_MAT view at row 16 accepted",
                    view_case(backend, repack_buft, tc.type, tc.K, 16, 1, grown));
