@@ -22,6 +22,13 @@ on:
         description: 'pattern of the speed cases'
         default: 'type_a=(t3_2|p5_1|u27_1|u81_1|p5_4|t3_7|q4_0),.*,m=16384,n=(1|2|3|4|5|6|8|9|16|32|512),k='
 
+      pair:
+        description: 'two branches, timed in turns on one machine with test-backend-ops; empty: the check of the branches above'
+        default: ''
+      pair_cases:
+        description: 'pattern of the cases for the pair'
+        default: 'type_a=(t3_1|p5_1|u9_1|u27_1|u81_1|q4_0),type_b=f32,m=4096,n=[1-8],k=14336,|type_a=t3_2,type_b=f32,m=12288,n=[14],k=2048,'
+
 permissions:
   contents: read
 
@@ -30,7 +37,46 @@ env:
   GGML_N_THREADS: 1
 
 jobs:
+  # both programs with the features switched on, as below; tests of the second one first
+  pair:
+    if: inputs.pair != ''
+    runs-on: macos-latest
+    timeout-minutes: 150
+    env:
+      PAIR: ${{ inputs.pair }}
+      CASES: ${{ inputs.pair_cases }}
+    steps:
+      - name: Clone and build both
+        run: |
+          for b in $PAIR; do
+            git clone -q --depth 1 -b "$b" "https://github.com/$GITHUB_REPOSITORY" "src-$b"
+            f="src-$b/ggml/src/ggml-metal/ggml-metal-device.m"
+            perl -pi -e 's/(has_simdgroup_reduction\s+\|?=) \[dev->mtl_device supportsFamily:\w+\]/$1 true/; s/(has_simdgroup_mm =) \[dev->mtl_device supportsFamily:\w+\]/$1 true/' "$f"
+            git -C "src-$b" log -1 --format="$b %h %s"; git -C "src-$b" diff --stat
+            cmake -S "src-$b" -B "build-$b" -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_SERVER=OFF -DLLAMA_OPENSSL=OFF > cfg.txt 2>&1 || { tail -30 cfg.txt; exit 1; }
+            cmake --build "build-$b" -j "$(sysctl -n hw.logicalcpu)" --target test-backend-ops > build.txt 2>&1 || { tail -40 build.txt; exit 1; }
+          done
+      - name: Products of the second branch against the CPU
+        continue-on-error: true
+        run: |
+          mkdir -p results; b=${PAIR##* }; code=0
+          perl -e 'alarm 3000; exec @ARGV' "build-$b/bin/test-backend-ops" test -b MTL0 -o MUL_MAT,MUL_MAT_ID -p 'type(_a)?=(t3_1|t3_2|p5_1|u9_1|u27_1|u27_2|u81_1|q4_0),' > results/test.txt 2>&1 || code=$?
+          grep -a 'tests passed' results/test.txt || true; grep -a FAIL results/test.txt | head -10 || true
+          exit $code
+      - name: Speed in turns
+        run: |
+          for r in 1 2 3; do for b in $PAIR; do
+            build-$b/bin/test-backend-ops perf -b MTL0 -o MUL_MAT -p "$CASES" > "results/perf.$b.$r.txt" 2>&1 || echo "$b $r exit $?"
+            echo "== $b $r"; grep -a 'us/run' "results/perf.$b.$r.txt" | sed -E 's/,bs=.*pad=[^:]*:/ /; s/ +/ /g'
+          done; done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: results-pair
+          path: results
+
   check:
+    if: inputs.pair == ''
     runs-on: macos-latest
     timeout-minutes: 150
     strategy:
