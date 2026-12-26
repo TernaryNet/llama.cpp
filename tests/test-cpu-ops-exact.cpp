@@ -39,18 +39,23 @@
 // through the vector functions (ggml_vec_dot_f32, ggml_vec_mad_f32, ...) one row at a time. The two must agree in
 // the order of their additions: a case padded with one zero element per row and column takes the other path and
 // has to give the same bits.
+// Heads that forget quickly (gates of -A*softplus(x) with an A of up to 16, as models have them) multiply the state by
+// 1e-30 to 1e-45. Their outputs have to be those of the double reference and the same at every thread count and token
+// by token, also over 300 tokens from a state of zeros. In x86-64 builds denormal numbers have to count as zero there, in
+// every thread, and every thread has to have its floating-point control word back in the next operation.
 // A node may take its tokens through the state in blocks (several tokens through a few rows at a time). The same
 // tokens run one node at a time, each from the state the one before returned, must give the bits of the single
 // node: token counts below, at and above the block size and its multiples, with and without a gate per channel,
 // with snapshots that end blocks early, and as a replay.
 //
-// FLASH_ATTN_EXT with 64 queries or more runs in tiles: sums of products (small matrix products), a vector exp and a
-// running softmax, whose float order differs from build to build. Its outputs are compared with a double reference
-// (NMSE) and must not depend, bit for bit, on the thread count: the threads split the queries, and a thread's tiles
-// start where its share does, so a query meets other queries in its tile at every count. Keys and values in half and
-// in single precision, causal masks with and without earlier context and with hidden keys, no mask, fewer key heads
-// than query heads, several sequences, a logit soft cap, and head sizes that are and are not a whole number of
-// vectors of each width (an aarch64 build takes the tiles for the sizes that are).
+// FLASH_ATTN_EXT runs in tiles of keys: sums of products (small matrix products), a vector exp and a running softmax,
+// whose float order differs from build to build. Its outputs are compared with a double reference (NMSE) and must not
+// depend, bit for bit, on the thread count, on the other queries of the node or on more keys that are hidden from all of
+// them: a token has the same output alone and in any batch. A few queries and many, keys and values in half and in
+// single precision, causal masks with and without earlier context and with hidden keys, no mask, a mask for each head, a
+// bias, keys through kv_rows, sinks, fewer key heads than query heads, several sequences, a logit soft cap, and head
+// sizes that are and are not a whole number of vectors of each width. A key that is hidden from a query must not touch
+// its output, whatever the key holds.
 //
 // Two builds of the CPU backend can be compared with `--hashes` (a line per case with a hash of all its outputs:
 // the cases whose lines differ are the ones that changed; between a build with and one without a fused
@@ -72,6 +77,10 @@
 #include <random>
 #include <string>
 #include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 
 static int n_fail = 0;
 static int n_pass = 0;
@@ -172,7 +181,11 @@ struct graph {
         if (zero_first) {
             memset(out->data, 0, ggml_nbytes(out));
         }
-        ggml_graph_compute_with_ctx(ctx, gf, n_threads);
+        // the work memory holds NaN at the start: an op that reads what it has not written there is seen
+        ggml_cplan plan = ggml_graph_plan(gf, n_threads, nullptr);
+        std::vector<uint8_t> work(plan.work_size, 0xff);
+        plan.work_data = work.data();
+        ggml_graph_compute(gf, &plan);
         const float * d = (const float *) out->data;
         if (dump_file) {
             fwrite(d, sizeof(float), ggml_nelements(out), dump_file);
@@ -644,7 +657,18 @@ static std::vector<double> gdn_reference(const gdn_case & c) {
     return out;
 }
 
-static std::vector<float> gdn_run(const gdn_case & c, int nth) {
+// the control word of the thread's float operations, without the flags that any of them may set
+static unsigned int control_word() {
+#if defined(__x86_64__) || defined(_M_X64)
+    return _mm_getcsr() & 0xffc0;
+#else
+    return 0;
+#endif
+}
+static const unsigned int CONTROL_WORD = control_word();  // as the program found it
+
+// words: the control word of every thread in an operation behind the node
+static std::vector<float> gdn_run(const gdn_case & c, int nth, std::vector<unsigned int> * words = nullptr) {
     size_t n = c.q.size() + c.k.size() + c.v.size() + c.g.size() + c.beta.size() + 3*c.state.size() + c.pk.size() + c.pv.size() + c.pgb.size();
     graph g(8*n);
     ggml_tensor * q  = g.tensor(c.q, c.S, c.Hk, c.T, c.B);
@@ -677,6 +701,12 @@ static std::vector<float> gdn_run(const gdn_case & c, int nth) {
 #endif
     } else {
         out = ggml_gated_delta_net_ext(g.ctx, q, k, v, gt, bt, st, nullptr, nullptr, nullptr, nullptr, false);
+    }
+    if (words != nullptr) {
+        words->assign(nth, ~0u);
+        out = ggml_map_custom1_inplace(g.ctx, out, [](ggml_tensor *, const ggml_tensor *, int ith, int, void * data) {
+            (*(std::vector<unsigned int> *) data)[ith] = control_word();
+        }, GGML_N_TASKS_MAX, words);
     }
     // with fewer tokens than snapshots the older snapshots are not written
     return g.run(out, nth, c.K > 1);
@@ -939,6 +969,77 @@ static void test_gdn_token_by_token(int64_t S, int64_t Hk, int64_t Hv, int64_t T
     }
 }
 
+// heads that forget quickly
+static void test_gdn_forgetful(int64_t S, int64_t Hk, int64_t Hv, int64_t T, int64_t B, bool kda, bool from_zero) {
+    gdn_case c = gdn_make(S, Hk, Hv, T, B, kda, 0, false, false);
+    case_begin(gdn_name(c, from_zero ? "forgetful from zero" : "forgetful"));
+    if (from_zero) {
+        std::fill(c.state.begin(), c.state.end(), 0.0f);
+    }
+    const int64_t G = c.g0();
+    for (size_t e = 0; e < c.g.size(); e++) {
+        const float A = 1.0f + 15.0f*(float) (e/G % Hv)/(float) std::max((int64_t) 1, Hv - 1);
+        c.g[e] = -A*log1pf(expf(1.0f + 2.0f*rand_bell()));
+    }
+
+    const std::vector<float>  out = gdn_run(c, 1);
+    const std::vector<double> ref = gdn_reference(c);
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < ref.size(); i++) {
+        num += (out[i] - ref[i])*(out[i] - ref[i]);
+        den += ref[i]*ref[i];
+    }
+    check(num/den < 1e-9, gdn_name(c, "forgetful, NMSE against the double reference"));
+
+    for (int nth : THREADS) {
+        check(same_bits(gdn_run(c, nth), out), gdn_name(c, "forgetful, bits against one thread") + " threads=" + std::to_string(nth));
+    }
+
+    // the last token from the state of the others
+    const std::vector<float> a = gdn_run(gdn_slice(c, 0, T - 1, c.state), 3);
+    const std::vector<float> b = gdn_run(gdn_slice(c, T - 1, T, std::vector<float>(a.begin() + S*Hv*(T - 1)*B, a.end())), 2);
+    check(same_bits(std::vector<float>(b.begin() + S*Hv*B, b.end()), std::vector<float>(out.begin() + S*Hv*T*B, out.end())), gdn_name(c, "forgetful, bits of the last token by itself"));
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+// denormal numbers as operands and as results count as zero
+static void test_gdn_denormal(int64_t S, int64_t T, bool kda) {
+    const int64_t Hv   = 4;
+    const float   tiny = std::numeric_limits<float>::min()/8;
+    const auto fill = [](std::vector<float> & v, float x) { std::fill(v.begin(), v.end(), x); };
+    gdn_case c = gdn_make(S, 2, Hv, T, 1, kda, 0, false, false);
+    case_begin(gdn_name(c, "denormal"));
+
+    for (int form = 0; form < 4; form++) {
+        const char * what[] = { "a denormal state", "a state that becomes denormal", "a denormal query", "a denormal addition to a state of zeros" };
+        fill(c.q,     form == 2 ? tiny : 1.0f);
+        fill(c.k,     form == 3 ? 1e-20f : 0.0f);
+        fill(c.v,     form == 3 ? 1e-19f : 0.0f);
+        fill(c.g,     form == 1 ? -20.0f/(float) T : 0.0f);
+        fill(c.state, form == 0 ? tiny : form == 1 ? 1e-30f : form == 2 ? 1e5f : 0.0f);
+        for (int nth : { 1, 3 }) {
+            const std::vector<float> out = gdn_run(c, nth);
+            // the outputs with a denormal query, else the new state
+            const auto from = out.begin() + (form == 2 ? 0 : S*Hv*T);
+            const auto to   = form == 2 ? out.begin() + S*Hv*T : out.end();
+            check(std::all_of(from, to, [](float x) { return x == 0.0f; }), gdn_name(c, "denormal, ") + what[form] + " threads=" + std::to_string(nth));
+        }
+    }
+}
+#endif
+
+// every thread has the control word that the program started with, in the operation behind the node and after the graph
+static void test_gdn_control_word(int64_t T) {
+    const gdn_case c = gdn_make(64, 2, 4, T, 1, false, 0, false, false);
+    case_begin(gdn_name(c, "control word"));
+    for (int nth : THREADS) {
+        std::vector<unsigned int> words;
+        gdn_run(c, nth, &words);
+        check(std::all_of(words.begin(), words.end(), [](unsigned int w) { return w == CONTROL_WORD; }), gdn_name(c, "control word behind the node") + " threads=" + std::to_string(nth));
+        check(control_word() == CONTROL_WORD, gdn_name(c, "control word after the graph") + " threads=" + std::to_string(nth));
+    }
+}
+
 // K state snapshots: snapshot s is the state s tokens back, the final state of a node that runs the first T - s tokens
 static void test_gdn_snapshots(int64_t S, int64_t Hk, int64_t Hv, int64_t T, int64_t B, bool kda, int64_t K) {
     gdn_case c = gdn_make(S, Hk, Hv, T, B, kda, 0, false, false);
@@ -1037,6 +1138,17 @@ static void test_gdn_padded(int64_t S, int64_t Hk, int64_t Hv, int64_t T, int64_
 // ---------------------------------------------------------------------------------------------------------------------
 // FLASH_ATTN_EXT
 
+// what a case has beside q, k, v and one mask for all heads
+enum {
+    FA_HEADS = 1,  // a mask for each head, that hides other keys and, for the later half of the queries, adds a value to the scores of the visible ones
+    FA_ALIBI = 2,  // max_bias: the mask holds the distances, each head has its slope
+    FA_BIAS  = 4,  // bias[bias_idxs[key, query], head, query], which hides one bin from head 0 and every bin from head 1 of some queries
+    FA_SINKS = 8,  // a score for each head that adds to the sum of the softmax only
+    FA_ROWS  = 16, // kv_rows: the keys are rows of a cache that the sequences share, every seventh one is padding (no row)
+    FA_SAME  = 32, // k is also v
+    FA_SHARP = 64, // scores of up to thousands: the softmax overflows unless it starts from their maximum
+};
+
 struct fa_case {
     int64_t D;      // head size (of q, k and v)
     int64_t H;      // heads of q
@@ -1045,68 +1157,179 @@ struct fa_case {
     int64_t NKV;    // keys (at least N)
     int64_t B;      // sequences
     bool    f16;    // k and v in half precision
-    int     mask;   // 0 none, 1 causal (query i sees the keys up to NKV - N + i), 2 causal with every third key before the diagonal hidden
+    int     mask;   // 0 none, 1 causal (query i sees the keys up to NKV - N + i), 2 causal with every third key before the diagonal hidden,
+                    // 3 each query sees a few blocks of 16 keys and the last ones up to its own, query 2 none at all,
+                    // 4 of some stretches of 256 keys it sees two in eleven blocks of 4, of others all or none, the same ones as the
+                    // next queries up to a multiple of 4; the last ones and query 2 as in 3
+                    // 5 of each 64 keys it sees four that all queries see and two others; the last ones and query 2 as in 3
     float   softcap;
+    int     with;   // FA_*
 
     std::vector<float> q, k, v;
 
+    std::vector<float>   bias  = {}; // [n_bins, H, N*B]
+    std::vector<int32_t> bins  = {}; // [NKV, N*B]
+    std::vector<float>   sinks = {}; // [H]
+    std::vector<int32_t> rows  = {}; // [NKV, B]
+
+    static const int64_t n_bins = 16;
+
+    // k and v: [D, n_rows(), Hkv, n_kv_seq()]
+    int64_t n_rows()   const { return with & FA_ROWS ? 2*NKV : NKV; }
+    int64_t n_kv_seq() const { return with & FA_ROWS ? 1 : B; }
+
     std::string name(const char * what) const {
-        return format("flash_attn %s D=%lld H=%lld Hkv=%lld N=%lld NKV=%lld B=%lld kv=%s mask=%d softcap=%g",
+        std::string res = format("flash_attn %s D=%lld H=%lld Hkv=%lld N=%lld NKV=%lld B=%lld kv=%s mask=%d softcap=%g",
                 what, (long long) D, (long long) H, (long long) Hkv, (long long) N, (long long) NKV, (long long) B,
                 f16 ? "f16" : "f32", mask, (double) softcap);
+        const char * names[] = { " heads", " alibi", " bias", " sinks", " rows", " same", " sharp" };
+        for (int i = 0; i < 7; i++) {
+            res += with & (1 << i) ? names[i] : "";
+        }
+        return res;
     }
 
-    bool hidden(int64_t ik, int64_t iq) const {
+    // the row of k and v that holds a key of a sequence
+    int64_t row(int64_t ik, int64_t b) const {
+        return with & FA_ROWS ? rows[ik + NKV*b] : ik;
+    }
+
+    bool hidden(int64_t ik, int64_t iq, int64_t h, int64_t b) const {
         const int64_t last = NKV - N + iq;
-        return mask != 0 && (ik > last || (mask == 2 && ik < last && ik % 3 == 1));
+        if (row(ik, b) < 0 || (mask != 0 && ik > last)) {
+            return true;
+        }
+        if ((with & FA_HEADS) && ik < last && (ik + 2*h) % 5 == 0) {
+            return true;
+        }
+        if (mask == 4) {
+            const int64_t part = (ik/256 + iq/4) % 4;
+            return iq == 2 || (ik < last - 8 && part != 2 && (part == 3 || (ik/4*7 + iq/4*5) % 11 >= 2));
+        }
+        if (mask == 5) {
+            return iq == 2 || (ik < last - 8 && ik % 16 != 5 && ik % 32 != 9 + 2*(iq % 4));
+        }
+        return (mask == 2 && ik < last && ik % 3 == 1) || (mask == 3 && (iq == 2 || (ik < last - 20 && (ik/16*7 + iq*5) % 11 >= 3)));
+    }
+
+    // what the mask adds to the score of a visible key: half precision holds these values
+    float added(int64_t ik, int64_t iq, int64_t h) const {
+        const int64_t last = NKV - N + iq;
+        return with & FA_ALIBI ? (float) (ik - last) : (with & FA_HEADS) && iq >= N/2 ? (float) ((ik*7 + iq*3 + h) % 17 - 8)*0.125f : 0.0f;
     }
 
     // one scale for every head size, a power of two: the same float on every build
     float scale() const {
         return 0.125f;
     }
+
+    float max_bias() const {
+        return with & FA_ALIBI ? 8.0f : 0.0f;
+    }
+
+    // the factor of the mask for head h
+    double slope(int64_t h) const {
+        if (!(with & FA_ALIBI)) {
+            return 1.0;
+        }
+        int64_t n = 1;
+        while (2*n <= H) {
+            n *= 2;
+        }
+        return h < n ? pow(2.0, -8.0/n*(h + 1)) : pow(2.0, -4.0/n*(2*(h - n) + 1));
+    }
 };
 
-static std::vector<float> fa_run(const fa_case & c, int nth) {
-    graph g((c.q.size() + c.k.size() + c.v.size())*sizeof(float) + c.NKV*c.N*sizeof(ggml_fp16_t) + c.D*c.H*c.N*c.B*sizeof(float));
+// the queries iq0 .. iq0 + n of every sequence (all of them for n = 0), n_more keys behind the others are hidden from all of them
+static std::vector<float> fa_run(const fa_case & c, int nth, int64_t iq0 = 0, int64_t n = 0, int64_t n_more = 0) {
+    n = n == 0 ? c.N : n;
 
-    ggml_tensor * q = g.tensor(c.q, c.D, c.N, c.H, c.B);
-    ggml_tensor * k;
-    ggml_tensor * v;
-    if (c.f16) {
-        k = ggml_new_tensor_4d(g.ctx, GGML_TYPE_F16, c.D, c.NKV, c.Hkv, c.B);
-        v = ggml_new_tensor_4d(g.ctx, GGML_TYPE_F16, c.D, c.NKV, c.Hkv, c.B);
-        ggml_fp32_to_fp16_row(c.k.data(), (ggml_fp16_t *) k->data, (int64_t) c.k.size());
-        ggml_fp32_to_fp16_row(c.v.data(), (ggml_fp16_t *) v->data, (int64_t) c.v.size());
-    } else {
-        k = g.tensor(c.k, c.D, c.NKV, c.Hkv, c.B);
-        v = g.tensor(c.v, c.D, c.NKV, c.Hkv, c.B);
-    }
+    // a mask for each head, or each sequence, or one for all
+    const int64_t mh = c.with & FA_HEADS ? c.H : 1;
+    const int64_t mb = c.with & (FA_ROWS | FA_BIAS) ? c.B : 1;
+
+    const int64_t n_kv   = c.NKV + n_more;
+    const int64_t n_rows = c.n_rows() + (c.with & FA_ROWS ? 0 : n_more);
+
+    graph g((c.D*(n*c.H*c.B*2 + n_rows*c.Hkv*c.n_kv_seq()*2) + (c.n_bins*c.H + n_kv)*n*c.B + n_kv*c.B)*sizeof(float) + n_kv*n*mh*mb*sizeof(ggml_fp16_t));
+
+    // some rows of a tensor with N of them
+    auto rows_of = [&](const std::vector<float> & x, int64_t len, int64_t n_rep, int64_t n_rep2) {
+        std::vector<float> res;
+        for (int64_t i = 0; i < n_rep*n_rep2; i++) {
+            res.insert(res.end(), x.begin() + len*(iq0 + c.N*i), x.begin() + len*(iq0 + n + c.N*i));
+        }
+        return res;
+    };
+    // k or v with rows of NaN behind the others
+    auto kv = [&](const std::vector<float> & x) {
+        std::vector<float> y;
+        for (int64_t i = 0; i < c.Hkv*c.n_kv_seq(); i++) {
+            y.insert(y.end(), x.begin() + c.D*c.n_rows()*i, x.begin() + c.D*c.n_rows()*(i + 1));
+            y.insert(y.end(), c.D*(n_rows - c.n_rows()), NAN);
+        }
+        if (!c.f16) {
+            return g.tensor(y, c.D, n_rows, c.Hkv, c.n_kv_seq());
+        }
+        ggml_tensor * t = ggml_new_tensor_4d(g.ctx, GGML_TYPE_F16, c.D, n_rows, c.Hkv, c.n_kv_seq());
+        ggml_fp32_to_fp16_row(y.data(), (ggml_fp16_t *) t->data, (int64_t) y.size());
+        return t;
+    };
+
+    ggml_tensor * q = g.tensor(rows_of(c.q, c.D, c.H, c.B), c.D, n, c.H, c.B);
+    ggml_tensor * k = kv(c.k);
+    ggml_tensor * v = c.with & FA_SAME ? k : kv(c.v);
 
     ggml_tensor * mask = nullptr;
     if (c.mask != 0) {
-        mask = ggml_new_tensor_2d(g.ctx, GGML_TYPE_F16, c.NKV, c.N);
-        std::vector<float> m(c.NKV*c.N);
-        for (int64_t iq = 0; iq < c.N; iq++) {
-            for (int64_t ik = 0; ik < c.NKV; ik++) {
-                m[ik + c.NKV*iq] = c.hidden(ik, iq) ? -INFINITY : 0.0f;
+        mask = ggml_new_tensor_4d(g.ctx, GGML_TYPE_F16, n_kv, n, mh, mb);
+        std::vector<float> m(n_kv*n*mh*mb, -INFINITY);
+        for (int64_t b = 0; b < mb; b++) {
+            for (int64_t h = 0; h < mh; h++) {
+                for (int64_t i = 0; i < n; i++) {
+                    for (int64_t ik = 0; ik < c.NKV; ik++) {
+                        m[ik + n_kv*(i + n*(h + mh*b))] = c.hidden(ik, iq0 + i, h, b) ? -INFINITY : c.added(ik, iq0 + i, h);
+                    }
+                }
             }
         }
         ggml_fp32_to_fp16_row(m.data(), (ggml_fp16_t *) mask->data, (int64_t) m.size());
     }
 
-    return g.run(ggml_flash_attn_ext(g.ctx, q, k, v, mask, c.scale(), 0.0f, c.softcap), nth);
+    ggml_tensor * out;
+    if (c.with & FA_ROWS) {
+        ggml_tensor * rows = ggml_new_tensor_2d(g.ctx, GGML_TYPE_I32, n_kv, c.B);
+        for (int64_t i = 0; i < n_kv*c.B; i++) {
+            ((int32_t *) rows->data)[i] = i % n_kv < c.NKV ? c.rows[i % n_kv + c.NKV*(i/n_kv)] : -1;
+        }
+        out = ggml_flash_attn_ext_rows(g.ctx, q, k, v, mask, rows, c.scale(), c.max_bias(), c.softcap);
+    } else {
+        out = ggml_flash_attn_ext(g.ctx, q, k, v, mask, c.scale(), c.max_bias(), c.softcap);
+    }
+    if (c.with & FA_BIAS) {
+        ggml_tensor * bins = ggml_new_tensor_2d(g.ctx, GGML_TYPE_I32, n_kv, n*c.B);
+        for (int64_t i = 0; i < n_kv*n*c.B; i++) {
+            const int64_t j = i/n_kv;
+            ((int32_t *) bins->data)[i] = i % n_kv < c.NKV ? c.bins[i % n_kv + c.NKV*(iq0 + j % n + c.N*(j/n))] : 0;
+        }
+        ggml_flash_attn_ext_set_bias(out, g.tensor(rows_of(c.bias, c.n_bins*c.H, c.B, 1), c.n_bins, c.H, n*c.B), bins);
+    }
+    if (c.with & FA_SINKS) {
+        ggml_flash_attn_ext_set_sinks(out, g.tensor(c.sinks, c.H));
+    }
+
+    return g.run(out, nth);
 }
 
-// out[d, h, iq, b] = sum over the keys of softmax(scale * k.q (soft-capped), over the visible keys) * v[d]
+// out[d, h, iq, b] = sum over the keys of softmax(scale * k.q (soft-capped) + mask + bias, over the visible keys) * v[d]
 static std::vector<double> fa_reference(const fa_case & c) {
     // the keys and values the op reads: rounded to half precision
-    std::vector<float> k = c.k, v = c.v;
+    std::vector<float> k = c.k, v = c.with & FA_SAME ? c.k : c.v;
     if (c.f16) {
         std::vector<ggml_fp16_t> h(std::max(k.size(), v.size()));
         ggml_fp32_to_fp16_row(c.k.data(), h.data(), (int64_t) k.size());
         ggml_fp16_to_fp32_row(h.data(), k.data(), (int64_t) k.size());
-        ggml_fp32_to_fp16_row(c.v.data(), h.data(), (int64_t) v.size());
+        ggml_fp32_to_fp16_row(v.data(), h.data(), (int64_t) v.size());
         ggml_fp16_to_fp32_row(h.data(), v.data(), (int64_t) v.size());
     }
 
@@ -1119,11 +1342,11 @@ static std::vector<double> fa_reference(const fa_case & c) {
                 const float * qv = c.q.data() + c.D*(iq + c.N*(h + c.H*b));
                 double top = -INFINITY;
                 for (int64_t ik = 0; ik < c.NKV; ik++) {
-                    if (c.hidden(ik, iq)) {
+                    if (c.hidden(ik, iq, h, b)) {
                         sc[ik] = -INFINITY;
                         continue;
                     }
-                    const float * kv = k.data() + c.D*(ik + c.NKV*(hkv + c.Hkv*b));
+                    const float * kv = k.data() + c.D*(c.row(ik, b) + c.n_rows()*(hkv + c.Hkv*(b % c.n_kv_seq())));
                     double dot = 0.0;
                     for (int64_t d = 0; d < c.D; d++) {
                         dot += (double) qv[d]*kv[d];
@@ -1132,17 +1355,31 @@ static std::vector<double> fa_reference(const fa_case & c) {
                     if (c.softcap != 0.0f) {
                         x = c.softcap*tanh(x/c.softcap);
                     }
+                    if (c.mask != 0) {
+                        x += c.added(ik, iq, h)*c.slope(h);
+                    }
+                    if (c.with & FA_BIAS) {
+                        const int64_t j = iq + c.N*b;
+                        x += c.bias[c.bins[ik + c.NKV*j] + c.n_bins*(h + c.H*j)];
+                    }
                     sc[ik] = x;
                     top = std::max(top, x);
                 }
-                double sum = 0.0;
+                if (top == -INFINITY) {
+                    // no visible key: zeros
+                    continue;
+                }
+                double sum = c.with & FA_SINKS ? exp(c.sinks[h] - top) : 0.0;
                 for (int64_t ik = 0; ik < c.NKV; ik++) {
                     sc[ik] = exp(sc[ik] - top);
                     sum += sc[ik];
                 }
                 double * o = out.data() + c.D*(h + c.H*(iq + c.N*b));
                 for (int64_t ik = 0; ik < c.NKV; ik++) {
-                    const float * vv = v.data() + c.D*(ik + c.NKV*(hkv + c.Hkv*b));
+                    if (sc[ik] == 0.0) {
+                        continue;
+                    }
+                    const float * vv = v.data() + c.D*(c.row(ik, b) + c.n_rows()*(hkv + c.Hkv*(b % c.n_kv_seq())));
                     const double w = sc[ik]/sum;
                     for (int64_t d = 0; d < c.D; d++) {
                         o[d] += w*vv[d];
@@ -1154,11 +1391,38 @@ static std::vector<double> fa_reference(const fa_case & c) {
     return out;
 }
 
-static void test_flash_attn(int64_t D, int64_t H, int64_t Hkv, int64_t N, int64_t NKV, int64_t B, bool f16, int mask, float softcap) {
-    fa_case c = { D, H, Hkv, N, NKV, B, f16, mask, softcap, {}, {}, {} };
-    c.q = randn(D*N*H*B);
-    c.k = randn(D*NKV*Hkv*B);
-    c.v = randn(D*NKV*Hkv*B);
+static void test_flash_attn(int64_t D, int64_t H, int64_t Hkv, int64_t N, int64_t NKV, int64_t B, bool f16, int mask, float softcap, int with = 0) {
+    fa_case c = { D, H, Hkv, N, NKV, B, f16, mask, softcap, with, {}, {}, {} };
+    c.q = randn(D*N*H*B, 0.0f, with & FA_SHARP ? 1024.0f : 1.0f);
+    c.k = randn(D*c.n_rows()*Hkv*c.n_kv_seq());
+    c.v = randn(D*c.n_rows()*Hkv*c.n_kv_seq());
+    if (with & FA_BIAS) {
+        c.bias = randn(c.n_bins*H*N*B);
+        for (int64_t j = 0; j < N*B; j++) {
+            c.bias[c.n_bins*H*j + 3] = -INFINITY;
+            for (int64_t i = 0; i < c.n_bins && j % 5 == 1; i++) {
+                c.bias[i + c.n_bins*(1 + H*j)] = -INFINITY;
+            }
+        }
+        for (int64_t i = 0; i < NKV*N*B; i++) {
+            c.bins.push_back((int32_t) (rng() % c.n_bins));
+        }
+    }
+    if (with & FA_SINKS) {
+        c.sinks = randn(H);
+    }
+    if (with & FA_ROWS) {
+        for (int64_t b = 0; b < B; b++) {
+            std::vector<int32_t> all(c.n_rows());
+            for (size_t i = 0; i < all.size(); i++) {
+                all[i] = (int32_t) i;
+            }
+            for (int64_t i = 0; i < NKV; i++) {
+                std::swap(all[i], all[i + rng() % (all.size() - i)]);
+                c.rows.push_back((i + b) % 7 == 3 ? -1 : all[i]);
+            }
+        }
+    }
     case_begin(c.name("random"));
 
     const std::vector<float> out1 = fa_run(c, 1);
@@ -1171,12 +1435,91 @@ static void test_flash_attn(int64_t D, int64_t H, int64_t Hkv, int64_t N, int64_
             num += (out1[i] - ref[i])*(out1[i] - ref[i]);
             den += ref[i]*ref[i];
         }
-        check(num/den < 1e-9, c.name("NMSE against the double reference"));
+        // (rounding moves a score of thousands further)
+        check(num/den < (with & FA_SHARP ? 1e-7 : 1e-9), c.name("NMSE against the double reference"));
     }
 
-    // the thread count
+    // the thread count (a build with the RISC-V vector extension splits the keys of a single query)
+    const bool split_kv = ggml_cpu_has_riscv_v() && N*B == 1 && NKV >= 512;
     for (int nth : THREADS) {
-        check(same_bits(fa_run(c, nth), out1), c.name("bits against one thread") + " threads=" + std::to_string(nth));
+        check(split_kv || same_bits(fa_run(c, nth), out1), c.name("bits against one thread") + " threads=" + std::to_string(nth));
+    }
+
+    // some of the queries by themselves, and with more keys that are hidden from them
+    // (a build with the RISC-V vector extension has other tiles for them)
+    if (!ggml_cpu_has_riscv_v()) {
+        const int64_t some[][2] = { { 0, 1 }, { N/2, 1 }, { std::min(N - 1, (int64_t) 2), 1 }, { N - 1, 1 }, { N/2, N - N/2 }, { 0, std::min(N, (int64_t) 70) } };
+        for (const auto & s : some) {
+            for (int64_t n_more : { 0, 1, 300 }) {
+                if (n_more != 0 && mask == 0) {
+                    continue;
+                }
+                const std::vector<float> out = fa_run(c, 3, s[0], s[1], n_more);
+                bool ok = true;
+                for (int64_t b = 0; b < B; b++) {
+                    ok = ok && memcmp(out.data() + D*H*s[1]*b, out1.data() + D*H*(s[0] + N*b), D*H*s[1]*sizeof(float)) == 0;
+                }
+                check(ok, c.name("bits of some queries") + format(" from=%d n=%d more_keys=%d", (int) s[0], (int) s[1], (int) n_more));
+            }
+        }
+    }
+
+    // with NaN in all the keys and values that are hidden from a query and head, their output has the same bits
+    // (a build with the RISC-V vector extension computes them for the other queries of a tile of 64)
+    if (mask != 0 && !ggml_cpu_has_riscv_v()) {
+        for (int64_t iq : { (int64_t) 0, N/2, N - 1 }) {
+            const int64_t h = (iq + 1) % H;
+            const int64_t b = iq % B;
+            fa_case p = c;
+            std::vector<char> seen(c.n_rows(), 0);
+            for (int64_t ik = 0; ik < NKV; ik++) {
+                if (!c.hidden(ik, iq, h, b)) {
+                    seen[c.row(ik, b)] = 1;
+                }
+            }
+            for (int64_t ir = 0; ir < c.n_rows(); ir++) {
+                const size_t o = D*(ir + c.n_rows()*(h/(H/Hkv) + Hkv*(b % c.n_kv_seq())));
+                for (int64_t d = 0; d < D && !seen[ir]; d++) {
+                    p.k[o + d] = NAN;
+                    p.v[o + d] = NAN;
+                }
+            }
+            const std::vector<float> out = fa_run(p, 2);
+            const size_t o = D*(h + H*(iq + N*b));
+            check(memcmp(out.data() + o, out1.data() + o, D*sizeof(float)) == 0, c.name("bits with NaN in the hidden keys") + format(" query=%d", (int) iq));
+        }
+    }
+}
+
+// A device that takes a part of the heads may get none of them. Its nodes are not computed, but the plan asks for their work
+// memory. And nodes without tokens, streams or cells: what a node writes, if anything, is not checked
+static void test_flash_attn_empty(bool f16, bool rows, int64_t H, int64_t Hkv, int64_t N, int64_t NKV, int64_t B) {
+    const int64_t D = 64;
+    for (int nth : { 1, 4 }) {
+        const ggml_type type = f16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        graph g(0);
+        ggml_tensor * q = ggml_new_tensor_4d(g.ctx, GGML_TYPE_F32, D, 4, 4, 2);
+        ggml_tensor * k = ggml_new_tensor_4d(g.ctx, type, D, 70, 2, rows ? 1 : 2);
+        ggml_tensor * v = ggml_new_tensor_4d(g.ctx, type, D, 70, 2, rows ? 1 : 2);
+        ggml_tensor * m = ggml_new_tensor_4d(g.ctx, GGML_TYPE_F16, 70, 4, 1, 2);
+        ggml_tensor * r = ggml_new_tensor_2d(g.ctx, GGML_TYPE_I32, 70, 2);
+        for (ggml_tensor * t : { q, k, v, m, r }) {
+            memset(t->data, 0, ggml_nbytes(t));
+        }
+        ggml_tensor * out = rows ? ggml_flash_attn_ext_rows(g.ctx, q, k, v, m, r, 0.125f, 0.0f, 0.0f)
+                                 : ggml_flash_attn_ext     (g.ctx, q, k, v, m,    0.125f, 0.0f, 0.0f);
+        // (no function makes such a node: its sizes are cut by hand, as that device's are)
+        q->ne[1] = m->ne[1] = out->ne[2] = N;
+        q->ne[2] = out->ne[1] = H;
+        k->ne[2] = v->ne[2] = Hkv;
+        m->ne[0] = r->ne[0] = NKV;
+        q->ne[3] = m->ne[3] = r->ne[1] = out->ne[3] = B;
+        if (!rows) {
+            k->ne[1] = v->ne[1] = NKV;
+            k->ne[3] = v->ne[3] = B;
+        }
+        check(g.run(out, nth).size() == (size_t) (D*H*N*B), format("flash_attn %s%s heads=%d/%d tokens=%d cells=%d streams=%d threads=%d: an empty node",
+                ggml_type_name(type), rows ? " kv_rows" : "", (int) H, (int) Hkv, (int) N, (int) NKV, (int) B, nth));
     }
 }
 
@@ -1284,6 +1627,26 @@ int main(int argc, char ** argv) {
         test_gdn_padded(256, 1, 2, 2, 1, kda);
     }
 
+    // (the cases below keep their random values)
+    const std::mt19937 rng_below = rng;
+    test_gdn_control_word(1);
+    test_gdn_control_word(9);
+    for (bool kda : { false, true }) {
+        test_gdn_forgetful(128, 4, 8,  35, 1, kda, false);
+        test_gdn_forgetful( 64, 2, 6,   9, 2, kda, false);
+        test_gdn_forgetful(100, 1, 3,   6, 1, kda, false);
+        test_gdn_forgetful( 64, 4, 8, 300, 1, kda, true);
+    }
+#if defined(__x86_64__) || defined(_M_X64)
+    for (bool kda : { false, true }) {
+        for (int64_t T : { 1, 9, 300 }) {
+            test_gdn_denormal(64, T, kda);
+            test_gdn_denormal(20, T, kda);
+        }
+    }
+#endif
+    rng = rng_below;
+
     // (after every other case: the cases above keep their random values, and their hashes, from build to build)
     //              D  H Hkv   N  NKV B  f16    mask softcap
     test_flash_attn( 64, 2, 2,  64,  64, 1, true,  1, 0.0f);
@@ -1298,8 +1661,60 @@ int main(int argc, char ** argv) {
     test_flash_attn( 36, 2, 2,  67,  67, 1, true,  1, 0.0f);
     test_flash_attn( 72, 2, 2,  67,  90, 1, false, 2, 0.0f);
     test_flash_attn( 80, 1, 1, 129, 129, 1, true,  1, 0.0f);
-    // fewer queries than a tile: one query at a time
+    // fewer queries than a tile
     test_flash_attn(128, 2, 2,  17,  40, 1, true,  1, 0.0f);
+    test_flash_attn(128, 24, 8, 1, 700, 1, true,  1, 0.0f);
+    test_flash_attn(128, 24, 8, 1, 700, 1, true,  3, 0.0f);
+    test_flash_attn( 64, 4, 2,   1, 640, 1, false, 0, 0.0f);
+    test_flash_attn( 64, 4, 2,   5, 130, 2, false, 3, 0.0f);
+    test_flash_attn( 36, 3, 3,   2, 100, 1, true,  2, 4.0f);
+    test_flash_attn( 72, 4, 1,   8,  65, 1, true,  3, 0.0f, FA_SAME);
+    test_flash_attn(128, 6, 2,   3, 200, 1, true,  3, 0.0f, FA_BIAS);
+    test_flash_attn( 64, 4, 1,   7,  90, 2, true,  1, 0.0f, FA_HEADS);
+    test_flash_attn( 64, 6, 2,   4, 150, 1, false, 1, 0.0f, FA_ALIBI);
+    test_flash_attn( 32, 4, 4,   3,  77, 3, true,  3, 0.0f, FA_ROWS);
+    test_flash_attn( 64, 2, 2,   9,  64, 1, true,  0, 0.0f, FA_SINKS);
+    test_flash_attn( 64, 4, 2,   9,  60, 1, true,  3, 0.0f, FA_SINKS);
+    test_flash_attn( 64, 4, 2,  10, 200, 1, true,  1, 0.0f, FA_SHARP);
+    test_flash_attn( 64, 8, 2,   1, 500, 1, false, 0, 0.0f, FA_SHARP);
+    test_flash_attn( 80, 4, 2,  40, 100, 2, true,  3, 2.0f, FA_BIAS | FA_SINKS | FA_ROWS);
+    // the same with a tile of queries or more
+    test_flash_attn(128, 8, 2,  65, 300, 1, true,  3, 0.0f);
+    test_flash_attn( 64, 4, 2,  70, 100, 2, true,  3, 0.0f, FA_BIAS | FA_ROWS);
+    test_flash_attn( 64, 4, 2,  66, 130, 1, false, 1, 0.0f, FA_HEADS | FA_SINKS);
+    test_flash_attn( 64, 3, 1,  80,  90, 1, true,  2, 0.0f, FA_ALIBI | FA_SAME);
+    // more tiles of keys than parts of the work, and rows of queries enough for a single part
+    test_flash_attn( 32, 4, 2,   1, 5000, 1, true, 3, 0.0f);
+    test_flash_attn( 32, 8, 2, 300, 460, 1, false, 1, 0.0f);
+    test_flash_attn( 16, 32, 4, 260, 270, 1, true, 1, 0.0f);
+    // a tile gathers its cells from many words of the mask
+    test_flash_attn( 64, 4, 2,   1, 3000, 1, true,  4, 0.0f);
+    test_flash_attn(128, 8, 2,   1, 1100, 1, false, 4, 0.0f);
+    test_flash_attn( 64, 4, 2,   6, 1500, 1, true,  4, 0.0f);
+    test_flash_attn(128, 8, 2,  40, 1300, 1, true,  4, 0.0f, FA_HEADS | FA_SINKS);
+    test_flash_attn( 32, 8, 1,  90, 1100, 1, false, 4, 0.0f);
+    test_flash_attn( 36, 4, 2,   5,  900, 1, true,  4, 0.0f);
+    test_flash_attn( 64, 4, 1,   4,  700, 2, true,  4, 0.0f, FA_BIAS | FA_ROWS);
+    test_flash_attn( 64, 6, 2,   9,  800, 1, false, 4, 4.0f, FA_ALIBI);
+    test_flash_attn( 32, 4, 4,   3, 1200, 1, true,  4, 0.0f, FA_SAME | FA_SHARP);
+    // many rows of queries take the keys of a tile in parts
+    test_flash_attn(128, 4, 1,  20,  200, 1, false, 1, 0.0f);
+    test_flash_attn(256, 6, 2,  11,  150, 1, true,  4, 0.0f);
+    // rows with different keys read them together
+    test_flash_attn( 36, 16, 1, 24, 1500, 1, false, 5, 0.0f);
+    test_flash_attn( 72, 16, 1, 16,  700, 1, true,  4, 0.0f);
+    // the first queries see one key, two keys, ...: every score of some rows is far below 0
+    test_flash_attn( 64, 8, 2,  12,   12, 1, true,  1, 0.0f, FA_SHARP);
+
+    case_begin("flash_attn empty nodes");
+    for (bool f16 : { false, true }) {
+        for (bool rows : { false, true }) {
+            test_flash_attn_empty(f16, rows, 0, 0, 4, 70, 2);
+            test_flash_attn_empty(f16, rows, 4, 2, 0, 70, 2);
+            test_flash_attn_empty(f16, rows, 4, 2, 4, 70, 0);
+            test_flash_attn_empty(f16, rows, 4, 2, 4,  0, 2);
+        }
+    }
 
     case_end();
 
