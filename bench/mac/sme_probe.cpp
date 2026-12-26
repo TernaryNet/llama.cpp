@@ -13,6 +13,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -268,6 +270,18 @@ static double least(const F & run, int64_t & reps, double ms) {
     return best;
 }
 
+// does the loop run here: once, in a process of its own (without FEAT_SME_FA64 the NEON dot product stops a program in streaming mode)
+static bool runs(loop_fn fn, const char * p, const char * q) {
+    fflush(stdout);
+    const pid_t pid = fork();
+    if (pid == 0) {
+        fn(p, q, 4, 1);
+        _exit(0);
+    }
+    int status = 0;
+    return pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
 int main(int argc, char ** argv) {
     const double ms = getenv("PROBE_MS") ? atof(getenv("PROBE_MS")) : 2.0;
     const size_t room = 16*1024*1024;
@@ -280,6 +294,10 @@ int main(int argc, char ** argv) {
     }
     printf("SME one thread, cycle %.4f ns\n", cycle_ns());
     for (const probe & x : probes) {
+        if (!runs(x.fn, p0, q0)) {
+            printf("SME %-34s not on this processor\n", x.name);
+            continue;
+        }
         const size_t sizes[] = { 32*1024, 256*1024, 4*1024*1024, 12*1024*1024 };
         const int shifts[] = { 0, 64, 4 };
         const int nsize = x.kind == 1 || x.kind == 2 ? 4 : 1, nshift = x.kind == 1 ? 3 : 1;
