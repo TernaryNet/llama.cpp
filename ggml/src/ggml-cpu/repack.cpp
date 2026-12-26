@@ -4338,6 +4338,19 @@ template <> int repack<block_q2_K, 1, 16>(struct ggml_tensor * t, const void * d
 }
 #endif
 
+#if defined(GGML_Q6_K_DENSE)
+// fork: Q6_K in the form of arch/arm/repack-q6-k.cpp
+struct q6_K_dense;
+
+template <> int repack<q6_K_dense, 4, 8>(struct ggml_tensor * t, const void * data, size_t data_size) {
+    return ggml_repack_q6_K_dense(t, data, data_size);
+}
+
+template <> int repack<q6_K_dense, 8, 8>(struct ggml_tensor * t, const void * data, size_t data_size) {
+    return ggml_repack_q6_K_dense(t, data, data_size);
+}
+#endif
+
 // gemv
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE>
 void gemv(int, float *, size_t, const void *, const void *, int, int);
@@ -4440,6 +4453,16 @@ template <> void gemv<block_q8_0, 1, 16, GGML_TYPE_Q8_0>(int n, float * s, size_
 
 template <> void gemv<block_q2_K, 1, 16, GGML_TYPE_Q8_K>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemv_q2_K_16x1_q8_K(n, s, bs, vx, vy, nr, nc);
+}
+#endif
+
+#if defined(GGML_Q6_K_DENSE)
+template <> void gemv<q6_K_dense, 4, 8, GGML_TYPE_Q8_K>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemv_q6_K_dense_q8_K(n, s, bs, vx, vy, nr, nc);
+}
+
+template <> void gemv<q6_K_dense, 8, 8, GGML_TYPE_Q8_K>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemv_q6_K_dense_q8_K(n, s, bs, vx, vy, nr, nc);
 }
 #endif
 
@@ -4546,6 +4569,18 @@ template <> void gemm<block_q8_0, 1, 16, GGML_TYPE_Q8_0>(int n, float * s, size_
 template <> void gemm<block_q2_K, 1, 16, GGML_TYPE_Q8_K>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemm_q2_K_16x1_q8_K(n, s, bs, vx, vy, nr, nc);
 }
+#endif
+
+#if defined(GGML_Q6_K_DENSE)
+template <> void gemm<q6_K_dense, 4, 8, GGML_TYPE_Q8_K>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemm_q6_K_dense_4_q8_K(n, s, bs, vx, vy, nr, nc);
+}
+
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+template <> void gemm<q6_K_dense, 8, 8, GGML_TYPE_Q8_K>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemm_q6_K_dense_8_q8_K(n, s, bs, vx, vy, nr, nc);
+}
+#endif
 #endif
 
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE> class tensor_traits : public tensor_traits_base {
@@ -4949,6 +4984,14 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
     // instance for Q6_K
     static const ggml::cpu::repack::tensor_traits<block_q6_K, 4, 8, GGML_TYPE_Q8_K> q6_K_8x4_q8_K;
     static const ggml::cpu::repack::tensor_traits<block_q6_K, 8, 8, GGML_TYPE_Q8_K> q6_K_8x8_q8_K;
+#if defined(GGML_Q6_K_DENSE)
+    // fork: the columns of the activations by 8 weights for the matrix multiply, else by 4
+#if defined(__ARM_FEATURE_MATMUL_INT8)
+    static const ggml::cpu::repack::tensor_traits<ggml::cpu::repack::q6_K_dense, 8, 8, GGML_TYPE_Q8_K> q6_K_dense_q8_K;
+#else
+    static const ggml::cpu::repack::tensor_traits<ggml::cpu::repack::q6_K_dense, 4, 8, GGML_TYPE_Q8_K> q6_K_dense_q8_K;
+#endif
+#endif
 
     // instance for Q2
     static const ggml::cpu::repack::tensor_traits<block_q2_K, 8, 8, GGML_TYPE_Q8_K> q2_K_8x8_q8_K;
@@ -5074,6 +5117,12 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             }
         }
     } else if (cur->type == GGML_TYPE_Q6_K) {
+#if defined(GGML_Q6_K_DENSE)
+        // fork: but for the kernels above for SVE registers of 256 bits
+        if (cur->ne[1] % 8 == 0 && ggml_cpu_get_sve_cnt() != 32) {
+            return &q6_K_dense_q8_K;
+        }
+#endif
         if (ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) {
             if (cur->ne[1] % 8 == 0) {
                 return &q6_K_8x8_q8_K;
