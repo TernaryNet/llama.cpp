@@ -195,6 +195,25 @@ void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * 
     sumf += (ggml_float)_mm_cvtss_f32(g);
 
 #undef LOAD
+#elif defined(__SSE2__) || defined(_M_X64)
+    // fork: for processors without AVX. A BF16 value is the upper half of its F32
+#define LO(v) _mm_castsi128_ps(_mm_unpacklo_epi16(zero, v))
+#define HI(v) _mm_castsi128_ps(_mm_unpackhi_epi16(zero, v))
+    const __m128i zero = _mm_setzero_si128();
+    __m128 c1 = _mm_setzero_ps(), c2 = c1, c3 = c1, c4 = c1;
+    for (; i + 16 <= n; i += 16) {
+        const __m128i a1 = _mm_loadu_si128((const __m128i *)(x + i)), a2 = _mm_loadu_si128((const __m128i *)(x + i + 8));
+        const __m128i b1 = _mm_loadu_si128((const __m128i *)(y + i)), b2 = _mm_loadu_si128((const __m128i *)(y + i + 8));
+        c1 = _mm_add_ps(c1, _mm_mul_ps(LO(a1), LO(b1)));
+        c2 = _mm_add_ps(c2, _mm_mul_ps(HI(a1), HI(b1)));
+        c3 = _mm_add_ps(c3, _mm_mul_ps(LO(a2), LO(b2)));
+        c4 = _mm_add_ps(c4, _mm_mul_ps(HI(a2), HI(b2)));
+    }
+    c1 = _mm_add_ps(_mm_add_ps(c1, c2), _mm_add_ps(c3, c4));
+    c1 = _mm_add_ps(c1, _mm_movehl_ps(c1, c1));
+    sumf += (ggml_float)_mm_cvtss_f32(_mm_add_ss(c1, _mm_shuffle_ps(c1, c1, 1)));
+#undef LO
+#undef HI
 #elif defined(__aarch64__) && defined(__ARM_NEON)
     // fork: a NEON body (upstream has none on Arm: the loop below ran alone, in double). A BF16 value is the upper
     // half of an F32 one, so both sides are widened in the register by a zip with zeros; eight sums of four.
