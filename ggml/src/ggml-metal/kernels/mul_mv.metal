@@ -3651,9 +3651,10 @@ void kernel_mul_mv_fork_f32_impl(
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)(r1*nr1)*args.ne0;
 
     for (int row = 0; row < nr0 && first_row + row < args.ne0; ++row) {
-        for (short j = 0; j < n1; ++j) {
-            float sum_all = simd_sum(sumf[nr1*row + j]);
-            if (tiisg == 0) {
+        // the first row of src1 is always there. With nr1 = 1 nothing depends on n1 then: a loop to n1 made small experts a sixth slower
+        FOR_UNROLL (short j = 0; j < nr1; ++j) {
+            const float sum_all = simd_sum(sumf[nr1*row + j]);
+            if (tiisg == 0 && (j == 0 || j < n1)) {
                 dst_f32[(uint64_t)j*args.ne0 + first_row + row] = sum_all;
             }
         }
