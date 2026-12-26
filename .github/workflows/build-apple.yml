@@ -31,6 +31,9 @@ on:
       pair_cases:
         description: 'pattern of the cases for the pair'
         default: 'type_a=(t3_1|p5_1|u9_1|u27_1|u81_1|q4_0),type_b=f32,m=4096,n=[1-8],k=14336,|type_a=t3_2,type_b=f32,m=12288,n=[14],k=2048,'
+      pair_columns:
+        description: 'yes: the clones get speed cases for the types of this fork with 1 to 9, 12 and 16 columns'
+        default: ''
 
 permissions:
   contents: read
@@ -49,6 +52,7 @@ jobs:
       PAIR: ${{ inputs.pair }}
       CASES: ${{ inputs.pair_cases }}
       TYPES: ${{ inputs.pair_tests }}
+      COLUMNS: ${{ inputs.pair_columns }}
     steps:
       - name: Clone and build both
         run: |
@@ -56,6 +60,10 @@ jobs:
             git clone -q --depth 1 -b "$b" "https://github.com/$GITHUB_REPOSITORY" "src-$b"
             f="src-$b/ggml/src/ggml-metal/ggml-metal-device.m"
             perl -pi -e 's/(has_simdgroup_reduction\s+\|?=) \[dev->mtl_device supportsFamily:\w+\]/$1 true/; s/(has_simdgroup_mm =) \[dev->mtl_device supportsFamily:\w+\]/$1 true/' "$f"
+            if [ "$COLUMNS" = yes ]; then
+              perl -pi -e 's/^    for \(int bs : \{1, 2, 3, 4, 5, 8, 512\}\) \{$/    for (int bs : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16}) for (ggml_type t : {GGML_TYPE_T3_1, GGML_TYPE_T3_2, GGML_TYPE_P5_1, GGML_TYPE_U9_1, GGML_TYPE_U27_1, GGML_TYPE_U81_1, GGML_TYPE_Q4_0}) {\n        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 4096, bs, 14336, {1, 1}, {1, 1}));\n        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 2048, bs, 4096, {1, 1}, {1, 1}));\n    }\n    for (int bs : {512}) {/' "src-$b/tests/test-backend-ops.cpp"
+              grep -c 'for (int bs : {512}) {' "src-$b/tests/test-backend-ops.cpp"
+            fi
             git -C "src-$b" log -1 --format="$b %h %s"; git -C "src-$b" diff --stat
             cmake -S "src-$b" -B "build-$b" -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_SERVER=OFF -DLLAMA_OPENSSL=OFF > cfg.txt 2>&1 || { tail -30 cfg.txt; exit 1; }
             cmake --build "build-$b" -j "$(sysctl -n hw.logicalcpu)" --target test-backend-ops > build.txt 2>&1 || { tail -40 build.txt; exit 1; }
