@@ -1983,6 +1983,18 @@ static constexpr int max_digits(int nparts) {
     return nparts == U5 ? 31 : 2*code_offset(nparts);
 }
 
+#if !defined(__AVXVNNI__)
+// Whether the 16-bit sums are held in registers by FORK_IN_REG. With one column, or one product a sum, clang needs the registers
+// for other things: held there, one column of U27_1 took 1.1 to 1.2 times as long on Zen 3 and Zen 4 (build for Windows)
+static constexpr bool pins_sums(int nt, int g) {
+#if defined(__clang__)
+    return nt > 1 && g > 1;
+#else
+    return nt >= 1 && g >= 1;
+#endif
+}
+#endif
+
 // fsum[j][h] += (the sum over a chunk's 32 weights of code times activation) * d8, for the code vectors Wc of the chunk
 // and NT columns' activations a[j][c]. G: the products of a 16-bit sum (depth16)
 template <int NT, int G>
@@ -2018,8 +2030,10 @@ static inline void chunk_dot2(const __m256i Wc[8][2], const act_chunk * const * 
                 s16[j][0] = q == q0 ? p0 : _mm256_add_epi16(s16[j][0], p0);
                 s16[j][1] = q == q0 ? p1 : _mm256_add_epi16(s16[j][1], p1);
                 // added in this order: GCC would widen the chain and spill the products
-                FORK_IN_REG(s16[j][0]);
-                FORK_IN_REG(s16[j][1]);
+                if constexpr (pins_sums(NT, G)) {
+                    FORK_IN_REG(s16[j][0]);
+                    FORK_IN_REG(s16[j][1]);
+                }
             }
         }
         FORK_UNROLL
