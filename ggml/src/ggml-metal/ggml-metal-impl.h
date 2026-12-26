@@ -1403,6 +1403,18 @@ typedef struct {
 } ggml_metal_kargs_top_k_mask;
 
 typedef struct {
+    int32_t  ne02;
+    int32_t  group;
+    float    amax_floor;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+} ggml_metal_kargs_fp8_round;
+
+typedef struct {
     int32_t  n_tokens;
     int32_t  n_iter;
     uint64_t nb_m0;
