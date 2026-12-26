@@ -6,6 +6,7 @@
 
 #include "ggml-impl.h"
 
+#include <cstdlib>
 #include <cassert>
 #include <memory>
 #include <string>
@@ -1335,7 +1336,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
         case GGML_TYPE_P5_2:
         case GGML_TYPE_P5_4:
         case GGML_TYPE_T3_7:
-            nr1 = ne11 >= 2 ? 2 : 1;
+            // GGML_METAL_FORK_NR1=1: one row, for measurements
+            nr1 = ne11 >= 2 && !getenv("GGML_METAL_FORK_NR1") ? 2 : 1;
             break;
         default:
             break;

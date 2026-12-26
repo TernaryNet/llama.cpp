@@ -17153,12 +17153,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         for (ggml_type type_a : {GGML_TYPE_U27_1, GGML_TYPE_U81_1, GGML_TYPE_T3_2, GGML_TYPE_P5_1, GGML_TYPE_U9_1, GGML_TYPE_T3_1,
                                  GGML_TYPE_P5_0, GGML_TYPE_T3_3, GGML_TYPE_P5_2, GGML_TYPE_P5_4, GGML_TYPE_T3_7,
                                  GGML_TYPE_Q2_0, GGML_TYPE_Q4_0}) {
-            for (int64_t n : {1, 2, 4, 8, 9, 16, 32, 512}) {
+            for (int64_t n : {1, 2, 3, 4, 5, 6, 8, 9, 16, 32, 512}) {
                 test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 16384, n, 2560, {1, 1}, {1, 1}));
             }
             // few rows, and short ones
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,   512, 1, 2560, {1, 1}, {1, 1}));
-            for (int64_t n : {1, 32, 512}) {
+            for (int64_t n : {1, 32, 64, 96, 128, 192, 256, 512}) {
                 test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 1024, n, 2560));
             }
         }
