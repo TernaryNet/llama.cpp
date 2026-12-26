@@ -4032,6 +4032,14 @@ static FORK_INLINE void store_part_qs(uint8_t * pd, const row_lanes * q) {
 }
 
 // N dwords (a multiple of 4) of the rows from byte p on
+// byte 0 of every row to p, byte 1 to q
+static FORK_INLINE void store_two_bytes(uint8_t * p, uint8_t * q, row_lanes x) {
+    uint8_t t[4*ROWS];
+    store_bytes(t, ROWS, x);
+    memcpy(p, t,        ROWS);
+    memcpy(q, t + ROWS, ROWS);
+}
+
 template <int N>
 static FORK_INLINE void rows_dwords_n(const uint8_t * p, size_t stride, row_lanes * v) {
     FORK_UNROLL
@@ -4108,6 +4116,49 @@ template <> struct plain_rows<GGML_TYPE_T3_3> {
         store_low_words(sb + 4*ROWS, qh_chunks(v[1]));
         const row_lanes qs[6] = { shift_in<16>(v[1], v[2]), shift_in<16>(v[2], v[3]), v[4], v[5], v[6], v[7] };
         store_part_qs(sb + 4*ROWS, qs);
+    }
+};
+
+template <> struct plain_rows<GGML_TYPE_T3_4> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 2;
+    static constexpr size_t BYTES = sizeof(block_t3_4);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        constexpr size_t SB = ROWS + PART_BYTES;
+        row_lanes v[16];
+        rows_dwords(p,              rsz, v);       // k[0], k[1], qh[0] | qh[1], qs[0][0 .. 1] | qs[0][2 .. 9]
+        rows_dwords(p + 14,         rsz, v + 4);   // qs[0][8 .. 23]
+        rows_dwords(p + 30,         rsz, v + 8);   // qs[1][0 .. 15]
+        rows_dwords(p + BYTES - 16, rsz, v + 12);  // qs[1][8 .. 23]
+        store_two_bytes(sb, sb + SB, v[0]);
+        store_high_words(sb + ROWS,     qh_chunks(v[0]));
+        store_low_words(sb + ROWS + SB, qh_chunks(v[1]));
+        const row_lanes q0[6] = { shift_in<16>(v[1], v[2]), shift_in<16>(v[2], v[3]), v[4], v[5], v[6], v[7] };
+        const row_lanes q1[6] = { v[8], v[9], v[10], v[11], v[14], v[15] };
+        store_part_qs(sb + ROWS,      q0);
+        store_part_qs(sb + ROWS + SB, q1);
+    }
+};
+
+template <> struct plain_rows<GGML_TYPE_U9_2> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 2;
+    static constexpr size_t BYTES = sizeof(block_u9_2);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        constexpr size_t SB = ROWS + 2*PART_BYTES;
+        row_lanes v[28];
+        rows_dwords_n<24>(p, rsz, v);
+        rows_dwords(p + BYTES - 16, rsz, v + 24);  // the last: s[1].qsb[22, 23], s[1].qhb
+        uint8_t * p0 = sb + ROWS, * p1 = p0 + SB;
+        store_two_bytes(sb, sb + SB, v[0]);
+        store_high_words(p0,             qh_chunks(v[0]));
+        store_words(p0 + PART_BYTES, p1, qh_chunks(v[13]));
+        store_high_words(p1 + PART_BYTES, qh_chunks(v[27]));
+        store_part_qs(p0,              v + 1);
+        store_part_qs(p0 + PART_BYTES, v + 7);
+        store_part_qs(p1,              v + 14);
+        const row_lanes qs[6] = { v[20], v[21], v[22], v[23], shift_in<16>(v[25], v[26]), shift_in<16>(v[26], v[27]) };
+        store_part_qs(p1 + PART_BYTES, qs);
     }
 };
 
@@ -4307,6 +4358,57 @@ template <> struct plain_rows<GGML_TYPE_T3_3> {
             vst1q_u8(sb + 16*h + 4*ROWS, v[2]);
         });
         pack_qs(p + offsetof(block_t3_3, qs), rsz, sb + 4*ROWS);
+    }
+};
+
+template <> struct plain_rows<GGML_TYPE_T3_4> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 2;
+    static constexpr size_t BYTES = sizeof(block_t3_4);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        constexpr size_t SB = ROWS + PART_BYTES;
+        uint8x16_t k[2];
+        unrolled<2>([&](auto half) FORK_INLINE {
+            constexpr int h = decltype(half)::value;
+            uint8x16_t v[4];
+            rows_halves(p + 8*h*rsz, rsz, v);  // k[0 .. 1], qh[0], qh[1]
+            k[h] = v[0];
+            vst1q_u8(sb + ROWS + 16*h,      v[1]);
+            vst1q_u8(sb + ROWS + 16*h + SB, v[2]);
+        });
+        vst1q_u8(sb,      vuzp1q_u8(k[0], k[1]));
+        vst1q_u8(sb + SB, vuzp2q_u8(k[0], k[1]));
+        pack_qs(p + offsetof(block_t3_4, qs),      rsz, sb + ROWS);
+        pack_qs(p + offsetof(block_t3_4, qs) + 24, rsz, sb + ROWS + SB);
+    }
+};
+
+template <> struct plain_rows<GGML_TYPE_U9_2> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 2;
+    static constexpr size_t BYTES = sizeof(block_u9_2);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        constexpr size_t SB = ROWS + 2*PART_BYTES, S0 = offsetof(block_u9_2, s), S1 = S0 + sizeof(block_u9_2_sub);
+        uint8_t * p0 = sb + ROWS, * p1 = p0 + SB;
+        uint8x16_t k[2];
+        unrolled<2>([&](auto half) FORK_INLINE {
+            constexpr int h = decltype(half)::value;
+            uint8x16_t v[4], w[4], x[4];
+            rows_halves(p + 8*h*rsz,             rsz, v);  // k[0 .. 1], s[0].qha
+            rows_halves(p + 8*h*rsz + S1 - 2,    rsz, w);  // s[0].qhb, s[1].qha
+            rows_halves(p + 8*h*rsz + BYTES - 8, rsz, x);  // the last: s[1].qhb
+            k[h] = v[0];
+            vst1q_u8(p0 + 16*h,              v[1]);
+            vst1q_u8(p0 + 16*h + PART_BYTES, w[0]);
+            vst1q_u8(p1 + 16*h,              w[1]);
+            vst1q_u8(p1 + 16*h + PART_BYTES, x[3]);
+        });
+        vst1q_u8(sb,      vuzp1q_u8(k[0], k[1]));
+        vst1q_u8(sb + SB, vuzp2q_u8(k[0], k[1]));
+        pack_qs(p + S0 + offsetof(block_u9_2_sub, qsa), rsz, p0);
+        pack_qs(p + S0 + offsetof(block_u9_2_sub, qsb), rsz, p0 + PART_BYTES);
+        pack_qs(p + S1 + offsetof(block_u9_2_sub, qsa), rsz, p1);
+        pack_qs(p + S1 + offsetof(block_u9_2_sub, qsb), rsz, p1 + PART_BYTES);
     }
 };
 
@@ -4566,7 +4668,8 @@ static bool pack_group(const type_desc & td, const uint8_t * row0, size_t rsz, i
     if (pack(std::integral_constant<ggml_type, GGML_TYPE_Q8_0>(), Q8) || pack(std::integral_constant<ggml_type, GGML_TYPE_Q5_0>(), Q5)) {
         return true;
     }
-    return pack(std::integral_constant<ggml_type, GGML_TYPE_T3_2>(), 1) || pack(std::integral_constant<ggml_type, GGML_TYPE_T3_3>(), 1) ||
+    return pack(std::integral_constant<ggml_type, GGML_TYPE_T3_4>(), 1) || pack(std::integral_constant<ggml_type, GGML_TYPE_U9_2>(), 2) ||
+           pack(std::integral_constant<ggml_type, GGML_TYPE_T3_2>(), 1) || pack(std::integral_constant<ggml_type, GGML_TYPE_T3_3>(), 1) ||
            pack(std::integral_constant<ggml_type, GGML_TYPE_T3_1>(), 1) || pack(std::integral_constant<ggml_type, GGML_TYPE_U9_1>(), 2) ||
            pack(std::integral_constant<ggml_type, GGML_TYPE_U27_1>(), 3) || pack(std::integral_constant<ggml_type, GGML_TYPE_U81_1>(), 4) ||
            pack(std::integral_constant<ggml_type, GGML_TYPE_P5_1>(), P5);
@@ -6319,6 +6422,8 @@ static ggml::cpu::tensor_traits * plain_product(const struct ggml_tensor * op) {
         FORK_PLAIN(GGML_TYPE_T3_2,  1,  SC_GRID);
         FORK_PLAIN(GGML_TYPE_T3_3,  1,  SC_F16X2);
         FORK_PLAIN(GGML_TYPE_U9_1,  2,  SC_F16);
+        FORK_PLAIN(GGML_TYPE_T3_4,  1,  SC_GRID);
+        FORK_PLAIN(GGML_TYPE_U9_2,  2,  SC_GRID);
         FORK_PLAIN(GGML_TYPE_U27_1, 3,  SC_F16);
         FORK_PLAIN(GGML_TYPE_U81_1, 4,  SC_F16);
         FORK_PLAIN(GGML_TYPE_P5_1,  P5, SC_F16);
