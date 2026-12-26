@@ -15595,7 +15595,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     // fork: T3_1, T3_2 and U9_1 held to the CPU at 1e-10 (test_mul_mat_exact): mat-vec batch sizes (MMVQ) and two of
     // MMQ's
-    for (ggml_type t : {GGML_TYPE_T3_1, GGML_TYPE_T3_2, GGML_TYPE_U9_1}) {
+    // (scratch: Q4_0 and Q8_0 too, whose products are whole numbers on the CPU as well)
+    for (ggml_type t : {GGML_TYPE_T3_1, GGML_TYPE_T3_2, GGML_TYPE_U9_1, GGML_TYPE_P5_1, GGML_TYPE_U27_1, GGML_TYPE_Q4_0, GGML_TYPE_Q8_0}) {
         for (int n : {1, 2, 4, 8, 16, 33}) {
             for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{7, 512}, {64, 2048}, {256, 4096}}) {
                 test_cases.emplace_back(new test_mul_mat_exact(t, mk.first, n, mk.second));
