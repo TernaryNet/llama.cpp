@@ -10,5 +10,5 @@ foreach ($r in 1, 2) { & ./tile2.exe }
 $e = $LASTEXITCODE
 # what this clang makes of the file itself: asm/
 New-Item -ItemType Directory -Force asm > $null
-clang++ -O3 -std=c++17 -DNDEBUG -msse4.2 -mf16c -mfma -mbmi2 -mavx -mavx2 -DGGML_USE_CPU_REPACK -Isrc/ggml/src -Isrc/ggml/src/ggml-cpu -Isrc/ggml/include -S src/ggml/src/ggml-cpu/repack-fork.cpp -o asm/clang_avx2.s 2>&1 | Select-Object -First 5
+clang++ -O3 -std=c++17 -DNDEBUG '-msse4.2' -mf16c -mfma -mbmi2 -mavx -mavx2 -DGGML_USE_CPU_REPACK -Isrc/ggml/src -Isrc/ggml/src/ggml-cpu -Isrc/ggml/include -S src/ggml/src/ggml-cpu/repack-fork.cpp -o asm/clang_avx2.s 2>&1 | Select-Object -First 5
 exit $e
