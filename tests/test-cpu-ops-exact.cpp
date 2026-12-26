@@ -64,6 +64,7 @@
 
 #include "ggml.h"
 #include "ggml-cpu.h"
+#include "cpu-threads.h"
 
 #include <algorithm>
 #include <cmath>
@@ -156,6 +157,9 @@ static float madd(float a, float b, float sum) {
 // the largest distance of a gate of the gated DSV4_HC_PRE from 1/(1 + exp(-g)), in ulp
 static double hc_gate_ulps = 0.0;
 
+// in one small case a build without OpenMP uses more threads than the machine has, too (see cpu-threads.h)
+static bool more_threads = false;
+
 struct graph {
     ggml_context * ctx;
 
@@ -182,7 +186,7 @@ struct graph {
             memset(out->data, 0, ggml_nbytes(out));
         }
         // the work memory holds NaN at the start: an op that reads what it has not written there is seen
-        ggml_cplan plan = ggml_graph_plan(gf, n_threads, nullptr);
+        ggml_cplan plan = ggml_graph_plan(gf, more_threads ? n_threads : limit_threads(n_threads), nullptr);
         std::vector<uint8_t> work(plan.work_size, 0xff);
         plan.work_data = work.data();
         ggml_graph_compute(gf, &plan);
@@ -703,7 +707,7 @@ static std::vector<float> gdn_run(const gdn_case & c, int nth, std::vector<unsig
         out = ggml_gated_delta_net_ext(g.ctx, q, k, v, gt, bt, st, nullptr, nullptr, nullptr, nullptr, false);
     }
     if (words != nullptr) {
-        words->assign(nth, ~0u);
+        words->assign(more_threads ? nth : limit_threads(nth), ~0u);
         out = ggml_map_custom1_inplace(g.ctx, out, [](ggml_tensor *, const ggml_tensor *, int ith, int, void * data) {
             (*(std::vector<unsigned int> *) data)[ith] = control_word();
         }, GGML_N_TASKS_MAX, words);
@@ -1571,6 +1575,9 @@ int main(int argc, char ** argv) {
             test_ssm_conv(d_conv, 19, n_t, 2);
         }
     }
+    more_threads = true;
+    test_ssm_conv(4, 19, 17, 2);
+    more_threads = false;
 
     for (int mode = 0; mode < 4; mode++) {
         test_rms_norm(5, 1, 1, 1, mode);
