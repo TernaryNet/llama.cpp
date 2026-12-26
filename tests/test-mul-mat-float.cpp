@@ -518,8 +518,8 @@ static void run_in_a_row(ggml_type type) {
 // A device that takes a part of every tensor of a model can be left with no part of one: products whose rows have no weights (the
 // result is zeros), and products without rows, columns or matrices. The device does not build them, it gets the finished graph with a
 // size cut to 0, and so does this.
-static void run_empty(ggml_type type) {
-    const int64_t K = 64, M = 12, N = 9, G = 3;
+static void run_empty(ggml_type type, int64_t K, int64_t M) {
+    const int64_t N = 9, G = 3;
 
     for (int64_t n : { N, (int64_t) 1 }) {
         for (int64_t cut : { K, M, N, G }) {
@@ -649,7 +649,9 @@ int main(int argc, char ** argv) {
             run_shape(type, s, V_RANGE);
         }
         run_in_a_row(type);
-        run_empty(type);
+        run_empty(type, 64, 12);
+        // a single short row a matrix, as a depthwise convolution has it
+        run_empty(type, 5, 1);
         for (const shape & s : PICKS) {
             run_picks(type, s);
         }
