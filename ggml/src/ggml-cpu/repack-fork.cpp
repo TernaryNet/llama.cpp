@@ -20,8 +20,9 @@
 //   Pair j (5 bits) is the fraction byte P << 3 of weights 32c + 24 + j (digit 0) and 32c + 28 + j (digit 1).
 // P5_2 is P5_1 with two scales, of weights 0..63 and 64..127 (64 scale bytes, as T3_3's). P5_4 and T3_7 are repacked as
 // P5_2 and T3_3 (see t3_7_sub).
+// On Arm a U81_1 of whole groups is stored as bytes instead: its 32 scale bytes and 2048 of weights (see Q8 below).
 // A group is 16 times the bytes of a row and every row keeps its scale and codes, so the tensor keeps its size and
-// strides (an expert of a 3-d tensor starts where it did); but for U27_1, P5_4 and T3_7, which grow (is_grown).
+// strides (an expert of a 3-d tensor starts where it did). The types that grow have longer rows: see is_grown.
 //
 // Kernels (AVX-512 VNNI, AVX2 with FMA and F16C, or aarch64 NEON with dotprod: see its section). The activations
 // are the Q8_0 blocks the vec_dot path uses (same quantize_row_q8_0), rearranged per 32-chunk (act_chunk); every
@@ -512,16 +513,17 @@ static void u27_2_codes(const sub_src rows[ROWS], int c, u5_codes codes) {
     }
 }
 
-// chunk c of 16 rows of U27_1: codes 9a + 3b + c, 0..26, from the block's three parts (qs[0..2], qh[0..2]: a, b, c;
+// chunk c of 16 rows of U27_1 (NP 3): codes 9a + 3b + c, 0..26, from the block's three parts (qs[0..2], qh[0..2]: a, b, c;
 // ggml-common.h: chunk c, weight 4i + k digit i of qs[4c + k] (i < 5), 20 + k / 24 + k digit k of qs[16 + 2c] /
-// qs[17 + 2c], 28 / 29 their digit 4, 30 / 31 digits 2 (c % 2), 2 (c % 2) + 1 of qh[c / 2])
-static void u27_1_codes(const sub_src rows[ROWS], int c, u5_codes codes) {
+// qs[17 + 2c], 28 / 29 their digit 4, 30 / 31 digits 2 (c % 2), 2 (c % 2) + 1 of qh[c / 2]). NP 4: those of U81_1, 0..80, from four
+template <int NP>
+static void base3_codes(const sub_src rows[ROWS], int c, u5_codes codes) {
     // digit n of a byte b is (x*3) >> 8 with x = b 3^n mod 256. x[p][i]: the x of weights 4q .. 4q + 3 in part p, for
     // q = 0 (the digits after them are q = 1 .. 4), 5, 6, 7
-    uint16_t x[3][4][4*ROWS];
+    uint16_t x[NP][4][4*ROWS];
     // a byte times this: the byte times 1, 3, 9, 27, a lane each
     const uint64_t pow3 = 1 | 3 << 16 | 9ull << 32 | 27ull << 48;
-    for (int p = 0; p < 3; p++) {
+    for (int p = 0; p < NP; p++) {
         for (int r = 0; r < ROWS; r++) {
             const uint8_t * qs = rows[r].qs[p];
             const uint64_t a = qs[16 + 2*c];
@@ -540,14 +542,12 @@ static void u27_1_codes(const sub_src rows[ROWS], int c, u5_codes codes) {
     }
     for (int q = 0; q < 8; q++) {
         const int i = q < 5 ? 0 : q - 4;
-        uint16_t * xa = x[0][i];
-        uint16_t * xb = x[1][i];
-        uint16_t * xc = x[2][i];
-        for (int j = 0; j < 4*ROWS; j++) {
-            xa[j] = (uint16_t) ((xa[j] & 0xFF)*3);
-            xb[j] = (uint16_t) ((xb[j] & 0xFF)*3);
-            xc[j] = (uint16_t) ((xc[j] & 0xFF)*3);
-            codes[q][j] = (uint16_t) ((xa[j] >> 8)*9 + (xb[j] >> 8)*3 + (xc[j] >> 8));
+        for (int p = 0; p < NP; p++) {
+            uint16_t * xp = x[p][i];
+            for (int j = 0; j < 4*ROWS; j++) {
+                xp[j] = (uint16_t) ((xp[j] & 0xFF)*3);
+                codes[q][j] = (uint16_t) ((p > 0 ? codes[q][j]*3 : 0) + (xp[j] >> 8));
+            }
         }
     }
 }
@@ -578,7 +578,7 @@ static void repack_u5_sub(ggml_type type, const uint8_t * row0, size_t rsz, int6
     for (int c = 0; c < 4; c++) {
         u5_codes codes;
         if (type == GGML_TYPE_U27_1) {
-            u27_1_codes(rows, c, codes);
+            base3_codes<3>(rows, c, codes);
         } else {
             u27_2_codes(rows, c, codes);
         }
@@ -654,6 +654,37 @@ static void p5_4_sub(const uint8_t * row, int64_t s, block_p5_2 & o) {
         o.qs[32 + k] = (uint8_t) (h >> (8*k));
     }
 }
+
+#if defined(GGML_FORK_REPACK_NEON)
+// where a Q8 chunk has weights 4q .. 4q + 3 of row r: see quad_codes and pair_codes
+static constexpr int q8_place(int q, int r) {
+#if defined(GGML_FORK_REPACK_MMLA)
+    return 16*(8*(q/2) + r/2) + 8*(r % 2) + 4*(q % 2);
+#else
+    return 16*(8*(q/2) + 2*(r/4) + q % 2) + 4*(r % 4);
+#endif
+}
+
+// sub-block s of 16 rows of U81_1 (the first at row0, rsz bytes each) into the Q8 sub-block at sb: its weights as bytes
+static void repack_u81_sub(const uint8_t * row0, size_t rsz, int64_t s, uint8_t * sb) {
+    sub_src rows[ROWS];
+    for (int r = 0; r < ROWS; r++) {
+        get_sub(GGML_TYPE_U81_1, row0 + r*rsz, s, rows[r]);
+        memcpy(sb + 2*r, rows[r].scale, 2);
+    }
+    for (int c = 0; c < 4; c++) {
+        uint8_t * cd = sb + scale_bytes(SC_F16) + Q8_CHUNK*c;
+        u5_codes codes;
+        base3_codes<4>(rows, c, codes);
+        for (int q = 0; q < 8; q++) {
+            for (int j = 0; j < 4*ROWS; j++) {
+                cd[q8_place(q, j/4) + j % 4] = (uint8_t) (codes[q][j] - code_offset(4));
+            }
+        }
+    }
+}
+#endif
+
 // 16 rows of rsz bytes at row0, nsub sub-blocks each, into the group at grp by the vector code of the type; false: this build has
 // none. The bytes are those of the code below
 static bool pack_group(const type_desc & td, const uint8_t * row0, size_t rsz, int64_t nsub, uint8_t * grp);
@@ -710,6 +741,12 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
                     repack_u5_sub(t->type, tmp.data(), rsz, s, sb);
                     continue;
                 }
+#if defined(GGML_FORK_REPACK_NEON)
+                if (td.nparts == Q8) {
+                    repack_u81_sub(tmp.data(), rsz, s, sb);
+                    continue;
+                }
+#endif
                 for (int r = 0; r < ROWS; r++) {
                     sub_room room;
                     sub_src ss;
@@ -2817,8 +2854,9 @@ typedef pair_codes tile_codes;
 typedef quad_codes tile_codes;
 #endif
 static_assert(sizeof(tile_codes) == Q8_PART_BYTES, "a Q8 sub-block's weights are its codes");
+template <int SCALE>
 static inline const tile_codes & q8_codes(const uint8_t * sb) {
-    return *(const tile_codes *) (sb + scale_bytes(SC_F16X4));
+    return *(const tile_codes *) (sb + scale_bytes(SCALE));
 }
 
 #if defined(GGML_FORK_REPACK_MMLA)
@@ -2828,9 +2866,10 @@ static_assert(start_offset(Q8) == 0, "the weights as they are");
 #endif
 
 // one column of a Q8 group
-template <bool PLAIN>
+template <int SCALE, bool PLAIN>
 static FORK_NOINLINE void group_dot1_q8_neon(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out, const read_order & order) {
-    constexpr size_t SB_BYTES = scale_bytes(SC_F16X4) + Q8_PART_BYTES;
+    static_assert(SCALE == SC_F16X4 || SCALE == SC_F16, "a scale for each chunk or for the sub-block");
+    constexpr size_t SB_BYTES = scale_bytes(SCALE) + Q8_PART_BYTES;
     float32x4_t acc[4];
     for (int k = 0; k < 4; k++) {
         acc[k] = zero_f32();
@@ -2838,7 +2877,14 @@ static FORK_NOINLINE void group_dot1_q8_neon(const uint8_t * grp, int64_t nsub, 
     for (int64_t s = 0; s < nsub; s++) {
         const uint8_t * sb = grp + s*SB_BYTES;
         const ask_lines<Q8, SB_BYTES, true, PLAIN> ask(order, sb, s);
-        const tile_codes & W = q8_codes(sb);
+        const tile_codes & W = q8_codes<SCALE>(sb);
+        float32x4_t D[2][4], fsum[4];
+        if constexpr (SCALE != SC_F16X4) {
+            sub_scales_neon<SCALE>(sb, D);
+            for (int k = 0; k < 4; k++) {
+                fsum[k] = zero_f32();
+            }
+        }
         for (int c = 0; c < 4; c++) {
             ask(c);
             const act_chunk & a = act[4*s + c];
@@ -2874,8 +2920,15 @@ static FORK_NOINLINE void group_dot1_q8_neon(const uint8_t * grp, int64_t nsub, 
             digit_level_neon<1, 7>(W[c], &y1, &t);
 #endif
             for (int k = 0; k < 4; k++) {
-                acc[k] = vfmaq_f32(acc[k], sum_f32(t[k]), chunk_scale_neon(sb, c, k, a.d));
+                if constexpr (SCALE == SC_F16X4) {
+                    acc[k] = vfmaq_f32(acc[k], sum_f32(t[k]), chunk_scale_neon(sb, c, k, a.d));
+                } else {
+                    fsum[k] = vfmaq_n_f32(fsum[k], sum_f32(t[k]), a.d);
+                }
             }
+        }
+        for (int k = 0; k < 4 && SCALE != SC_F16X4; k++) {
+            acc[k] = vfmaq_f32(acc[k], fsum[k], D[1][k]);
         }
     }
     for (int k = 0; k < 4; k++) {
@@ -2901,7 +2954,7 @@ FORK_TILE_FN const CODES & sub_codes(const uint8_t * sb, CODES & W, const ASK & 
         for (int c = 0; c < 4; c++) {
             ask(c);
         }
-        return q8_codes(sb);
+        return q8_codes<SCALE>(sb);
     } else {
         decode_sub<NPARTS, SCALE>(sb, W, ask);
         return W;
@@ -2948,7 +3001,7 @@ static void groups_dot1_neon(int64_t ng, const uint8_t * grp, size_t gbytes, int
         } else if constexpr (NPARTS == U5 || NPARTS == Q5) {
             group_dot1_u5_neon<NPARTS, SCALE, PLAIN>(grp + g*gbytes, nsub, act, out + g*ROWS, order);
         } else if constexpr (NPARTS == Q8) {
-            group_dot1_q8_neon<PLAIN>(grp + g*gbytes, nsub, act, out + g*ROWS, order);
+            group_dot1_q8_neon<SCALE, PLAIN>(grp + g*gbytes, nsub, act, out + g*ROWS, order);
         } else {
             group_dot1_neon<NPARTS, SCALE, PLAIN>(grp + g*gbytes, nsub, act, out + g*ROWS, order);
         }
@@ -3166,7 +3219,7 @@ static void panel_sme(const uint8_t * grp, int64_t nsub, float * P) {
     constexpr size_t SCALE_BYTES = scale_bytes(SCALE);
     constexpr size_t SB_BYTES    = NPARTS == P5 ? SCALE_BYTES + P5_PART_BYTES
                                                 : SCALE_BYTES + part_bytes(NPARTS) + pad_bytes(NPARTS);
-    constexpr int offset = code_offset(NPARTS);
+    constexpr int offset = NPARTS == Q8 ? 128 : code_offset(NPARTS);
     // byte i of each row of a row quad, zero-extended to the row's 32-bit lane
     static const uint8_t k_col[4][16] = {
         { 0, 255, 255, 255, 4, 255, 255, 255,  8, 255, 255, 255, 12, 255, 255, 255 },
@@ -3184,6 +3237,22 @@ static void panel_sme(const uint8_t * grp, int64_t nsub, float * P) {
             decode_sub_p5_neon<SCALE>(sb, W, ask_nothing());
         } else if constexpr (NPARTS == U5) {
             decode_sub_u5_neon<SCALE>(sb, W);
+        } else if constexpr (NPARTS == Q8) {
+            // bytes with a sign: + 128, which is the offset below
+            const uint8x16_t sign = vdupq_n_u8(128);
+            for (int c = 0; c < 4; c++) {
+                for (int q = 0; q < 8; q++) {
+                    for (int k = 0; k < 4; k++) {
+#if defined(GGML_FORK_REPACK_MMLA)
+                        const uint32x4_t a = vreinterpretq_u32_u8(q8_codes<SCALE>(sb)[c][q/2][2*k]), b = vreinterpretq_u32_u8(q8_codes<SCALE>(sb)[c][q/2][2*k + 1]);
+                        const uint8x16_t v = vreinterpretq_u8_u32(q % 2 ? vuzp2q_u32(a, b) : vuzp1q_u32(a, b));
+#else
+                        const uint8x16_t v = q8_codes<SCALE>(sb)[c][q/2][k][q % 2];
+#endif
+                        W[c][q/2][k][q % 2] = veorq_u8(v, sign);
+                    }
+                }
+            }
         } else {
             decode_sub_neon<NPARTS, SCALE>(sb, W, ask_nothing());
         }
@@ -6804,16 +6873,22 @@ static bool row_fits(ggml_type type, int64_t K) {
     return K % SUB == 0 || ((type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q8_0) && K % 32 == 0 && 4*((K + SUB - 1)/SUB*SUB) <= 5*K);
 }
 
-// the bytes of 128 weights of a row whose repack makes it longer: a U27_1 in U27_2's groups (instead of 80), a P5_4 and a T3_7 as
+// the bytes of 128 weights of a row whose repack makes it longer: a U27_1 in U27_2's groups (instead of 80), a U81_1 as bytes on Arm
+// (instead of 108), a P5_4 and a T3_7 as
 // P5_2 and T3_3 (instead of 41.6 and 29.6), a Q5_0 and a Q8_0 whose rows are filled up. 0: the other types
 static size_t grown_bytes(ggml_type type) {
+#if defined(GGML_FORK_REPACK_NEON)
+    if (type == GGML_TYPE_U81_1) {
+        return (scale_bytes(SC_F16) + Q8_PART_BYTES)/ROWS;
+    }
+#endif
     return type == GGML_TYPE_U27_1 ? sizeof(block_u27_2) : type == GGML_TYPE_P5_4 ? sizeof(block_p5_2) : type == GGML_TYPE_T3_7 ? sizeof(block_t3_3) :
            type == GGML_TYPE_Q5_0 ? 4*sizeof(block_q5_0) : type == GGML_TYPE_Q8_0 ? 4*sizeof(block_q8_0) : 0;
 }
 
 // a weight of these types that the layout fits grows: a weight in two dimensions, or a stack of matrices of whole groups
 // (three dimensions: an expert stack, a weight in groups). Decided by the tensor a view comes from, the one allocated.
-// Otherwise a U27_1 keeps its three parts, and P5_4 and T3_7 are not repacked
+// Otherwise a U27_1 keeps its three parts, a U81_1 its four, and P5_4 and T3_7 are not repacked
 static bool is_grown(const struct ggml_tensor * cur) {
     const struct ggml_tensor * t = cur->view_src != nullptr ? cur->view_src : cur;
     if ((t->type == GGML_TYPE_Q5_0 || t->type == GGML_TYPE_Q8_0) && t->ne[0] % SUB == 0) {
@@ -6945,6 +7020,10 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
     static const tensor_traits<2, SC_F16>   u9_1(GGML_TYPE_U9_1);
     static const tensor_traits<3, SC_F16>   u27_1(GGML_TYPE_U27_1);
     static const tensor_traits<4, SC_F16>   u81_1(GGML_TYPE_U81_1);
+#if defined(GGML_FORK_REPACK_NEON)
+    // the same as bytes: its four digits a weight cost more to take apart than a fifth more bytes to read
+    static const tensor_traits<Q8, SC_F16>  u81_1_q8(GGML_TYPE_U81_1);
+#endif
     static const tensor_traits<U5, SC_F16>  u27_2(GGML_TYPE_U27_2);
     static const tensor_traits<1, SC_GRID>  t3_4(GGML_TYPE_T3_4);
     static const tensor_traits<2, SC_GRID>  u9_2(GGML_TYPE_U9_2);
@@ -7002,7 +7081,13 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
                 return &u27_1_u5;
             }
             return &u27_1;
-        case GGML_TYPE_U81_1: return &u81_1;
+        case GGML_TYPE_U81_1:
+#if defined(GGML_FORK_REPACK_NEON)
+            if (grown) {
+                return &u81_1_q8;
+            }
+#endif
+            return &u81_1;
         case GGML_TYPE_U27_2: return &u27_2;
         case GGML_TYPE_T3_4:  return &t3_4;
         case GGML_TYPE_U9_2:  return &u9_2;
