@@ -13,7 +13,8 @@ and events keep the two streams in order. The results have the same bits.
 | variable | |
 |---|---|
 | `GGML_SCHED_AHEAD_MIB=N` | memory of the card for these weights, with the ones in use (0, the default: off). It should hold the experts of two or three layers. The log says how many weights are sent ahead and how much memory they take |
-| `GGML_SCHED_AHEAD_BATCH=N` | parts of a prompt with fewer tokens copy only the experts that they use, at the start of the split as before (512). Larger parts use most of the experts, and their stacks are sent as a whole, before it is known which experts are needed |
+| `GGML_SCHED_AHEAD_BATCH=N` | parts of a prompt with fewer tokens copy only the experts that they use, at the start of the split as before (1024). Larger parts use most of the experts, and their stacks are sent as a whole, before it is known which experts are needed |
+| `LLAMA_MOE_MAPS=early`, `twice` | for models with two stacks of experts, whose small maps say where an expert lies. With the maps in RAM too (faster answers), a long prompt waits for the card at each look-up. `early` looks up all products of a layer at once, `twice` keeps a second copy of the maps (a few KiB a layer) on the card, for parts of 32 tokens or more |
 
 What it needs:
 
@@ -36,7 +37,7 @@ git clone --depth 1 -b upload-ahead-trial https://github.com/TernaryNet/llama.cp
 cmake -S trial -B trial/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON
 ninja -C trial/build llama-bench llama-results test-sched-ahead && trial/build/bin/test-sched-ahead 2> /dev/null | tail -n 1
 
-# all experts in RAM; then the same with the small maps of a model with two stacks of experts in RAM as well
+# all experts in RAM; then the same with the small maps of a model with two stacks of experts in RAM as well, in one place and in two
 python3 trial/scripts/upload-ahead/compare.py trial/build/bin MODEL --card
-python3 trial/scripts/upload-ahead/compare.py trial/build/bin MODEL --ubatch 2048 --mib 512 --place '-ot \.ffn_.*_(exps|map)=CPU'
+python3 trial/scripts/upload-ahead/compare.py trial/build/bin MODEL --mib 256 --maps early,twice --place '-ot \.ffn_.*_(exps|map)=CPU'
 ```
