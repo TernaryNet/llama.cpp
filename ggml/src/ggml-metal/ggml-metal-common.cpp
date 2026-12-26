@@ -42,6 +42,17 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
            has_simdgroup_mm && ne11 > 8 && ne00 >= 32;
 }
 
+// the fewest src1 rows an expert has in the mean at which the matrix kernels beat the mat-vec kernels (measured on an M4)
+static int64_t ggml_metal_mul_mm_id_rows_min(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_T3_4:
+        case GGML_TYPE_U9_2:
+            return 4;
+        default:
+            return 0;
+    }
+}
+
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne02 = op->src[0]->ne[2];
@@ -49,11 +60,9 @@ bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_sim
 
     // for measurements: the fewest rows of src1 an expert has in the mean
     static const char * mean_min = getenv("GGML_METAL_FORK_ID_MEAN");
-    if (mean_min && op->src[2]->ne[0]*ne21 < atoi(mean_min)*ne02) {
-        return false;
-    }
+    const int64_t mean = mean_min ? atoi(mean_min) : ggml_metal_mul_mm_id_rows_min(op->src[0]->type);
 
-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
+    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32 && op->src[2]->ne[0]*ne21 >= mean*ne02;
 }
 
 // the most src1 rows of the few-row MMA kernels
