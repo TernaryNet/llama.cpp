@@ -51,7 +51,7 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>,
         let src0_row = params.offset_src0 + i1 * params.nb01 + i2 * params.nb02;
         let dst_row = params.offset_dst + i1 * params.ne0 + i2 * (params.ne0 * params.ne1);
 
-        if (i11 == -1) { // skipped slot, add nothing
+        if (i11 < 0) { // skipped slot, add nothing
 #ifdef INPLACE
             // src0 already holds the result
 #else
