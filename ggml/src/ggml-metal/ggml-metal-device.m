@@ -2034,6 +2034,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     case GGML_TYPE_T3_1:
                     case GGML_TYPE_T3_4:
                     case GGML_TYPE_U9_2:
+                    case GGML_TYPE_T3_7:
+                    case GGML_TYPE_P5_4:
                     case GGML_TYPE_NVFP4:
                         switch (op->type) {
                             case GGML_TYPE_F32:
