@@ -78,8 +78,9 @@
 #define GGML_FORK_REPACK 1
 #define GGML_FORK_REPACK_AVX2 1
 #include <immintrin.h>
-#elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__SSE4_1__) || defined(__AVX__))
-// the AVX2 section with two vectors of 128 bits in place of each of 256
+#elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__SSE4_1__) || defined(__AVX__) || defined(GGML_SSE42))
+// the AVX2 section with two vectors of 128 bits in place of each of 256 (GGML_SSE42: CMake's word for SSE4.2, which Microsoft's
+// compiler does not define itself)
 #define GGML_FORK_REPACK 1
 #define GGML_FORK_REPACK_AVX2 1
 #define GGML_FORK_REPACK_SSE 1
@@ -1712,14 +1713,20 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
 
 // The tiles are compiled into their caller. As functions of their own they cost 5 to 6 % of a 512-token product on
 // Neoverse N2 with GCC 13.3 and 15.2 (clang 21.1 inlines them by itself).
-#if defined(__GNUC__)
+// FORK_NEON_ASM: the assembly below can be used. (clang does not define __GNUC__ in a build for Windows with Microsoft's headers)
+#if defined(__GNUC__) || defined(__clang__)
 #define FORK_INLINE   __attribute__((always_inline))
 #define FORK_NOINLINE __attribute__((noinline))
 #define FORK_TILE_FN  static inline FORK_INLINE
-#else
+#define FORK_NEON_ASM 1
+#elif defined(_MSC_VER)
+// Microsoft's compiler has no such assembly
 #define FORK_INLINE
-#define FORK_NOINLINE
+#define FORK_NOINLINE __declspec(noinline)
 #define FORK_TILE_FN  static inline
+#define FORK_NEON_ASM 0
+#else
+#error "FORK_NEON_ASM: say whether this compiler takes the assembly below"
 #endif
 
 // 1: the processor renames a copy of a vector register, so a copy costs no operation (Apple's cores). The one-column
@@ -1776,7 +1783,7 @@ static inline float32x4_t sum_f32(int32x4_t t) {
 // compiled pair tile had 9 to 10 of them a pair of chunks, a sixth of its operations). A load takes no vector unit.
 template <typename T>
 static inline const T * own_load(const T * p) {
-#if defined(__GNUC__)
+#if FORK_NEON_ASM
     __asm__ volatile("" : "+r"(p));
 #endif
     return p;
@@ -1917,7 +1924,7 @@ static inline uint8x16_t mul_u8() {
 // the place of three, and it works on the NEON registers: they are the low 16 bytes of the SVE registers, of whatever
 // length. GCC 13 has no way to write a NEON operand as an SVE register, so the instruction goes in as its code, umulh
 // z<0>.b, z<1>.b, z<2>.b, the operands' numbers by symbols for v0 .. v31.
-#if defined(__ARM_FEATURE_SVE2) && defined(__GNUC__) && !defined(FORK_NEON_NO_MUL_HIGH)
+#if defined(__ARM_FEATURE_SVE2) && FORK_NEON_ASM && !defined(FORK_NEON_NO_MUL_HIGH)
 static constexpr bool MUL_HIGH = true;
 static inline uint8x16_t mul_high(uint8x16_t x, uint8x16_t m) {
     uint8x16_t hi;
@@ -1975,7 +1982,7 @@ typedef uint8x16_t pair_codes[4][4][8];
 // pairs 6). Written out, because clang 21 makes other instructions of the zips and their stores; those are the better
 // ones on Apple's cores, whose stores have units of their own.
 static inline void store_two(uint8x16_t * p, uint8x16_t a, uint8x16_t b) {
-#if defined(__GNUC__) && !defined(__APPLE__)
+#if FORK_NEON_ASM && !defined(__APPLE__)
     __asm__("stp %q2, %q3, [%1]" : "=m"(*(uint8x16_t (*)[2]) p) : "r"(p), "w"(a), "w"(b));
 #else
     p[0] = a;

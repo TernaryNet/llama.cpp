@@ -2682,7 +2682,7 @@ static void mul_mat_vec_q_moe(
         return;
     }
 
-    if (i02 == -1) { // skipped slot
+    if (i02 < 0) { // skipped slot
         if (item_ct1.get_local_id(2) == 0) {
             dst[row] = 0.0f;
         }
@@ -2943,7 +2943,7 @@ static void mul_mat_vec_q_moe_reorder(
 
     const auto sg = item_ct1.get_sub_group();
 
-    if (i02 == -1) { // skipped slot
+    if (i02 < 0) { // skipped slot
         if (sg.leader()) {
             dst[row] = 0.0f;
         }
