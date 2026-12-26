@@ -281,35 +281,63 @@ static inline void simd_gemm_hsum4(GEMM_F32_VEC a, GEMM_F32_VEC b, GEMM_F32_VEC 
 #endif
 }
 
+// GEMM_IN_REG(v): v is loaded once and stays in its register for all products that take it. GCC tuned for Zen reads it from memory
+// for each of them. GEMM_BEFORE_NEXT(v): v is finished before the next value is loaded. clang with AVX2 loads the next one early
+// otherwise, has more values than registers, and keeps a sum in memory. (With AVX-512 clang does well alone, and badly with these.)
+#if (defined(__AVX2__) || defined(__AVX512F__)) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && !defined(__AVX512F__)))
+#define GEMM_IN_REG(v)      __asm__ volatile("" : "+v"(v))
+#define GEMM_BEFORE_NEXT(v) __asm__ volatile("" : : "v"(v))
+#else
+#define GEMM_IN_REG(v)      (void) 0
+#define GEMM_BEFORE_NEXT(v) (void) 0
+#endif
+
 // acc[i][r] += a(i)*b(r): the smaller side stays in registers
 template <int RM, int RN, typename FA, typename FB>
 static inline void simd_gemm_rows_fma(GEMM_F32_VEC (& acc)[RM][RN], const FA & a, const FB & b) {
+#if defined(__clang__)
+    // only where the sums, the smaller side and one more value fill the 16 registers: clang unrolls the loop of a smaller tile, and
+    // would not with these statements in it
+    static constexpr bool PIN = RM*RN + (RN < RM ? RN : RM) + 1 >= 16;
+#else
+    static constexpr bool PIN = true;
+#endif
+    static constexpr bool REG_A = PIN && RN > 1; // (a value of a goes into RN products)
+    static constexpr bool REG_B = PIN && RM > 1;
     if constexpr (RN < RM) {
         GEMM_F32_VEC v[RN];
         GEMM_UNROLL
         for (int r = 0; r < RN; r++) {
-            v[r] = b(r);
+            GEMM_F32_VEC y = b(r);
+            if constexpr (REG_B) { GEMM_IN_REG(y); }
+            v[r] = y;
         }
         GEMM_UNROLL
         for (int i = 0; i < RM; i++) {
-            const GEMM_F32_VEC x = a(i);
+            GEMM_F32_VEC x = a(i);
+            if constexpr (REG_A) { GEMM_IN_REG(x); }
             GEMM_UNROLL
             for (int r = 0; r < RN; r++) {
                 acc[i][r] = GEMM_F32_VEC_FMA(acc[i][r], x, v[r]);
+                if constexpr (REG_A && REG_B) { GEMM_BEFORE_NEXT(acc[i][r]); }
             }
         }
     } else {
         GEMM_F32_VEC v[RM];
         GEMM_UNROLL
         for (int i = 0; i < RM; i++) {
-            v[i] = a(i);
+            GEMM_F32_VEC y = a(i);
+            if constexpr (REG_A) { GEMM_IN_REG(y); }
+            v[i] = y;
         }
         GEMM_UNROLL
         for (int r = 0; r < RN; r++) {
-            const GEMM_F32_VEC x = b(r);
+            GEMM_F32_VEC x = b(r);
+            if constexpr (REG_B) { GEMM_IN_REG(x); }
             GEMM_UNROLL
             for (int i = 0; i < RM; i++) {
                 acc[i][r] = GEMM_F32_VEC_FMA(acc[i][r], v[i], x);
+                if constexpr (REG_A && REG_B) { GEMM_BEFORE_NEXT(acc[i][r]); }
             }
         }
     }

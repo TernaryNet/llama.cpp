@@ -139,6 +139,16 @@ struct bf16_dot_step {
 };
 #endif
 
+// IN_REG(v): v is loaded once and stays in its register for all products that take it. GCC tuned for Zen reads it from memory
+// for each of them: 28 loads of 64 bytes for the 24 products of a tile's step in place of 10, and a Zen 4 does one such load a
+// cycle, or half of one where it crosses a cache line. clang with AVX2 loads more values ahead than there are registers and
+// keeps two of the sums in memory.
+#if defined(MUL_MAT_FLOAT_X86) && ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && !defined(__AVX512F__)))
+#define IN_REG(v) __asm__("" : "+v"(v))
+#else
+#define IN_REG(v) (void) 0
+#endif
+
 // ---------------------------------------------------------------------------------------------------------------------
 // the tile: RM rows (`a`, `as` bytes apart) by RN columns (`b`, `bs` bytes apart), n values of each. The sums start
 // from `in`, or from zero, and go to `out`: a column's four vectors, then the next column's.
@@ -173,14 +183,37 @@ void tile(const char * a, size_t as, const char * b, size_t bs, int64_t n, const
     [[maybe_unused]] const X * a2 = (const X *) (a + 2*as);
     [[maybe_unused]] const X * a3 = (const X *) (a + 3*as);
 
+#if defined(MUL_MAT_FLOAT_X86) && !defined(__AVX512F__)
+    // 16 registers: the twelve sums, a step of the three columns, and one row at a time
     for (int64_t l = 0; l + T::STEP <= n; l += T::STEP) {
-        const V r0 = T::load(a0 + l);
-        [[maybe_unused]] const V r1 = RM > 1 ? T::load(a1 + l) : r0;
-        [[maybe_unused]] const V r2 = RM > 2 ? T::load(a2 + l) : r0;
-        [[maybe_unused]] const V r3 = RM > 3 ? T::load(a3 + l) : r0;
+        V v0 = T::load((const X *) b + l);
+        [[maybe_unused]] V v1 = v0, v2 = v0;
+        IN_REG(v0);
+        if constexpr (RN > 1) { v1 = T::load((const X *) (b + 1*bs) + l); IN_REG(v1); }
+        if constexpr (RN > 2) { v2 = T::load((const X *) (b + 2*bs) + l); IN_REG(v2); }
+#define STEP_OF(i) \
+        if constexpr (RM > i) { \
+            V r = T::load(a##i + l); \
+            IN_REG(r); \
+            c0##i = T::madd(r, v0, c0##i); \
+            if constexpr (RN > 1) { c1##i = T::madd(r, v1, c1##i); } \
+            if constexpr (RN > 2) { c2##i = T::madd(r, v2, c2##i); } \
+        }
+        STEP_OF(0) STEP_OF(1) STEP_OF(2) STEP_OF(3)
+#undef STEP_OF
+    }
+#else
+    for (int64_t l = 0; l + T::STEP <= n; l += T::STEP) {
+        V r0 = T::load(a0 + l);
+        [[maybe_unused]] V r1 = r0, r2 = r0, r3 = r0;
+        IN_REG(r0);
+        if constexpr (RM > 1) { r1 = T::load(a1 + l); IN_REG(r1); }
+        if constexpr (RM > 2) { r2 = T::load(a2 + l); IN_REG(r2); }
+        if constexpr (RM > 3) { r3 = T::load(a3 + l); IN_REG(r3); }
 #define STEP_OF(j) \
         if constexpr (RN > j) { \
-            const V v = T::load((const X *) (b + j*bs) + l); \
+            V v = T::load((const X *) (b + j*bs) + l); \
+            IN_REG(v); \
             c##j##0 = T::madd(r0, v, c##j##0); \
             if constexpr (RM > 1) { c##j##1 = T::madd(r1, v, c##j##1); } \
             if constexpr (RM > 2) { c##j##2 = T::madd(r2, v, c##j##2); } \
@@ -189,6 +222,7 @@ void tile(const char * a, size_t as, const char * b, size_t bs, int64_t n, const
         EACH_COLUMN(STEP_OF)
 #undef STEP_OF
     }
+#endif
 
 #define GIVE(j) \
     if constexpr (RN > j) { \
