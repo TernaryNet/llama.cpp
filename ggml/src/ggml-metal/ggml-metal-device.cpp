@@ -1318,6 +1318,12 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
     // this kernel takes two rows of src1 a thread (the weights of a chunk are decoded once)
     switch (tsrc0) {
         case GGML_TYPE_U27_2:
+        case GGML_TYPE_U27_1:
+        case GGML_TYPE_U81_1:
+        case GGML_TYPE_U9_1:
+        case GGML_TYPE_T3_2:
+        case GGML_TYPE_T3_1:
+        case GGML_TYPE_P5_1:
             nr1 = ne11 >= 2 ? 2 : 1;
             break;
         default:
