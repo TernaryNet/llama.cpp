@@ -811,14 +811,14 @@ static __device__ __forceinline__ void t3_1_decode_chunk(const block_t3_1 * __re
 static __device__ __forceinline__ float vec_dot_t3_1_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
-    // T3_1 (fork, group 128): iqs selects the 32-weight chunk (0..3), against one q8_1 block. The dot product runs on
-    // the digits t = code + 1 and takes off sum(q8) through the q8_1 block's own d8 * sum(q8) (ds.y), as Q4_0 takes
-    // off its offset 8: the only extra rounding is ds.y's fp16.
+    // T3_1 (fork, group 128): iqs selects the 32-weight chunk (0..3), against one q8_1 block. dp4a on the signed codes
+    // -1..1, as MMQ's tiles hold them: the integer sum is exact. (The digits t = code + 1 less the q8_1 block's d8 *
+    // sum(q8), ds.y, cancelled two terms of a size, so ds.y's fp16 landed on the small result: ~3e-4 a row.)
     const block_t3_1 * bx = (const block_t3_1 *) vbq + kbx;
     const block_q8_1 * by = bq8_1 + iqs;
 
     int v[8];
-    t3_1_decode_chunk<false>(bx, iqs, v);
+    t3_1_decode_chunk<true>(bx, iqs, v);
 
     int sumi = 0;
 #pragma unroll
@@ -826,8 +826,7 @@ static __device__ __forceinline__ float vec_dot_t3_1_q8_1(
         sumi = ggml_cuda_dp4a(v[i], get_int_b4(by->qs, i), sumi);
     }
     const float d = bx->d;
-    const float2 ds8f = __half22float2(by->ds);
-    return d * (sumi * ds8f.x - ds8f.y);
+    return d * __low2float(by->ds) * ((float) sumi);
 }
 
 // U9_1 (fork): the P words of chunk c of one ternary part (as the id-63 type decodes it), from W = qs[4c..4c+3], V = qs[16+2c] | qs[17+2c] << 8 and
@@ -891,14 +890,13 @@ static __device__ __forceinline__ void u9_1_decode_chunk(const block_u9_1 * __re
 static __device__ __forceinline__ float vec_dot_u9_1_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
-    // U9_1 (fork, group 128): iqs selects the 32-weight chunk (0..3), against one q8_1 block. The dot product runs on
-    // code + 4 and takes off 4 sum(q8) through the q8_1 block's own d8 * sum(q8) (ds.y), as Q4_0 takes off its offset
-    // 8: the only extra rounding is ds.y's fp16.
+    // U9_1 (fork, group 128): iqs selects the 32-weight chunk (0..3), against one q8_1 block. dp4a on the signed codes
+    // -4..4, as MMQ's tiles hold them: the integer sum is exact (code + 4 less 4 ds.y cancelled, as T3_1's did).
     const block_u9_1 * bx = (const block_u9_1 *) vbq + kbx;
     const block_q8_1 * by = bq8_1 + iqs;
 
     int v[8];
-    u9_1_decode_chunk<false>(bx, iqs, v);
+    u9_1_decode_chunk<true>(bx, iqs, v);
 
     int sumi = 0;
 #pragma unroll
@@ -906,8 +904,7 @@ static __device__ __forceinline__ float vec_dot_u9_1_q8_1(
         sumi = ggml_cuda_dp4a(v[i], get_int_b4(by->qs, i), sumi);
     }
     const float d = bx->d;
-    const float2 ds8f = __half22float2(by->ds);
-    return d * (sumi * ds8f.x - 4.0f * ds8f.y);
+    return d * __low2float(by->ds) * ((float) sumi);
 }
 
 static __device__ __forceinline__ float vec_dot_q2_0_q8_1(
