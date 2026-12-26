@@ -562,11 +562,14 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
 #endif
 
 // the compiler must have v in a register here: it neither loads it again at each use nor reorders a chain of additions
-// that passes through it
-#if defined(__GNUC__)
+// that passes through it. (clang does not define __GNUC__ in a build for Windows with Microsoft's headers)
+#if defined(__GNUC__) || defined(__clang__)
 #define FORK_IN_REG(v) __asm__("" : "+v"(v))
-#else
+#elif defined(_MSC_VER)
+// Microsoft's compiler has no such means
 #define FORK_IN_REG(v) (void) 0
+#else
+#error "FORK_IN_REG: this compiler needs a way to keep a vector in a register"
 #endif
 
 // The next tile's size out of left groups or columns: the most a tile takes, and the last three tiles even (at 4 a tile,
@@ -1996,6 +1999,18 @@ static constexpr int max_digits(int nparts) {
     return nparts == U5 ? 31 : 2*code_offset(nparts);
 }
 
+#if !defined(__AVXVNNI__)
+// Whether the 16-bit sums are held in registers by FORK_IN_REG. With one column, or one product a sum, clang needs the registers
+// for other things: held there, one column of U27_1 took 1.1 to 1.2 times as long on Zen 3 and Zen 4 (build for Windows)
+static constexpr bool pins_sums(int nt, int g) {
+#if defined(__clang__)
+    return nt > 1 && g > 1;
+#else
+    return nt >= 1 && g >= 1;
+#endif
+}
+#endif
+
 // fsum[j][h] += (the sum over a chunk's 32 weights of code times activation) * d8, for the code vectors Wc of the chunk
 // and NT columns' activations a[j][c]. G: the products of a 16-bit sum (depth16)
 template <int NT, int G>
@@ -2031,8 +2046,10 @@ static inline void chunk_dot2(const __m256i Wc[8][2], const act_chunk * const * 
                 s16[j][0] = q == q0 ? p0 : _mm256_add_epi16(s16[j][0], p0);
                 s16[j][1] = q == q0 ? p1 : _mm256_add_epi16(s16[j][1], p1);
                 // added in this order: GCC would widen the chain and spill the products
-                FORK_IN_REG(s16[j][0]);
-                FORK_IN_REG(s16[j][1]);
+                if constexpr (pins_sums(NT, G)) {
+                    FORK_IN_REG(s16[j][0]);
+                    FORK_IN_REG(s16[j][1]);
+                }
             }
         }
         FORK_UNROLL
