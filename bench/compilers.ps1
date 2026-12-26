@@ -22,7 +22,6 @@ $kinds = [ordered] @{
 }
 $ok = @{ src = $true; each = $true }
 foreach ($t in 'src', 'each') { foreach ($k in $kinds.Keys) { foreach ($f in 'repack-fork', 'ops') {
-    if ($t -eq 'each' -and $f -eq 'ops') { continue }
     $s = Get-Date
     $o = & cl /nologo /c /O2 /Ob2 /DNDEBUG /std:c++17 /EHsc /MD /DGGML_USE_CPU_REPACK /DGGML_SCHED_MAX_COPIES=4 /D_CRT_SECURE_NO_WARNINGS @($kinds[$k]) "-I$t/ggml/src" "-I$t/ggml/src/ggml-cpu" "-I$t/ggml/include" /FAs "/Faasm/$f.$t.$k.asm" "/Foasm/x.obj" "$t/ggml/src/ggml-cpu/$f.cpp" 2>&1
     if ($LASTEXITCODE -ne 0) { Write-Output "!! listing $f $t $k`:"; $o | Select-Object -First 12 | ForEach-Object { "$_" }; $ok[$t] = $false } else { Write-Output "listing $f $t $k`: $([int] ((Get-Item "asm/$f.$t.$k.asm").Length/1KB)) KB, $([int] ((Get-Date) - $s).TotalSeconds) s" }
