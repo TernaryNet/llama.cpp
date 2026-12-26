@@ -81,7 +81,7 @@ jobs:
             -DGGML_NATIVE=OFF \
             -DGGML_CPU_ARM_ARCH=${{ matrix.arch }} \
             -DLLAMA_FATAL_WARNINGS=ON
-          time cmake --build build --config Release -j $(nproc) --target test-fork-vec-dot test-fork-repack test-fork-decode
+          time cmake --build build --config Release -j $(nproc) --target test-fork-vec-dot test-fork-repack test-fork-decode test-fork-p5-4-t3-7
 
       - name: Test
         id: cmake_test
