@@ -8,6 +8,9 @@ on:
       trees:
         description: 'JSON list of branches'
         default: '["qwen4","sycl-unknown-types"]'
+      types:
+        description: 'weight types, with spaces: only the single operations with them and with q4_0; empty: also the small models of qwen4'
+        default: ''
       windows:
         description: 'JSON list of branches to build with SYCL on Windows, as windows-latest-sycl does but without ccache; empty: the check'
         default: ''
@@ -89,6 +92,8 @@ jobs:
           sudo apt-get install -y -q ninja-build libssl-dev > /dev/null 2>&1 || true
           sycl-ls; df -h / | tail -1
       - name: Build
+        env:
+          TYPES: ${{ inputs.types }}
         run: |
           source /opt/intel/oneapi/setvars.sh > /dev/null
           cd src && git log -1 --format='%h %s'
@@ -96,13 +101,16 @@ jobs:
           sed -i 's/return d.is_gpu();/return true;/' ggml/src/ggml-sycl/dpct/helper.hpp
           # a build option of Intel's GPU compiler that the compiler for processors refuses
           sed -i '/PRIVATE -Xs -ze-intel-greater-than-4GB-buffer-required/d' ggml/src/ggml-sycl/CMakeLists.txt && git diff --stat
-          cp ../kit/toy/toy_q4e.cpp tests/
-          printf 'add_executable(toy-q4e toy_q4e.cpp)\ntarget_include_directories(toy-q4e PRIVATE ${PROJECT_SOURCE_DIR}/src)\ntarget_link_libraries(toy-q4e PRIVATE llama)\n' >> tests/CMakeLists.txt
+          targets=test-backend-ops
+          [ -n "$TYPES" ] || { targets="$targets toy-q4e"; cp ../kit/toy/toy_q4e.cpp tests/; }
+          [ -n "$TYPES" ] || printf 'add_executable(toy-q4e toy_q4e.cpp)\ntarget_include_directories(toy-q4e PRIVATE ${PROJECT_SOURCE_DIR}/src)\ntarget_link_libraries(toy-q4e PRIVATE llama)\n' >> tests/CMakeLists.txt
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_SYCL=ON -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx -DGGML_SYCL_DNN=OFF \
             -DGGML_SYCL_SUPPORT_LEVEL_ZERO_API=OFF -DGGML_NATIVE=OFF -DLLAMA_BUILD_SERVER=OFF -DCMAKE_CXX_FLAGS=-fsycl-unnamed-lambda -DCMAKE_EXE_LINKER_FLAGS=-fsycl-unnamed-lambda > cfg.txt 2>&1 || { tail -30 cfg.txt; exit 1; }
-          cmake --build build -j $(nproc) --target test-backend-ops toy-q4e > build.txt 2>&1 || { grep -m20 -A5 'error:' build.txt; tail -20 build.txt; exit 1; }
+          cmake --build build -j $(nproc) --target $targets > build.txt 2>&1 || { grep -m20 -A5 'error:' build.txt; tail -20 build.txt; exit 1; }
           tail -2 build.txt
       - name: Check
+        env:
+          TYPES: ${{ inputs.types }}
         run: |
           source /opt/intel/oneapi/setvars.sh > /dev/null
           cd src && bash ../kit/toy/sycl-check.sh build
