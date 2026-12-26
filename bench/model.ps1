@@ -74,7 +74,7 @@ Write-Output "the model was here $([int] ((Get-Date) - $t0).TotalSeconds) s afte
 $bad = 0
 function turn([string] $b, [string[]] $more) {
     $s = Get-Date
-    $o = & $bench[$b] -m $at['model.gguf'].path --ple $at['ple.gguf'].path --repack 1 -ub 512 -r 1 -o csv @more 2> err.txt
+    $o = & $bench[$b] -m $at['model.gguf'].path --ple $at['ple.gguf'].path --repack 1 -lm none -ub 512 -r 1 -o csv @more 2> err.txt
     if ($LASTEXITCODE -ne 0) { Write-Output "!! $b`: exit $LASTEXITCODE"; Get-Content err.txt -Tail 5; $script:bad = 1; return }
     foreach ($r in ($o | ConvertFrom-Csv)) { "{0,-10} {1,2} threads  {2,-6} {3,8:f2} tokens a second" -f $b, $r.n_threads, $(if ([int] $r.n_prompt) { 'prompt' } else { 'token' }), [double] $r.avg_ts }
     Write-Output "$b`: $([int] ((Get-Date) - $s).TotalSeconds) s"
