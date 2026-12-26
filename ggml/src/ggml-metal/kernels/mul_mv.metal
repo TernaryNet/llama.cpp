@@ -3425,9 +3425,9 @@ void kernel_mul_mv_u27_2_f32_impl(
     const short n1 = min((int) nr1, (int) args.ne11 - r1*nr1);
 
     device const uint8_t * x  = (device const uint8_t *) (src0 + offset0);
-    device const float4  * y4  = (device const float4  *) (src1 + offset1) + 8*ix;
-    // the second row, as far from the first in every chunk
-    const uint64_t y4d = n1 > 1 ? args.nb11/16 : 0;
+    device const char    * y  = src1 + offset1 + ix*32*sizeof(float);
+    // the second row in bytes from the first, src1 can be a view with any stride
+    const uint64_t nb1 = n1 > 1 ? args.nb11 : 0;
 
     float sumf[nr0*nr1] = {0.f};
 
@@ -3435,9 +3435,11 @@ void kernel_mul_mv_u27_2_f32_impl(
         float4 yl[8*nr1];
         float  sumy[nr1];
         for (short j = 0; j < nr1; ++j) {
+            device const float4 * y4 = (device const float4 *) (y + j*nb1);
+
             float4 ys = 0.0f;
             for (short i = 0; i < 8; ++i) {
-                yl[8*j + i] = y4[j*y4d + i];
+                yl[8*j + i] = y4[i];
                 ys += yl[8*j + i];
             }
             sumy[j] = ys.x + ys.y + ys.z + ys.w;
@@ -3483,7 +3485,7 @@ void kernel_mul_mv_u27_2_f32_impl(
             b += args.nb01;
         }
 
-        y4 += 8*ntx;
+        y += ntx*32*sizeof(float);
     }
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)(r1*nr1)*args.ne0;
@@ -3606,20 +3608,22 @@ void kernel_mul_mv_fork_f32_impl(
     const short n1 = min((int) nr1, (int) args.ne11 - r1*nr1);
 
     device const char   * x  = src0 + offset0;
-    device const float4 * y4 = (device const float4 *) (src1 + offset1) + 8*ix;
-    // the second row, as far from the first in every chunk
-    const uint64_t y4d = n1 > 1 ? args.nb11/16 : 0;
+    device const char   * y  = src1 + offset1 + ix*32*sizeof(float);
+    // the second row in bytes from the first, src1 can be a view with any stride
+    const uint64_t nb1 = n1 > 1 ? args.nb11 : 0;
 
     float sumf[nr0*nr1] = {0.f};
 
     for (int ib32 = ix; ib32 < nb32; ib32 += ntx) {
         float4 z[9*nr1];
         FOR_UNROLL (short j = 0; j < nr1; ++j) {
-            float4 y[8];
+            device const float4 * y4 = (device const float4 *) (y + j*nb1);
+
+            float4 yl[8];
             FOR_UNROLL (short i = 0; i < 8; ++i) {
-                y[i] = y4[j*y4d + i];
+                yl[i] = y4[i];
             }
-            Q::layout::inputs(y, z + 9*j);
+            Q::layout::inputs(yl, z + 9*j);
         }
 
         const int   ib = ib32/Q::chunks;
@@ -3641,7 +3645,7 @@ void kernel_mul_mv_fork_f32_impl(
             b += args.nb01;
         }
 
-        y4 += 8*ntx;
+        y += ntx*32*sizeof(float);
     }
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)(r1*nr1)*args.ne0;
