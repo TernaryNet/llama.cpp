@@ -139,8 +139,6 @@ void ggml_compute_forward_rwkv_wkv7(const struct ggml_compute_params * params, s
 void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_gla(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_gated_delta_net(const struct ggml_compute_params * params, struct ggml_tensor * dst);
-// fork: with the CPY of its new states behind it in one step, see there
-int  ggml_compute_forward_gated_delta_net_into_cells(const struct ggml_compute_params * params, const struct ggml_cgraph * cgraph, int node_n);
 void ggml_compute_forward_lightning_indexer(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 // fork: MUL_MAT and MUL_MAT_ID with weights of the fork's types that are not repacked: the repack's kernels on copies of 16 rows at a
 // time (repack-fork.cpp). The bytes of the work buffer it needs, 0: not a product that it takes; and the product, false: the same

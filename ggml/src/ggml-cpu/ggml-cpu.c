@@ -3594,11 +3594,6 @@ static int ggml_cpu_try_fuse_ops(
         return ggml_compute_forward_conv_step(params, cgraph, node_n);
     }
 
-    if (node->op == GGML_OP_GATED_DELTA_NET) {
-        // fork: the new states go straight into the memory cells
-        return ggml_compute_forward_gated_delta_net_into_cells(params, cgraph, node_n);
-    }
-
     return 0;
 }
 
