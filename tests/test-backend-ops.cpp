@@ -10482,6 +10482,30 @@ struct test_mul_mat_pos : public test_mul_mat {
     }
 };
 
+// fork: mul_mat with src1 a view whose rows lie one value further apart than they are long: the stride is no multiple
+// of 16 bytes, so a kernel that steps from row to row in vectors reads a wrong row
+struct test_mul_mat_src1_stride : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",src1_gap=1";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        GGML_UNUSED(ctx_weights);
+        ggml_tensor * a    = ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, type_b, (k + 1)*n);
+        ggml_tensor * b    = ggml_view_2d(ctx, base, k, n, ggml_row_size(type_b, k + 1), 0);
+        ggml_set_name(a,    "a");
+        ggml_set_name(base, "b_base");
+        ggml_set_name(b,    "b");
+
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // mul_mat with 4-bit src1 requested by the graph (GGML_PREC_Q4): the FP4 W4A4 path also where the default src1 is 8-bit (CUDA few-row MMQ)
 struct test_mul_mat_src1_q4 : public test_mul_mat {
     using test_mul_mat::test_mul_mat;
@@ -16216,6 +16240,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (ggml_type type_a : {GGML_TYPE_U27_1, GGML_TYPE_U27_2}) {
         for (int64_t n : {1, 3, 64}) {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1027, n, 384, {1, 1}, {1, 1}));
+        }
+    }
+    // rows of src1 one value further apart than they are long, for the kernels that take several of them at a time
+    for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_T3_2, GGML_TYPE_P5_1, GGML_TYPE_U27_1, GGML_TYPE_U81_1}) {
+        for (int64_t n : {2, 3, 4}) {
+            test_cases.emplace_back(new test_mul_mat_src1_stride(type_a, GGML_TYPE_F32, 67, n,  512, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat_src1_stride(type_a, GGML_TYPE_F32, 67, n, 2048, {1, 1}, {1, 1}));
         }
     }
     // the two tensors of a split Qwen4 head (40,960 rows of U81_1, 207,360 of U27_1, K = 2048): one token, the few
