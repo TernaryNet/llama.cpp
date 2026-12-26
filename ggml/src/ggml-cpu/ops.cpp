@@ -12500,6 +12500,12 @@ void ggml_compute_forward_short_conv(
     const int64_t C        = w->ne[1];
     const int64_t n_seqs   = past->ne[2];
     const int64_t n_tokens = x->ne[1];
+
+    // a graph that was cut to nothing after it was made: ggml_short_conv() has at least one sequence
+    if (n_seqs == 0) {
+        return;
+    }
+
     const int64_t n_t      = n_tokens/n_seqs;
     const int64_t H        = taps ? taps->ne[0]/n_conv : 1;
     const int64_t cph      = C/H;
