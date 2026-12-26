@@ -50,7 +50,7 @@ def ram_mib(group):
     return out
 
 
-def ask(path, body=None, timeout=900):
+def ask(path, body=None, timeout=3600):
     request = urllib.request.Request("http://127.0.0.1:" + PORT + path, data=None if body is None else json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(request, timeout=timeout) as r:
         return json.loads(r.read())

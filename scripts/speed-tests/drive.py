@@ -105,7 +105,8 @@ def measure(server, text, tokens):
     return t, {"read_gb": round(r1 - r0, 1), "programs_s": round(u1 - u0, 1), "linux_s": round(s1 - s0, 1), **{k: c1[k] - c0[k] for k in c1}}
 
 
-def one(work, model, run, early, questions, tokens, log_path):
+def one(work, model, run, early, questions, tokens, log_path, prompt=16000):
+    """One server: the questions, then a long prompt of so many characters."""
     rows = []
     env = {**os.environ, "GGML_EXPERTS_EARLY": str(early)}
     with open(log_path, "w", encoding="utf-8") as log:
@@ -134,7 +135,7 @@ def one(work, model, run, early, questions, tokens, log_path):
                 t, more = measure(server, q or page_commands.prose(repo, 12000, 40000), tokens)
                 rows.append({"answer": i + 1, "tokens": t["predicted_n"], "tps": round(t["predicted_per_second"], 2), "text": t["text"], **more})
                 print(json.dumps(rows[-1]), flush=True)
-            t, more = measure(server, page_commands.prose(repo, 16000, 0), 16)
+            t, more = measure(server, page_commands.prose(repo, prompt, 0), 16)
             rows.append({"prompt": t["prompt_n"], "tps": round(t["prompt_per_second"], 1), "text": t["text"], **more, "ram_mib": page_commands.ram_mib(server.pid)})
             print(json.dumps(rows[-1]), flush=True)
             return rows
