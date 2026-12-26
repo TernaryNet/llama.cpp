@@ -7397,7 +7397,7 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
                     return false;
                 }
 
-                if (src0_type == GGML_TYPE_TQ2_0 || src0_type == GGML_TYPE_TQ1_0) {
+                if (!ggml_sycl_has_to_fp32(src0_type)) {
                     return false;
                 }
 
@@ -7591,6 +7591,12 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
 
                 if (src0_type == GGML_TYPE_TQ2_0 || src1_type == GGML_TYPE_TQ2_0 ||
                     src0_type == GGML_TYPE_TQ1_0 || src1_type == GGML_TYPE_TQ1_0) {
+                    return false;
+                }
+
+                // block types without kernels here
+                if ((ggml_is_quantized(src0_type) && !ggml_sycl_has_to_fp32(src0_type)) ||
+                    (ggml_is_quantized(src1_type) && !ggml_sycl_has_to_fp32(src1_type))) {
                     return false;
                 }
 
