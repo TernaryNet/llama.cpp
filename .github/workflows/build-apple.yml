@@ -25,6 +25,9 @@ on:
       pair:
         description: 'two branches, timed in turns on one machine with test-backend-ops; empty: the check of the branches above'
         default: ''
+      pair_tests:
+        description: 'types whose products are tested with the second branch'
+        default: 't3_1|t3_2|p5_1|u9_1|u27_1|u27_2|u81_1|q4_0'
       pair_cases:
         description: 'pattern of the cases for the pair'
         default: 'type_a=(t3_1|p5_1|u9_1|u27_1|u81_1|q4_0),type_b=f32,m=4096,n=[1-8],k=14336,|type_a=t3_2,type_b=f32,m=12288,n=[14],k=2048,'
@@ -45,6 +48,7 @@ jobs:
     env:
       PAIR: ${{ inputs.pair }}
       CASES: ${{ inputs.pair_cases }}
+      TYPES: ${{ inputs.pair_tests }}
     steps:
       - name: Clone and build both
         run: |
@@ -60,7 +64,7 @@ jobs:
         continue-on-error: true
         run: |
           mkdir -p results; b=${PAIR##* }; code=0
-          perl -e 'alarm 3000; exec @ARGV' "build-$b/bin/test-backend-ops" test -b MTL0 -o MUL_MAT,MUL_MAT_ID -p 'type(_a)?=(t3_1|t3_2|p5_1|u9_1|u27_1|u27_2|u81_1|q4_0),' > results/test.txt 2>&1 || code=$?
+          perl -e 'alarm 3000; exec @ARGV' "build-$b/bin/test-backend-ops" test -b MTL0 -o MUL_MAT,MUL_MAT_ID,GET_ROWS -p "type(_a)?=($TYPES)," > results/test.txt 2>&1 || code=$?
           grep -a 'tests passed' results/test.txt || true; grep -a FAIL results/test.txt | head -10 || true
           exit $code
       - name: Speed in turns
