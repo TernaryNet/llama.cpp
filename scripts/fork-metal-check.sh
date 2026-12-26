@@ -20,7 +20,7 @@ DEVICE=${FORK_DEVICE:-MTL0}
 OUT=$PWD/results-metal
 BIN=$PWD/build-metal/bin
 OLD='u27_1|u81_1|t3_2|p5_1|u9_1|t3_1'
-if grep -q GGML_TYPE_T3_7 ggml/include/ggml.h; then NEW='p5_0|t3_3|p5_2|p5_4|t3_7'; else NEW='p5_0|t3_3|t3_4|u9_2|t3_6|u9_3'; fi
+if grep -q GGML_TYPE_T3_7 ggml/include/ggml.h; then NEW='p5_4|t3_7'; else NEW='t3_4|u9_2'; fi
 TYPES=${FORK_TYPES:-$NEW|$OLD}
 mkdir -p "$OUT"
 steps=0

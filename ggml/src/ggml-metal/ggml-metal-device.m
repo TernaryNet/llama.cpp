@@ -472,8 +472,8 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
     [prep setObject:@"1" forKey:@"GGML_METAL_EMBED_LIBRARY"];
 #endif
 
-    // for measurements: the older types with kernels of their own in the form of the newer ones
-    for (NSString * name in @[@"GGML_METAL_FORK_ALL"]) {
+    // for measurements: the older types with kernels of their own in the form of the newer ones, and the integers of the decoders
+    for (NSString * name in @[@"GGML_METAL_FORK_ALL", @"GGML_METAL_FORK_DEC"]) {
         const char * value = getenv([name UTF8String]);
         if (value) {
             [prep setObject:[NSString stringWithUTF8String:value] forKey:name];
@@ -1567,7 +1567,11 @@ static bool ggml_metal_supports_mul_mat_op(
         bool mm_path) {
     if (!has_simdgroup_reduction ||
         op->src[0]->type == GGML_TYPE_F8_E4M3 ||
-        op->src[0]->type == GGML_TYPE_TQ1_0) {
+        op->src[0]->type == GGML_TYPE_TQ1_0 ||
+        op->src[0]->type == GGML_TYPE_P5_0 ||
+        op->src[0]->type == GGML_TYPE_T3_3 ||
+        op->src[0]->type == GGML_TYPE_T3_6 ||
+        op->src[0]->type == GGML_TYPE_U9_3) {
         return false;
     }
 
@@ -2028,12 +2032,8 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     case GGML_TYPE_P5_1:
                     case GGML_TYPE_U9_1:
                     case GGML_TYPE_T3_1:
-                    case GGML_TYPE_P5_0:
-                    case GGML_TYPE_T3_3:
                     case GGML_TYPE_T3_4:
                     case GGML_TYPE_U9_2:
-                    case GGML_TYPE_T3_6:
-                    case GGML_TYPE_U9_3:
                     case GGML_TYPE_NVFP4:
                         switch (op->type) {
                             case GGML_TYPE_F32:
@@ -2050,7 +2050,11 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
             }
         case GGML_OP_GET_ROWS:
             return op->src[0]->type != GGML_TYPE_TQ1_0 &&
-                   op->src[0]->type != GGML_TYPE_F8_E4M3;
+                   op->src[0]->type != GGML_TYPE_F8_E4M3 &&
+                   op->src[0]->type != GGML_TYPE_P5_0 &&
+                   op->src[0]->type != GGML_TYPE_T3_3 &&
+                   op->src[0]->type != GGML_TYPE_T3_6 &&
+                   op->src[0]->type != GGML_TYPE_U9_3;
         case GGML_OP_SET_ROWS:
             {
                 if (op->src[0]->type == GGML_TYPE_F16) {
