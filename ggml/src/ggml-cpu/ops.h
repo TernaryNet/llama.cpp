@@ -29,6 +29,30 @@ static const size_t CACHE_LINE_SIZE_F32 = CACHE_LINE_SIZE/sizeof(float);
 #define GGML_GATED_DELTA_NET_ROWS   4
 #define GGML_GATED_DELTA_NET_WORK(S_v) ((5*GGML_GATED_DELTA_NET_TOKENS + GGML_GATED_DELTA_NET_ROWS)*(S_v) + 16)
 
+// LIGHTNING_INDEXER takes the keys in chunks: a thread converts a chunk of keys to float once and takes every token
+// through it. Its work memory holds the chunk, GGML_LIGHTNING_INDEXER_KEYS keys of n values each (64 KB at most, one
+// key at least); for heads of up to GGML_LIGHTNING_INDEXER_LANES_N values the keys of a group of lanes
+// (GGML_LIGHTNING_INDEXER_LANES_MAX at most) and one key of zeros; and a pointer and a number a head: the heads of the
+// token in work that have a weight. The kernel in lanes takes GGML_LIGHTNING_INDEXER_KEYS_LANES keys a chunk, 32 KB for
+// heads of 64 to 512 values and a multiple of GGML_LIGHTNING_INDEXER_LANES_MAX. A thread's memory starts on a multiple
+// of 128 bytes and ends 128 bytes or more before the next thread's, so that no two threads write to neighbouring cache
+// lines.
+#define GGML_LIGHTNING_INDEXER_KEYS_MAX  128
+#define GGML_LIGHTNING_INDEXER_KEYS(n)   ((n) <= 128 ? GGML_LIGHTNING_INDEXER_KEYS_MAX : (n) >= 16384 ? 1 : 16384/(n))
+#define GGML_LIGHTNING_INDEXER_LANES_MAX 16
+#define GGML_LIGHTNING_INDEXER_LANES_N   1024
+#define GGML_LIGHTNING_INDEXER_KEYS_LANES(n) \
+    ((n) <= 64 ? GGML_LIGHTNING_INDEXER_KEYS_MAX : (n) >= 512 ? GGML_LIGHTNING_INDEXER_LANES_MAX : \
+     8192/(n)/GGML_LIGHTNING_INDEXER_LANES_MAX*GGML_LIGHTNING_INDEXER_LANES_MAX)
+#define GGML_LIGHTNING_INDEXER_WORK_FLOATS(n) \
+    (((size_t) GGML_LIGHTNING_INDEXER_KEYS(n) + ((n) <= GGML_LIGHTNING_INDEXER_LANES_N ? GGML_LIGHTNING_INDEXER_LANES_MAX + 1 : 0))*(size_t) (n))
+#define GGML_LIGHTNING_INDEXER_WORK_STRIDE(n, n_head) \
+    (((GGML_LIGHTNING_INDEXER_WORK_FLOATS(n)*sizeof(float) + 8 + (size_t) (n_head)*(sizeof(void *) + sizeof(float)) + 127) & ~(size_t) 127) + 128)
+#define GGML_LIGHTNING_INDEXER_WORK_SIZE(n, n_head, n_tasks) \
+    (GGML_LIGHTNING_INDEXER_WORK_STRIDE(n, n_head)*(size_t) (n_tasks) + 127)
+#define GGML_LIGHTNING_INDEXER_WORK_AT(wdata, ith, n, n_head) \
+    ((void *) ((((uintptr_t) (wdata) + 127) & ~(uintptr_t) 127) + (size_t) (ith)*GGML_LIGHTNING_INDEXER_WORK_STRIDE(n, n_head)))
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -70,6 +94,7 @@ void ggml_compute_forward_rope(const struct ggml_compute_params * params, struct
 void ggml_compute_forward_rope_back(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_clamp(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_conv_transpose_1d(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+bool ggml_compute_forward_mul_mat_few(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_im2col(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_im2col_back_f32(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_im2col_3d(const struct ggml_compute_params * params, struct ggml_tensor * dst);
@@ -89,11 +114,14 @@ void ggml_compute_forward_arange(const struct ggml_compute_params * params, stru
 void ggml_compute_forward_timestep_embedding(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_argsort(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_top_k(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+// fork: the bytes of work buffer that a thread of ARGSORT or TOP_K needs
+size_t ggml_compute_forward_sort_work(const struct ggml_tensor * dst);
 void ggml_compute_forward_leaky_relu(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_tri(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_fill(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_sleep(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_flash_attn_ext(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+size_t ggml_compute_forward_flash_attn_ext_grouped_work_size(struct ggml_tensor * dst, int nth);
 void ggml_compute_forward_flash_attn_back(
         const struct ggml_compute_params * params,
         const bool masked,
@@ -111,10 +139,18 @@ void ggml_compute_forward_rwkv_wkv7(const struct ggml_compute_params * params, s
 void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_gla(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_gated_delta_net(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+// fork: with the CPY of its new states behind it in one step, see there
+int  ggml_compute_forward_gated_delta_net_into_cells(const struct ggml_compute_params * params, const struct ggml_cgraph * cgraph, int node_n);
 void ggml_compute_forward_lightning_indexer(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+// fork: MUL_MAT and MUL_MAT_ID with weights of the fork's types that are not repacked: the repack's kernels on copies of 16 rows at a
+// time (repack-fork.cpp). The bytes of the work buffer it needs, 0: not a product that it takes; and the product, false: the same
+size_t ggml_mul_mat_plain_rows_size(int n_threads, const struct ggml_tensor * op);
+bool   ggml_compute_forward_mul_mat_plain_rows(const struct ggml_compute_params * params, struct ggml_tensor * op);
 void ggml_compute_forward_dsv4_hc_comb(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_dsv4_hc_pre(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_dsv4_hc_post(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+// fork: y = x[0]*w[0] + x[1]*w[1] + ...: n_exp rows of n floats, xb bytes apart, with a weight each, wb bytes apart
+void ggml_vec_expert_sum_f32(int64_t n, int64_t n_exp, float * y, const char * x, size_t xb, const char * w, size_t wb);
 void ggml_compute_forward_top_k_mask(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_concat_gather0(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_map_custom1(const struct ggml_compute_params * params, struct ggml_tensor * dst);

@@ -1191,6 +1191,14 @@ struct ggml_cuda_type_traits<GGML_TYPE_U27_1> {
     static constexpr int bs = sizeof(block_u27_1);
 };
 
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_U27_2> {
+    static constexpr int qk = QK_U27_2;
+    static constexpr int qr = QR_U27_2;
+    static constexpr int qi = QI_U27_2;
+    static constexpr int bs = sizeof(block_u27_2);
+};
+
 // fork: U27_1 with a fourth part
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_U81_1> {
@@ -1994,11 +2002,11 @@ struct ggml_cuda_q8_1_cache {
     ~ggml_cuda_q8_1_cache() {
         for (slot & s : slots) {
             if (s.q8 != nullptr) {
-                cudaFree(s.q8);
+                CUDA_CHECK(cudaFree(s.q8));
             }
         }
         for (void * p : retired) {
-            cudaFree(p);
+            CUDA_CHECK(cudaFree(p));
         }
     }
 };

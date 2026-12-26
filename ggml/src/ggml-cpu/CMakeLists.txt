@@ -49,6 +49,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/tiled/tiled-kernel.h
         ggml-cpu/ggml-cpu-impl.h
         ggml-cpu/common.h
+        ggml-cpu/mul-mat-float.h
+        ggml-cpu/mul-mat-float.cpp
         ggml-cpu/binary-ops.h
         ggml-cpu/binary-ops.cpp
         ggml-cpu/unary-ops.h
@@ -58,6 +60,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/vec.cpp
         ggml-cpu/ops.h
         ggml-cpu/ops.cpp
+        ggml-cpu/conv-step.h
+        ggml-cpu/conv-step.cpp
         )
 
     target_compile_features(${GGML_CPU_NAME} PRIVATE c_std_11 cxx_std_17)

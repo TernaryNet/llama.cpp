@@ -5,6 +5,7 @@
 #include "ggml-backend.h"
 #include "ggml-impl.h"
 #include "ggml-cpu.h"
+#include "repack-fork.h"  // fork
 #include "traits.h"
 
 #if defined(__linux__)
@@ -43,7 +44,7 @@ static ggml::cpu::tensor_traits * get_tensor_traits(ggml_backend_buffer_t, struc
 
 // AMX buffer interface
 static void ggml_backend_amx_buffer_free_buffer(ggml_backend_buffer_t buffer) {
-    free(buffer->context);
+    ggml_aligned_free(buffer->context, buffer->size);
 }
 
 static void * ggml_backend_amx_buffer_get_base(ggml_backend_buffer_t buffer) {
@@ -155,6 +156,12 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
         if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(src1)) {
             return false;
         }
+        // fork: not a stack of matrices. The loader asks with a contiguous src1, but the graphs that have such a weight
+        // (attn_k_b and attn_v_b of multi-head latent attention) multiply it by a permuted one: it was refused then, and no
+        // backend could take the node with a weight in this buffer.
+        if (src0->ne[2] != 1 || src0->ne[3] != 1) {
+            return false;
+        }
         if (!src0->buffer || src0->buffer->buft != ggml_backend_amx_buffer_type()) {
             return false;
         }
@@ -164,6 +171,13 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
         if (op->ne[0] % (TILE_N * 2)) {
             return false;
         }
+#ifdef GGML_USE_CPU_REPACK
+        // fork: the repack's Q8_0 kernels are faster than the tiles (1.15 to 1.36 times for a prompt, 1.04 to 1.15 for one token of an
+        // ordinary model on a Xeon 8581C) and give the same bits
+        if (src0->type == GGML_TYPE_Q8_0 && ggml_repack_fork_get_traits(src0) != nullptr) {
+            return false;
+        }
+#endif
         int alignment;
         switch (src0->type) {
             case GGML_TYPE_Q4_0:

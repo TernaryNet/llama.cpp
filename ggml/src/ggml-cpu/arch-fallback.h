@@ -9,6 +9,7 @@
 #define ggml_vec_dot_t3_1_q8_0_generic ggml_vec_dot_t3_1_q8_0
 #define ggml_vec_dot_u9_1_q8_0_generic ggml_vec_dot_u9_1_q8_0
 #define ggml_vec_dot_u27_1_q8_0_generic ggml_vec_dot_u27_1_q8_0
+#define ggml_vec_dot_u27_2_q8_0_generic ggml_vec_dot_u27_2_q8_0
 #define ggml_vec_dot_u81_1_q8_0_generic ggml_vec_dot_u81_1_q8_0
 #define ggml_vec_dot_t3_2_q8_0_generic ggml_vec_dot_t3_2_q8_0
 #define ggml_vec_dot_p5_1_q8_0_generic ggml_vec_dot_p5_1_q8_0
@@ -134,6 +135,7 @@
 #define ggml_vec_dot_t3_1_q8_0_generic ggml_vec_dot_t3_1_q8_0
 #define ggml_vec_dot_u9_1_q8_0_generic ggml_vec_dot_u9_1_q8_0
 #define ggml_vec_dot_u27_1_q8_0_generic ggml_vec_dot_u27_1_q8_0
+#define ggml_vec_dot_u27_2_q8_0_generic ggml_vec_dot_u27_2_q8_0
 #define ggml_vec_dot_u81_1_q8_0_generic ggml_vec_dot_u81_1_q8_0
 #define ggml_vec_dot_t3_2_q8_0_generic ggml_vec_dot_t3_2_q8_0
 #define ggml_vec_dot_p5_1_q8_0_generic ggml_vec_dot_p5_1_q8_0
@@ -196,6 +198,7 @@
 #define ggml_vec_dot_t3_1_q8_0_generic ggml_vec_dot_t3_1_q8_0
 #define ggml_vec_dot_u9_1_q8_0_generic ggml_vec_dot_u9_1_q8_0
 #define ggml_vec_dot_u27_1_q8_0_generic ggml_vec_dot_u27_1_q8_0
+#define ggml_vec_dot_u27_2_q8_0_generic ggml_vec_dot_u27_2_q8_0
 #define ggml_vec_dot_u81_1_q8_0_generic ggml_vec_dot_u81_1_q8_0
 #define ggml_vec_dot_t3_2_q8_0_generic ggml_vec_dot_t3_2_q8_0
 #define ggml_vec_dot_p5_1_q8_0_generic ggml_vec_dot_p5_1_q8_0
@@ -258,6 +261,7 @@
 #define ggml_vec_dot_t3_1_q8_0_generic ggml_vec_dot_t3_1_q8_0
 #define ggml_vec_dot_u9_1_q8_0_generic ggml_vec_dot_u9_1_q8_0
 #define ggml_vec_dot_u27_1_q8_0_generic ggml_vec_dot_u27_1_q8_0
+#define ggml_vec_dot_u27_2_q8_0_generic ggml_vec_dot_u27_2_q8_0
 #define ggml_vec_dot_u81_1_q8_0_generic ggml_vec_dot_u81_1_q8_0
 #define ggml_vec_dot_t3_2_q8_0_generic ggml_vec_dot_t3_2_q8_0
 #define ggml_vec_dot_p5_1_q8_0_generic ggml_vec_dot_p5_1_q8_0
@@ -313,6 +317,7 @@
 #define ggml_vec_dot_t3_1_q8_0_generic ggml_vec_dot_t3_1_q8_0
 #define ggml_vec_dot_u9_1_q8_0_generic ggml_vec_dot_u9_1_q8_0
 #define ggml_vec_dot_u27_1_q8_0_generic ggml_vec_dot_u27_1_q8_0
+#define ggml_vec_dot_u27_2_q8_0_generic ggml_vec_dot_u27_2_q8_0
 #define ggml_vec_dot_u81_1_q8_0_generic ggml_vec_dot_u81_1_q8_0
 #define ggml_vec_dot_t3_2_q8_0_generic ggml_vec_dot_t3_2_q8_0
 #define ggml_vec_dot_p5_1_q8_0_generic ggml_vec_dot_p5_1_q8_0
@@ -377,6 +382,7 @@
 #define ggml_vec_dot_t3_1_q8_0_generic ggml_vec_dot_t3_1_q8_0
 #define ggml_vec_dot_u9_1_q8_0_generic ggml_vec_dot_u9_1_q8_0
 #define ggml_vec_dot_u27_1_q8_0_generic ggml_vec_dot_u27_1_q8_0
+#define ggml_vec_dot_u27_2_q8_0_generic ggml_vec_dot_u27_2_q8_0
 #define ggml_vec_dot_u81_1_q8_0_generic ggml_vec_dot_u81_1_q8_0
 #define ggml_vec_dot_t3_2_q8_0_generic ggml_vec_dot_t3_2_q8_0
 #define ggml_vec_dot_p5_1_q8_0_generic ggml_vec_dot_p5_1_q8_0

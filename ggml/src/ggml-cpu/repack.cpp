@@ -4924,7 +4924,7 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
 }  // namespace ggml::cpu::repack
 
 static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
-    // fork: T3_2, T3_3, T3_7, U27_1, U81_1, P5_1, P5_2, P5_4 (repack-fork.cpp)
+    // fork: T3_2, T3_3, T3_7, U27_1, U81_1, U27_2, P5_1, P5_2, P5_4 (repack-fork.cpp)
     if (const ggml::cpu::tensor_traits * fork = ggml_repack_fork_get_traits(cur)) {
         return fork;
     }
@@ -5241,9 +5241,11 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
             //    return true;
             //}
             // may be possible if Q8_0 packed...
+        // fork: MUL_MAT_ID also on a stack of one expert, a weight in two dimensions, of the fork's types (a layer that
+        // keeps a single expert in a second type)
         } else if (op->op == GGML_OP_MUL_MAT_ID
                 && op->src[0]->buffer
-                && (ggml_n_dims(op->src[0]) == 3)
+                && (ggml_n_dims(op->src[0]) == 3 || (ggml_n_dims(op->src[0]) == 2 && ggml_repack_fork_get_traits(op->src[0])))
                 && op->src[0]->buffer->buft == ggml_backend_cpu_repack_buffer_type()
                 && ggml_repack_get_optimal_repack_type(op->src[0])
                 ) {

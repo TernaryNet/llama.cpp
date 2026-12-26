@@ -292,6 +292,104 @@ static bool ggml_metal_fusion_check_gdn_cache(
     return true;
 }
 
+// MUL (signs) -> RESHAPE -> Hadamard-hinted MUL_MAT: the rotation of a weight's input (build_hadamard_input). The FWHT
+// kernel multiplies by the signs as it loads, as CUDA's (ggml_cuda_try_fuse_hadamard_input). The MUL_MAT reads a
+// RESHAPE of the MUL, so this is not an elision chain: the checks live here (unsafe = true).
+static bool ggml_metal_fusion_check_fwht_signs(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+
+    const ggml_tensor * mul = nodes[0];
+    const ggml_tensor * rot = nodes[1];
+    if (mul->op != GGML_OP_MUL || rot->op != GGML_OP_MUL_MAT || ggml_get_op_params_i32(rot, 1) != GGML_HINT_SRC0_IS_HADAMARD) {
+        return false;
+    }
+    const ggml_tensor * reshape = rot->src[1];
+    // an in-place MUL (a view of x) is a write the fused kernel drops: not fused
+    if (reshape == nullptr || reshape->op != GGML_OP_RESHAPE || reshape->src[0] != mul || mul->view_src != nullptr ||
+            ((mul->flags | reshape->flags) & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    // MUL, RESHAPE, MUL_MAT next to each other in the graph, as the pattern's raw ops: then the alloc deps
+    // (ggml_metal_fusion_add_alloc_deps) keep x and the signs alive until the MUL_MAT, which reads them late
+    const int i_mul = node_idxs[idx];
+    const int i_rot = node_idxs[idx + 1];
+    if (i_rot != i_mul + 2 || gf->nodes[i_mul + 1] != reshape) {
+        return false;
+    }
+    // the signed input is not written: nothing but the rotation may read it
+    if (ggml_node_get_use_count(gf, i_mul) != 1 || ggml_node_get_use_count(gf, i_mul + 1) != 1) {
+        return false;
+    }
+    // the signs repeat over the input: one run of whole rows of the transform
+    const ggml_tensor * x     = mul->src[0];
+    const ggml_tensor * signs = mul->src[1];
+    if (x->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || signs->type != GGML_TYPE_F32 ||
+            !ggml_are_same_shape(mul, x) || !ggml_is_contiguous(x) || !ggml_is_contiguous(signs) || !ggml_is_vector(signs) ||
+            signs->ne[0] != x->ne[0] || signs->ne[0] % rot->src[1]->ne[0] != 0) {
+        return false;
+    }
+    // inputs read late (the alloc deps may be missing: collected before a reorder, or no scheduler at all), as CUDA's:
+    // every row reads the signs, so no overlap of them with the output at all; x only exactly in place (a row of the
+    // transform is read whole before it is written, by one threadgroup)
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (ggml_metal_fusion_overlap(signs, rot)) {
+            return false;
+        }
+        if (ggml_metal_fusion_overlap(x, rot) && !(x->data == rot->data && ggml_nbytes(x) == ggml_nbytes(rot))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// SIGMOID -> SCALE -> DSV4_HC_POST: scale_out*sigmoid(x) as the hc_post weights, made by the hc_post kernel (as
+// CUDA's ggml_cuda_match_hc_post_gate). The hc_post reads the SCALE as its src[2], not as src[0] / src[1], so this is not
+// an elision chain: the checks live here (unsafe = true).
+static bool ggml_metal_fusion_check_hc_post_gate(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+
+    const ggml_tensor * sig  = nodes[0];
+    const ggml_tensor * sc   = nodes[1];
+    const ggml_tensor * post = nodes[2];
+    if (sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || sc->op != GGML_OP_SCALE ||
+            sc->src[0] != sig || ggml_get_op_params_f32(sc, 1) != 0.0f || post->op != GGML_OP_DSV4_HC_POST || post->src[2] != sc) {
+        return false;
+    }
+    // in-place SIGMOID / SCALE (views of their input) are writes the fused kernel drops: not fused
+    if (sig->src[0]->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 ||
+            !ggml_are_same_shape(sig->src[0], sc) || ((sig->flags | sc->flags) & GGML_TENSOR_FLAG_OUTPUT) ||
+            sig->view_src != nullptr || sc->view_src != nullptr) {
+        return false;
+    }
+    // the three nodes next to each other in the graph, as the pattern's raw ops: then the alloc deps
+    // (ggml_metal_fusion_add_alloc_deps) keep the sigmoid's input alive until the hc_post, which reads it late
+    if (node_idxs[idx + 1] != node_idxs[idx] + 1 || node_idxs[idx + 2] != node_idxs[idx] + 2) {
+        return false;
+    }
+    // nothing but the chain reads the sigmoid and the scaled weights
+    if (ggml_node_get_use_count(gf, node_idxs[idx]) != 1 || ggml_node_get_use_count(gf, node_idxs[idx + 1]) != 1) {
+        return false;
+    }
+    // the hc_post kernel reads the weights' input in some threadgroups while others write the output: no overlap at
+    // all, not even an output exactly in place (which the generic memory check accepts)
+    if (mode == GGML_METAL_FUSION_FULL && ggml_metal_fusion_overlap(sig->src[0], post)) {
+        return false;
+    }
+    return true;
+}
+
 // MUL + SIN + SQR + MUL + ADD (snake activation)
 static bool ggml_metal_fusion_check_snake(
         const ggml_metal_fusion       * fusion,
@@ -842,6 +940,10 @@ static const std::vector<ggml_op> ops_gdn_cache = { GGML_OP_GATED_DELTA_NET, GGM
 
 static const std::vector<ggml_op> ops_ssm_conv_silu = { GGML_OP_SSM_CONV, GGML_OP_UNARY };
 
+static const std::vector<ggml_op> ops_fwht_signs = { GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+
+static const std::vector<ggml_op> ops_hc_post_gate = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
 static const std::vector<ggml_op> ops_moe_reduce_2 = {
     GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_ADD
 };
@@ -921,6 +1023,10 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_SSM_CONV_SILU, ops_ssm_conv_silu, {}, false, ggml_metal_fusion_check_ssm_conv_silu },
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
+
+    { GGML_METAL_FUSION_FWHT_SIGNS, ops_fwht_signs, {}, true, ggml_metal_fusion_check_fwht_signs },
+
+    { GGML_METAL_FUSION_HC_POST_GATE, ops_hc_post_gate, {}, true, ggml_metal_fusion_check_hc_post_gate },
 };
 
 // ---- alloc deps -----------------------------------------------------------

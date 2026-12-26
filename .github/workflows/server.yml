@@ -187,6 +187,7 @@ jobs:
           cmake -B build -G "Ninja Multi-Config" ^
             -DCMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake ^
             -DCMAKE_BUILD_TYPE=Release ^
+            -DGGML_NATIVE=OFF ^
             -DLLAMA_BUILD_BORINGSSL=ON ^
             -DGGML_SCHED_NO_REALLOC=ON
           set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1

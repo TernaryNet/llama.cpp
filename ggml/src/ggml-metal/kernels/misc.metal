@@ -546,6 +546,7 @@ kernel void kernel_fwht(
         constant ggml_metal_kargs_fwht & args,
         device const src_t * src,
         device float * dst,
+        device const float * signs,
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort sgitg[[simdgroup_index_in_threadgroup]],
         ushort tiisg[[thread_index_in_simdgroup]],
@@ -570,6 +571,13 @@ kernel void kernel_fwht(
     float reg[NE];
     for (int i = 0; i < NE; i++) {
         reg[i] = float(src[i*NW + lane])*scale;
+    }
+    if (args.ns > 0) {
+        // ns is a multiple of N: row r takes signs (r % (ns / N)) N .. + N
+        device const float * sg = signs + (int) (r % (args.ns / N)) * N;
+        for (int i = 0; i < NE; i++) {
+            reg[i] *= sg[i*NW + lane];
+        }
     }
     for (int i = 1; i < NW; i *= 2) {
         for (int j = 0; j < NE; j++) {
@@ -606,6 +614,7 @@ kernel void kernel_fwht_tg(
         constant ggml_metal_kargs_fwht & args,
         device const src_t * src,
         device float * dst,
+        device const float * signs,
         uint3  tgpig[[threadgroup_position_in_grid]],
         ushort sgitg[[simdgroup_index_in_threadgroup]],
         ushort tiisg[[thread_index_in_simdgroup]],
@@ -631,6 +640,13 @@ kernel void kernel_fwht_tg(
     float reg[NE];
     for (int i = 0; i < NE; i++) {
         reg[i] = float(src[i*NT + tid])*scale;
+    }
+    if (args.ns > 0) {
+        // ns is a multiple of N: row r takes signs (r % (ns / N)) N .. + N
+        device const float * sg = signs + (int) (r % (args.ns / N)) * N;
+        for (int i = 0; i < NE; i++) {
+            reg[i] *= sg[i*NT + tid];
+        }
     }
 
     for (int i = 1; i < NW; i *= 2) {
@@ -830,6 +846,9 @@ kernel void kernel_dsv4_hc_post_nocomb_f32(
     float post_lane = 0.0f;
     if (tiisg < hc) {
         post_lane = *(device const float *) (post + tiisg*args.nb_p0 + it*args.nb_p1);
+        if (args.post_sigmoid) {
+            post_lane = args.post_scale*(1.0f/(1.0f + exp(-post_lane)));
+        }
     }
 
     float post_reg[hc];
@@ -868,6 +887,9 @@ kernel void kernel_dsv4_hc_post_f32(
     float coeff_lane = 0.0f;
     if (tiisg < hc) {
         coeff_lane = *(device const float *) (post + tiisg*args.nb_p0 + it*args.nb_p1);
+        if (args.post_sigmoid) {
+            coeff_lane = args.post_scale*(1.0f/(1.0f + exp(-coeff_lane)));
+        }
     } else if (tiisg < hc + hc*hc) {
         const ushort idx  = tiisg - hc;
         const ushort idst = idx & 3;

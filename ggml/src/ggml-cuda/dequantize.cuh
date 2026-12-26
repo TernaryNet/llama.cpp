@@ -142,6 +142,25 @@ static __device__ __forceinline__ void dequantize_u27_1(const void * vx, const i
     v.y = (float) u27_1_code(x, iqs + 1) * d;
 }
 
+// U27_2 (fork): the code -13..13 of weight j (0..127): the 5-bit field at bits 5j..5j+4 of the block, minus 13
+static __device__ __forceinline__ int u27_2_code(const block_u27_2 * x, const int j) {
+    const int p  = 5*j;
+    const int sh = p & 15;
+    uint32_t v = (uint32_t) x->q[p >> 4] >> sh;
+    if (sh > 11) {
+        v |= (uint32_t) x->q[(p >> 4) + 1] << (16 - sh);
+    }
+    return (int) (v & 31u) - 13;
+}
+
+static __device__ __forceinline__ void dequantize_u27_2(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_u27_2 * x = (const block_u27_2 *) vx + ib;
+    const float d = x->d;
+    // weights iqs and iqs + 1 of the block (iqs even): the integer code times d, one fp32 multiply (exact)
+    v.x = (float) u27_2_code(x, iqs + 0) * d;
+    v.y = (float) u27_2_code(x, iqs + 1) * d;
+}
+
 // U81_1 (fork): the code -40..40 of weight j (0..127): four parts, each laid out as a part of U27_1
 static __device__ __forceinline__ int u81_1_code(const block_u81_1 * x, const int j) {
     return 27*u27_1_trit(x->qsa, x->qha, j) + 9*u27_1_trit(x->qsb, x->qhb, j) + 3*u27_1_trit(x->qsc, x->qhc, j) +

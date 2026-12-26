@@ -1341,6 +1341,7 @@ typedef struct {
 
 typedef struct {
     int32_t nrows;
+    int32_t ns;     // > 0: the input times signs[i % ns] (i the element of the contiguous input), the fused MUL
 } ggml_metal_kargs_fwht;
 
 typedef struct {
@@ -1445,6 +1446,8 @@ typedef struct {
     uint64_t nb_d0;
     uint64_t nb_d1;
     uint64_t nb_d2;
+    int32_t  post_sigmoid; // the post weights are post_scale*sigmoid(post) (the fused SIGMOID -> SCALE)
+    float    post_scale;
 } ggml_metal_kargs_dsv4_hc_post;
 
 typedef struct {
