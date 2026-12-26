@@ -55,6 +55,7 @@
 #include <cstdint>
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 #include <thread>
@@ -660,13 +661,16 @@ struct next_rows {
 #endif
 
 // the compiler must have v in a register here: it neither loads it again at each use nor reorders a chain of additions
-// that passes through it
+// that passes through it. (clang does not define __GNUC__ in a build for Windows with Microsoft's headers)
 #if defined(GGML_FORK_REPACK_SSE)
 #define FORK_IN_REG(v) fork256_in_reg(v)
-#elif defined(__GNUC__)
+#elif defined(__GNUC__) || defined(__clang__)
 #define FORK_IN_REG(v) __asm__("" : "+v"(v))
-#else
+#elif defined(_MSC_VER)
+// Microsoft's compiler has no such means
 #define FORK_IN_REG(v) (void) 0
+#else
+#error "FORK_IN_REG: this compiler needs a way to keep a vector in a register"
 #endif
 
 // The next tile's size out of left groups or columns: the most a tile takes, and the last three tiles even (at 4 a tile,
@@ -3350,10 +3354,18 @@ static constexpr int max_digits(int nparts) {
     return nparts == U5 || nparts == Q5 ? 31 : 2*code_offset(nparts);
 }
 
-// fsum[j][h] += (the sum over a chunk's 32 weights of code times activation) * d8, for the code vectors Wc of the chunk
-// and NT columns' activations a[j][c]. G: the products of a 16-bit sum (depth16). EACH: times D[h] too, the rows' scales of this
-// chunk
-// (products2: the 16-bit sums of one column, the code vectors N .. G - 1 at W, whose activations start at y4[q0])
+#if !defined(__AVXVNNI__)
+// Whether the 16-bit sums are held in registers by FORK_IN_REG. With one column, or one product a sum, clang needs the registers
+// for other things: held there, one column of U27_1 took 1.1 to 1.2 times as long on Zen 3 and Zen 4 (build for Windows)
+static constexpr bool pins_sums(int nt, int g) {
+#if defined(__clang__)
+    return nt > 1 && g > 1;
+#else
+    return nt >= 1 && g >= 1;
+#endif
+}
+
+// the 16-bit sums of one column: the code vectors N .. G - 1 at W, whose activations start at y4[q0]
 template <int N, int G>
 static FORK_INLINE void products2(const __m256i W[][2], const act_chunk & a, int q0, __m256i s16[2]) {
     if constexpr (N < G) {
@@ -3361,11 +3373,18 @@ static FORK_INLINE void products2(const __m256i W[][2], const act_chunk & a, int
         const __m256i p0 = _mm256_maddubs_epi16(W[N][0], y), p1 = _mm256_maddubs_epi16(W[N][1], y);
         s16[0] = N == 0 ? p0 : _mm256_add_epi16(s16[0], p0);
         s16[1] = N == 0 ? p1 : _mm256_add_epi16(s16[1], p1);
-        FORK_IN_REG(s16[0]);
-        FORK_IN_REG(s16[1]);
+        if constexpr (pins_sums(1, G)) {
+            FORK_IN_REG(s16[0]);
+            FORK_IN_REG(s16[1]);
+        }
         products2<N + 1, G>(W, a, q0, s16);
     }
 }
+#endif
+
+// fsum[j][h] += (the sum over a chunk's 32 weights of code times activation) * d8, for the code vectors Wc of the chunk
+// and NT columns' activations a[j][c]. G: the products of a 16-bit sum (depth16). EACH: times D[h] too, the rows' scales of this
+// chunk
 template <int NT, int G, bool EACH = false>
 static FORK_INLINE void chunk_dot2(const __m256i Wc[8][2], const act_chunk * const * a, int c, __m256 fsum[NT][2], const __m256 * D = nullptr) {
     __m256i tot[NT][2];
@@ -3412,8 +3431,10 @@ static FORK_INLINE void chunk_dot2(const __m256i Wc[8][2], const act_chunk * con
                 const __m256i y = _mm256_set1_epi32(a[j][c].y4[q0]);
                 s16[j][0] = _mm256_maddubs_epi16(Wc[q0][0], y);
                 s16[j][1] = _mm256_maddubs_epi16(Wc[q0][1], y);
-                FORK_IN_REG(s16[j][0]);
-                FORK_IN_REG(s16[j][1]);
+                if constexpr (pins_sums(NT, G)) {
+                    FORK_IN_REG(s16[j][0]);
+                    FORK_IN_REG(s16[j][1]);
+                }
             }
             FORK_UNROLL
             for (int q = q0 + 1; q < q0 + G; q++) {
@@ -3424,8 +3445,10 @@ static FORK_INLINE void chunk_dot2(const __m256i Wc[8][2], const act_chunk * con
                     s16[j][0] = _mm256_add_epi16(s16[j][0], _mm256_maddubs_epi16(w0, y));
                     s16[j][1] = _mm256_add_epi16(s16[j][1], _mm256_maddubs_epi16(w1, y));
                     // added in this order: GCC would widen the chain and spill the products
-                    FORK_IN_REG(s16[j][0]);
-                    FORK_IN_REG(s16[j][1]);
+                    if constexpr (pins_sums(NT, G)) {
+                        FORK_IN_REG(s16[j][0]);
+                        FORK_IN_REG(s16[j][1]);
+                    }
                 }
             }
         }
@@ -4563,6 +4586,8 @@ class expert_traits : public ggml::cpu::repack::tensor_traits_base {
     // groups g0 .. g1 - 1 of expert e against n columns, the outputs from out[j]. then: the groups that the thread goes on with
     virtual void dot(const ggml_tensor * w, int64_t e, int64_t g0, int64_t g1, int n, const act_chunk * const * act, float * const * out, const uint8_t * then) const = 0;
     virtual const uint8_t * group_at(const ggml_tensor * w, int64_t e, int64_t g) const = 0;
+    // whether the products of a layer that begin with one of these weights are computed in one step
+    virtual bool in_one_step() const;
 
     size_t fused_size(int n_threads, const struct ggml_cgraph * cgraph, int node_n) override;
     int    fused_compute(ggml_compute_params * params, const struct ggml_cgraph * cgraph, int node_n, ggml_cpu_forward_t forward) override;
@@ -6000,12 +6025,26 @@ class expert_block {
     }
 };
 
+// weights in memory: the step is faster than the products one by one on x86 and not on Arm (Neoverse N2), where
+// GGML_CPU_FUSE_EXPERTS=1 asks for it
+bool expert_traits::in_one_step() const {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    static const bool asked = []() {
+        const char * env = getenv("GGML_CPU_FUSE_EXPERTS");
+        return env != nullptr && atoi(env) == 1;
+    }();
+    return asked;
+#else
+    return true;
+#endif
+}
+
 size_t expert_traits::fused_size(int n_threads, const struct ggml_cgraph * cgraph, int node_n) {
-    return expert_block(cgraph, node_n).work_size(n_threads);
+    return in_one_step() ? expert_block(cgraph, node_n).work_size(n_threads) : 0;
 }
 
 int expert_traits::fused_compute(ggml_compute_params * params, const struct ggml_cgraph * cgraph, int node_n, ggml_cpu_forward_t forward) {
-    return expert_block(cgraph, node_n).compute(params, forward);
+    return in_one_step() ? expert_block(cgraph, node_n).compute(params, forward) : 0;
 }
 
 // Whether Q8_0 is repacked: where there is vpdpbusd. With AVX2 alone one column of repacked weights that come from memory takes up to

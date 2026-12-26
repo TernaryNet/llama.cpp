@@ -3098,7 +3098,6 @@ void ggml_threadpool_resume(struct ggml_threadpool * threadpool) {
 }
 
 static bool ggml_cpu_disable_fusion; // see ggml_cpu_try_fuse_ops
-static bool ggml_cpu_fuse_experts;   // fork
 
 // fork: with the argument fused
 struct ggml_cplan ggml_graph_plan_ext(
@@ -3351,7 +3350,7 @@ struct ggml_cplan ggml_graph_plan_ext(
         }
 
         // fork: a step that takes this node and nodes after it
-        if (fused && node->op == GGML_OP_MUL_MAT_ID && !ggml_cpu_disable_fusion && ggml_cpu_fuse_experts) {
+        if (fused && node->op == GGML_OP_MUL_MAT_ID && !ggml_cpu_disable_fusion) {
             cur = MAX(cur, ggml_cpu_extra_fused_size(n_threads, cgraph, i));
         }
 
@@ -3445,7 +3444,7 @@ static void ggml_compute_forward_expert_stacks(
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
-// fork: whether the experts of a layer are fused, set there too. On Arm neither fusion is faster (Neoverse N2)
+// fork: whether the two stacks of a layer's experts are fused, set there too. On Arm that is not faster (Neoverse N2)
 static bool ggml_cpu_fuse_experts = true;
 
 static int ggml_cpu_try_fuse_ops(
@@ -3479,15 +3478,15 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
-    if (node->op == GGML_OP_MUL_MAT_ID && ggml_cpu_fuse_experts) {
-        // fork: the experts of a layer in one step
+    if (node->op == GGML_OP_MUL_MAT_ID) {
+        // fork: the experts of a layer in one step, where the traits of their weights say so
         const int n_fused = ggml_cpu_extra_fused_compute(params, cgraph, node_n, ggml_compute_forward);
         if (n_fused > 0) {
             return n_fused;
         }
 
         // fork: MUL_MAT_ID + MUL_MAT_ID + ADD fusion
-        if (ggml_cpu_can_fuse_expert_stacks(cgraph, node_n)) {
+        if (ggml_cpu_fuse_experts && ggml_cpu_can_fuse_expert_stacks(cgraph, node_n)) {
             ggml_compute_forward_expert_stacks(params, node, cgraph->nodes[node_n + 1]);
             return 2;
         }
