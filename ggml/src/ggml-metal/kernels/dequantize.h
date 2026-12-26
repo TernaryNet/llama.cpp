@@ -990,11 +990,10 @@ void dequantize_t3_1(device const block_t3_1 * xb, short il, thread type4x4 & re
     reg = (type4x4) reg_f;
 }
 
-// for measurements: the integers of the decoders, GGML_METAL_FORK_DEC=16 for 16 bits
-#if GGML_METAL_FORK_DEC == 16
-#define FORK_U4 ushort4
-#else
-#define FORK_U4 uint4
+// for measurements: how the decoders read base 5: 0 or none (the stored bytes with integers, P5_4's 14-bit number by rounding),
+// 1 (both with integers), 2 (both by rounding)
+#if !defined(GGML_METAL_FORK_DEC)
+#define GGML_METAL_FORK_DEC 0
 #endif
 
 // The packed ternary and five-level types below. A stored number b of K bits holds digits in base B = 3 or 5, the first the most
@@ -1021,10 +1020,10 @@ FORK_ROUND_FN(4)
 
 // digit j of the four bytes whose b B^j mod 256 is m, and m for digit j + 1
 template <short B>
-static inline float4 fork_digit(thread FORK_U4 & m) {
-    const FORK_U4 p = m*FORK_U4(B);
-    m = p & FORK_U4(255);
-    return float4(p >> FORK_U4(8));
+static inline float4 fork_digit(thread ushort4 & m) {
+    const ushort4 p = m*ushort4(B);
+    m = p & ushort4(255);
+    return float4(p >> ushort4(8));
 }
 
 // bytes at any address
@@ -1085,18 +1084,18 @@ struct fork_base3 {
 
     // the codes of the weights 16h .. 16h + 15
     static void codes(thread const chunk & b, short h, thread float4 * q) {
-        const FORK_U4 w = FORK_U4(b.w);
+        const ushort4 w = ushort4(b.w);
         if (h == 0) {
-            FORK_U4 m = w;
+            ushort4 m = w;
             FOR_UNROLL (short i = 0; i < 4; ++i) {
                 q[i] = fork_digit<3>(m) - 1.0f;
             }
         } else {
-            const FORK_U4 pw = FORK_U4(1, 3, 9, 27);
-            FORK_U4 m0 = (w*FORK_U4(81)) & FORK_U4(255);
-            FORK_U4 m1 = (FORK_U4(b.x.x)*pw) & FORK_U4(255);
-            FORK_U4 m2 = (FORK_U4(b.x.y)*pw) & FORK_U4(255);
-            FORK_U4 m3 = (FORK_U4(uchar4(b.x, b.y))*FORK_U4(float4(81.0f, 81.0f, b.s))) & FORK_U4(255);
+            const ushort4 pw = ushort4(1, 3, 9, 27);
+            ushort4 m0 = (w*ushort4(81)) & ushort4(255);
+            ushort4 m1 = (ushort4(b.x.x)*pw) & ushort4(255);
+            ushort4 m2 = (ushort4(b.x.y)*pw) & ushort4(255);
+            ushort4 m3 = (ushort4(uchar4(b.x, b.y))*ushort4(float4(81.0f, 81.0f, b.s))) & ushort4(255);
             q[0] = fork_digit<3>(m0) - 1.0f;
             q[1] = fork_digit<3>(m1) - 1.0f;
             q[2] = fork_digit<3>(m2) - 1.0f;
@@ -1149,18 +1148,36 @@ struct fork_base5_ab {
 
     // the codes of the weights 0..15, or of 16..23
     static void codes(uchar4 a, uchar4 b, short h, thread float4 * q) {
-        FORK_U4 ma = FORK_U4(a & uchar4(0xFE));
-        FORK_U4 mb = FORK_U4(b & uchar4(0xFE));
+#if GGML_METAL_FORK_DEC == 2
+        const float4 va = fork_v(a & uchar4(0xFE));
+        const float4 vb = fork_v(b & uchar4(0xFE));
+        const float4 b1 = fork_round(vb, float4(5.0f));
+        if (h == 0) {
+            const float4 a1 = fork_round(va, float4(5.0f));
+            const float4 a2 = fork_round(va, float4(25.0f));
+            q[0] = a1;
+            q[1] = a2 - 5.0f*a1;
+            q[2] = fork_round(va, float4(125.0f)) - 5.0f*a2;
+            q[3] = b1;
+        } else {
+            const float4 b2 = fork_round(vb, float4(25.0f));
+            q[0] = b2 - 5.0f*b1;
+            q[1] = fork_round(vb, float4(125.0f)) - 5.0f*b2;
+        }
+#else
+        ushort4 ma = ushort4(a & uchar4(0xFE));
+        ushort4 mb = ushort4(b & uchar4(0xFE));
         if (h == 0) {
             q[0] = fork_digit<5>(ma) - 2.0f;
             q[1] = fork_digit<5>(ma) - 2.0f;
             q[2] = fork_digit<5>(ma) - 2.0f;
             q[3] = fork_digit<5>(mb) - 2.0f;
         } else {
-            mb = (mb*FORK_U4(5)) & FORK_U4(255);
+            mb = (mb*ushort4(5)) & ushort4(255);
             q[0] = fork_digit<5>(mb) - 2.0f;
             q[1] = fork_digit<5>(mb) - 2.0f;
         }
+#endif
     }
 };
 
@@ -1239,11 +1256,20 @@ struct fork_base5_six {
     static void codes(thread const chunk & b, short h, thread float4 * q) {
         fork_base5_ab::codes(b.a, b.b, h, q);
         if (h != 0) {
+#if GGML_METAL_FORK_DEC == 1
             // t as the top five of 14 bits
             const uint4 m2 = uint4(b.s, b.s*5u, b.s*25u, b.s*125u) & 0x3FFFu;
             const uint4 m3 = uint4(b.s*625u, b.s*3125u, b.t << 9, (b.t*5u) << 9) & 0x3FFFu;
             q[2] = float4((m2*5u) >> 14) - 2.0f;
             q[3] = float4((m3*5u) >> 14) - 2.0f;
+#else
+            const float  p6 = (float) ((b.s*15625u) >> 14) - 7812.0f;
+            const float  p5 = rint(p6*(1.0f/5.0f));
+            const float4 r  = rint(p6*float4(1.0f/3125.0f, 1.0f/625.0f, 1.0f/125.0f, 1.0f/25.0f));
+            const float2 u  = float2((ushort2(b.t << 3, (b.t*40u) & 255u)*ushort2(5)) >> ushort2(8)) - 2.0f;
+            q[2] = r - 5.0f*float4(0.0f, r.xyz);
+            q[3] = float4(p5 - 5.0f*r.w, p6 - 5.0f*p5, u);
+#endif
         }
     }
 };
@@ -1319,7 +1345,7 @@ struct fork_base5_pairs {
     static void codes(thread const chunk & b, short h, thread float4 * q) {
         fork_base5_ab::codes(b.a, b.b, h, q);
         if (h != 0) {
-            FORK_U4 m = FORK_U4(b.t << ushort4(3));
+            ushort4 m = ushort4(b.t << ushort4(3));
             q[2] = fork_digit<5>(m) - 2.0f;
             q[3] = fork_digit<5>(m) - 2.0f;
         }
