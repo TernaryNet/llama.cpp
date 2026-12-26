@@ -70,7 +70,7 @@ void zero_skipped_rows() {
             const uint i01 = fastdiv(idx, p.ne00mp, p.ne00L);
             const uint i00 = idx - i01 * p.ne00;
 
-            if (int(data_a[p.a_offset + i01 * p.nb01 + i00 * p.nb00]) == -1) {
+            if (int(data_a[p.a_offset + i01 * p.nb01 + i00 * p.nb00]) < 0) {
                 const uint slot = atomicAdd(skip_count, 1);
                 offsets[slot] = i00 * p.stride_dst + i01 * p.batch_stride_dst;
             }
@@ -159,7 +159,7 @@ void main() {
             const uint i00 = idx - i01 * p.ne00;
             const uint id = data_a[p.a_offset + i01 * p.nb01 + i00 * p.nb00];
             // Count skipped slots only in the first expert chunk.
-            if (expert_base == 0 && int(id) == -1) {
+            if (expert_base == 0 && int(id) < 0) {
                 local_skipped++;
             }
             const uint expert = id - expert_base;

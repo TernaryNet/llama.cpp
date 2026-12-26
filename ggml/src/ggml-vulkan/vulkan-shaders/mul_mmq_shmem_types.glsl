@@ -39,7 +39,7 @@ struct block_a_cache {
     uint32_t qh;
     FLOAT_TYPEV2 dm;
 };
-#elif defined(DATA_A_Q8_0)
+#elif defined(DATA_A_Q8_0) || defined(FORK_CODES)
 #define QUANT_R_MMQ 1
 // AMD likes 4, Intel likes 1 and Nvidia likes 2
 // #define BK_STEP 1

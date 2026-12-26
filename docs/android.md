@@ -77,6 +77,10 @@ Notes:
 
 The above command configures a portable Android `arm64-v8a` build. Do not add a global `-march` flag unless you intentionally want to raise the baseline instruction set for every compiled source.
 
+The low-bit weight formats of this fork need more than that baseline: their fast CPU kernels are compiled only for processors with the dot product instructions (`asimddp` in the phone's `/proc/cpuinfo`). Without them the expert weights of T-Qwen4 ran 5 to 6 times slower for one token and more than 20 times slower for a prompt (Neoverse N2, one thread). Two ways to have the kernels in the build:
+  - for such processors only: add `-DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16`
+  - for all: add `-DGGML_BACKEND_DL=ON -DGGML_CPU_ALL_VARIANTS=ON`, which builds the CPU backend for several groups of processors and loads the best one for the phone at the start
+
 For optional KleidiAI acceleration on Android `arm64-v8a`, see the [Arm KleidiAI section in build.md](./build.md#arm-kleidiai).
 
 Feel free to adjust the Android ABI for your target. Once the project is configured:
