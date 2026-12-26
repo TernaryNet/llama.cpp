@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <atomic>
 #include <array>
+#include <bitset>
 #include <cfloat>
 #include <cinttypes>
 #include <cstdarg>
@@ -5958,7 +5959,7 @@ struct test_qwen4_gdn_out : public test_case {
                 const float        scale = 1.0f / sqrtf((float) n);
                 for (int64_t r = 0; r < n; r++) {
                     for (int64_t i = 0; i < n; i++) {
-                        data[r * n + i] = (__builtin_popcountll(r & i) % 2 == 0) ? scale : -scale;
+                        data[r * n + i] = (std::bitset<64>(r & i).count() % 2 == 0) ? scale : -scale;
                     }
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
@@ -9815,7 +9816,8 @@ struct test_moe_router_prec_f32 : public test_case {
                 }
                 ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
             } else if (t->type == GGML_TYPE_I32) {
-                std::vector<int32_t> data(ggml_nelements(t), 0);
+                // the view of the first top_k of each row spans more bytes than its elements take
+                std::vector<int32_t> data(ggml_nbytes(t)/sizeof(int32_t), 0);
                 ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
             } else if (t->type == GGML_TYPE_F32) {
                 init_tensor_uniform(t);
@@ -10275,6 +10277,30 @@ struct test_mul_mat_pos : public test_mul_mat {
                 init_tensor_uniform(t);
             }
         }
+    }
+};
+
+// fork: mul_mat with src1 a view whose rows lie one value further apart than they are long: the stride is no multiple
+// of 16 bytes, so a kernel that steps from row to row in vectors reads a wrong row
+struct test_mul_mat_src1_stride : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",src1_gap=1";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        GGML_UNUSED(ctx_weights);
+        ggml_tensor * a    = ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, type_b, (k + 1)*n);
+        ggml_tensor * b    = ggml_view_2d(ctx, base, k, n, ggml_row_size(type_b, k + 1), 0);
+        ggml_set_name(a,    "a");
+        ggml_set_name(base, "b_base");
+        ggml_set_name(b,    "b");
+
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+        return out;
     }
 };
 
@@ -15733,6 +15759,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_U27_1, GGML_TYPE_U81_1, GGML_TYPE_T3_2}) {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 260, n, 8192, {1, 1}, {1, 1}));
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 67,  n, 2048, {1, 1}, {1, 1}));
+        }
+    }
+    // rows of src1 one value further apart than they are long, for the kernels that take several of them at a time
+    for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_T3_2, GGML_TYPE_P5_1, GGML_TYPE_U27_1, GGML_TYPE_U81_1}) {
+        for (int64_t n : {2, 3, 4}) {
+            test_cases.emplace_back(new test_mul_mat_src1_stride(type_a, GGML_TYPE_F32, 67, n,  512, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat_src1_stride(type_a, GGML_TYPE_F32, 67, n, 2048, {1, 1}, {1, 1}));
         }
     }
     // the two tensors of a split Qwen4 head (40,960 rows of U81_1, 207,360 of U27_1, K = 2048): one token, the few
