@@ -1,0 +1,64 @@
+#version 450
+
+// fork: the block types of fork_types.glsl times f32 or f16 columns. An invocation unpacks 32 weights of a row at a time,
+// once for all columns.
+
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+#include "mul_mat_vec_base.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+void compute_outputs(const uint first_row, const uint num_rows) {
+    const uint tid = gl_LocalInvocationID.x;
+
+    uint a_offset, b_offset, d_offset;
+    get_offsets(a_offset, b_offset, d_offset);
+
+    FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+            temp[j][n] = FLOAT_TYPE(0);
+        }
+    }
+
+    // a row is a whole number of blocks
+    for (uint col = 32 * tid; col < p.ncols; col += 32 * gl_WorkGroupSize.x) {
+        const uint c = (col % QUANT_K) / 32;
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            const uint ib = a_offset + ((first_row + n) * p.ncols + col) / QUANT_K;
+            const FLOAT_TYPE d = FLOAT_TYPE(FORK_SCALE(data_a[ib], 8u * c));
+            int32_t q[8];
+            FORK_UNPACK(data_a[ib], c, q)
+            vec4 v[8];
+            [[unroll]] for (uint i = 0; i < 8; ++i) {
+                v[i] = vec4(unpack8(q[i]));
+            }
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                const uint ib_v4 = (j * p.batch_stride_b + b_offset + col) / 4;
+                FLOAT_TYPE sum = FLOAT_TYPE(0);
+                [[unroll]] for (uint i = 0; i < 8; ++i) {
+                    sum += dot(vec4(data_b_v4[ib_v4 + i]), v[i]);
+                }
+                temp[j][n] += d * sum;
+            }
+        }
+    }
+
+    reduce_result(temp, d_offset, first_row, num_rows, tid);
+}
+
+void main() {
+    const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
+
+    // do NUM_ROWS at a time, unless there aren't enough remaining rows
+    if (first_row + NUM_ROWS <= p.stride_d) {
+        compute_outputs(first_row, NUM_ROWS);
+    } else {
+        if (first_row >= p.stride_d) {
+            return;
+        }
+        compute_outputs(first_row, p.stride_d - first_row);
+    }
+}
