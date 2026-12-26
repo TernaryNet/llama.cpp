@@ -60,6 +60,12 @@ int main(int argc, char ** argv) {
         ggml_tensor * w = p.A ? ggml_new_tensor_3d(cw, p.type, p.K, p.M, p.A) : ggml_new_tensor_2d(cw, p.type, p.K, p.M);
         const bool fl = p.type == GGML_TYPE_F16;
         ggml_backend_buffer_t bw = ggml_backend_alloc_ctx_tensors_from_buft(cw, repack && !fl ? repack : ggml_backend_cpu_buffer_type());
+        if (repack && !fl && w->extra == nullptr) {
+            // this build has no packed form of the type, and the loader would not have put it there
+            ggml_backend_buffer_free(bw);
+            ggml_free(cw);
+            continue;
+        }
         std::vector<uint8_t> d(ggml_nbytes(w));
         if (fl) {
             for (size_t i = 0; i < d.size()/2; i++) {
