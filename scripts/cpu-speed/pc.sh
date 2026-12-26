@@ -67,6 +67,8 @@
 #   NEXT. T-Qwen4 with qwen4 and with every pull request of its queue merged: a prompt of 512 tokens and 64 generated ones, repacked and with --no-repack, the same behind 4096 tokens, and where the time goes;
 #      about 20 minutes, STEPS="NEXT"
 #   IMG. a picture through T-Qwen4's vision encoder (BF16 weights, 0.9 GB more to fetch) on the processor, with qwen4 and with every pull request of its queue merged; about 4 minutes, STEPS="IMG"
+#   IMGZ. why the picture gains or loses: the encoder's layers by themselves (encoder.cpp) with one thread and with one a core, base and next, the threads free and tied to the cores; the profile of a picture with both
+#      (prof, nextp); the picture with the threads tied. Behind IMG or by itself; about 6 minutes, STEPS="IMGZ"
 #   KL. what the whole queue does to T-Qwen4's answers: the probabilities of the next token over 8 pieces of 512 tokens (documentation, code in two languages, single lines in many), those of the merged queue against
 #      those of qwen4 (KL divergence), beside qwen4 with itself token by token, whose sums run in another order; 1 GB of disk, about 10 minutes, STEPS="KL"
 #   SMP. what the choice of a token costs beside its computation: answers of llama-server with qwen4 as it is, with the candidates straight from the logits (topk.patch: upstream's open pull request 32458), and with
@@ -215,6 +217,7 @@ has OLD && want="$want old oldp"
 has LC && want="$want fa all"
 has NEXT && want="$want next nextp"
 has IMG && want="$want next nextp"
+has IMGZ && want="$want next nextp prof"
 has KL && want="$want next"
 has SMP && want="$want topk"
 has FEW && want="$want next"
@@ -228,7 +231,7 @@ has Y && want="$want wait noomp"
 has H && want="$want allp"
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
     tree $n || finish
-    if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench $({ has R || has R3; } && echo llama-results; has IMG && echo llama-mtmd-cli; has KL && echo llama-perplexity; { has SMP || has COPY || has ORD; } && echo llama-server) || finish; elif [ $n = base ]; then build base ggml || finish; elif [ $n = thr ]; then build thr llama-bench || finish; elif [ $n = topk ]; then build topk llama-common || finish; elif [ $n = dc ] && has I; then build dc ggml test-fork-repack test-cpu-delta-net-cells llama-server llama-results || finish; elif [ $n = f1 ]; then build f1 ggml test-fork-repack test-mul-mat-float llama-results || finish; elif [ $n = n0 ] && [ -z "$FAKE_BENCH" ]; then build n0 ggml test-fork-repack llama-bench || finish; else build $n ggml test-fork-repack || finish; fi
+    if [ $n = base ] && [ -z "$FAKE_BENCH" ]; then build base ggml llama-bench $({ has R || has R3; } && echo llama-results; { has IMG || has IMGZ; } && echo llama-mtmd-cli; has KL && echo llama-perplexity; { has SMP || has COPY || has ORD; } && echo llama-server) || finish; elif [ $n = base ]; then build base ggml || finish; elif [ $n = thr ]; then build thr llama-bench || finish; elif [ $n = topk ]; then build topk llama-common || finish; elif [ $n = dc ] && has I; then build dc ggml test-fork-repack test-cpu-delta-net-cells llama-server llama-results || finish; elif [ $n = f1 ]; then build f1 ggml test-fork-repack test-mul-mat-float llama-results || finish; elif [ $n = n0 ] && [ -z "$FAKE_BENCH" ]; then build n0 ggml test-fork-repack llama-bench || finish; else build $n ggml test-fork-repack || finish; fi
 done
 BENCH=${FAKE_BENCH:-$W/base/build/bin/llama-bench} BENCH_N=${FAKE_BENCH:-$W/n0/build/bin/llama-bench}
 for n in $(echo "$want" | tr ' ' '\n' | awk '!s[$0]++'); do
@@ -635,6 +638,37 @@ step_NEXT() {
     done
     LONGEST=280
 }
+step_IMGZ() {
+    local r x p k ms f o m="$W/mmproj.gguf"
+    log ""; log "== IMGZ. T-Qwen4's vision encoder with base and next, the threads free or tied to the cores"
+    for x in base next; do
+        { g++ -std=c++17 -O2 -I"$W/$x/ggml/include" "$HERE/encoder.cpp" -o "$W/$x/encoder" -L"$W/$x/build/bin" -Wl,-rpath,"$W/$x/build/bin" -lggml -lggml-cpu -lggml-base -pthread; } 2> "$OUT/logs/encoder_$x.txt" || { bad "step IMGZ: $(grep -m 1 error "$OUT/logs/encoder_$x.txt" | cut -c1-200)"; return; }
+    done
+    for r in $(rounds 3); do for p in free tied; do for k in 1 "$ONE"; do for x in $(order "$r" base next); do
+        late && return
+        if [ $p = tied ]; then export OMP_PLACES=cores OMP_PROC_BIND=true; fi
+        o=$("$W/$x/encoder" "$k" 1024 2 5 2>&1 | tail -n 1)
+        unset OMP_PLACES OMP_PROC_BIND
+        log "$x, round $r, $p: $o"
+    done; done; done; done
+    [ -s "$m" ] || timeout 900 curl -sfL -o "$m" "https://huggingface.co/TernaryNet/T-Qwen4-35B-A3B-GGUF/resolve/abeb088ec5102aa0118b80a5aa299d856f658d2e/mmproj-T-Qwen4-35B-A3B-BF16.gguf" || { bad "no file of the encoder"; rm -f "$m"; return; }
+    for r in $(rounds 2); do for p in free tied; do for x in $(order "$r" base next); do
+        late && return
+        if [ $p = tied ]; then export OMP_PLACES=cores OMP_PROC_BIND=true; fi
+        f="$OUT/logs/imgz_${x}_${p}_$r.txt"
+        LD_LIBRARY_PATH="$W/$x/build/bin" timeout 600 "$W/base/build/bin/llama-mtmd-cli" -m "$MODEL" ${PLE:+--ple "$PLE"} --mmproj "$m" --image "$W/base/tools/mtmd/test-1.jpeg" -p "What is this?" -n 1 -c 8192 -t "$ONE" -ngl 0 \
+            > "$f" 2>&1 < /dev/null || bad "step IMGZ: $x, $p, round $r: $(tail -n 1 "$f" | cut -c1-200)"
+        unset OMP_PLACES OMP_PROC_BIND
+        ms=$(sed -n 's/.*\(image slice encoded\|batch encoding done\) in \([0-9]*\) ms.*/\2/p' "$f" | head -n 1)
+        log "$x, round $r, $p, $ONE threads: the encoder ${ms:-?} ms"; [ -n "$ms" ] || bad "step IMGZ: no time in the output"
+    done; done; done
+    for x in prof nextp; do
+        f="$OUT/logs/imgz_$x.txt"
+        GGML_FORK_PROF=1 LD_LIBRARY_PATH="$W/$x/build/bin" timeout 600 "$W/base/build/bin/llama-mtmd-cli" -m "$MODEL" ${PLE:+--ple "$PLE"} --mmproj "$m" --image "$W/base/tools/mtmd/test-1.jpeg" -p "What is this?" -n 1 -c 8192 -t "$ONE" -ngl 0 \
+            > "$f" 2>&1 < /dev/null || bad "step IMGZ: the profile of $x"
+        log "where the time goes with $([ $x = prof ] && echo base || echo next), encoder and model together:"; grep "FORK_PROF op" "$f" | head -n 14 | tr -s ' ' | cut -d' ' -f3- | tee -a "$T"
+    done
+}
 step_IMG() {
     local r x ms m="$W/mmproj.gguf"
     log ""; log "== IMG. a picture (tools/mtmd/test-1.jpeg) through T-Qwen4's vision encoder on the processor: milliseconds"
@@ -875,7 +909,7 @@ for s in $STEPS; do
     late && break
     : > "$OUT/logs/turns_$s.txt"
     case $s in
-        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F|Z|R|R2|R3|OLD|OLD2|LC|NEXT|IMG|KL|SMP|FEW|COPY|ORD) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        K|B|C|D|P|L|U|G|H|W|X|V|T|N|Y|E|I|F|Z|R|R2|R3|OLD|OLD2|LC|NEXT|IMG|IMGZ|KL|SMP|FEW|COPY|ORD) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         Q|J|O) step_$s ;;
         M|S|A|MIX) step_$s ;;
         *) bad "no step $s" ;;
