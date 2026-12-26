@@ -624,7 +624,7 @@ static void ggml_vk_init_iq_grids(vk_device & device) {
 //   GGML_VK_FORK_OFF=<name>,<name>...  rules left out: short, skip (no work for a skipped slot), subgroup (a row stays in one, NVIDIA),
 //                                      wide, zeros, idtiles, split, gate, signs, rows, stacks, slots, order, transform, glu, mix, product,
 //                                      inside, norm (needs GGML_VK_FORK_DIRECT=1), scale, sums, pairs, conv, values,
-//                                      khr (KHR matrices also on a device with decode vectors)
+//                                      khr (KHR matrices also on a device with decode vectors), exit (release the device when the program ends)
 //   GGML_VK_FORK_DECODE=<n>            the form of the unpacking (fork_types.glsl)
 //   GGML_VK_FORK_LOAD_B=1              a step of a tile loads the matrices of B once
 //   GGML_VK_FORK_HALF=<n>              how the tiles get halves from the codes (mul_mm_funcs.glsl)
@@ -6266,7 +6266,8 @@ vk_device ggml_vk_get_device(size_t idx) {
         }
 
 #ifndef _WIN32
-        device->release_at_exit = device->driver_id == vk::DriverId::eNvidiaProprietary && (device->properties.driverVersion >> 22) >= 615;
+        device->release_at_exit = device->driver_id == vk::DriverId::eNvidiaProprietary && (device->properties.driverVersion >> 22) >= 615 &&
+                                  !ggml_vk_fork_off("exit");
 #endif
 
         // publish the device only when it is fully built
