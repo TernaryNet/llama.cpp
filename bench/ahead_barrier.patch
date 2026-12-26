@@ -1,0 +1,17 @@
+--- a/ggml/src/ggml-cpu/repack-fork.cpp
++++ b/ggml/src/ggml-cpu/repack-fork.cpp
+@@ -801,12 +801,14 @@
+             FORK_UNROLL
+             for (int l = 0; l < N; l++) {
+                 _mm_prefetch((const char *) p1 + 64*(first + l), _MM_HINT_T0);
++                _ReadWriteBarrier();
+             }
+         }
+         if (p2 != nullptr) {
+             FORK_UNROLL
+             for (int l = 0; l < N; l++) {
+                 _mm_prefetch((const char *) p2 + 64*(first + l), _MM_HINT_T1);
++                _ReadWriteBarrier();
+             }
+         }
+     }

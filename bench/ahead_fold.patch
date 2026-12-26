@@ -1,0 +1,32 @@
+--- a/ggml/src/ggml-cpu/repack-fork.cpp
++++ b/ggml/src/ggml-cpu/repack-fork.cpp
+@@ -793,21 +793,19 @@
+     static constexpr int  LINES    = (int) ((SB_BYTES + 63)/64);
+     static constexpr bool IN_PARTS = LINES > 16;
+ 
++    // N lines from p on. Not a loop: of a loop of fixed length that only asks, Microsoft's compiler makes one request
++    template <size_t... L>
++    static FORK_INLINE void ask_l1(const char * p, std::index_sequence<L...>) { (_mm_prefetch(p + 64*L, _MM_HINT_T0), ...); }
++    template <size_t... L>
++    static FORK_INLINE void ask_l2(const char * p, std::index_sequence<L...>) { (_mm_prefetch(p + 64*L, _MM_HINT_T1), ...); }
++
+     template <int N>
+     FORK_INLINE void lines(int64_t first) const {
+-        // loops of a fixed length: with the bounds of a step in variables, clang's code for them cost the kernel up to a fifth of
+-        // its time
+         if (p1 != nullptr) {
+-            FORK_UNROLL
+-            for (int l = 0; l < N; l++) {
+-                _mm_prefetch((const char *) p1 + 64*(first + l), _MM_HINT_T0);
+-            }
++            ask_l1((const char *) p1 + 64*first, std::make_index_sequence<N>{});
+         }
+         if (p2 != nullptr) {
+-            FORK_UNROLL
+-            for (int l = 0; l < N; l++) {
+-                _mm_prefetch((const char *) p2 + 64*(first + l), _MM_HINT_T1);
+-            }
++            ask_l2((const char *) p2 + 64*first, std::make_index_sequence<N>{});
+         }
+     }
+     // before the first step
