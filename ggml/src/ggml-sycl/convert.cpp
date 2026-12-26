@@ -665,12 +665,13 @@ static void convert_unary_sycl(const void * vx, dst_t * y, const int64_t k, dpct
 
 
 static bool is_reordered_src0(const ggml_tensor * dst) {
-    return dst->src[0]->extra &&
+    return dst != nullptr && dst->src[0]->extra &&
            ((ggml_tensor_extra_gpu *) dst->src[0]->extra)->optimized_feature.reorder;
 }
 
+// nullptr: the backend has no conversion of this type
 template <typename dst_t>
-static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * dst) {
+static to_t_sycl_t<dst_t> ggml_find_dequant_sycl(ggml_type type, ggml_tensor * dst) {
     switch (type) {
         case GGML_TYPE_Q1_0:
             return dequantize_block_sycl<QK1_0, QR1_0, dequantize_q1_0, dst_t>;
@@ -788,7 +789,20 @@ static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * ds
         default:
             break;
     }
-    GGML_ABORT("fatal error: unsupport data type=%s\n", ggml_type_name(type));
+    return nullptr;
+}
+
+template <typename dst_t>
+static to_t_sycl_t<dst_t> ggml_get_dequant_sycl(ggml_type type, ggml_tensor * dst) {
+    const to_t_sycl_t<dst_t> dequant = ggml_find_dequant_sycl<dst_t>(type, dst);
+    if (dequant == nullptr) {
+        GGML_ABORT("fatal error: unsupport data type=%s\n", ggml_type_name(type));
+    }
+    return dequant;
+}
+
+bool ggml_sycl_has_to_fp32(ggml_type type) {
+    return type == GGML_TYPE_F32 || ggml_find_dequant_sycl<float>(type, nullptr) != nullptr;
 }
 
 to_fp16_sycl_t ggml_get_to_fp16_sycl(ggml_type type, ggml_tensor * dst) {
