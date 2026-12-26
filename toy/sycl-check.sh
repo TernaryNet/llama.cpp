@@ -22,18 +22,18 @@ fi
 D='blk.*(attn_|hc_|ssm_out|ssm_beta|shexp|indexer|ple_key|ple_value).*\.weight' E='.*(up|gate|down)_exps\.weight' EH='.*exps_hi\.weight'
 O='output_hi\.weight=U81_1,output_lo\.weight=U27_1,token_embd\.weight=U27_1'
 q="$E=Q8_0,$EH=Q8_0,$D=Q8_0,output_(hi|lo)\.weight=Q8_0,token_embd\.weight=Q8_0"
-# the processor has none of the GPU's explicit SIMD instructions: first without them, then without everything that can be switched off
+# the processor has none of the GPU's explicit SIMD instructions
 export GGML_SYCL_ENABLE_ESIMD=0 GGML_SYCL_MMID_ESIMD=0 GGML_SYCL_ENABLE_XMX_ESIMD=0 GGML_SYCL_FA_DPAS=0
-toys() { # <name of the settings>
-    run toy.control.$1 1200 "$b/bin/toy-q4e" SYCL0 640 640 640 16 4 1 "$q"
-    tail -5 out.toy.control.$1.txt | cut -c1-300
-    run toy.fork.$1 1200 "$b/bin/toy-q4e" SYCL0 512 512 512 32 8 7 "$E=T3_2,$EH=P5_1,$D=U27_1,$O"
-    tail -5 out.toy.fork.$1.txt | cut -c1-300
+# ple_conv1d is one product for each of its 2560 channels, which takes this runtime hours: it stays on the CPU
+export TOY_CPU=ple_conv1d TOY_BATCHES=1 GGML_SYCL_DEBUG=1
+toy() { # <name> <arguments of the toy>: how it ended, which operations the backend took, and the last ones
+    local name=toy.$1; shift
+    run "$name" 3000 "$b/bin/toy-q4e" SYCL0 "$@" | cut -c1-300
+    grep -a '^qwen4exp' "out.$name.txt"
+    grep -aoE 'compute_forward: .* op=[A-Z0-9_]+' "out.$name.txt" | sed 's/.* op=//' | sort | uniq -c | sort -rn | head -40
+    echo "types of the weights in its products:"; grep -a 'call ggml_sycl_mul_mat' "out.$name.txt" | grep -oE "src0='[^']*':type=[a-z0-9_]+" | sed 's/.*type=//' | sort | uniq -c
+    echo "last ones:"; grep -a 'compute_forward' "out.$name.txt" | tail -3 | cut -c1-200
+    tail -c 300000 "out.$name.txt" > cut.txt; mv cut.txt "out.$name.txt"
 }
-toys noesimd
-export GGML_SYCL_ENABLE_FUSION=0 GGML_SYCL_ENABLE_OPT=0 GGML_SYCL_ENABLE_FLASH_ATTN=0 GGML_SYCL_FA_ONEDNN=0 GGML_SYCL_ENABLE_MKL_FA=0 GGML_SYCL_MMID_SCHED=0 GGML_SYCL_USE_ASYNC_MEM_OP=0
-toys plain
-# which operation comes last before an error
-export GGML_SYCL_DEBUG=1
-toys debug > /dev/null
-for n in control fork; do echo "== last operations, $n"; tail -c 6000 out.toy.$n.debug.txt | tail -30 | cut -c1-260; tail -c 400000 out.toy.$n.debug.txt > cut.txt; mv cut.txt out.toy.$n.debug.txt; done
+toy control 640 640 640 16 4 1 "$q"
+toy fork 512 512 512 32 8 7 "$E=T3_2,$EH=P5_1,$D=U27_1,$O"

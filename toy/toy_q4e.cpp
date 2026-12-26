@@ -5,7 +5,8 @@
 //   toy-q4e <device> <embd> <ff> <expert ff> <experts> <used> <seed> <rule>[,<rule>...]      rule = <regex on the tensor's name>=<TYPE>
 //
 // The first rule whose expression matches and whose type fits the row length is taken. Every rule must pack a weight. The dense
-// width <ff> is the shared expert's. TOY_BOUND: absolute bound; without it 2 times what the CPU's rounding of the inputs does (with 6 seeds the stock type Q8_0 spreads from 0.80 to 1.59).
+// width <ff> is the shared expert's. TOY_CPU: a regex, these tensors stay on the CPU and nothing is offloaded for one operation.
+// TOY_BATCHES: how many of the batch sizes 96, 21 and 1 are run. TOY_BOUND: absolute bound; without it 2 times what the CPU's rounding of the inputs does (with 6 seeds the stock type Q8_0 spreads from 0.80 to 1.59).
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -340,6 +341,8 @@ static std::vector<float> logits_by(const std::string & path, ggml_backend_dev_t
     mp.devices         = devices;
     mp.n_gpu_layers    = dev ? 99 : 0;
     mp.use_extra_bufts = false;
+    const llama_model_tensor_buft_override cpu[] = { { getenv("TOY_CPU"), ggml_backend_cpu_buffer_type() }, { nullptr, nullptr } };
+    if (cpu[0].pattern) { mp.tensor_buft_overrides = cpu; }
     llama_model_ptr model(llama_model_load_from_file(path.c_str(), mp));
     if (!model) { throw std::runtime_error("failed to load " + path); }
     llama_context_params p = llama_context_default_params();
@@ -351,6 +354,7 @@ static std::vector<float> logits_by(const std::string & path, ggml_backend_dev_t
     p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     p.type_k          = GGML_TYPE_F32;
     p.type_v          = GGML_TYPE_F32;
+    p.op_offload      = cpu[0].pattern == nullptr;
     if (the_trace) { p.cb_eval = trace::callback; p.cb_eval_user_data = the_trace; }
     llama_context_ptr ctx(llama_init_from_model(model.get(), p));
     if (!ctx) { throw std::runtime_error("failed to create the context"); }
@@ -435,7 +439,9 @@ int main(int argc, char ** argv) {
                 if (dd > 1e-7 || cc > 1e-7) { printf("  position %zu: device %.2e, CPU %.2e\n", i, dd, cc); }
             }
         }
+        int left = getenv("TOY_BATCHES") ? atoi(getenv("TOY_BATCHES")) : 3;
         for (const int nb : { 96, 21, 1 }) {
+            if (left-- <= 0) { break; }
             const std::vector<float> dq = logits_by(p[1], dev, tokens, nb);
             const std::vector<float> df = logits_by(p[2], dev, tokens, nb);
             const std::vector<float> cq = logits_by(p[1], nullptr, tokens, nb);
