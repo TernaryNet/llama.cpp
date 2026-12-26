@@ -17,7 +17,7 @@ $off = '-DBUILD_SHARED_LIBS=OFF', '-DGGML_OPENMP=OFF', '-DLLAMA_CURL=OFF', '-DLL
 $with = @{
     msvc  = '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_C_COMPILER=cl', '-DCMAKE_CXX_COMPILER=cl'
     clang = '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_TOOLCHAIN_FILE=$PWD/src/cmake/x64-windows-llvm.cmake"
-    gcc   = '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_C_COMPILER=$gcc/gcc.exe", "-DCMAKE_CXX_COMPILER=$gcc/g++.exe", '-DCMAKE_C_FLAGS=-Wa,-muse-unaligned-vector-move', '-DCMAKE_CXX_FLAGS=-Wa,-muse-unaligned-vector-move', '-DCMAKE_EXE_LINKER_FLAGS=-static'
+    gcc   = '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_C_COMPILER=$gcc/gcc.exe", "-DCMAKE_CXX_COMPILER=$gcc/g++.exe", '-DCMAKE_C_FLAGS=-Wa,-muse-unaligned-vector-move -D_WIN32_WINNT=0x0601', '-DCMAKE_CXX_FLAGS=-Wa,-muse-unaligned-vector-move -D_WIN32_WINNT=0x0601', '-DCMAKE_EXE_LINKER_FLAGS=-static'
 }
 $for = @{
     avx2   = '-DGGML_NATIVE=OFF', '-DGGML_SSE42=ON', '-DGGML_AVX=ON', '-DGGML_AVX2=ON', '-DGGML_FMA=ON', '-DGGML_F16C=ON', '-DGGML_BMI2=ON'
