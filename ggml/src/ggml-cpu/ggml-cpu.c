@@ -4432,7 +4432,12 @@ void ggml_cpu_init(void) {
 #if defined(__aarch64__) || defined(_M_ARM64)
         {
             const char * env = getenv("GGML_CPU_FUSE_EXPERTS"); // fork
+#if defined(__APPLE__)
+            // fork: two stacks at a time are faster on Apple's cores, not on Neoverse
+            ggml_cpu_fuse_experts = (env == NULL || atoi(env) == 1);
+#else
             ggml_cpu_fuse_experts = (env != NULL && atoi(env) == 1);
+#endif
         }
 #endif
 

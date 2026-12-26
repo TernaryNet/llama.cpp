@@ -24,7 +24,7 @@
 // the weights (a row, an expert, a stack), of which a negative one makes -0.0 of a zero, and the sum +0.0 of that. Stacks of
 // a single expert. The graphs run through the scheduler, as a model's does; an eval callback that asks for the nodes must
 // see each of them.
-// On Arm the backend fuses them with GGML_CPU_FUSE_EXPERTS=1 only, which this test sets.
+// On Arm GGML_CPU_FUSE_EXPERTS=1 asks for them (on Apple's cores two stacks at a time are on without it): this test sets it.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
