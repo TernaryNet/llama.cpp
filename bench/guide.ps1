@@ -46,9 +46,11 @@ foreach ($t in 'base', 'next') {
 }
 Set-Location $root
 $get | Wait-Process
-foreach ($r in 1..2) {
+# (the program without instruction sets takes ten minutes: once)
+foreach ($r in 1..3) {
     foreach ($t in 'base', 'next') {
-        $o = & "./$t/build-x64-windows-llvm-release/bin/llama-bench.exe" -m "model/$($files[0])" --ple "model/$($files[1])" --repack 1 -t $n -p 64 -n 16 -r 1 -o csv 2> err.txt
+        if ($t -eq 'base' -and $r -gt 1) { continue }
+        $o = & "./$t/build-x64-windows-llvm-release/bin/llama-bench.exe" -m "model/$($files[0])" --ple "model/$($files[1])" --repack 1 -t $n -p 512 -n 32 -r 1 -o csv 2> err.txt
         if ($LASTEXITCODE -ne 0) { Write-Output "!! $t`: exit $LASTEXITCODE"; Get-Content err.txt -Tail 3; $bad = 1; continue }
         foreach ($q in ($o | ConvertFrom-Csv)) { "{0} round {1}: {2,-6} {3,8:f2} tokens a second" -f $t, $r, $(if ([int] $q.n_prompt) { 'prompt' } else { 'token' }), [double] $q.avg_ts }
     }
