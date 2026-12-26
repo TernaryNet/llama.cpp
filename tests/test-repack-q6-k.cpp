@@ -10,7 +10,8 @@
 // With block scales and activations of any size a sum is rounded. There the outputs of a column have to be the same bits with 1 column as
 // with 2 to 17, and with every number of threads.
 //
-// What the test proves about the path: the weight in the repack buffer has to be taken by it, else the test says so and skips.
+// What the test proves about the path: the weight in the repack buffer has to be taken by it. A build that has no form for Q6_K says so
+// and skips; one for aarch64 with the dot product has to have it.
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -197,13 +198,9 @@ static bool takes_q6_K(ggml_backend_buffer_type_t repack) {
     ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, QK_K, 8);
     ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, QK_K, 1);
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, repack);
-    ggml_tensor op = *w;
-    op.op     = GGML_OP_MUL_MAT;
-    op.src[0] = w;
-    op.src[1] = x;
     x->buffer = nullptr;  // the activations lie in ordinary memory
     ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-    const bool yes = ggml_backend_dev_supports_op(dev, &op);
+    const bool yes = ggml_backend_dev_supports_op(dev, ggml_mul_mat(ctx, w, x));
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
     return yes;
@@ -213,9 +210,15 @@ int main() {
     ggml_backend_t backend = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
     ggml_backend_buffer_type_t repack = find_repack_buft();
     if (repack == nullptr || !takes_q6_K(repack)) {
-        printf("SKIP: this build does not repack Q6_K\n");
+#if defined(__aarch64__)
+        // the kernels are there wherever the dot product is, but for registers of 256 bits
+        const bool missing = ggml_cpu_has_dotprod() && ggml_cpu_get_sve_cnt() != 32;
+#else
+        const bool missing = false;
+#endif
+        printf(missing ? "FAILED: this build has the dot product and does not repack Q6_K\n" : "SKIP: this build does not repack Q6_K\n");
         ggml_backend_free(backend);
-        return 0;
+        return missing ? 1 : 0;
     }
     std::mt19937 rng(1234);
     counts n;
