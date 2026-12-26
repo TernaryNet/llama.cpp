@@ -179,10 +179,12 @@ void tile(const char * a, size_t as, const char * b, size_t bs, int64_t n, const
     }
 #else
     for (int64_t l = 0; l + T::STEP <= n; l += T::STEP) {
-        const V r0 = T::load(a0 + l);
-        [[maybe_unused]] const V r1 = RM > 1 ? T::load(a1 + l) : r0;
-        [[maybe_unused]] const V r2 = RM > 2 ? T::load(a2 + l) : r0;
-        [[maybe_unused]] const V r3 = RM > 3 ? T::load(a3 + l) : r0;
+        V r0 = T::load(a0 + l);
+        [[maybe_unused]] V r1 = r0, r2 = r0, r3 = r0;
+        IN_REG(r0);
+        if constexpr (RM > 1) { r1 = T::load(a1 + l); IN_REG(r1); }
+        if constexpr (RM > 2) { r2 = T::load(a2 + l); IN_REG(r2); }
+        if constexpr (RM > 3) { r3 = T::load(a3 + l); IN_REG(r3); }
 #define STEP_OF(j) \
         if constexpr (RN > j) { \
             V v = T::load((const X *) (b + j*bs) + l); \
