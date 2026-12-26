@@ -758,8 +758,8 @@ static FORK_INLINE void fetch_outs(float * const * out, int64_t g, int n_g, int 
 
 #else
 
-// NEON's kernels do not ask
-static bool asks_ahead(size_t /* sb_bytes */, int64_t /* nc */) { return false; }
+// NEON's kernels ask in their own way (AHEAD)
+static bool asks_ahead(size_t /* sb_bytes */, int64_t /* nc */) { return true; }
 
 #endif
 
@@ -1233,17 +1233,6 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
     }
 }
 
-// whether nc columns take the digit form: always
-template <int NPARTS>
-static constexpr bool digit_form(int /* nc */) {
-    return true;
-}
-
-template <int NPARTS, int SCALE>
-static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chunk * const * act, float * const * out) {
-    groups_dot_digits<NPARTS, SCALE>(nc, 1, grp, 0, nsub, act, out);
-}
-
 #elif defined(GGML_FORK_REPACK_NEON)
 
 // NEON with sdot. The 16 rows of a group are four row quads: a 16-byte vector of a quad region (row r at 4r) holds rows
@@ -1259,11 +1248,13 @@ static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chu
 // FORK_NEON_ASM: the assembly below can be used. (clang does not define __GNUC__ in a build for Windows with Microsoft's headers)
 #if defined(__GNUC__) || defined(__clang__)
 #define FORK_INLINE   __attribute__((always_inline))
+#define FORK_NOINLINE __attribute__((noinline))
 #define FORK_TILE_FN  static inline FORK_INLINE
 #define FORK_NEON_ASM 1
 #elif defined(_MSC_VER)
-// Microsoft's compiler has neither
+// Microsoft's compiler has no such assembly
 #define FORK_INLINE
+#define FORK_NOINLINE __declspec(noinline)
 #define FORK_TILE_FN  static inline
 #define FORK_NEON_ASM 0
 #else
@@ -1355,6 +1346,71 @@ static inline int32x4_t start_get(const start_s32 & s) {
     return vld1q_s32(own_load(s.m));
 }
 #endif
+
+// The weights of a product with few columns come from memory, and the prefetchers of a Neoverse core bring them slower than
+// the kernels take them. So the kernels of the 5-bit types and of the base-3 types of one part ask for them AHEAD bytes
+// before they read them, or one round of a block's groups before. The requests go out a quarter of a sub-block with each
+// chunk: all its lines at once cost more than they bring. U27_1 out of 0.5 GB on Neoverse N2: 1.45 times as fast with one
+// column, 1.3 with two, 1.2 with four, 1.1 to 1.3 with 8 to 64; on V3 1.0 to 1.08 with one, 1.2 to 1.3 with two, 1.15 to
+// 1.2 with four. 4 to 32 KB ahead are equally good. (The types of several parts read theirs 400 bytes apart, which brings
+// the next lines by itself; Apple's cores read one stream faster on their own.)
+// A thread that reads one group after the other (one column, or a few of short rows: group_block) asks for them into the
+// third level cache. Into the second they come no faster, and there they push out what the core uses again, such as the
+// small tensors between the products of a token: on the N2 (1 MB), after 2 MB of weights, a line out of 512 KB of other
+// data took 23 to 28 ns with one thread and 27 to 29 with four, against 5 to 6 and 9 to 11 with the requests into the
+// third level or with none. Groups side by side are asked for into the second level: from the third they were 3 to 6 %
+// slower on the N2, and 5 to 8 % where the weights were in that cache already.
+#ifndef FORK_NEON_AHEAD
+#if defined(__APPLE__)
+#define FORK_NEON_AHEAD 0
+#else
+#define FORK_NEON_AHEAD 8192
+#endif
+#endif
+static constexpr int64_t AHEAD = FORK_NEON_AHEAD;
+
+// how a thread reads its weights: groups of nsub sub-blocks up to end, nb groups at a time, a sub-block of each in turn;
+// then the groups at then (null: not known)
+struct read_order {
+    int64_t         gbytes, nb, nsub;
+    const uint8_t * end;
+    const uint8_t * then;
+};
+
+// The requests that go with one sub-block: K lines with each chunk, the others before the first. COLUMN: from a kernel
+// for one column
+template <int NPARTS, size_t SB_BYTES, bool COLUMN = false>
+struct ask_lines {
+    static constexpr bool ON = AHEAD > 0 && (NPARTS == U5 || NPARTS == 1);
+    static constexpr int  N  = (SB_BYTES + 63)/64, K = N/4;
+    const uint8_t * p;  // where the sub-block is that comes so much later; not known: the one at hand
+    const bool one;     // one group after the other
+
+    FORK_INLINE ask_lines(const read_order & o, const uint8_t * sb, int64_t s) : p(sb), one(COLUMN || o.nb == 1) {
+        if constexpr (ON) {
+            constexpr int64_t n = (AHEAD + SB_BYTES - 1)/SB_BYTES*SB_BYTES;
+            const uint8_t * q = one ? sb + n : sb + SB_BYTES + (s + 1 < o.nsub ? 0 : (o.nb - 1)*o.gbytes);
+            p = q < o.end ? q : o.then != nullptr ? o.then + (q - o.end) : sb;
+            ask(4*K, N);
+        }
+    }
+    FORK_INLINE void operator()(int c) const {
+        if constexpr (ON) {
+            ask(K*c, K*(c + 1));
+        }
+    }
+    FORK_INLINE void ask(int i, int end) const {
+        if (one) {
+            for (; i < end; i++) {
+                __builtin_prefetch(p + 64*i, 0, 1);  // prfm pldl3keep
+            }
+        } else {
+            for (; i < end; i++) {
+                __builtin_prefetch(p + 64*i, 0, 2);  // prfm pldl2keep
+            }
+        }
+    }
+};
 
 // Byte multipliers, and 5 for 32-bit sums, loaded so that the compiler does not know them: a multiply by one of them
 // then stays one multiply. Knowing a 3 or a 5, the compiler writes a shift and an add: two operations for one, in
@@ -1655,8 +1711,8 @@ FORK_TILE_FN uint8x16_t third_digit(const uint8x16_t * idx, uint8x16_t nine) {
 }
 
 // a sub-block of a base-3 type decoded to codes plus the offset
-template <int NPARTS, int SCALE, typename CODES>
-FORK_TILE_FN void decode_sub_neon(const uint8_t * sb, CODES & W) {
+template <int NPARTS, int SCALE, typename CODES, typename ASK>
+FORK_TILE_FN void decode_sub_neon(const uint8_t * sb, CODES & W, const ASK & ask) {
     const uint8_t * pd = sb + scale_bytes(SCALE);
     const uint8x16_t m9 = mul_u8<MUL_9>(), m27 = mul_u8<MUL_27>();
     const small_tables<NPARTS> small;
@@ -1673,6 +1729,7 @@ FORK_TILE_FN void decode_sub_neon(const uint8_t * sb, CODES & W) {
         two_digits<NPARTS, false>(b, small, m9, Q[2][h], Q[3][h]);
     }
     for (int c = 0; c < 4; c++) {
+        ask(c);
         chunk_begin(W, c);
         const uint8_t * quad = pd + 32 + 96*c;
         // the codes of the five digits of 16 bytes
@@ -2038,7 +2095,7 @@ static inline void telescope_level_neon(uint8x16_t x[4], uint8x16_t m, int8x16_t
 
 // one column of a P5 group, telescoped
 template <int SCALE>
-static void group_dot1_p5_neon(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out) {
+static FORK_NOINLINE void group_dot1_p5_neon(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out) {
     constexpr size_t SCALE_BYTES = scale_bytes(SCALE);
     constexpr size_t SB_BYTES    = SCALE_BYTES + P5_PART_BYTES;
     constexpr int offset = TELE_UNSIGNED ? code_offset(P5) : 0;
@@ -2198,9 +2255,10 @@ static inline void u5_level_neon(const uint8_t * cd, const uint8x16_t nhb[4], ui
 
 // The same signed bytes for the digit form (several columns): u - 16, two operations a code vector where the code u
 // takes three. The tiles' sums then start with start_offset(U5): the same integer sums.
-template <int SCALE>
-static void decode_sub_u5s_neon(const uint8_t * sb, quad_codes & W) {
+template <int SCALE, typename ASK>
+static void decode_sub_u5s_neon(const uint8_t * sb, quad_codes & W, const ASK & ask) {
     for (int c = 0; c < 4; c++) {
+        ask(c);
         const uint8_t * cd = sb + scale_bytes(SCALE) + U5_CHUNK*c;
         const uint8x16_t ones = byte_mask(MASK_ONES), low = byte_mask(MASK_LOW);
         uint8x16_t nhb[4];
@@ -2224,8 +2282,8 @@ static void decode_sub_u5s_neon(const uint8_t * sb, quad_codes & W) {
 
 // The same by row pair. The nibble bytes of two levels go side by side before they are split into low and high, so a zip
 // serves two row quads, and a row's bit-4 byte stands under both levels, where the test takes another bit of it.
-template <int SCALE>
-static void decode_sub_u5s_neon(const uint8_t * sb, pair_codes & W) {
+template <int SCALE, typename ASK>
+static void decode_sub_u5s_neon(const uint8_t * sb, pair_codes & W, const ASK & ask) {
     // bit 2e under a row's level 2e, bit 2e+1 under its level 2e+1
     alignas(16) static const uint8_t k_level_bits[4][16] = {
         {  1,  1,  1,  1,   2,   2,   2,   2,  1,  1,  1,  1,   2,   2,   2,   2 },
@@ -2235,6 +2293,7 @@ static void decode_sub_u5s_neon(const uint8_t * sb, pair_codes & W) {
     };
     const uint8x16_t ones = byte_mask(MASK_ONES), low = byte_mask(MASK_LOW);
     for (int c = 0; c < 4; c++) {
+        ask(c);
         const uint8_t * cd = sb + scale_bytes(SCALE) + U5_CHUNK*c;
         uint8x16_t nhb[8];
         for (int k = 0; k < 4; k++) {
@@ -2263,7 +2322,7 @@ static void decode_sub_u5s_neon(const uint8_t * sb, pair_codes & W) {
 // one column of a U5 group: each row quad's 8 vectors unpacked into registers and used at once (the digit form's
 // sums and float order)
 template <int SCALE>
-static void group_dot1_u5_neon(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out) {
+static FORK_NOINLINE void group_dot1_u5_neon(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out, const read_order & order) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + U5_PART_BYTES;
     float32x4_t acc[4];
     for (int k = 0; k < 4; k++) {
@@ -2271,6 +2330,7 @@ static void group_dot1_u5_neon(const uint8_t * grp, int64_t nsub, const act_chun
     }
     for (int64_t s = 0; s < nsub; s++) {
         const uint8_t * sb = grp + s*SB_BYTES;
+        const ask_lines<U5, SB_BYTES, true> ask(order, sb, s);
         float32x4_t D[2][4];
         sub_scales_neon<SCALE>(sb, D);
         float32x4_t fsum[4];
@@ -2278,6 +2338,7 @@ static void group_dot1_u5_neon(const uint8_t * grp, int64_t nsub, const act_chun
             fsum[k] = zero_f32();
         }
         for (int c = 0; c < 4; c++) {
+            ask(c);
             const act_chunk & a = act[4*s + c];
             int8x16_t y0, y1;
             act_vecs(a, y0, y1);
@@ -2320,42 +2381,60 @@ static void group_dot1_u5_neon(const uint8_t * grp, int64_t nsub, const act_chun
     }
 }
 
-// Whether nc columns take the digit form: from two on. A sub-block decoded and multiplied with two columns, against two
-// passes of the one-column kernel (cycles a chunk in L1, Neoverse V3 with GCC 13.3): T3 109 for 131, P5 125 for 167, U9
-// 150 for 212, U81 258 for 395, U27 96 for 119; on Apple M1 46 for 65, 54 for 80, 62 for 109, 111 for 210 and 40 for 50.
-template <int NPARTS>
-static constexpr bool digit_form(int nc) {
-    return nc > 1;
-}
-
 // a sub-block's codes for the digit form's tile
-template <int NPARTS, int SCALE, typename CODES>
-FORK_TILE_FN void decode_sub(const uint8_t * sb, CODES & W) {
+template <int NPARTS, int SCALE, typename CODES, typename ASK>
+FORK_TILE_FN void decode_sub(const uint8_t * sb, CODES & W, const ASK & ask) {
     if constexpr (NPARTS == P5) {
         decode_sub_p5_neon<SCALE>(sb, W);
     } else if constexpr (NPARTS == U5) {
-        decode_sub_u5s_neon<SCALE>(sb, W);
+        decode_sub_u5s_neon<SCALE>(sb, W, ask);
     } else {
-        decode_sub_neon<NPARTS, SCALE>(sb, W);
+        decode_sub_neon<NPARTS, SCALE>(sb, W, ask);
     }
 }
 
 // one column of a group, the codes from the decoder into the sums: out[0..15] = the 16 rows' dot products
 template <int NPARTS, int SCALE>
-static void group_dot1_neon(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out) {
+static FORK_NOINLINE void group_dot1_neon(const uint8_t * grp, int64_t nsub, const act_chunk * act, float * out, const read_order & order) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
-    column_dot<SCALE> S;
+    // (the sums are values of this function: in the struct GCC kept them in memory between the sub-blocks)
+    float32x4_t acc[4];
     for (int k = 0; k < 4; k++) {
-        S.acc[k]  = zero_f32();
-        S.fsum[k] = zero_f32();
+        acc[k] = zero_f32();
     }
     for (int64_t s = 0; s < nsub; s++) {
+        column_dot<SCALE> S;
         S.sb = grp + s*SB_BYTES;
         S.a  = act + 4*s;
-        decode_sub<NPARTS, SCALE>(S.sb, S);
+        for (int k = 0; k < 4; k++) {
+            S.acc[k]  = acc[k];
+            S.fsum[k] = zero_f32();
+        }
+        decode_sub<NPARTS, SCALE>(S.sb, S, ask_lines<NPARTS, SB_BYTES, true>(order, S.sb, s));
+        for (int k = 0; k < 4; k++) {
+            acc[k] = S.acc[k];
+        }
     }
     for (int k = 0; k < 4; k++) {
-        vst1q_f32(out + 4*k, S.acc[k]);
+        vst1q_f32(out + 4*k, acc[k]);
+    }
+}
+
+// ng groups (gbytes apart) against one column. Its kernels are functions of their own: compiled into groups_dot_digits,
+// where GCC puts them by itself, they get fewer registers (3 to 8 % of a product whose weights are in the cache).
+// Two columns already pay for storing a sub-block's codes: against two passes of these kernels (cycles a chunk in L1,
+// Neoverse V3 with GCC 13.3) T3 109 for 131, P5 125 for 167, U9 150 for 212, U81 258 for 395, U27 96 for 119; on Apple M1
+// 46 for 65, 54 for 80, 62 for 109, 111 for 210 and 40 for 50.
+template <int NPARTS, int SCALE>
+static void groups_dot1_neon(int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * act, float * out, const read_order & order) {
+    for (int64_t g = 0; g < ng; g++) {
+        if constexpr (NPARTS == P5 && !MUL_HIGH) {
+            group_dot1_p5_neon<SCALE>(grp + g*gbytes, nsub, act, out + g*ROWS);
+        } else if constexpr (NPARTS == U5) {
+            group_dot1_u5_neon<SCALE>(grp + g*gbytes, nsub, act, out + g*ROWS, order);
+        } else {
+            group_dot1_neon<NPARTS, SCALE>(grp + g*gbytes, nsub, act, out + g*ROWS, order);
+        }
     }
 }
 
@@ -2364,8 +2443,14 @@ static void group_dot1_neon(const uint8_t * grp, int64_t nsub, const act_chunk *
 #if defined(GGML_FORK_REPACK_MMLA)
 template <int NPARTS, int SCALE>
 static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out,
-                              const uint8_t * /* then */ = nullptr, bool /* ask */ = false) {
+                              const uint8_t * then = nullptr, bool ask = true) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
+    const int64_t GB = nc == 1 ? 1 : group_block(std::min(nc, COL_BLOCK), nsub);
+    const read_order order = { (int64_t) gbytes, GB, nsub, ask ? grp + (ng - 1)*gbytes + nsub*SB_BYTES : grp, ask ? then : nullptr };
+    if (nc == 1) {
+        groups_dot1_neon<NPARTS, SCALE>(ng, grp, gbytes, nsub, act[0], out[0], order);
+        return;
+    }
     pair_codes  W;
     float32x4_t Dp[2][8];
     // a block's sums, a pair's by row pair: they are sorted into the two columns when the block is stored
@@ -2374,7 +2459,6 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
     // A block's activations by pairs are made once for its groups: for the sub-block at hand, or (a block that fits in
     // L1, one group a pass) for every sub-block before the first group.
     alignas(64) act_pair pairs[PAIR_CHUNKS];
-    const int64_t GB = group_block(std::min(nc, COL_BLOCK), nsub);
     const bool whole = GB == 1 && nc <= COL_BLOCK;
     if (whole) {
         for (int64_t s = 0; s < nsub; s++) {
@@ -2397,7 +2481,7 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                 for (int64_t g = gb; g < ge; g++) {
                     const uint8_t * sb = grp + g*gbytes + s*SB_BYTES;
                     pair_scales_neon<SCALE>(sb, Dp);
-                    decode_sub<NPARTS, SCALE>(sb, W);
+                    decode_sub<NPARTS, SCALE>(sb, W, ask_lines<NPARTS, SB_BYTES>(order, sb, s));
                     constexpr bool HALVES = SCALE == SC_F16X2;
                     int p = 0;
                     for (; p + 2 <= np; p += 2) {
@@ -2429,11 +2513,16 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
 static constexpr int DIGIT_TILE_NEON  = FORK_NEON_TILE;
 template <int NPARTS, int SCALE>
 static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out,
-                              const uint8_t * /* then */ = nullptr, bool /* ask */ = false) {
+                              const uint8_t * then = nullptr, bool ask = true) {
     constexpr size_t SB_BYTES = scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS);
+    const int64_t GB = nc == 1 ? 1 : group_block(std::min(nc, COL_BLOCK), nsub);
+    const read_order order = { (int64_t) gbytes, GB, nsub, ask ? grp + (ng - 1)*gbytes + nsub*SB_BYTES : grp, ask ? then : nullptr };
+    if (nc == 1) {
+        groups_dot1_neon<NPARTS, SCALE>(ng, grp, gbytes, nsub, act[0], out[0], order);
+        return;
+    }
     quad_codes W;
     alignas(64) float acc[GROUP_BLOCK][COL_BLOCK][ROWS];
-    const int64_t GB = group_block(std::min(nc, COL_BLOCK), nsub);
     for (int64_t gb = 0; gb < ng; gb += GB) {
         const int64_t ge = std::min(ng, gb + GB);
         for (int jb = 0; jb < nc; jb += COL_BLOCK) {
@@ -2446,7 +2535,7 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
                     const uint8_t * sb = grp + g*gbytes + s*SB_BYTES;
                     float32x4_t D[2][4];
                     sub_scales_neon<SCALE>(sb, D);
-                    decode_sub<NPARTS, SCALE>(sb, W);
+                    decode_sub<NPARTS, SCALE>(sb, W, ask_lines<NPARTS, SB_BYTES>(order, sb, s));
                     int j0 = jb;
                     for (; j0 + DIGIT_TILE_NEON <= je; j0 += DIGIT_TILE_NEON) {
                         digit_tile_neon<DIGIT_TILE_NEON, SCALE == SC_F16X2>(W, act + j0, s, D, acc[g - gb][j0 - jb]);
@@ -2470,23 +2559,6 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
     }
 }
 #endif
-
-template <int NPARTS, int SCALE>
-static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chunk * const * act, float * const * out) {
-    if (digit_form<NPARTS>(nc)) {
-        groups_dot_digits<NPARTS, SCALE>(nc, 1, grp, 0, nsub, act, out);
-        return;
-    }
-    for (int j = 0; j < nc; j++) {
-        if constexpr (NPARTS == P5 && !MUL_HIGH) {
-            group_dot1_p5_neon<SCALE>(grp, nsub, act[j], out[j]);
-        } else if constexpr (NPARTS == U5) {
-            group_dot1_u5_neon<SCALE>(grp, nsub, act[j], out[j]);
-        } else {
-            group_dot1_neon<NPARTS, SCALE>(grp, nsub, act[j], out[j]);
-        }
-    }
-}
 
 #if defined(GGML_FORK_REPACK_SME)
 
@@ -2600,7 +2672,7 @@ static void panel_sme(const uint8_t * grp, int64_t nsub, float * P) {
         } else if constexpr (NPARTS == U5) {
             decode_sub_u5_neon<SCALE>(sb, W);
         } else {
-            decode_sub_neon<NPARTS, SCALE>(sb, W);
+            decode_sub_neon<NPARTS, SCALE>(sb, W, [](int) FORK_INLINE {});
         }
         for (int c = 0; c < 4; c++) {
             for (int k = 0; k < 4; k++) {
@@ -3086,12 +3158,6 @@ struct digit_tiles2 {
 };
 template <int G> static constexpr digit_tiles2<G> k_tiles2;
 
-// whether nc columns take the digit form: always
-template <int NPARTS>
-static constexpr bool digit_form(int /* nc */) {
-    return true;
-}
-
 // ng groups (gbytes apart) against nc columns; out[j] + g*ROWS are group g's 16 rows of column j (see the AVX-512
 // groups_dot_digits for the block order)
 template <int NPARTS, int SCALE>
@@ -3168,33 +3234,14 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
     }
 }
 
-template <int NPARTS, int SCALE>
-static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chunk * const * act, float * const * out) {
-    groups_dot_digits<NPARTS, SCALE>(nc, 1, grp, 0, nsub, act, out);
-}
-
 #endif  // GGML_FORK_REPACK_512
 
 // ----------------------------------------------------------------------------------------------------------------------
 
-// ng whole groups (gbytes apart) against nc columns: out[j] + g*ROWS are group g's 16 rows of column j. The thread goes on
-// with the groups at then (null: not known). ask: whether to ask for the weights ahead of time.
-static constexpr int FEW_COLS = 4;  // more columns than this are always in the digit form
+// one group against nc columns: out[j] are its 16 rows of column j
 template <int NPARTS, int SCALE>
-static void groups_dot_n(int nc, int64_t ng, const uint8_t * grp, size_t gbytes, int64_t nsub, const act_chunk * const * act, float * const * out,
-                         const uint8_t * then = nullptr, bool ask = true) {
-    if (digit_form<NPARTS>(nc)) {
-        groups_dot_digits<NPARTS, SCALE>(nc, ng, grp, gbytes, nsub, act, out, then, ask);
-        return;
-    }
-    GGML_ASSERT(nc <= FEW_COLS);
-    float * o[FEW_COLS];
-    for (int64_t g = 0; g < ng; g++) {
-        for (int j = 0; j < nc; j++) {
-            o[j] = out[j] + g*ROWS;
-        }
-        group_dot_n<NPARTS, SCALE>(nc, grp + g*gbytes, nsub, act, o);
-    }
+static void group_dot_n(int nc, const uint8_t * grp, int64_t nsub, const act_chunk * const * act, float * const * out) {
+    groups_dot_digits<NPARTS, SCALE>(nc, 1, grp, 0, nsub, act, out);
 }
 
 // How the threads divide the groups of a product (those of all its matrices, one matrix after the other) and its columns.
@@ -3505,8 +3552,8 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                 outs[j]  = (float *) ((char *) dst->data + (part.c0 + j)*nb1 + i12*nb2) + g0*ROWS;
             }
             if (g0 < gw) {
-                groups_dot_n<NPARTS, SCALE>((int) nc, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data(), nullptr,
-                                            asks_ahead(gbytes/nsub, ne11));
+                groups_dot_digits<NPARTS, SCALE>((int) nc, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data(), nullptr,
+                                                 asks_ahead(gbytes/nsub, ne11));
             }
             if (gw < g1) {
                 const int64_t rem = group_outs(dst, i12, gw, outs, tail, part.c0);
@@ -3677,8 +3724,8 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                 while (e1 < n_as && first[e1 + 1] == first[e1]) {
                     e1++;
                 }
-                groups_dot_n<NPARTS, SCALE>((int) cnt, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data(),
-                                            e1 < n_as ? (const uint8_t *) src0->data + e1*mbytes + part*ngroup/nth*gbytes : nullptr);
+                groups_dot_digits<NPARTS, SCALE>((int) cnt, gw - g0, w + g0*gbytes, gbytes, nsub, acols.data(), outs.data(),
+                                                 e1 < n_as ? (const uint8_t *) src0->data + e1*mbytes + part*ngroup/nth*gbytes : nullptr);
             }
             if (gw < g1) {
                 for (int64_t k = 0; k < cnt; k++) {
