@@ -1,5 +1,5 @@
 # compilers.ps1: ./src built with Visual Studio's own compiler and with clang, for this processor and for AVX2: the time of single operations (kernels.cpp), in turns.
-# Without OpenMP, so that both have the same threads. asm/<build>: the assembler listing of the kernels with Visual Studio's
+# Without OpenMP, so that both have the same threads. each_*: Visual Studio's with bench/each.patch (./each). asm/: the listings of the kernels with Visual Studio's
 param([string] $only = '', [int] $rounds = 3)
 $n = [int] $env:NUMBER_OF_PROCESSORS
 $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
@@ -9,40 +9,54 @@ $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 $avx2 = '-DGGML_NATIVE=OFF', '-DGGML_SSE42=ON', '-DGGML_AVX=ON', '-DGGML_AVX2=ON', '-DGGML_FMA=ON', '-DGGML_F16C=ON', '-DGGML_BMI2=ON'
 $off = '-DBUILD_SHARED_LIBS=OFF', '-DGGML_OPENMP=OFF', '-DLLAMA_CURL=OFF', '-DLLAMA_BUILD_SERVER=OFF', '-DLLAMA_BUILD_EXAMPLES=OFF', '-DLLAMA_BUILD_APP=OFF', '-DLLAMA_BUILD_TESTS=OFF'
 $clang = '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_TOOLCHAIN_FILE=$PWD/src/cmake/x64-windows-llvm.cmake"
+# the developer's command prompt, which docs/build.md asks for
+cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" x64 > nul && set" | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { Set-Item "env:$($matches[1])" $matches[2] } }
+git -C src worktree add -q "$PWD/each" HEAD
+git -C each apply "$PWD/kit/bench/each.patch"
+if ($LASTEXITCODE -ne 0) { Write-Output '!! each.patch does not fit'; exit 1 }
+New-Item -ItemType Directory -Force asm > $null
+$kinds = [ordered] @{
+    avx512  = '/arch:AVX512', '/D__AVX512VBMI__', '/D__AVX512VNNI__', '/D__AVXVNNI__'
+    avxvnni = '/arch:AVX2', '/D__AVXVNNI__'
+    avx2    = '/arch:AVX2'
+}
+$ok = @{ src = $true; each = $true }
+foreach ($t in 'src', 'each') { foreach ($k in $kinds.Keys) { foreach ($f in 'repack-fork', 'ops') {
+    if ($t -eq 'each' -and $f -eq 'ops') { continue }
+    $s = Get-Date
+    $o = & cl /nologo /c /O2 /Ob2 /DNDEBUG /std:c++17 /EHsc /MD /DGGML_USE_CPU_REPACK /DGGML_SCHED_MAX_COPIES=4 /D_CRT_SECURE_NO_WARNINGS @($kinds[$k]) "-I$t/ggml/src" "-I$t/ggml/src/ggml-cpu" "-I$t/ggml/include" /FAs "/Faasm/$f.$t.$k.asm" "/Foasm/x.obj" "$t/ggml/src/ggml-cpu/$f.cpp" 2>&1
+    if ($LASTEXITCODE -ne 0) { Write-Output "!! listing $f $t $k`:"; $o | Select-Object -First 12 | ForEach-Object { "$_" }; $ok[$t] = $false } else { Write-Output "listing $f $t $k`: $([int] ((Get-Item "asm/$f.$t.$k.asm").Length/1KB)) KB, $([int] ((Get-Date) - $s).TotalSeconds) s" }
+} } }
+Remove-Item asm/x.obj -ErrorAction SilentlyContinue
+if ($only -eq 'listing') { exit 0 }
 $builds = [ordered] @{
     msvc_native  = @('-DGGML_NATIVE=ON')
     msvc_avx2    = $avx2
+    each_native  = @('-DGGML_NATIVE=ON')
+    each_avx2    = $avx2
     clang_native = $clang + '-DGGML_NATIVE=ON'
     clang_avx2   = $clang + $avx2
 }
 $exe = [ordered] @{}
 foreach ($b in $builds.Keys) {
+    if ($b.StartsWith('each') -and -not $ok['each']) { continue }
     $s = Get-Date
     $kit = @('-A', 'x64')
+    $t = if ($b.StartsWith('each')) { 'each' } else { 'src' }
     if ($b.StartsWith('clang')) {
         $kit = $clang
-        # the developer's command prompt, which docs/build.md asks for
-        cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" x64 > nul && set" | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { Set-Item "env:$($matches[1])" $matches[2] } }
     }
     $a = $builds[$b]
     if (-not $b.StartsWith('clang')) { $a = @('-A', 'x64') + $a }
-    cmake -S src -B $b @a @off > "$b.cfg.txt" 2>&1
+    cmake -S $t -B $b @a @off > "$b.cfg.txt" 2>&1
     if ($LASTEXITCODE -ne 0) { Write-Output "!! $b`: configure fails"; Get-Content "$b.cfg.txt" -Tail 30; exit 1 }
     Select-String -Path "$b.cfg.txt" -Pattern 'C compiler identification|Adding CPU backend' | ForEach-Object { "$b`: $($_.Line)" }
-    # Visual Studio's compiler writes a listing beside every object (not while CMake asks for its version)
-    if (-not $b.StartsWith('clang')) { $env:CL = '/FAs' }
     cmake --build $b --config Release -j $n --target ggml > "$b.build.txt" 2>&1
     if ($LASTEXITCODE -ne 0) { Write-Output "!! $b`: build fails"; Select-String -Path "$b.build.txt" -Pattern 'error' | Select-Object -First 25 | ForEach-Object { $_.Line }; exit 1 }
-    Remove-Item env:CL -ErrorAction SilentlyContinue
     cmake -S kit/bench -B "bench_$b" @kit "-DSRC=$PWD/src" "-DBUILD=$PWD/$b" -DPROGRAMS=kernels > "bench_$b.txt" 2>&1
     cmake --build "bench_$b" --config Release >> "bench_$b.txt" 2>&1
     if ($LASTEXITCODE -ne 0) { Write-Output "!! $b`: the timing does not build"; Get-Content "bench_$b.txt" -Tail 20; exit 1 }
     $exe[$b] = (Get-ChildItem -Path "bench_$b" -Recurse -Filter 'kernels.exe' | Select-Object -First 1).FullName
-    if (-not $b.StartsWith('clang')) {
-        New-Item -ItemType Directory -Force "asm/$b" > $null
-        Get-ChildItem -Path $b -Recurse -Include 'repack-fork.asm', 'ops.asm', 'vec.asm' | Copy-Item -Destination "asm/$b"
-        Get-ChildItem "asm/$b" | ForEach-Object { "$b`: $($_.Name) $([int] ($_.Length/1KB)) KB" }
-    }
     Write-Output "$b`: built in $([int] ((Get-Date) - $s).TotalSeconds) s"
 }
 foreach ($r in 1..$rounds) {
