@@ -18164,6 +18164,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                 test_cases.emplace_back(new test_mul_mat(type_a, type_b, 4096, bs, 14336, {1,  1}, {1, 1}));
             }
         }
+        // fork: the types that all_types lacks, at the width of whole blocks next to 14336
+        for (ggml_type type_a : {GGML_TYPE_T3_2, GGML_TYPE_T3_4, GGML_TYPE_T3_6, GGML_TYPE_T3_7, GGML_TYPE_U9_2, GGML_TYPE_U9_3, GGML_TYPE_P5_4}) {
+            const int64_t k = 14336 / ggml_blck_size(type_a) * ggml_blck_size(type_a);
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 4096, bs, k, {1, 1}, {1, 1}));
+        }
     }
 
     for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17, 24, 25, 32, 33}) {
