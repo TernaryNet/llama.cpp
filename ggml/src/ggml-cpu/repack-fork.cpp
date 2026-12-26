@@ -1836,10 +1836,6 @@ static inline int32x4_t start_get(const start_s32 & s) {
 #endif
 #endif
 static constexpr int64_t AHEAD = FORK_NEON_AHEAD;
-// whether the five-level types ask too
-#ifndef FORK_NEON_ASK_V5
-#define FORK_NEON_ASK_V5 0
-#endif
 // whether a product with plain rows asks for the rows that it copies next
 #ifndef FORK_NEON_ASK_ROWS
 #define FORK_NEON_ASK_ROWS 1
@@ -1860,7 +1856,7 @@ template <int NPARTS, size_t SB_BYTES, bool COLUMN = false, bool PLAIN = false>
 struct ask_lines {
     static constexpr bool PLAIN_ROWS = PLAIN;
     static constexpr bool ON = PLAIN ? FORK_NEON_ASK_ROWS != 0 :
-        AHEAD > 0 && (NPARTS == U5 || NPARTS == Q5 || NPARTS == 1 || (NPARTS == V5 && FORK_NEON_ASK_V5 != 0));
+        AHEAD > 0 && (NPARTS == U5 || NPARTS == Q5 || NPARTS == V5 || NPARTS == 1);
     static constexpr int  N  = (SB_BYTES + 63)/64, K = N/4;
     const uint8_t * p;  // where the sub-block is that comes so much later; not known: the one at hand
     const bool one;     // one group after the other
