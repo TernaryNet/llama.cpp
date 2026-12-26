@@ -131,13 +131,17 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
         case GGML_TYPE_F32:
             return 6;
         // this mat-vec takes two rows of src1 a thread and decodes a chunk once: up to 8 rows it is the faster
-        case GGML_TYPE_U27_1:
         case GGML_TYPE_U27_2:
+            return 9;
+        // measured on an M4 and an M1
         case GGML_TYPE_U81_1:
+            return 5;
+        case GGML_TYPE_U27_1:
+        case GGML_TYPE_U9_1:
         case GGML_TYPE_T3_2:
         case GGML_TYPE_T3_1:
         case GGML_TYPE_P5_1:
-            return 9;
+            return 3;
         case GGML_TYPE_TQ2_0:
             return 5;
         case GGML_TYPE_BF16:
