@@ -310,7 +310,7 @@ struct product {
     int64_t              n_expert;  // 0: one matrix (MUL_MAT); else a matrix an expert (MUL_MAT_ID)
     int64_t              n_used;    // experts a token
     std::vector<int64_t> tokens;
-    const char *         note = ""; // the end of the name ("mem": a matrix that no cache holds)
+    const char *         note = ""; // the end of the name ("mem": a matrix that no cache holds; "plain": see below)
     int64_t              n_group = 0;   // not 0: a weight in groups (MUL_MAT of a stack of n_group matrices by b's
                                         // columns of each group, b a permuted view as a model has it)
     bool                 plain = false; // the weight in a plain buffer: the dot product of its type a row and a column
@@ -576,6 +576,56 @@ static void run_products() {
     };
     for (const product & p : products) {
         run_product(p, repack);
+    }
+}
+
+//
+// types: one matrix of 2048 rows in each weight type that a published file has, and in Q4_0 to compare with, by one column
+// (a token) and by 512 (a prompt). A type with a repacked form is timed in it and, with "plain" in the name, without it
+//
+
+static void run_types() {
+    ggml_backend_buffer_type_t repack = repack_buffer_type();
+    if (repack == nullptr) {
+        printf("SKIP %s types: the CPU backend of this build has no repack buffer type\n", g_opt.label.c_str());
+        return;
+    }
+    const std::vector<std::pair<ggml_type, int64_t>> types = {
+        { GGML_TYPE_Q4_0,  2048 },
+        { GGML_TYPE_T3_1,  2048 },
+        { GGML_TYPE_T3_2,  2048 },
+#if defined(BENCH_HAS_T3_4)
+        { GGML_TYPE_T3_4,  2048 },
+#endif
+#if defined(BENCH_HAS_T3_7)
+        { GGML_TYPE_T3_7,  2560 },  // blocks of 640 weights
+#endif
+        { GGML_TYPE_P5_1,  2048 },
+#if defined(BENCH_HAS_P5_4)
+        { GGML_TYPE_P5_4,  2560 },
+#endif
+#if defined(BENCH_HAS_U9_2)
+        { GGML_TYPE_U9_2,  2048 },
+#endif
+        { GGML_TYPE_U27_1, 2048 },
+        { GGML_TYPE_U81_1, 2048 },
+        { GGML_TYPE_Q4_K,  2048 },
+        { GGML_TYPE_Q5_0,  2048 },
+        { GGML_TYPE_Q6_K,  2048 },
+        { GGML_TYPE_Q8_0,  2048 },
+        { GGML_TYPE_MXFP4, 2048 },
+        { GGML_TYPE_BF16,  2048 },
+        { GGML_TYPE_F16,   2048 },
+        { GGML_TYPE_F32,   2048 },
+    };
+    for (const auto & t : types) {
+        product p = { t.first, t.second, 2048, 0, 0, { 512, 1 } };
+        run_product(p, repack);
+        if (!is_float_type(t.first)) {
+            p.note  = "plain";
+            p.plain = true;
+            run_product(p, repack);
+        }
     }
 }
 
@@ -1621,6 +1671,9 @@ int main(int argc, char ** argv) {
     }
     if (has_group("products")) {
         run_products();
+    }
+    if (has_group("types")) {
+        run_types();
     }
     if (has_group("layers")) {
 #if defined(BENCH_HAS_LAYERS)
