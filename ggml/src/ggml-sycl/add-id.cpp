@@ -27,7 +27,7 @@ static void add_id_kernel(
   const float* src0_row =
       (const float*)((const char*)src0 + i1 * nb01 + i2 * nb02);
 
-  if (i11 == -1) { // skipped slot, add nothing
+  if (i11 < 0) { // skipped slot, add nothing
     for (int64_t i0 = item_ct1.get_local_id(2); i0 < ne0;
          i0 += item_ct1.get_local_range(2)) {
       dst_row[i0] = src0_row[i0];

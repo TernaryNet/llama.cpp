@@ -3939,12 +3939,12 @@ struct test_bin_bcast : public test_case {
     }
 };
 
-// set some ids to -1, so that MUL_MAT_ID and ADD_ID skip those slots
+// set some ids to a negative value (-1, -2, INT32_MIN), so that MUL_MAT_ID and ADD_ID skip those slots
 // every 4th row skips all of its slots, the other rows skip only some of them
 static void mask_skipped_ids(std::vector<int32_t> & ids, int64_t row) {
     for (size_t i = 0; i < ids.size(); i++) {
         if (row % 4 == 1 || (row + (int64_t) i) % 3 == 0) {
-            ids[i] = -1;
+            ids[i] = (row + (int64_t) i) % 3 == 0 ? -2 : row % 8 == 1 ? INT32_MIN : -1;
         }
     }
 }
