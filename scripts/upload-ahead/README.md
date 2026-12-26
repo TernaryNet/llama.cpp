@@ -39,5 +39,6 @@ ninja -C trial/build llama-bench llama-results test-sched-ahead && trial/build/b
 
 # all experts in RAM; then the same with the small maps of a model with two stacks of experts in RAM as well, in one place and in two
 python3 trial/scripts/upload-ahead/compare.py trial/build/bin MODEL --card
-python3 trial/scripts/upload-ahead/compare.py trial/build/bin MODEL --mib 256 --maps early,twice --place '-ot \.ffn_.*_(exps|map)=CPU'
+# also with a text as the prompt: its tokens use other experts than llama-bench's random ones, and another number of them
+python3 trial/scripts/upload-ahead/compare.py trial/build/bin MODEL --card --mib 256 --maps early,twice --place '-ot \.ffn_.*_(exps|map)=CPU' --text
 ```

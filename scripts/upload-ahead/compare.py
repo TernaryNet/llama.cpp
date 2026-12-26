@@ -9,6 +9,7 @@
   --mib N,...     memory of the card for the weights that are sent ahead (default 256,512,1024)
   --rounds N      rounds over all rows, every second one backwards (default 2), with 3 prompts of each size in a round
   --answer N      also answers of N tokens (default 32; 0: none), which should be as fast in all rows with page-locked weights
+  --text          also a prompt that is a text (this repository's documents): its tokens use other experts than llama-bench's random ones
   --maps LIST     also with LLAMA_MOE_MAPS=early or twice (default: neither), for a model with two stacks of experts whose maps lie in RAM
   --card          also with everything on the card, if it fits: the time that is left if sending cost nothing
   --more ARGS     more options for both programs, for example "-t 8"
@@ -32,6 +33,7 @@ import time
 SENT = re.compile(r"(\d+) of (\d+) weights in host memory are sent to (\S+) ahead, they use up to ([0-9.]+) MiB there instead of ([0-9.]+) MiB")
 NMSE = re.compile(r"NMSE=(\S+)")
 SPLITS = re.compile(r"\bsplits = (\d+)")
+USED = re.compile(r"parts of (\d+) tokens used ([0-9.]+) % of the experts")
 
 
 def option(name, default):
@@ -52,7 +54,7 @@ def flag(name):
 
 def run(args, switches):
     """Runs a program, returns (exit code, stdout, stderr, seconds)."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("GGML_SCHED_AHEAD", "LLAMA_MOE_MAPS"))}
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("GGML_SCHED_AHEAD", "LLAMA_MOE_MAPS", "LLAMA_BENCH_TEXT"))}
     env.update(switches)
     start = time.time()
     p = subprocess.run(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace", check=False)
@@ -92,25 +94,42 @@ def splits(err):
     return max((int(n) for n in SPLITS.findall(err)), default=0)
 
 
-def speeds(folder, model, rows, prompt, answer, ubatches, rounds, more):
+def write_text(path, size):
+    """The start of this repository's documents: README.md, then docs."""
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    text = ""
+    for name in [os.path.join(root, "README.md")] + sorted(glob.glob(os.path.join(root, "docs", "*.md"))):
+        with open(name, encoding="utf-8") as f:
+            text += f.read()
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(text[:size])
+
+
+def speeds(folder, model, rows, prompt, answer, ubatches, rounds, more, text):
     samples = {name: {u: [] for u in ubatches} for name, *_ in rows}
     answers = {name: [] for name, *_ in rows}
     notes = {name: set() for name, *_ in rows}
+    used = {}
+    if text:
+        # at least 2 bytes a token
+        write_text("upload_ahead_prompt.txt", 8 * prompt)
     for r in range(rounds):
         for name, place, switches in rows if r % 2 == 0 else rows[::-1]:
             args = [os.path.join(folder, "llama-bench"), "-m", model, "-ngl", "999", *place, "--repack", "0", "-b", str(max(ubatches))]
             args += ["-ub", ",".join(map(str, ubatches)), "-p", str(prompt), "-n", str(answer), "-r", "3", "-o", "jsonl", "-v", *more]
-            code, out, err, seconds = run(args, switches)
+            code, out, err, seconds = run(args, {**switches, "LLAMA_BENCH_TEXT": "upload_ahead_prompt.txt"} if text else switches)
+            used.update({int(n): float(share) for n, share in USED.findall(err)})
             got = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
             for line in got:
                 (answers[name] if line["n_gen"] else samples[name][line["n_ubatch"]]).extend(line["samples_ts"])
             if code != 0:
                 complain(name, code, err)
             notes[name].update((f"{splits(err)} pieces", sent(switches, err)))
-            write({"row": name, "round": r, "exit": code, "seconds": round(seconds, 1), "sent": sent(switches, err), "splits": splits(err), "bench": got})
+            write({"row": name, "round": r, "text": text, "used": USED.findall(err), "exit": code, "seconds": round(seconds, 1), "sent": sent(switches, err), "splits": splits(err), "bench": got})
             print(f"  round {r + 1}, {name}: {seconds:.0f} s", flush=True)
     base = {u: middle(samples["locked"][u]) for u in ubatches}
-    print(f"\ntokens a second, a prompt of {prompt} tokens in parts of (times \"locked\"; least and most of {3 * rounds})")
+    what = "a prompt of {} tokens of a text" if text else "a prompt of {} random tokens"
+    print(f"\ntokens a second, {what.format(prompt)} in parts of (times \"locked\"; least and most of {3 * rounds})")
     print(f"{'':16s} " + " ".join(f"{u:>26d}" for u in ubatches) + (f"  answers of {answer}" if answer else ""))
     for name, *_ in rows:
         cells = []
@@ -120,17 +139,12 @@ def speeds(folder, model, rows, prompt, answer, ubatches, rounds, more):
         said = [f"{middle(answers[name]):7.1f}"] if answer else []
         said += sorted(n for n in notes[name] if n)
         print(f"{name:16s} " + " ".join(f"{c:>26s}" for c in cells) + "  " + "  ".join(said), flush=True)
+    print(f"{'experts in use':16s} " + " ".join(f"{(f'{used[u]:.1f} %' if u in used else '-'):>26s}" for u in ubatches), flush=True)
 
 
 def logits(folder, model, rows, more):
-    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    text = ""
-    for path in [os.path.join(root, "README.md")] + sorted(glob.glob(os.path.join(root, "docs", "*.md"))):
-        with open(path, encoding="utf-8") as f:
-            text += f.read()
-    with open("upload_ahead.txt", "w", encoding="utf-8") as f:
-        # about 2,300 tokens: two parts that are sent ahead and a small one
-        f.write(text[:9000])
+    # about 2,300 tokens: two parts that are sent ahead and a small one
+    write_text("upload_ahead.txt", 9000)
     print("\nlogits of a text in parts of 1024 tokens against the ones of \"locked\"", flush=True)
     result = "upload_ahead_logits.gguf"
     first = next(row for row in rows if row[0] == "locked")
@@ -165,6 +179,7 @@ def main():
     more = shlex.split(option("--more", ""))
     maps = [x for x in option("--maps", "").split(",") if x]
     card = flag("--card")
+    text = flag("--text")
     if len(sys.argv) != 3:
         sys.exit(__doc__)
     folder, model = sys.argv[1:]
@@ -177,7 +192,9 @@ def main():
         rows += [(f"{name} {how}", where, {**switches, "LLAMA_MOE_MAPS": how}) for name, where, switches in [("locked", locked, {})] + ahead]
     if card:
         rows.append(("card", [], {}))
-    speeds(folder, model, rows, prompt, answer, ubatches, rounds, more)
+    speeds(folder, model, rows, prompt, answer, ubatches, rounds, more, False)
+    if text:
+        speeds(folder, model, rows, prompt, 0, ubatches, rounds, more, True)
     logits(folder, model, rows, more)
     print("COMPARE_DONE", flush=True)
 
