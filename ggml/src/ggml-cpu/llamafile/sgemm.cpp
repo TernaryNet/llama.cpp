@@ -74,8 +74,10 @@
 #if defined(__aarch64__) && defined(__ARM_NEON) && !(defined(_MSC_VER) && !defined(__clang__))
 #define SGEMM_FORK_AARCH64
 // fork: BF16 weights through the BF16 dot instruction. SGEMM_FORK_NO_BFDOT keeps a build that has the instruction
-// on the kernel of one that has not (to compare the two: their last bits differ).
-#if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC) && !defined(SGEMM_FORK_NO_BFDOT)
+// on the kernel of one that has not (to compare the two: their last bits differ). Apple's cores start one such
+// instruction a cycle and four of the F32 kernel's (M4), so they always take the latter: 3 to 512 columns 1.12 to
+// 1.6 times as fast on an M4, 1.4 times on an M2 Pro.
+#if defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC) && !defined(SGEMM_FORK_NO_BFDOT) && !defined(__APPLE__)
 #define SGEMM_FORK_BFDOT
 #endif
 // fork: on Apple's cores one column keeps the dot product of the type a row, as upstream has it. A generated token
