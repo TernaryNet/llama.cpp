@@ -6047,6 +6047,7 @@ struct test_hadamard_input : public test_case {
     const bool    reuse;
     const bool    signs_node;
     const bool    inplace; // the MUL in place and the input read again: no fusion
+    const int     silu;    // 1: the input goes through a SILU first; 2: and something else reads its result; 3: a RELU instead
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -6054,12 +6055,12 @@ struct test_hadamard_input : public test_case {
     }
 
     std::string vars() override {
-        return VARS_TO_STR6(rot_n, n, n_tok, reuse, signs_node, inplace);
+        return VARS_TO_STR7(rot_n, n, n_tok, reuse, signs_node, inplace, silu);
     }
 
     test_hadamard_input(int64_t rot_n = 128, int64_t n = 512, int64_t n_tok = 1, bool reuse = false, bool signs_node = false,
-                        bool inplace = false)
-        : rot_n(rot_n), n(n), n_tok(n_tok), reuse(reuse), signs_node(signs_node), inplace(inplace) {}
+                        bool inplace = false, int silu = 0)
+        : rot_n(rot_n), n(n), n_tok(n_tok), reuse(reuse), signs_node(signs_node), inplace(inplace), silu(silu) {}
 
     // the whole graph at once, so that a backend that fuses the group runs it fused
     bool run_whole_graph() override { return true; }
@@ -6099,6 +6100,9 @@ struct test_hadamard_input : public test_case {
         }
         ggml_tensor * had = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rot_n, rot_n);
         ggml_set_name(had, "had");
+        if (silu > 0) {
+            x = silu == 3 ? ggml_relu(ctx, x) : ggml_silu(ctx, x);
+        }
         ggml_tensor * m   = inplace ? ggml_mul_inplace(ctx, x, signs) : ggml_mul(ctx, x, signs);
         ggml_tensor * rot = ggml_mul_mat(ctx, had, ggml_reshape_2d(ctx, m, rot_n, n * n_tok / rot_n));
         ggml_mul_mat_set_hint(rot, GGML_HINT_SRC0_IS_HADAMARD);
@@ -6106,8 +6110,8 @@ struct test_hadamard_input : public test_case {
         if (reuse) {
             out = ggml_add(ctx, out, m);
         }
-        if (inplace) {
-            // the input after the MUL wrote it
+        if (inplace || silu == 2) {
+            // the input of the MUL, with inplace after the MUL wrote it
             out = ggml_add(ctx, out, x);
         }
         ggml_set_name(out, "out");
@@ -13729,6 +13733,16 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_hadamard_input(128, 512, 3, true));         // the signed input read twice: no fusion
     test_cases.emplace_back(new test_hadamard_input(256, 1024, 3, false, true)); // the signs a node of the graph
     test_cases.emplace_back(new test_hadamard_input(128, 512, 3, false, false, true)); // the MUL in place: no fusion
+    test_cases.emplace_back(new test_hadamard_input(256, 256, 1, false, false, false, 1));
+    test_cases.emplace_back(new test_hadamard_input(1024, 2048, 3, false, false, false, 1));
+    test_cases.emplace_back(new test_hadamard_input(256, 512, 3, false, false, false, 2)); // the SILU read twice: fusion without it
+    test_cases.emplace_back(new test_hadamard_input(256, 512, 3, true, false, false, 1));
+    test_cases.emplace_back(new test_hadamard_input(256, 512, 3, false, false, false, 3)); // another function: fusion without it
+    // no tokens (a batch without outputs): every node of the group is empty
+    test_cases.emplace_back(new test_dsv4_hc_post(2560, 0, true, true));
+    test_cases.emplace_back(new test_qwen4_tier_glu(GGML_TYPE_T3_2, GGML_TYPE_P5_1, 16, 4, 64, 0, 2048, true));
+    test_cases.emplace_back(new test_hadamard_input(256, 1024, 0));
+    test_cases.emplace_back(new test_hadamard_input(256, 1024, 0, false, false, false, 1));
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_U27_1, 128, 32, false, true, 256));
     test_cases.emplace_back(new test_qwen4_gdn_out(GGML_TYPE_F32, 128, 32, false, true, 4096));
     test_cases.emplace_back(new test_qwen4_conv_step(4, 8192, true));
@@ -15691,6 +15705,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 2, 2, false, 33, n, 512));
         }
     }
+    // more than 256 columns an expert, for which a backend may take larger tiles
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_P5_1, GGML_TYPE_F32, 2, 2, false, 130, 300, 512));
 
     // as is a view whose experts are strided by more rows than it uses
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F32, GGML_TYPE_F32, 4, 2, false, 8,  1, 64, 64));
@@ -16218,6 +16234,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1027, n, 384, {1, 1}, {1, 1}));
         }
     }
+    // one column, rows whose chunks of 32 weights do not fill a subgroup: several rows share one (Vulkan), and the last one of each
+    // matrix of the batch is not full
+    for (ggml_type type_a : {GGML_TYPE_U27_1, GGML_TYPE_U81_1, GGML_TYPE_P5_1}) {
+        for (int64_t k : {384, 640}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1027, 1, k, {3, 1}, {1, 1}));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_T3_2, GGML_TYPE_F32, 1027, 1, 1536, {3, 1}, {1, 1}));
     // the two tensors of a split Qwen4 head (40,960 rows of U81_1, 207,360 of U27_1, K = 2048): one token, the few
     // tokens of a verify step, and batches
     for (int64_t n : {1, 2, 3, 4, 5, 8, 9, 16, 64}) {
@@ -16227,6 +16251,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat(GGML_TYPE_U27_2, GGML_TYPE_F32, 207360, n, 2048, {1, 1}, {1, 1}));
         }
     }
+    // more columns than the usual tile of a matrix shader has: few rows and long ones (a GPU with many cores splits such a product along K),
+    // rows of an odd number of blocks, and two matrices with two batches each
+    for (ggml_type type_a : {GGML_TYPE_U27_1, GGML_TYPE_U81_1, GGML_TYPE_P5_1, GGML_TYPE_T3_2}) {
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 260, 129, 4096, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_U27_1, GGML_TYPE_F32, 1027, 300, 384, {1, 1}, {1, 1}));
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_U27_1, GGML_TYPE_F32,  130, 200, 512, {2, 1}, {2, 1}));
     for (ggml_type type_a : {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K}) {
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 1027, 1, 2048, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 3,    1, 2048, {1, 1}, {1, 1}));

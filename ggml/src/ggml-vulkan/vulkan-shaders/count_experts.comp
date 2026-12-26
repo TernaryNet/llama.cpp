@@ -181,7 +181,8 @@ void main() {
         data_d[0] = total_tiles;
     }
 
-    if (skipped_rows != 0) {
+    // fork: with ne0_dst = 0 zero_skipped_slots.comp does it
+    if (skipped_rows != 0 && p.ne0_dst != 0) {
         zero_skipped_rows();
     }
 }

@@ -410,10 +410,11 @@ void main() {
     for (uint block = start_k; block < end_k; block += BK) {
 #ifdef MULMAT_QUANT
         if (mm_is_fork_type()) {
-            // an invocation unpacks whole chunks of 32 weights
-            [[unroll]] for (uint l = 0; l < BM; l += gl_WorkGroupSize.x) {
-                if (l + gl_LocalInvocationID.x < BM) {
-                    load_fork_to_shmem(pos_a, l + gl_LocalInvocationID.x);
+            // an invocation unpacks whole chunks of 32 weights, first those with the lowest weights of every row
+            [[unroll]] for (uint l = 0; l < BM * (BK / 32); l += gl_WorkGroupSize.x) {
+                const uint i = l + gl_LocalInvocationID.x;
+                if (i < BM * (BK / 32)) {
+                    load_fork_to_shmem(pos_a, i % BM, i / BM);
                 }
             }
         } else
