@@ -989,3 +989,178 @@ void dequantize_t3_1(device const block_t3_1 * xb, short il, thread type4x4 & re
 
     reg = (type4x4) reg_f;
 }
+
+// The packed ternary and five-level types below. A stored number b of K bits holds digits in base B = 3 or 5, the first the most
+// significant: digit j is ((b B^j mod 2^K) B) >> K, and the codes are c_j = digit j - (B - 1)/2.
+//
+// The matrix kernels need the 16 codes of a type4x4 one by one, and take them from that rule. A mat-vec does not need them: with
+// p_m = c_0 B^(m-1) + ... + c_(m-1), the first m codes as one number,
+//     sum_j c_j y_j = sum_(m = 1..n) p_m (y_(m-1) - B y_m),   y_n = 0,
+// where the brackets are the same for all rows of weights, and p_m is one rounding: the integer nearest to (b / 2^K - 1/2) B^m + 1/512,
+// for every b of up to 8 bits.
+
+static inline float4 fork_v(uchar4 b) { return float4(b)*(1.0f/256.0f) - 0.5f; }
+
+// the integer nearest to v pw + 1/512, for |v pw| < 511: the sum is exact, and an fp16 from 1024 to 2047 has no bits for a fraction, so that
+// the conversion rounds
+#define FORK_ROUND_FN(N) \
+static inline float##N fork_round(float##N v, float##N pw) { \
+    _Pragma("METAL fp math_mode(safe)") \
+    return float##N(half##N(fma(v, pw, float##N(1536.0f + 1.0f/512.0f))) - 1536.0h); \
+}
+FORK_ROUND_FN(2)
+FORK_ROUND_FN(4)
+#undef FORK_ROUND_FN
+
+// digit j of the four bytes whose b B^j mod 256 is m, and m for digit j + 1
+template <short B>
+static inline float4 fork_digit(thread ushort4 & m) {
+    const ushort4 p = m*ushort4(B);
+    m = p & ushort4(255);
+    return float4(p >> ushort4(8));
+}
+
+// bytes at any address
+static inline uchar4 fork_u8x4(device const uint8_t * p) { return uchar4(*(device const packed_uchar4 *) p); }
+static inline uchar2 fork_u8x2(device const uint8_t * p) { return uchar2(*(device const packed_uchar2 *) p); }
+
+// a chunk of 32 weights in base 3, as T3_1 has them: weight 4i + k (i = 0..4) is digit i of byte w[k]; 20 + k and 24 + k are digit k of
+// x[0] and x[1]; 28 and 29 digit 4 of x[0] and x[1]; 30 + k is digit j of a byte y[k], with s[k] = 3^j
+struct fork_base3 {
+    struct chunk {
+        uchar4 w;
+        uchar2 x;
+        uchar2 y;
+        float2 s;
+    };
+
+    // p_m of the chunk, one for each weight, and in p[8].xy the two before the weights 30 and 31
+    static void prefixes(thread const chunk & b, thread float4 * p) {
+        const float4 pw = float4(3.0f, 9.0f, 27.0f, 81.0f);
+        const float4 w  = fork_v(b.w);
+        const float4 v  = fork_v(uchar4(b.x, b.y));
+        const float2 h  = v.zw*b.s;
+        p[0]    = fork_round(w, float4(3.0f));
+        p[1]    = fork_round(w, float4(9.0f));
+        p[2]    = fork_round(w, float4(27.0f));
+        p[3]    = fork_round(w, float4(81.0f));
+        p[4]    = fork_round(w, float4(243.0f));
+        p[5]    = fork_round(float4(v.x), pw);
+        p[6]    = fork_round(float4(v.y), pw);
+        p[7]    = fork_round(float4(v.xy, h), float4(243.0f, 243.0f, 3.0f, 3.0f));
+        p[8]    = 0.0f;
+        p[8].xy = fork_round(h, float2(1.0f));
+    }
+
+    // the brackets for the 32 values y
+    static void inputs(thread const float4 * y, thread float4 * z) {
+        z[0]    = y[0] - 3.0f*y[1];
+        z[1]    = y[1] - 3.0f*y[2];
+        z[2]    = y[2] - 3.0f*y[3];
+        z[3]    = y[3] - 3.0f*y[4];
+        z[4]    = y[4];
+        z[5]    = y[5] - 3.0f*float4(y[5].yzw, y[7].x);
+        z[6]    = y[6] - 3.0f*float4(y[6].yzw, y[7].y);
+        z[7]    = y[7];
+        z[8]    = 0.0f;
+        z[8].xy = -3.0f*y[7].zw;
+    }
+
+    static float product(thread const float4 * p, thread const float4 * z) {
+        float4 s = p[0]*z[0];
+        FOR_UNROLL (short i = 1; i < 8; ++i) {
+            s += p[i]*z[i];
+        }
+        s.xy += p[8].xy*z[8].xy;
+        return s.x + s.y + s.z + s.w;
+    }
+
+    // the codes of the weights 16h .. 16h + 15
+    static void codes(thread const chunk & b, short h, thread float4 * q) {
+        const ushort4 w = ushort4(b.w);
+        if (h == 0) {
+            ushort4 m = w;
+            FOR_UNROLL (short i = 0; i < 4; ++i) {
+                q[i] = fork_digit<3>(m) - 1.0f;
+            }
+        } else {
+            const ushort4 pw = ushort4(1, 3, 9, 27);
+            ushort4 m0 = (w*ushort4(81)) & ushort4(255);
+            ushort4 m1 = (ushort4(b.x.x)*pw) & ushort4(255);
+            ushort4 m2 = (ushort4(b.x.y)*pw) & ushort4(255);
+            ushort4 m3 = (ushort4(uchar4(b.x, b.y))*ushort4(float4(81.0f, 81.0f, b.s))) & ushort4(255);
+            q[0] = fork_digit<3>(m0) - 1.0f;
+            q[1] = fork_digit<3>(m1) - 1.0f;
+            q[2] = fork_digit<3>(m2) - 1.0f;
+            q[3] = fork_digit<3>(m3) - 1.0f;
+        }
+    }
+};
+
+// a chunk of a 128-weight ternary part: its bytes w, its bytes x, and the four-trit byte it shares with its neighbour, which holds the
+// weights 30 and 31 as digits 0 and 1 of an even chunk (o = 0) and as digits 2 and 3 of an odd one
+static inline fork_base3::chunk fork_part(device const uint8_t * w, device const uint8_t * x, uint8_t qh, short o) {
+    fork_base3::chunk b;
+    b.w = fork_u8x4(w);
+    b.x = fork_u8x2(x);
+    b.y = uchar2(qh);
+    b.s = o == 0 ? float2(1.0f, 3.0f) : float2(9.0f, 27.0f);
+    return b;
+}
+
+// a chunk of 32 weights of a type Q: its codes are sums of Q::parts parts, each three times the next
+template <typename Q>
+static inline void fork_prefixes(device const typename Q::block * xb, short c, thread float4 * p) {
+    Q::layout::prefixes(Q::load(xb, c, 0), p);
+    FOR_UNROLL (short i = 1; i < Q::parts; ++i) {
+        float4 r[9];
+        Q::layout::prefixes(Q::load(xb, c, i), r);
+        FOR_UNROLL (short j = 0; j < 9; ++j) {
+            p[j] = 3.0f*p[j] + r[j];
+        }
+    }
+}
+
+template <typename Q, typename type4x4>
+static inline void fork_dequantize(device const typename Q::block * xb, short il, thread type4x4 & reg) {
+    // il counts groups of 16 weights
+    const short c = il/2;
+    const short h = il%2;
+
+    float4 q[4];
+    Q::layout::codes(Q::load(xb, c, 0), h, q);
+    FOR_UNROLL (short i = 1; i < Q::parts; ++i) {
+        float4 r[4];
+        Q::layout::codes(Q::load(xb, c, i), h, r);
+        FOR_UNROLL (short j = 0; j < 4; ++j) {
+            q[j] = 3.0f*q[j] + r[j];
+        }
+    }
+
+    const float d = Q::scale(xb, c);
+
+    float4x4 reg_f;
+    // the codes are exact, times d: one fp32 product, as the CPU's dequantize_row
+    FOR_UNROLL (short j = 0; j < 4; ++j) {
+        reg_f[j] = q[j]*d;
+    }
+
+    reg = (type4x4) reg_f;
+}
+
+struct fork_t3_4 {
+    typedef block_t3_4 block;
+    typedef fork_base3 layout;
+    enum { chunks = QK_T3_4/32, parts = 1 };
+    static float scale(device const block * xb, short c) { return t3_2_grid[xb->k[c/4]]; }
+    static fork_base3::chunk load(device const block * xb, short c, short) {
+        const short s = c/4;
+        const short e = c%4;
+        return fork_part(xb->qs[s] + 4*e, xb->qs[s] + 16 + 2*e, xb->qh[s][e/2], e%2);
+    }
+};
+
+template <typename type4x4>
+void dequantize_t3_4(device const block_t3_4 * xb, short il, thread type4x4 & reg) {
+    fork_dequantize<fork_t3_4>(xb, il, reg);
+}

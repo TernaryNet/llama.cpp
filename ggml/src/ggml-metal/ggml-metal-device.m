@@ -1562,7 +1562,6 @@ static bool ggml_metal_supports_mul_mat_op(
         op->src[0]->type == GGML_TYPE_TQ1_0 ||
         op->src[0]->type == GGML_TYPE_P5_0 ||
         op->src[0]->type == GGML_TYPE_T3_3 ||
-        op->src[0]->type == GGML_TYPE_T3_4 ||
         op->src[0]->type == GGML_TYPE_U9_2 ||
         op->src[0]->type == GGML_TYPE_T3_6 ||
         op->src[0]->type == GGML_TYPE_U9_3) {
@@ -2024,6 +2023,7 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                     case GGML_TYPE_P5_1:
                     case GGML_TYPE_U9_1:
                     case GGML_TYPE_T3_1:
+                    case GGML_TYPE_T3_4:
                     case GGML_TYPE_NVFP4:
                         switch (op->type) {
                             case GGML_TYPE_F32:
@@ -2043,7 +2043,6 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                    op->src[0]->type != GGML_TYPE_F8_E4M3 &&
                    op->src[0]->type != GGML_TYPE_P5_0 &&
                    op->src[0]->type != GGML_TYPE_T3_3 &&
-                   op->src[0]->type != GGML_TYPE_T3_4 &&
                    op->src[0]->type != GGML_TYPE_U9_2 &&
                    op->src[0]->type != GGML_TYPE_T3_6 &&
                    op->src[0]->type != GGML_TYPE_U9_3;
