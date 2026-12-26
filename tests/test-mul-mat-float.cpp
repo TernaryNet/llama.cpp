@@ -194,9 +194,8 @@ static std::vector<float> compute(ggml_context * ctx, ggml_tensor * out, int n_t
         GGML_ABORT("the graph did not compute");
     }
 
-    std::vector<float> r((size_t) ggml_nelements(out));
-    memcpy(r.data(), out->data, r.size()*sizeof(float));
-    return r;
+    const float * r = (const float *) out->data;
+    return std::vector<float>(r, r + ggml_nelements(out));
 }
 
 // w [K, M] times n columns of xv [K, MAX_COLS] from col0 on, n_threads threads; returns out [M, n]

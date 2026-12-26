@@ -4109,7 +4109,7 @@ static FORK_INLINE __m512i pair_bytes(__m512i f) {
     const __m512i s23 = _mm512_ternarylogic_epi32(_mm512_set1_epi32((int) 0xFF000000), _mm512_slli_epi32(f, 15), _mm512_slli_epi32(f, 10), 0xCA);
     return _mm512_ternarylogic_epi32(_mm512_set1_epi32((int) 0xFFFF0000), s23, s01, 0xCA);
 }
-// for decode_p5<PAIRS>
+// for decode_p5<SCALE, P5_PAIRS>
 static FORK_INLINE void store_pair_bytes(uint8_t * p, row_lanes f) {
     _mm512_storeu_si512(p, _mm512_and_si512(_mm512_slli_epi32(pair_bytes(f.v), 2), _mm512_set1_epi8(7 << 2)));
 }
