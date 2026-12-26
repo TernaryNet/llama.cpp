@@ -1120,6 +1120,18 @@ struct llm_graph_amax_src1 {
     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
 };
 
+// an experiment with two stacks of experts, whose maps lie in system memory with the experts: a prompt whose experts are computed on a
+// device then waits for the device before each lookup
+// LLAMA_MOE_MAPS=early: the experts of a layer are looked up together, before its first product
+// LLAMA_MOE_MAPS=twice: the maps lie with the other weights of the layer as well, and batches of 32 tokens or more use these
+enum llm_moe_maps {
+    LLM_MOE_MAPS_ONCE,
+    LLM_MOE_MAPS_EARLY,
+    LLM_MOE_MAPS_TWICE,
+};
+
+llm_moe_maps llm_get_moe_maps();
+
 struct llm_graph_context {
     const llama_model & model;
 
@@ -1186,6 +1198,12 @@ struct llm_graph_context {
         ggml_tensor       * mapped;
     };
     mutable std::vector<moe_tier_ids_entry> moe_tier_ids_cache;
+
+    // the routed ids mapped to the rows of a stack
+    ggml_tensor * build_tier_ids(
+             ggml_tensor * map,
+             ggml_tensor * ids,
+            ggml_tensor ** ids_flat) const;
 
     ggml_tensor * layer_inp_dev;
     ggml_tensor * layer_inp_src;

@@ -1504,7 +1504,7 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t);
 // - the split that uses the weight waits until it has been sent
 //
 // GGML_SCHED_AHEAD_MIB=N:   device memory for these weights, including the weight of the current split (default: 0, disabled)
-// GGML_SCHED_AHEAD_BATCH=N: smaller batches copy only the experts that they use, at the start of the split (default: 512)
+// GGML_SCHED_AHEAD_BATCH=N: smaller batches copy only the experts that they use, at the start of the split (default: 1024)
 struct ggml_backend_sched_ahead {
     struct weight {
         int    split; // the split that uses the weight
@@ -1516,7 +1516,7 @@ struct ggml_backend_sched_ahead {
     };
 
     size_t  max_size  = 0;
-    int64_t min_batch = 512;
+    int64_t min_batch = 1024;
 
     int                               backend_id = -1; // the backend that computes
     ggml_backend_t                    sender     = NULL;
@@ -1612,6 +1612,42 @@ static bool ggml_backend_sched_ahead_is_locked(ggml_backend_sched_t sched, const
         ahead->warned = true;
     }
     return false;
+}
+
+// results of the CPU are copied at the start of the first split of the device behind them, also the ones that only its later splits use:
+// each split with such a copy waits until the device has computed everything before it, and the copy competes with the weights on their way
+static void ggml_backend_sched_ahead_copy_together(ggml_backend_sched_t sched) {
+    const int backend_id = sched->ahead->backend_id;
+    std::unordered_map<const struct ggml_tensor *, int> computed; // result of the CPU -> its split
+    std::vector<int> behind(sched->n_splits, -1);                 // split of the CPU -> the first split of the device behind it
+    int n_behind = 0;
+    for (int i = 0; i < sched->n_splits; i++) {
+        struct ggml_backend_sched_split * split = &sched->splits[i];
+        if (split->backend_id != backend_id) {
+            for (int k = 0; k < split->graph.n_nodes; k++) {
+                computed[split->graph.nodes[k]] = i;
+            }
+            continue;
+        }
+        for (; n_behind < i; n_behind++) {
+            behind[n_behind] = i;
+        }
+        int n_inputs = 0;
+        for (int j = 0; j < split->n_inputs; j++) {
+            struct ggml_tensor * input = split->inputs[j];
+            const auto it = computed.find(input);
+            if (it == computed.end() || behind[it->second] == i || (input->flags & GGML_TENSOR_FLAG_INPUT)) {
+                split->inputs[n_inputs++] = input;
+                continue;
+            }
+            struct ggml_backend_sched_split * first = &sched->splits[behind[it->second]];
+            if (first->n_inputs == first->inputs_capacity) {
+                ggml_backend_sched_split_inputs_grow(first);
+            }
+            first->inputs[first->n_inputs++] = input;
+        }
+        split->n_inputs = n_inputs;
+    }
 }
 
 // find the weights that can be sent ahead, and the first split of each: as early as the memory allows
@@ -2167,6 +2203,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     }
 
     if (sched->ahead != NULL) {
+        ggml_backend_sched_ahead_copy_together(sched);
         ggml_backend_sched_ahead_plan(sched);
     }
 

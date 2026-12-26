@@ -1406,7 +1406,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         ggml_backend_buffer_type_t buft = nullptr;
 
         // check overrides
-        if (tensor_buft_overrides) {
+        if (tensor_buft_overrides && !(flags & TENSOR_NO_OVERRIDE)) {
             std::string tensor_name = tn.str();
             for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
                 std::regex pattern(overrides->pattern);

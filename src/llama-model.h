@@ -374,6 +374,7 @@ struct llama_layer {
     struct ggml_tensor * ffn_gu_map_hi     = nullptr;
     struct ggml_tensor * ffn_down_map_lo   = nullptr;
     struct ggml_tensor * ffn_down_map_hi   = nullptr;
+    struct ggml_tensor * ffn_maps_dev[4]   = {}; // an experiment (llm_moe_maps): gu_map_lo, gu_map_hi, down_map_lo, down_map_hi once more
     struct ggml_tensor * ffn_up_exps       = nullptr;
     struct ggml_tensor * ffn_gate_up_exps  = nullptr;
     struct ggml_tensor * ffn_gate_inp_b    = nullptr;

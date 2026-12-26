@@ -351,6 +351,15 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
             layer.ffn_down_map_lo  = create_tensor(tn(LLM_TENSOR_FFN_DOWN_MAP_LO,  "weight", il), { 1, n_expert }, flags);
             layer.ffn_down_map_hi  = create_tensor(tn(LLM_TENSOR_FFN_DOWN_MAP_HI,  "weight", il), { 1, n_expert }, flags);
         }
+        if (llm_get_moe_maps() == LLM_MOE_MAPS_TWICE) {
+            const llm_tensor maps[] = { LLM_TENSOR_FFN_GU_MAP_LO, LLM_TENSOR_FFN_GU_MAP_HI, LLM_TENSOR_FFN_DOWN_MAP_LO, LLM_TENSOR_FFN_DOWN_MAP_HI };
+            for (int i = 0; i < 4; ++i) {
+                if (i < 2 ? n_gu_hi : n_dn_hi) {
+                    layer.ffn_maps_dev[i] = create_tensor(tn(maps[i], "weight", il), { 1, n_expert },
+                            flags | TENSOR_DUPLICATED | llama_model_loader::TENSOR_NO_OVERRIDE);
+                }
+            }
+        }
 
         layer.ffn_gate_inp_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP_SHEXP, "weight", il), { n_embd }, flags);
         layer.ffn_gate_shexp     = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP,     "weight", il), { n_embd, n_ff_shexp }, flags);
@@ -1297,6 +1306,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
         moe_tier_lo[0] = ly.ffn_gate_exps; moe_tier_hi[0] = ly.ffn_gate_exps_hi; moe_tier_map_lo[0] = ly.ffn_gu_map_lo;   moe_tier_map_hi[0] = ly.ffn_gu_map_hi;
         moe_tier_lo[1] = ly.ffn_up_exps;   moe_tier_hi[1] = ly.ffn_up_exps_hi;   moe_tier_map_lo[1] = ly.ffn_gu_map_lo;   moe_tier_map_hi[1] = ly.ffn_gu_map_hi;
         moe_tier_lo[2] = ly.ffn_down_exps; moe_tier_hi[2] = ly.ffn_down_exps_hi; moe_tier_map_lo[2] = ly.ffn_down_map_lo; moe_tier_map_hi[2] = ly.ffn_down_map_hi;
+        // an experiment (llm_moe_maps): a device computes the experts of batches of this size, wherever they lie
+        for (int t = 0; t < 3 && cur->ne[1] >= 32; ++t) {
+            if (ly.ffn_maps_dev[t == 2 ? 2 : 0] != nullptr) {
+                moe_tier_map_lo[t] = ly.ffn_maps_dev[t == 2 ? 2 : 0];
+                moe_tier_map_hi[t] = ly.ffn_maps_dev[t == 2 ? 3 : 1];
+            }
+        }
     }
     // a shared expert that reads the input through the rotation of the routed experts' input: that one transform
     // ahead of the router, so that the router with the routed experts and the shared expert both start behind it

@@ -1993,6 +1993,36 @@ llm_graph_amax_src1 llm_graph_context::build_amax_src1_f16(
     return result;
 }
 
+llm_moe_maps llm_get_moe_maps() {
+    const char * LLAMA_MOE_MAPS = getenv("LLAMA_MOE_MAPS");
+    if (LLAMA_MOE_MAPS != nullptr && strcmp(LLAMA_MOE_MAPS, "early") == 0) {
+        return LLM_MOE_MAPS_EARLY;
+    }
+    if (LLAMA_MOE_MAPS != nullptr && strcmp(LLAMA_MOE_MAPS, "twice") == 0) {
+        return LLM_MOE_MAPS_TWICE;
+    }
+    return LLM_MOE_MAPS_ONCE;
+}
+
+ggml_tensor * llm_graph_context::build_tier_ids(ggml_tensor * map, ggml_tensor * ids, ggml_tensor ** ids_flat) const {
+    for (const auto & e : moe_tier_ids_cache) {
+        if (e.map == map && e.ids == ids) {
+            return e.mapped;
+        }
+    }
+    if (*ids_flat == nullptr) {
+        // the routed ids of one token are contiguous as they are: no copy
+        *ids_flat = ggml_reshape_1d(ctx0, ggml_is_contiguous(ids) ? ids : ggml_cont(ctx0, ids), ggml_nelements(ids));
+    }
+    ggml_tensor * m = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, map, *ids_flat), ids->ne[0], ids->ne[1]);
+    m = ggml_cast(ctx0, m, GGML_TYPE_I32);
+    // into the graph now: the ids of both stacks are then computed before either product, so a backend can
+    // run the two products as one (both id buffers are live when the first product starts)
+    ggml_build_forward_expand(gf, m);
+    moe_tier_ids_cache.push_back({map, ids, m});
+    return m;
+}
+
 ggml_tensor * llm_graph_context::build_lora_mm_id(
           ggml_tensor * w,   // ggml_tensor * as
           ggml_tensor * cur, // ggml_tensor * b
@@ -2011,34 +2041,14 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         }
         GGML_ASSERT(slots == nullptr && "tiered expert stacks and the MoE cache do not mix");
         GGML_ASSERT(w_s == nullptr && x_s == nullptr && loras->empty() && "tiered expert stacks: no scales, no LoRA");
-        const int64_t n_used = ids->ne[0];
-        const int64_t n_tok  = ids->ne[1];
         ggml_tensor * ids_flat = nullptr;
-        auto tier_ids = [&](ggml_tensor * map) {
-            for (const auto & e : moe_tier_ids_cache) {
-                if (e.map == map && e.ids == ids) {
-                    return e.mapped;
-                }
-            }
-            if (ids_flat == nullptr) {
-                // the routed ids of one token are contiguous as they are: no copy
-                ids_flat = ggml_reshape_1d(ctx0, ggml_is_contiguous(ids) ? ids : ggml_cont(ctx0, ids), ggml_nelements(ids));
-            }
-            ggml_tensor * m = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, map, ids_flat), n_used, n_tok);
-            m = ggml_cast(ctx0, m, GGML_TYPE_I32);
-            // into the graph now: the ids of both stacks are then computed before either product, so a backend can
-            // run the two products as one (both id buffers are live when the first product starts)
-            ggml_build_forward_expand(gf, m);
-            moe_tier_ids_cache.push_back({map, ids, m});
-            return m;
-        };
         // graph order of a tiered projection: the inputs of the two products, the ids of the two stacks, product,
         // product, sum, with nothing in between. A backend can then run the id lookups and the products as one.
         ggml_tensor * cur_hi = build_hadamard_input(moe_tier_hi[t], cur);
         ggml_build_forward_expand(gf, cur_mm);
         ggml_build_forward_expand(gf, cur_hi);
-        ggml_tensor * ids_lo = tier_ids(moe_tier_map_lo[t]);
-        ggml_tensor * ids_hi = tier_ids(moe_tier_map_hi[t]);
+        ggml_tensor * ids_lo = build_tier_ids(moe_tier_map_lo[t], ids, &ids_flat);
+        ggml_tensor * ids_hi = build_tier_ids(moe_tier_map_hi[t], ids, &ids_flat);
         ggml_tensor * sum = ggml_add(ctx0,
                 ggml_mul_mat_id(ctx0, w, cur_mm, ids_lo),
                 ggml_mul_mat_id(ctx0, moe_tier_hi[t], cur_hi, ids_hi));
@@ -2653,6 +2663,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
+
+    if (llm_get_moe_maps() == LLM_MOE_MAPS_EARLY) {
+        ggml_tensor * ids_flat = nullptr;
+        for (int t = 0; t < 3; ++t) {
+            for (ggml_tensor * map : { moe_tier_map_lo[t], moe_tier_map_hi[t] }) {
+                if (map != nullptr) {
+                    ggml_tensor * m = build_tier_ids(map, selected_experts, &ids_flat);
+                    if (map->buffer != nullptr && ggml_backend_buffer_is_host(map->buffer)) {
+                        // else the scheduler lets a device compute the last one, in front of a product that it offloads
+                        ggml_backend_sched_set_tensor_backend(sched, m, backend_cpu);
+                    }
+                }
+            }
+        }
+    }
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
