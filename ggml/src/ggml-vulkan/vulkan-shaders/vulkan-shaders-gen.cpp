@@ -46,7 +46,7 @@ std::string output_dir = "/tmp";
 std::string target_hpp = "";
 std::string target_cpp = "";
 
-const std::vector<std::string> type_names = {
+std::vector<std::string> type_names = {
     "f32",
     "f16",
     "q1_0",
@@ -76,10 +76,25 @@ const std::vector<std::string> type_names = {
     "tq2_0",
     "bf16",
     "f8_e4m3",
+};
+
+// fork: the block types of fork_types.glsl; main() adds them to type_names
+const std::vector<std::string> fork_type_names = {
+    "p5_0",
+    "t3_1",
     "p5_1",
+    "u9_1",
     "u27_1",
     "t3_2",
     "u81_1",
+    "t3_3",
+    "t3_4",
+    "u9_2",
+    "t3_6",
+    "u9_3",
+    "p5_2",
+    "p5_4",
+    "t3_7",
 };
 
 enum MatMulIdType {
@@ -253,7 +268,7 @@ bool is_iq_quant(const std::string& type_name) {
 
 // fork: the block types of fork_types.glsl
 bool is_fork_quant(const std::string& type_name) {
-    return type_name == "p5_1" || type_name == "u27_1" || type_name == "t3_2" || type_name == "u81_1";
+    return std::find(fork_type_names.begin(), fork_type_names.end(), type_name) != fork_type_names.end();
 }
 
 bool is_lut_quant(const std::string& type_name) {
@@ -393,6 +408,13 @@ void string_to_spv_func(std::string name, std::string in_path, std::string out_p
 
     for (const auto& define : defines) {
         cmd.push_back("-D" + define.first + "=" + define.second);
+    }
+    // fork: the name of the type for fork_types.glsl
+    for (const auto& tname : fork_type_names) {
+        if (defines.count("DATA_A_" + to_uppercase(tname))) {
+            cmd.push_back("-DFORK_TYPE=" + to_uppercase(tname));
+            cmd.push_back("-DFORK_BLOCK=block_" + tname);
+        }
     }
 
     std::string command;
@@ -1492,6 +1514,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    type_names.insert(type_names.end(), fork_type_names.begin(), fork_type_names.end());
     process_shaders();
 
     if (compile_failed) {

@@ -54,8 +54,9 @@ layout (constant_id = 11) const uint ALIGNED = 0;
 #ifdef MULMAT_QUANT
 
 // fork: the types of fork_types.glsl
+#define FORK_IS_A(TYPE, NAME, ID, ALIGN) || MmTypeA == ID
 bool mm_is_fork_type() {
-    return MmTypeA == GGML_TYPE_P5_1 || MmTypeA == GGML_TYPE_U27_1 || MmTypeA == GGML_TYPE_T3_2 || MmTypeA == GGML_TYPE_U81_1;
+    return false FOR_EACH_FORK_TYPE(FORK_IS_A);
 }
 
 uint mm_load_vec_a() {
@@ -112,10 +113,9 @@ layout (binding = 0) readonly buffer BUF_Q5_K     { block_q5_K data[];     } a_q
 layout (binding = 0) readonly buffer BUF_Q6_K     { block_q6_K data[];     } a_q6_k;
 layout (binding = 0) readonly buffer BUF_TQ1_0    { block_tq1_0 data[];    } a_tq1_0;
 layout (binding = 0) readonly buffer BUF_TQ2_0    { block_tq2_0 data[];    } a_tq2_0;
-layout (binding = 0) readonly buffer BUF_P5_1     { block_p5_1 data[];     } a_p5_1;
-layout (binding = 0) readonly buffer BUF_U27_1    { block_u27_1 data[];    } a_u27_1;
-layout (binding = 0) readonly buffer BUF_T3_2     { block_t3_2 data[];     } a_t3_2;
-layout (binding = 0) readonly buffer BUF_U81_1    { block_u81_1 data[];    } a_u81_1;
+// fork: the types of fork_types.glsl
+#define FORK_BUF(TYPE, NAME, ID, ALIGN) layout (binding = 0) readonly buffer BUF_##TYPE { block_##NAME data[]; } a_##NAME;
+FOR_EACH_FORK_TYPE(FORK_BUF)
 // Packed16 aliases
 layout (binding = 0) readonly buffer BUF_Q4_0_P16   { block_q4_0_packed16 data[];   } a_q4_0_p16;
 layout (binding = 0) readonly buffer BUF_Q5_0_P16   { block_q5_0_packed16 data[];   } a_q5_0_p16;

@@ -276,9 +276,9 @@ f16vec4 dequantFuncTQ1_0_v(const in decodeBufTQ1_0 bl, const in uint blockCoords
 
 // fork: the block types of fork_types.glsl
 #if defined(MULMAT_QUANT)
-#define FORK_DECODE(TYPE, BLOCK) \
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer decodeBuf##TYPE { \
-   readonly BLOCK block; \
+#define FORK_DECODE(TYPE, NAME, ID, ALIGN) \
+layout(buffer_reference, std430, buffer_reference_align = ALIGN) buffer decodeBuf##TYPE { \
+   readonly block_##NAME block; \
 }; \
 f16vec4 dequantFunc##TYPE##_v(const in decodeBuf##TYPE bl, const in uint blockCoords[2], const in uint coordInBlock[2]) \
 { \
@@ -289,10 +289,7 @@ float16_t dequantFunc##TYPE(const in decodeBuf##TYPE bl, const in uint blockCoor
 { \
     return dequantFunc##TYPE##_v(bl, blockCoords, coordInBlock)[coordInBlock[1] & 3u]; \
 }
-FORK_DECODE(P5_1,  block_p5_1)
-FORK_DECODE(U27_1, block_u27_1)
-FORK_DECODE(T3_2,  block_t3_2)
-FORK_DECODE(U81_1, block_u81_1)
+FOR_EACH_FORK_TYPE(FORK_DECODE)
 #endif
 
 layout(buffer_reference, std430, buffer_reference_align = 2) buffer decodeBufTQ2_0 {

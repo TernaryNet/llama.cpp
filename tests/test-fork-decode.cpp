@@ -1,11 +1,12 @@
 // fork: the weights that every backend reads out of this fork's block types, against the scalar decoder (to_float).
 //
-// Each byte of a block takes all 256 values at every position. GET_ROWS must return the decoder's floats exactly (T3_2: a
-// backend may compute the scale, a power of two, where the decoder has a table). The
-// products with the identity (one column, eight columns, all columns at once) may round: a backend may hold a weight in
-// half precision or quantize the columns to 8 bits. Their bound is far below the step between two codes of any type, so
-// that a wrong digit, lane, byte or scale cannot pass. The weights are in the device's default buffer type and in each of
-// its extra ones (repack), which may refuse GET_ROWS.
+// Each byte of a block takes all 256 values at every position. GET_ROWS must return the decoder's floats exactly (where the
+// scale is a code, a backend may compute it, a power of two, and the decoder has a table). The products with the identity (one
+// column, eight columns, all columns at once) may round: a backend may hold a weight in half precision or quantize the columns
+// to 8 bits. Their bound is far below the step between two codes of any type, so that a wrong digit, lane, byte or scale cannot
+// pass. Half of the rows have scales that are not a number, or other digits, and are not compared: a product that reads beyond
+// the end of its row shows. The weights are in the device's default buffer type and in each of its extra ones (repack), which may
+// refuse GET_ROWS.
 
 #include "ggml.h"
 #include "ggml-alloc.h"
@@ -23,11 +24,13 @@ struct fork_type {
     ggml_type           type;
     std::vector<size_t> half_scales; // byte offsets of the half-precision scales in a block (empty: the scale is a code)
     float               rows_bound = 0.0f; // relative error of GET_ROWS
+    int64_t             blocks     = 2;    // in a row
 };
 
 // one line a type
 static const fork_type fork_types[] = {
-    { GGML_TYPE_P5_0,  { 0 }    },
+    // an odd number of its blocks of 64 weights: a backend may take 128 at a time
+    { GGML_TYPE_P5_0,  { 0 }, 0.0f, 3 },
     { GGML_TYPE_T3_1,  { 0 }    },
     { GGML_TYPE_P5_1,  { 38 }   },
     { GGML_TYPE_U9_1,  { 0 }    },
@@ -36,29 +39,42 @@ static const fork_type fork_types[] = {
     { GGML_TYPE_U81_1, { 0 }    },
     { GGML_TYPE_T3_3,  { 0, 2 } },
     { GGML_TYPE_U27_2, { 80 }   },
+    { GGML_TYPE_T3_4,  {}, 4e-6f },
+    { GGML_TYPE_U9_2,  {}, 4e-6f },
+    { GGML_TYPE_T3_6,  {}, 4e-6f, 3 },
+    { GGML_TYPE_U9_3,  {}, 4e-6f, 3 },
+    { GGML_TYPE_P5_2,  { 38, 40 } },
+    { GGML_TYPE_P5_4,  { 0, 2, 4, 6, 8, 10, 12, 14, 16, 18 } },
+    { GGML_TYPE_T3_7,  { 0, 2, 4, 6, 8, 10, 12, 14, 16, 18 } },
 };
 
-static const int64_t N_ROWS         = 256;
-static const int64_t BLOCKS_PER_ROW = 2;
-static const float   PRODUCT_BOUND  = 1.0f/1024; // relative: half precision rounds by 1/2048
+static const int64_t N_ROWS        = 512;
+static const float   PRODUCT_BOUND = 1.0f/1024; // relative: half precision rounds by 1/2048
 
-// 2 * 256 blocks: byte p of block b is b + 37 p, so that every position holds every value; then the scales
+// half of the rows, never two next to each other, among them the first and the last one
+static bool is_compared(int64_t row) {
+    return (row + row/(N_ROWS/2)) % 2 == 0;
+}
+
+// Byte p of block b of the compared rows is b + 37 p, so that every position holds every value; then the scales. The other rows
+// hold other digits, and scales that are not a number.
 static std::vector<uint8_t> make_blocks(const fork_type & ft) {
     // all normal in half precision, also times the largest code: 1, -1, 0.5, 0.1, 2^-14, 12, 0, -0.33
     static const uint16_t scales[] = { 0x3C00, 0xBC00, 0x3800, 0x2E66, 0x0400, 0x4A00, 0x0000, 0xB548 };
 
-    const size_t  size = ggml_type_size(ft.type);
-    const int64_t n    = N_ROWS*BLOCKS_PER_ROW;
-    std::vector<uint8_t> data(n*size);
-    for (int64_t b = 0; b < n; b++) {
-        uint8_t * block = data.data() + b*size;
+    const size_t size = ggml_type_size(ft.type);
+    std::vector<uint8_t> data(N_ROWS*ft.blocks*size);
+    for (int64_t i = 0; i < N_ROWS*ft.blocks; i++) {
+        const int64_t row   = i/ft.blocks;
+        const int64_t b     = row/2*ft.blocks + i%ft.blocks;
+        uint8_t     * block = data.data() + i*size;
         for (size_t p = 0; p < size; p++) {
-            block[p] = (uint8_t) (b + 37*p);
+            block[p] = (uint8_t) (b + 37*p + (is_compared(row) ? 0 : 128));
         }
         for (size_t s = 0; s < ft.half_scales.size(); s++) {
-            // another scale in each of a block's halves; the step over b is odd, so that each value meets several scales; not 0 in the
-            // last block, so that a shader that stops too early shows
-            const uint16_t h = scales[(1 + b/256 + 3*b + 5*s) % 8];
+            // another scale in each of a block's halves, and the ninth is not the first again; the step over b is odd, so that each
+            // value meets several scales; not 0 in the last block, so that a copy of the weights that ends too early shows
+            const uint16_t h = is_compared(row) ? scales[(1 + b/256 + 3*b + 5*s + s/8) % 8] : 0x7E00;
             memcpy(block + ft.half_scales[s], &h, sizeof(h));
         }
     }
@@ -98,7 +114,7 @@ static std::vector<ggml_backend_buffer_type_t> weight_bufts(ggml_backend_dev_t d
 // n_cols == 0: GET_ROWS of all rows; else the products with the identity, n_cols columns a product
 static result run(ggml_backend_t backend, ggml_backend_buffer_type_t weight_buft, const fork_type & ft, const std::vector<uint8_t> & data,
                   const std::vector<float> & want, int64_t n_cols) {
-    const int64_t n_embd  = BLOCKS_PER_ROW*ggml_blck_size(ft.type);
+    const int64_t n_embd  = ft.blocks*ggml_blck_size(ft.type);
     const int64_t n_nodes = n_cols == 0 ? 1 : n_embd/n_cols;
 
     ggml_init_params params_w = { ggml_tensor_overhead(), nullptr, true };
@@ -155,14 +171,16 @@ static result run(ggml_backend_t backend, ggml_backend_buffer_type_t weight_buft
         ggml_backend_tensor_get(out[i], got.data(), 0, ggml_nbytes(out[i]));
         if (n_cols == 0) {
             for (int64_t r = 0; r < N_ROWS; r++) {
-                for (int64_t k = 0; k < n_embd; k++) {
+                for (int64_t k = 0; k < n_embd && is_compared(N_ROWS - 1 - r); k++) {
                     compare(res, got[r*n_embd + k], want[(N_ROWS - 1 - r)*n_embd + k], ft.rows_bound);
                 }
             }
         } else {
             for (int64_t c = 0; c < n_cols; c++) {
                 for (int64_t r = 0; r < N_ROWS; r++) {
-                    compare(res, got[c*N_ROWS + r], want[r*n_embd + i*n_cols + c], PRODUCT_BOUND);
+                    if (is_compared(r)) {
+                        compare(res, got[c*N_ROWS + r], want[r*n_embd + i*n_cols + c], PRODUCT_BOUND);
+                    }
                 }
             }
         }
@@ -193,7 +211,7 @@ int main(int argc, char ** argv) {
                 continue;
             }
             const std::vector<uint8_t> data = make_blocks(ft);
-            const int64_t n_embd = BLOCKS_PER_ROW*ggml_blck_size(ft.type);
+            const int64_t n_embd = ft.blocks*ggml_blck_size(ft.type);
             std::vector<float> want(N_ROWS*n_embd);
             ggml_get_type_traits(ft.type)->to_float(data.data(), want.data(), N_ROWS*n_embd);
 
@@ -205,7 +223,7 @@ int main(int argc, char ** argv) {
                     const result res = run(backend.get(), buft, ft, data, want, n_cols);
                     if (res.supported) {
                         printf("%s (%zu of %zu values wrong, largest relative error %.2e)\n", res.wrong ? "FAIL" : "OK",
-                               res.wrong, want.size(), res.max_error);
+                               res.wrong, want.size()/2, res.max_error);
                     } else {
                         printf("not supported\n");
                     }

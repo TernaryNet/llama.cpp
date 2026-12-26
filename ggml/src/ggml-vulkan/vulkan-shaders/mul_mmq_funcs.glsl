@@ -203,7 +203,11 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 
 #if defined(FORK_CODES)
 // fork: chunk ib of 32 weights
-void chunk_a_to_shmem(const uint buf_ib, const uint ib) {
+void chunk_a_to_shmem(const uint buf_ib, const uint ib, const bool is_in_bounds) {
+    if (!is_in_bounds) {
+        buf_a[buf_ib].dm = FLOAT_TYPE(0.0f);
+        return;
+    }
     const uint c = ib % (QUANT_K / 32);
     int32_t q[8];
     FORK_UNPACK(data_a[ib / (QUANT_K / 32)], c, q)
