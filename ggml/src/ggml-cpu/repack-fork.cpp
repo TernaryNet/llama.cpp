@@ -40,7 +40,8 @@
 // times d[1] (the order of the x86 vec_dot).
 // aarch64 with SME (Apple M4, Arm C1): from SME_MIN columns, one thread takes groups through the SME unit's fp32 outer
 // products (group_dot_sme: the group decoded to a panel of floats, the columns packed to blocks of 16 floats) while
-// the others take groups in the NEON digit form, from a shared counter. The SME sums are the same terms in fp32.
+// the others take groups in the NEON digit form, from a shared counter. The SME sums are the same terms in fp32. Only a
+// thread alone does so for now: see sme_takes.
 
 #define GGML_COMMON_DECL_CPP
 #include "ggml-common.h"
@@ -3168,6 +3169,12 @@ static bool sme_ok() {
     static const bool ok = sme_vector_words() == 16;
     return ok;
 }
+// one thread alone takes the SME path. Several leave it: the share above is from before the digit form's present tiles, so the first
+// thread is the last to finish. Measured on an Apple M4 with these kernels and later ones, a prompt of 512 tokens with a model whose
+// experts get about 16 columns each: 129 tokens a second with 4 threads and the SME path, 146 without; 105 and 175 with 10
+static bool sme_takes(int nth) {
+    return nth == 1 && sme_ok();
+}
 
 // weight t of a chunk in the digit form's order (lane t of act_vecs's y0, y1) as 4 column floats a vector, 4 columns
 // at a time: A[(b*K + t)*16 + j % 16] for the columns of block b; columns nc .. of the last block are zero. Columns
@@ -5606,6 +5613,7 @@ class tensor_traits : public expert_traits {
             case GGML_OP_MUL_MAT:
                 size = act;
 #if defined(GGML_FORK_REPACK_SME)
+                // (whatever the plan's threads: the product may get fewer of them)
                 if (WITH_SME && src1->ne[1] >= SME_MIN && sme_ok()) {
                     size += sme_cols_floats(src1->ne[1], src1->ne[0])*src1->ne[2]*src1->ne[3]*sizeof(float) + 64;
                 }
@@ -5791,7 +5799,7 @@ class tensor_traits : public expert_traits {
         act_chunk * act = convert_src1(params, src1, [](int64_t) { return true; });
 #if defined(GGML_FORK_REPACK_SME)
         if constexpr (WITH_SME) {
-            if (ne11 >= SME_MIN && sme_ok()) {
+            if (ne11 >= SME_MIN && sme_takes(params->nth)) {
                 forward_mul_mat_sme(params, op, act);
                 return;
             }
@@ -5942,7 +5950,7 @@ class tensor_traits : public expert_traits {
                 small.push_back((int32_t) e);
             }
         }
-        if (WITH_SME && !big.empty() && sme_ok()) {
+        if (WITH_SME && !big.empty() && sme_takes(params->nth)) {
             const int     nth   = params->nth;
             const int64_t nbig  = (int64_t) big.size()*ngroup;
             const int64_t nt    = nbig + (int64_t) small.size()*ngroup;
@@ -6874,8 +6882,8 @@ static bool row_fits(ggml_type type, int64_t K) {
 }
 
 // the bytes of 128 weights of a row whose repack makes it longer: a U27_1 in U27_2's groups (instead of 80), a U81_1 as bytes on Arm
-// (instead of 108), a P5_4 and a T3_7 as
-// P5_2 and T3_3 (instead of 41.6 and 29.6), a Q5_0 and a Q8_0 whose rows are filled up. 0: the other types
+// (instead of 108), a P5_4 and a T3_7 as P5_2 and T3_3 (instead of 41.6 and 29.6), a Q5_0 and a Q8_0 whose rows are filled up. 0: the
+// other types
 static size_t grown_bytes(ggml_type type) {
 #if defined(GGML_FORK_REPACK_NEON)
     if (type == GGML_TYPE_U81_1) {
