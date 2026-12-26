@@ -1,5 +1,5 @@
 // tile.cpp: cycles a chunk of the AVX2 tile of 4 columns, all data in L1: the kernel as it is, and by hand
-#include SRC
+#include "repack-fork.cpp"
 #include <chrono>
 #include <cstdio>
 using namespace ggml::cpu::repack_fork;

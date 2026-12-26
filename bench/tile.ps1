@@ -17,10 +17,11 @@ $libs = (Get-ChildItem lib -Recurse -Include 'ggml-cpu.lib', 'ggml-base.lib', 'g
 $d = '-DNDEBUG', '-DGGML_USE_CPU_REPACK', '-D_CRT_SECURE_NO_WARNINGS'
 foreach ($t in 'src', 'each', 'more') {
     $i = "-I$t/ggml/src", "-I$t/ggml/src/ggml-cpu", "-I$t/ggml/include"
-    $f = "$PWD/$t/ggml/src/ggml-cpu/repack-fork.cpp" -replace '\\', '/'
-    clang++ -O3 -std=c++17 -mavx2 -mfma -mf16c -mbmi2 -D_DLL -D_MT -Xclang --dependent-lib=msvcrt @d "-DSRC=\`"$f\`"" @i kit/bench/tile.cpp -o "clang_$t.exe" @libs -ladvapi32 2> "clang_$t.txt"
+    # (beside the kernels, which it includes)
+    Copy-Item kit/bench/tile.cpp "$t/ggml/src/ggml-cpu/tile.cpp"
+    clang++ -O3 -std=c++17 -mavx2 -mfma -mf16c -mbmi2 -D_DLL -D_MT -Xclang --dependent-lib=msvcrt @d @i "$t/ggml/src/ggml-cpu/tile.cpp" -o "clang_$t.exe" @libs -ladvapi32 2> "clang_$t.txt"
     if ($LASTEXITCODE -ne 0) { Write-Output "!! clang $t"; Get-Content "clang_$t.txt" | Select-Object -First 8 }
-    cl /nologo /O2 /Ob2 /std:c++17 /EHsc /MD /arch:AVX2 @d "/DSRC=\`"$f\`"" @i kit/bench/tile.cpp "/Fe:msvc_$t.exe" @libs advapi32.lib > "msvc_$t.txt" 2>&1
+    cl /nologo /O2 /Ob2 /std:c++17 /EHsc /MD /arch:AVX2 @d @i "$t/ggml/src/ggml-cpu/tile.cpp" "/Fe:msvc_$t.exe" @libs advapi32.lib > "msvc_$t.txt" 2>&1
     if ($LASTEXITCODE -ne 0) { Write-Output "!! msvc $t"; Get-Content "msvc_$t.txt" | Select-Object -First 8 }
 }
 foreach ($r in 1, 2) { foreach ($c in 'clang', 'msvc') { foreach ($t in 'src', 'each', 'more') { if (Test-Path "${c}_$t.exe") { & "./${c}_$t.exe" | ForEach-Object { "$c $t $r  $_" } } } } }
