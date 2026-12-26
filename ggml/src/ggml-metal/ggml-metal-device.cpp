@@ -1178,7 +1178,7 @@ static void ggml_metal_fork_mv_shape(int64_t ne00, int64_t n_rows, int & nr0, in
 
     ntx = (int) std::min<int64_t>(32, nb32 & -nb32);
 
-    const int nrl = ntx < 32 ? 2 : n_rows <= 512 ? 1 : n_rows <= 1024 ? 2 : 4;
+    const int nrl = ntx < 32 ? 1 : n_rows <= 512 ? 1 : n_rows <= 1024 ? 2 : 4;
 
     nr0 = nrl*32/ntx;
 }
