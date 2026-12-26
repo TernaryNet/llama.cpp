@@ -8033,7 +8033,7 @@ struct test_mul_mat_id_folded : public test_case {
         const float scale = 1.0f / sqrtf((float) blk);
         for (int64_t r = 0; r < blk; r++) {
             for (int64_t i = 0; i < blk; i++) {
-                h[r * blk + i] = __builtin_popcountll(r & i) % 2 == 0 ? scale : -scale;
+                h[r * blk + i] = std::bitset<64>(r & i).count() % 2 == 0 ? scale : -scale;
             }
         }
         ggml_backend_tensor_set(ggml_get_tensor(ctx, "had"), h.data(), 0, h.size() * sizeof(float));
