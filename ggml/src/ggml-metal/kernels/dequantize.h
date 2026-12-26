@@ -997,7 +997,7 @@ void dequantize_t3_1(device const block_t3_1 * xb, short il, thread type4x4 & re
 // p_m = c_0 B^(m-1) + ... + c_(m-1), the first m codes as one number,
 //     sum_j c_j y_j = sum_(m = 1..n) p_m (y_(m-1) - B y_m),   y_n = 0,
 // where the brackets are the same for all rows of weights, and p_m is one rounding: the integer nearest to (b / 2^K - 1/2) B^m + 1/512,
-// for every b of up to 8 bits.
+// for every b of up to 8 bits. As the codes are centred, |p_m| is at most 121, and fp32 sums keep more than enough digits.
 
 static inline float4 fork_v(uchar4 b) { return float4(b)*(1.0f/256.0f) - 0.5f; }
 
@@ -1098,6 +1098,17 @@ struct fork_base3 {
     }
 };
 
+// a chunk of a 128-weight ternary part: its bytes w, its bytes x, and the four-trit byte it shares with its neighbour, which holds the
+// weights 30 and 31 as digits 0 and 1 of an even chunk (o = 0) and as digits 2 and 3 of an odd one
+static inline fork_base3::chunk fork_part(device const uint8_t * w, device const uint8_t * x, uint8_t qh, short o) {
+    fork_base3::chunk b;
+    b.w = fork_u8x4(w);
+    b.x = fork_u8x2(x);
+    b.y = uchar2(qh);
+    b.s = o == 0 ? float2(1.0f, 3.0f) : float2(9.0f, 27.0f);
+    return b;
+}
+
 // the first 24 weights of a chunk in base 5 as P5_1 has them: weight 4i + k is digit i of byte a[k] (i = 0..2), digit i - 3 of b[k]
 // (i = 3..5), bit 0 of the bytes apart
 struct fork_base5_ab {
@@ -1146,6 +1157,48 @@ struct fork_base5_ab {
     }
 };
 
+// P5_1's chunk: the weights 24 + k and 28 + k are the two digits of the five-bit number t[k]
+struct fork_base5 {
+    struct chunk {
+        uchar4  a;
+        uchar4  b;
+        ushort4 t;
+    };
+
+    static void prefixes(thread const chunk & b, thread float4 * p) {
+        fork_base5_ab::prefixes(b.a, b.b, p);
+        const float4 vt = float4(b.t)*(1.0f/32.0f) - 0.5f;
+        p[6] = fork_round(vt, float4(5.0f));
+        p[7] = fork_round(vt, float4(25.0f));
+        p[8] = 0.0f;
+    }
+
+    static void inputs(thread const float4 * y, thread float4 * z) {
+        fork_base5_ab::inputs(y, z);
+        z[6] = y[6] - 5.0f*y[7];
+        z[7] = y[7];
+        z[8] = 0.0f;
+    }
+
+    static float product(thread const float4 * p, thread const float4 * z) {
+        return fork_base5_ab::product(p, z);
+    }
+};
+
+// P5_1's code bytes: a and b are the chunk's bytes 0..3 and 4..7, and the pair t[k] is bit 0 of byte k, bit 0 of byte 4 + k, and the bits
+// 12c + 3k .. 12c + 3k + 2 of the 48-bit field in qs[32..37] (lowest first)
+static inline fork_base5::chunk fork_p5_1_chunk(device const uint8_t * qs, short c) {
+    fork_base5::chunk b;
+    b.a = fork_u8x4(qs + 8*c);
+    b.b = fork_u8x4(qs + 8*c + 4);
+    const short  o  = 12*c;
+    const uchar2 h  = fork_u8x2(qs + 32 + o/8);
+    const uint   hw = ((uint) h.x | ((uint) h.y << 8)) >> (o%8);
+    // three bits at 3k, moved to the bits 2..4
+    b.t = (ushort4(hw << 2, hw >> 1, hw >> 4, hw >> 7) & ushort4(28)) | ushort4(b.a & uchar4(1)) | (ushort4(b.b & uchar4(1)) << 1);
+    return b;
+}
+
 // a chunk of 32 weights of a type Q: its codes are sums of Q::parts parts, each three times the next
 template <typename Q>
 static inline void fork_prefixes(device const typename Q::block * xb, short c, thread float4 * p) {
@@ -1185,6 +1238,73 @@ static inline void fork_dequantize(device const typename Q::block * xb, short il
 
     reg = (type4x4) reg_f;
 }
+
+// the six types that the matrix kernels read with decoders of their own (dequantize_t3_1 and the like)
+struct fork_t3_1 {
+    typedef block_t3_1 block;
+    typedef fork_base3 layout;
+    enum { chunks = QK_T3_1/32, parts = 1 };
+    static float scale(device const block * xb, short) { return xb->d; }
+    static fork_base3::chunk load(device const block * xb, short c, short) {
+        return fork_part(xb->qs + 4*c, xb->qs + 16 + 2*c, xb->qh[c/2], c%2);
+    }
+};
+
+struct fork_t3_2 {
+    typedef block_t3_2 block;
+    typedef fork_base3 layout;
+    enum { chunks = QK_T3_2/32, parts = 1 };
+    static float scale(device const block * xb, short c) { return t3_2_grid[xb->k[c/4]]; }
+    static fork_base3::chunk load(device const block * xb, short c, short) {
+        const short s = c/4;
+        const short e = c%4;
+        return fork_part(xb->qs[s] + 4*e, xb->qs[s] + 16 + 2*e, xb->qh[s][e/2], e%2);
+    }
+};
+
+struct fork_p5_1 {
+    typedef block_p5_1 block;
+    typedef fork_base5 layout;
+    enum { chunks = QK_P5_1/32, parts = 1 };
+    static float scale(device const block * xb, short) { return xb->d; }
+    static fork_base5::chunk load(device const block * xb, short c, short) { return fork_p5_1_chunk(xb->qs, c); }
+};
+
+struct fork_u9_1 {
+    typedef block_u9_1 block;
+    typedef fork_base3 layout;
+    enum { chunks = QK_U9_1/32, parts = 2 };
+    static float scale(device const block * xb, short) { return xb->d; }
+    static fork_base3::chunk load(device const block * xb, short c, short part) {
+        return part == 0 ? fork_part(xb->qsa + 4*c, xb->qsa + 16 + 2*c, xb->qha[c/2], c%2) :
+                           fork_part(xb->qsb + 4*c, xb->qsb + 16 + 2*c, xb->qhb[c/2], c%2);
+    }
+};
+
+struct fork_u27_1 {
+    typedef block_u27_1 block;
+    typedef fork_base3 layout;
+    enum { chunks = QK_U27_1/32, parts = 3 };
+    static float scale(device const block * xb, short) { return xb->d; }
+    static fork_base3::chunk load(device const block * xb, short c, short part) {
+        return part == 0 ? fork_part(xb->qsa + 4*c, xb->qsa + 16 + 2*c, xb->qha[c/2], c%2) :
+               part == 1 ? fork_part(xb->qsb + 4*c, xb->qsb + 16 + 2*c, xb->qhb[c/2], c%2) :
+                           fork_part(xb->qsc + 4*c, xb->qsc + 16 + 2*c, xb->qhc[c/2], c%2);
+    }
+};
+
+struct fork_u81_1 {
+    typedef block_u81_1 block;
+    typedef fork_base3 layout;
+    enum { chunks = QK_U81_1/32, parts = 4 };
+    static float scale(device const block * xb, short) { return xb->d; }
+    static fork_base3::chunk load(device const block * xb, short c, short part) {
+        return part == 0 ? fork_part(xb->qsa + 4*c, xb->qsa + 16 + 2*c, xb->qha[c/2], c%2) :
+               part == 1 ? fork_part(xb->qsb + 4*c, xb->qsb + 16 + 2*c, xb->qhb[c/2], c%2) :
+               part == 2 ? fork_part(xb->qsc + 4*c, xb->qsc + 16 + 2*c, xb->qhc[c/2], c%2) :
+                           fork_part(xb->qse + 4*c, xb->qse + 16 + 2*c, xb->qhe[c/2], c%2);
+    }
+};
 
 constexpr constant static float fork_pow3[5] = { 1.0f, 3.0f, 9.0f, 27.0f, 81.0f };
 
