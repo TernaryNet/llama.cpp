@@ -5,10 +5,10 @@
 
 // GGML internal header
 
-// fork: CPU_REPACK for T3_2, T3_3, U27_1, U81_1, U27_2 and P5_1, for Q5_0 and, on x86 with vpdpbusd, for Q8_0 (16-row groups;
-// AVX-512 BW + VNNI, AVX2 + FMA + F16C, or aarch64 with dotprod builds). The traits of a tensor of one of these types that the
-// layout fits (ne[0] % 128 == 0, or a Q5_0 or Q8_0 that grows by at most a quarter when its rows are filled up to that;
-// ne[1] % 16 == 0, a view only with the weight's row stride, from a group of 16 rows), or nullptr.
+// fork: CPU_REPACK for T3_1, T3_2, T3_3, U9_1, U27_1, U81_1, U27_2 and P5_1, for Q5_0 and, on x86 with vpdpbusd, for Q8_0
+// (16-row groups; AVX-512 BW + VNNI, AVX2 + FMA + F16C, or aarch64 with dotprod builds). The traits of a tensor of one of these
+// types that the layout fits (ne[0] % 128 == 0, or a Q5_0 or Q8_0 that grows by at most a quarter when its rows are filled up to
+// that; ne[1] % 16 == 0, a view only with the weight's row stride, from a group of 16 rows), or nullptr.
 const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_tensor * cur);
 
 // fork: the bytes a tensor needs in CPU_REPACK: ggml_nbytes, except a U27_1 that the layout fits (in two dimensions, or

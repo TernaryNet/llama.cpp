@@ -1,8 +1,8 @@
-// fork: CPU_REPACK for the base-3 types T3_2, T3_3, U27_1 and U81_1, the five-level P5_1 and the 5-bit U27_2.
+// fork: CPU_REPACK for the base-3 types T3_1, T3_2, T3_3, U9_1, U27_1 and U81_1, the five-level P5_1 and the 5-bit U27_2.
 //
 // Layout. Rows are taken 16 at a time. A 16-row group holds, for each 128-weight sub-block of its rows in order, the
-// 16 rows' scales (T3_2: the grid codes k, 16 bytes; U27_1, U81_1: the fp16 d, 32 bytes; T3_3: the fp16 d[0] of the 16
-// rows, then their d[1], 64 bytes), then each base-3 part of the sub-block (T3: one; U27_1: a, b, c; U81_1: a, b, c, e;
+// 16 rows' scales (T3_2: the grid codes k, 16 bytes; T3_1, U9_1, U27_1, U81_1: the fp16 d, 32 bytes; T3_3: the fp16 d[0] of the
+// 16 rows, then their d[1], 64 bytes), then each base-3 part of the sub-block (T3: one; U9_1: a, b; U27_1: a, b, c; U81_1: a, b, c, e;
 // U81_1's sub-block ends with 32 zero bytes, its rows' pad) as 416 bytes:
 //   qh   32 bytes  row r at 2r: the part's eight qh trits, re-encoded chunk-major as two 4-trit bytes; digit c of the
 //                  first byte is weight 32c + 30, of the second weight 32c + 31
@@ -310,6 +310,20 @@ static void get_sub(ggml_type type, const uint8_t * row, int64_t s, sub_src & o)
             const uint8_t * blk = row + s*sizeof(block_p5_1);
             o.scale = blk + offsetof(block_p5_1, d);
             o.qs[0] = blk + offsetof(block_p5_1, qs);
+        } break;
+        case GGML_TYPE_T3_1: {
+            const uint8_t * blk = row + s*sizeof(block_t3_1);
+            o.scale = blk + offsetof(block_t3_1, d);
+            o.qh[0] = blk + offsetof(block_t3_1, qh);
+            o.qs[0] = blk + offsetof(block_t3_1, qs);
+        } break;
+        case GGML_TYPE_U9_1: {
+            const uint8_t * blk = row + s*sizeof(block_u9_1);
+            o.scale = blk + offsetof(block_u9_1, d);
+            o.qh[0] = blk + offsetof(block_u9_1, qha);
+            o.qs[0] = blk + offsetof(block_u9_1, qsa);
+            o.qh[1] = blk + offsetof(block_u9_1, qhb);
+            o.qs[1] = blk + offsetof(block_u9_1, qsb);
         } break;
         case GGML_TYPE_T3_3: {
             const uint8_t * blk = row + s*sizeof(block_t3_3);
@@ -3930,6 +3944,39 @@ template <> struct plain_rows<GGML_TYPE_T3_2> {
     }
 };
 
+template <> struct plain_rows<GGML_TYPE_T3_1> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 1;
+    static constexpr size_t BYTES = sizeof(block_t3_1);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        row_lanes v[8];
+        rows_dwords(p, rsz, v);           // d, qh | qs[0 .. 11]
+        rows_dwords(p + 12, rsz, v + 4);  // qs[8 .. 23]
+        store_low_words(sb, v[0]);
+        store_high_words(sb + 2*ROWS, qh_chunks(v[0]));
+        const row_lanes qs[6] = { v[1], v[2], v[3], v[5], v[6], v[7] };
+        store_part_qs(sb + 2*ROWS, qs);
+    }
+};
+
+template <> struct plain_rows<GGML_TYPE_U9_1> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 1;
+    static constexpr size_t BYTES = sizeof(block_u9_1);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        row_lanes v[16];
+        rows_dwords_n<12>(p, rsz, v);
+        rows_dwords(p + BYTES - 16, rsz, v + 12);  // the last: qsb[22, 23], qhb
+        uint8_t * pd = sb + 2*ROWS;
+        store_low_words(sb, v[0]);
+        store_high_words(pd,              qh_chunks(v[0]));
+        store_high_words(pd + PART_BYTES, qh_chunks(v[15]));
+        store_part_qs(pd, v + 1);
+        const row_lanes qs[6] = { v[7], v[8], v[9], v[10], v[11], shift_in<16>(v[14], v[15]) };
+        store_part_qs(pd + PART_BYTES, qs);
+    }
+};
+
 template <> struct plain_rows<GGML_TYPE_T3_3> {
     static constexpr bool   HAS   = true;
     static constexpr int    SUBS  = 1;
@@ -4088,6 +4135,42 @@ template <> struct plain_rows<GGML_TYPE_T3_2> {
         for (int s = 0; s < 4; s++) {
             pack_qs(p + offsetof(block_t3_2, qs) + 24*s, rsz, sb + s*SB + ROWS);
         }
+    }
+};
+
+template <> struct plain_rows<GGML_TYPE_T3_1> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 1;
+    static constexpr size_t BYTES = sizeof(block_t3_1);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        unrolled<2>([&](auto half) FORK_INLINE {
+            constexpr int h = decltype(half)::value;
+            uint8x16_t v[4];
+            rows_halves(p + 8*h*rsz, rsz, v);  // d, qh
+            vst1q_u8(sb + 16*h,          v[0]);
+            vst1q_u8(sb + 16*h + 2*ROWS, v[1]);
+        });
+        pack_qs(p + offsetof(block_t3_1, qs), rsz, sb + 2*ROWS);
+    }
+};
+
+template <> struct plain_rows<GGML_TYPE_U9_1> {
+    static constexpr bool   HAS   = true;
+    static constexpr int    SUBS  = 1;
+    static constexpr size_t BYTES = sizeof(block_u9_1);
+    static FORK_INLINE void pack(const uint8_t * p, size_t rsz, uint8_t * sb) {
+        uint8_t * pd = sb + 2*ROWS;
+        unrolled<2>([&](auto half) FORK_INLINE {
+            constexpr int h = decltype(half)::value;
+            uint8x16_t v[4], w[4];
+            rows_halves(p + 8*h*rsz,             rsz, v);  // d, qha
+            rows_halves(p + 8*h*rsz + BYTES - 8, rsz, w);  // the last: qhb
+            vst1q_u8(sb + 16*h, v[0]);
+            vst1q_u8(pd + 16*h, v[1]);
+            vst1q_u8(pd + 16*h + PART_BYTES, w[3]);
+        });
+        pack_qs(p + offsetof(block_u9_1, qsa), rsz, pd);
+        pack_qs(p + offsetof(block_u9_1, qsb), rsz, pd + PART_BYTES);
     }
 };
 
@@ -4365,6 +4448,7 @@ static bool pack_group(const type_desc & td, const uint8_t * row0, size_t rsz, i
         return true;
     }
     return pack(std::integral_constant<ggml_type, GGML_TYPE_T3_2>(), 1) || pack(std::integral_constant<ggml_type, GGML_TYPE_T3_3>(), 1) ||
+           pack(std::integral_constant<ggml_type, GGML_TYPE_T3_1>(), 1) || pack(std::integral_constant<ggml_type, GGML_TYPE_U9_1>(), 2) ||
            pack(std::integral_constant<ggml_type, GGML_TYPE_U27_1>(), 3) || pack(std::integral_constant<ggml_type, GGML_TYPE_U81_1>(), 4) ||
            pack(std::integral_constant<ggml_type, GGML_TYPE_P5_1>(), P5);
 }
@@ -6007,8 +6091,10 @@ int expert_traits::fused_compute(ggml_compute_params * params, const struct ggml
 // the types this repack takes
 static bool fork_repack_type(ggml_type type) {
     switch (type) {
+        case GGML_TYPE_T3_1:
         case GGML_TYPE_T3_2:
         case GGML_TYPE_T3_3:
+        case GGML_TYPE_U9_1:
         case GGML_TYPE_U27_1:
         case GGML_TYPE_U81_1:
         case GGML_TYPE_U27_2:
@@ -6104,8 +6190,10 @@ static ggml::cpu::tensor_traits * plain_product(const struct ggml_tensor * op) {
     };
 #define FORK_PLAIN(type, nparts, scale) case type: return traits(std::integral_constant<ggml_type, type>(), std::integral_constant<int, nparts>(), std::integral_constant<int, scale>())
     switch (w->type) {
+        FORK_PLAIN(GGML_TYPE_T3_1,  1,  SC_F16);
         FORK_PLAIN(GGML_TYPE_T3_2,  1,  SC_GRID);
         FORK_PLAIN(GGML_TYPE_T3_3,  1,  SC_F16X2);
+        FORK_PLAIN(GGML_TYPE_U9_1,  2,  SC_F16);
         FORK_PLAIN(GGML_TYPE_U27_1, 3,  SC_F16);
         FORK_PLAIN(GGML_TYPE_U81_1, 4,  SC_F16);
         FORK_PLAIN(GGML_TYPE_P5_1,  P5, SC_F16);
@@ -6156,8 +6244,10 @@ bool ggml_repack_fork_mul_mat_stack(const struct ggml_tensor * op) {
 
 const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_tensor * cur) {
     using namespace ggml::cpu::repack_fork;
+    static const tensor_traits<1, SC_F16>   t3_1(GGML_TYPE_T3_1);
     static const tensor_traits<1, SC_GRID>  t3_2(GGML_TYPE_T3_2);
     static const tensor_traits<1, SC_F16X2> t3_3(GGML_TYPE_T3_3);
+    static const tensor_traits<2, SC_F16>   u9_1(GGML_TYPE_U9_1);
     static const tensor_traits<3, SC_F16>   u27_1(GGML_TYPE_U27_1);
     static const tensor_traits<4, SC_F16>   u81_1(GGML_TYPE_U81_1);
     static const tensor_traits<U5, SC_F16>  u27_2(GGML_TYPE_U27_2);
@@ -6203,8 +6293,10 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
         return nullptr;
     }
     switch (cur->type) {
+        case GGML_TYPE_T3_1:  return &t3_1;
         case GGML_TYPE_T3_2:  return &t3_2;
         case GGML_TYPE_T3_3:  return &t3_3;
+        case GGML_TYPE_U9_1:  return &u9_1;
         case GGML_TYPE_U27_1:
             if (grown) {
                 return &u27_1_u5;
