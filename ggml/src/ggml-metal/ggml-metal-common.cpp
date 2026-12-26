@@ -5,6 +5,7 @@
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
+#include <cstdlib>
 #include <vector>
 
 // must stay in sync with the kernel_fwht_<type>_<N> templates in misc.metal. Widths up to
@@ -145,7 +146,11 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
         case GGML_TYPE_P5_4:
         case GGML_TYPE_T3_7:
         case GGML_TYPE_P5_1:
-            return 9;
+            {
+                // for measurements
+                static const char * rows_min = getenv("GGML_METAL_FORK_MMA_MIN");
+                return rows_min ? atoi(rows_min) : 9;
+            }
         case GGML_TYPE_TQ2_0:
             return 5;
         case GGML_TYPE_BF16:
