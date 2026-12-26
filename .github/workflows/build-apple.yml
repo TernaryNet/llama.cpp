@@ -11,7 +11,16 @@ on:
         default: '["metal-nine-types","metal-nine-types-2"]'
       forms:
         description: 'forms of the kernels'
-        default: '00 10 20 30 01 11 21 02 12 22'
+        default: 'new'
+      tests:
+        description: 'yes: the decoders and the products against the CPU'
+        default: 'yes'
+      speed_forms:
+        description: 'forms whose speed is measured beside "own"; empty: none'
+        default: ''
+      speed_cases:
+        description: 'pattern of the speed cases'
+        default: 'type_a=(t3_2|p5_1|u27_1|u81_1|p5_4|t3_7|q4_0),.*,m=16384,n=(1|2|3|4|5|6|8|9|16|32|512),k='
 
 permissions:
   contents: read
@@ -43,6 +52,7 @@ jobs:
 
       # the source is compiled at run time, anew for each form
       - name: Decoders in every form
+        if: inputs.tests == 'yes'
         continue-on-error: true
         env:
           FORK_ONLY: test
@@ -71,6 +81,7 @@ jobs:
           exit $code
 
       - name: Products in every form
+        if: inputs.tests == 'yes'
         continue-on-error: true
         env:
           FORK_ONLY: test
@@ -78,6 +89,19 @@ jobs:
         run: |
           code=0; scripts/fork-metal-check.sh || code=$?
           mkdir -p results/products && mv results-metal/* results/products/
+          exit $code
+
+      # a virtual GPU on a real M1: its times say something about the forms against each other, not about a Mac
+      - name: Speed
+        if: inputs.speed_forms != ''
+        continue-on-error: true
+        env:
+          FORK_ONLY: speed
+          FORK_FORMS: ${{ inputs.speed_forms }}
+          FORK_SPEED_P: ${{ inputs.speed_cases }}
+        run: |
+          code=0; scripts/fork-metal-check.sh || code=$?
+          mkdir -p results/speed && mv results-metal/* results/speed/
           exit $code
 
       - name: Results
