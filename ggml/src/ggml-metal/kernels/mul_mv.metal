@@ -3891,21 +3891,12 @@ void kernel_mul_mv_fork_f32_impl(
 
     for (int ib32 = ix; ib32 < nb32; ib32 += ntx) {
         float4 z[9*nr1];
-        float  zs[nr1];
         FOR_UNROLL (short j = 0; j < nr1; ++j) {
             float4 y[8];
             FOR_UNROLL (short i = 0; i < 8; ++i) {
                 y[i] = y4[j*y4d + i];
             }
             Q::layout::inputs(y, z + 9*j);
-
-            float4 s = 0.0f;
-            if (FORK_BIAS != 0.0f) {
-                FOR_UNROLL (short i = 0; i < 9; ++i) {
-                    s += z[9*j + i];
-                }
-            }
-            zs[j] = fork_bias<Q>()*(s.x + s.y + s.z + s.w);
         }
 
         const int   ib = ib32/Q::chunks;
@@ -3922,7 +3913,7 @@ void kernel_mul_mv_fork_f32_impl(
             const float d = Q::scale(xb, c);
 
             FOR_UNROLL (short j = 0; j < nr1; ++j) {
-                sumf[nr1*row + j] += d*(Q::layout::product(p, z + 9*j) - zs[j]);
+                sumf[nr1*row + j] += d*Q::layout::product(p, z + 9*j);
             }
 
             b += args.nb01;

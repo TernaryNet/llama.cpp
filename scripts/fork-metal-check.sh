@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
-# fork: tests this fork's weight types on a Mac's GPU against the CPU and measures the forms of their kernels.
+# fork: tests this fork's weight types on a Mac's GPU against the CPU and measures them.
 #
 #   git clone --depth 1 -b <this branch> https://github.com/TernaryNet/llama.cpp && llama.cpp/scripts/fork-metal-check.sh
 #
 # cmake has to be there. Everything it writes is in build-metal/ and results-metal/ of the clone; results-metal/summary.txt has a line for
 # each step. The last line of the output starts with "metal: done".
 #
-#   FORK_MODEL=<gguf>   also measures llama-bench with the kernels as they were and in the forms of FORK_FORMS
-#   FORK_FORMS="00 10 20 30 11 21 12"   the forms: the way of rounding, the way of loading (see kernels/dequantize.h)
-#   FORK_TYPES, FORK_ONLY=build|test|speed|model
+#   FORK_MODEL=<gguf>   also measures llama-bench with the kernels as they were (own) and with those of FORK_FORMS
+#   FORK_FORMS="new"    own: as they are; new: the older types with the kernels of the newer ones (GGML_METAL_FORK_ALL). More switches after
+#                       a plus sign: "own+NR1=1 new+NR1=1+MMA_MIN=4" sets GGML_METAL_FORK_NR1 and GGML_METAL_FORK_MMA_MIN too
+#   FORK_TYPES, FORK_ONLY=build|test|speed|model, FORK_SPEED_P=<pattern of the speed cases>
 # macOS has bash 3.2 and no timeout.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-FORMS=${FORK_FORMS:-00 10 20 30 11 21 12}
+FORMS=${FORK_FORMS:-new}
 ONLY=${FORK_ONLY:-build test speed model}
 DEVICE=${FORK_DEVICE:-MTL0}
 OUT=$PWD/results-metal
@@ -37,6 +38,13 @@ step() {
         "$(grep -aE 'tests passed|error:|Assert' "$OUT/$name.txt" | tail -1 | cut -c1-120)" | tee -a "$OUT/summary.txt"
     return $code
 }
+# the environment of a form
+form_env() {
+    local part
+    for part in $(echo "$1" | tr '+' ' '); do
+        case $part in own) ;; new) echo GGML_METAL_FORK_ALL=1 ;; *) echo "GGML_METAL_FORK_$part" ;; esac
+    done
+}
 has() { case " $ONLY " in *" $1 "*) return 0 ;; esac; return 1; }
 
 echo "commit $(git rev-parse --short HEAD), $(sysctl -n machdep.cpu.brand_string), macOS $(sw_vers -productVersion), $(date)" | tee -a "$OUT/summary.txt"
@@ -47,9 +55,9 @@ if has build; then
 fi
 
 if has test; then
-    # every form: all products, rows and copies of the types. A type that the GPU declines is "not supported", not a failure: counted
+    # all products, rows and copies of the types. A type that the GPU declines is "not supported", not a failure: counted
     for f in $FORMS; do
-        step "test.$f" 3600 env GGML_METAL_FORK_ROUND=${f:0:1} GGML_METAL_FORK_LOAD=${f:1:1} GGML_METAL_FORK_ALL=1 \
+        step "test.$f" 3600 env $(form_env "$f") \
             "$BIN/test-backend-ops" test -b "$DEVICE" -o MUL_MAT,MUL_MAT_ID,GET_ROWS,CPY -p "type(_a|_src)?=($TYPES)[,)]?"
         for t in $(echo "$TYPES" | tr '|' ' '); do
             printf '  %s %-6s OK %5d  FAIL %3d  not supported %4d\n' "$f" "$t" \
@@ -66,15 +74,11 @@ fi
 
 if has speed; then
     # twice, the second time in the other order
-    order="own $FORMS"
+    order="own $(echo " $FORMS " | sed 's/ own / /')"
     for r in 1 2; do
         for f in $order; do
-            if [ "$f" = own ]; then
-                step "speed.own.$r" 3600 env FORK_METAL_SPEED=1 "$BIN/test-backend-ops" perf -b "$DEVICE" -o MUL_MAT,MUL_MAT_ID
-            else
-                step "speed.$f.$r" 3600 env FORK_METAL_SPEED=1 GGML_METAL_FORK_ROUND=${f:0:1} GGML_METAL_FORK_LOAD=${f:1:1} GGML_METAL_FORK_ALL=1 \
-                    "$BIN/test-backend-ops" perf -b "$DEVICE" -o MUL_MAT,MUL_MAT_ID
-            fi
+            step "speed.$f.$r" 3600 env FORK_METAL_SPEED=1 $(form_env "$f") \
+                "$BIN/test-backend-ops" perf -b "$DEVICE" -o MUL_MAT,MUL_MAT_ID ${FORK_SPEED_P:+-p "$FORK_SPEED_P"}
         done
         order=$(for f in $order; do echo "$f"; done | tail -r | tr '\n' ' ')
     done
@@ -83,10 +87,8 @@ fi
 
 if has model && [ -n "${FORK_MODEL:-}" ]; then
     for r in 1 2 3; do
-        for f in own $FORMS; do
-            if [ "$f" = own ]; then set -- env; else
-                set -- env GGML_METAL_FORK_ROUND=${f:0:1} GGML_METAL_FORK_LOAD=${f:1:1} GGML_METAL_FORK_ALL=1; fi
-            step "model.$f.$r" 3600 "$@" "$BIN/llama-bench" -m "$FORK_MODEL" -ngl 99 -p 512 -n 64 -r 3 ${FORK_BENCH:-}
+        for f in own $(echo " $FORMS " | sed 's/ own / /'); do
+            step "model.$f.$r" 3600 env $(form_env "$f") "$BIN/llama-bench" -m "$FORK_MODEL" -ngl 99 -p 512 -n 64 -r 3 ${FORK_BENCH:-}
             grep -aE 'pp512|tg64' "$OUT/model.$f.$r.txt" | sed "s/^/  $f /" | tee -a "$OUT/summary.txt"
         done
     done
