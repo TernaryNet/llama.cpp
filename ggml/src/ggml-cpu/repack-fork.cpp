@@ -69,6 +69,13 @@
 #define GGML_FORK_REPACK 1
 #define GGML_FORK_REPACK_AVX2 1
 #include <immintrin.h>
+#elif (defined(__x86_64__) || defined(_M_X64)) && (defined(__SSE4_1__) || defined(__AVX__) || defined(GGML_SSE42))
+// the AVX2 section with two vectors of 128 bits in place of each of 256 (GGML_SSE42: CMake's word for SSE4.2, which Microsoft's
+// compiler does not define itself)
+#define GGML_FORK_REPACK 1
+#define GGML_FORK_REPACK_AVX2 1
+#define GGML_FORK_REPACK_SSE 1
+#include "repack-fork-sse.h"
 #elif defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
 // NEON with sdot
 #define GGML_FORK_REPACK 1
@@ -595,7 +602,9 @@ struct next_rows {
 
 // the compiler must have v in a register here: it neither loads it again at each use nor reorders a chain of additions
 // that passes through it. (clang does not define __GNUC__ in a build for Windows with Microsoft's headers)
-#if defined(__GNUC__) || defined(__clang__)
+#if defined(GGML_FORK_REPACK_SSE)
+#define FORK_IN_REG(v) fork256_in_reg(v)
+#elif defined(__GNUC__) || defined(__clang__)
 #define FORK_IN_REG(v) __asm__("" : "+v"(v))
 #elif defined(_MSC_VER)
 // Microsoft's compiler has no such means
@@ -1325,9 +1334,9 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
 #define FORK_TILE_FN  static inline FORK_INLINE
 #define FORK_NEON_ASM 1
 #elif defined(_MSC_VER)
-// Microsoft's compiler has neither
+// Microsoft's compiler has no such assembly
 #define FORK_INLINE
-#define FORK_NOINLINE
+#define FORK_NOINLINE __declspec(noinline)
 #define FORK_TILE_FN  static inline
 #define FORK_NEON_ASM 0
 #else
