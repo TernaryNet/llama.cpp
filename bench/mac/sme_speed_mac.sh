@@ -21,7 +21,7 @@
 #   A. one thread: weight types by numbers of columns       B. all fast cores, and all cores: products, experts, layers
 #   C. dot product against matrix multiply                  D. float weights with and without the BF16 dot product
 #   E. single operations, queue against base                F. 1 thread to all of them
-#   G. T-Qwen4: a prompt of 512 tokens and 32 generated ones (NAMES_G: other names)
+#   G. T-Qwen4: a prompt of 512 tokens and 32 generated ones (NAMES_G: other names; ROUNDS_G; TAG=<commit>: a build of an older release, name "tag")
 #   H. sme2: from how many columns on, and with which share, the unit pays (NAMES_H)
 #   I. tiles: the same for the older form (NAMES_I)
 set -u
@@ -67,6 +67,7 @@ tree() {
     [ -z "${3:-}" ] || git -C "$W/$1" apply "$HERE/$3" 2>> "$R" || { bad "$3 does not apply"; exit 1; }
 }
 if has A || has B || has C || has D || has E || has F || has G; then tree base $QWEN4; tree queue $QUEUE; fi
+if has G && [ -n "${TAG:-}" ]; then tree tag "$TAG"; fi
 tree sme2 $SME2 sme_env.patch
 if has I; then tree tiles $TILES sme_env_tiles.patch; fi
 mkdir -p "$W/bench"; cp "$HERE/products.cpp" "$W/bench/"
@@ -111,7 +112,7 @@ fi
 # shellcheck disable=SC2086
 if has T; then build tests sme2 sme2 $MINE; fi
 # shellcheck disable=SC2086
-if has G && [ -n "$MODEL" ] && [ -z "$FAKE_BENCH" ]; then build model base_m2 base $M2; build model queue queue $MINE; build model sme2 sme2 $MINE; fi
+if has G && [ -n "$MODEL" ] && [ -z "$FAKE_BENCH" ]; then build model base_m2 base $M2; build model queue queue $MINE; build model sme2 sme2 $MINE; [ -z "${TAG:-}" ] || build model tag tag $MINE; fi
 
 # <name>: its build and what the environment says
 pick() {
@@ -280,7 +281,7 @@ step_G() {
     [ -n "$MODEL" ] || { log ""; log "no MODEL: step G left out"; return; }
     log ""; log "== G. T-Qwen4, repacked: tokens a second"
     local names=${NAMES_G:-"neon base_m2 queue sme2"} r x rounds=3
-    [ "$QUICK" = 1 ] && rounds=1
+    rounds=${ROUNDS_G:-$rounds}; [ "$QUICK" = 1 ] && rounds=1
     : > "$OUT/logs/G.txt"
     for r in $(seq 0 $((rounds - 1))); do for x in $(order "$r" $names); do
         pick "$x"
