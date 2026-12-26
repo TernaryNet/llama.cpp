@@ -11,7 +11,7 @@ The switches of ggml/src/ggml-cpu/experts-tier.h against each other, each set of
                0:0 is all the memory there is, with all experts in it
   --answers N  questions of a run (default 4); the first two fill the memory and do not count for the mean
   --sets       only these, in this order; the same one twice shows how far two equal runs differ. The ones for long prompts on
-               the graphics card have to be named: mapped, direct, device, guess, ram. So has question
+               the graphics card have to be named: mapped, direct, device, guess, ram. So have question and four
 
 Results: WORK/out_page/experts_tier.jsonl, the server's logs beside it, and a table at the end. A run with 32 GB takes about five
 minutes with T-DeepSeek-V4.1-Flash. Python's standard library only."""
@@ -44,6 +44,8 @@ SETS = {
     "again": (0, 0, 0, 8, 0, 0, 0, 0),
 }
 DEFAULT = ",".join(SETS)
+# "pack" with half as many threads that read: enough for a drive of 3 GB/s, and they take less of a small processor's time
+SETS["four"] = (1, 1, 1, 4, 1, 0, 1, 0)
 # "pack", and the experts of a question's last tokens stay for the answer: 2 % slower where it was measured
 SETS["question"] = (1, 1, 1, 8, 1, 16, 1, 0)
 # "pack", and the graphics card computes the parts of a prompt with 1500 tokens and more; their experts come from the drive

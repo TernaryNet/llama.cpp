@@ -94,5 +94,5 @@ computes are not kept by the experiment. A Mac with 24 GB:
 cmake -S trial -B trial/build -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=OFF
 cmake --build trial/build -j --target llama-server test-experts-tier && trial/build/bin/test-experts-tier
 SPEED_TESTS=tests/scripts/speed-tests python3 trial/scripts/experts-tier/compare.py trial/scripts/experts-tier/drive_mac.py WORK deepseek \
-  "./build/bin/llama-server -m T-DeepSeek-V4.1-Flash-1214-00001-of-00005.gguf ... --no-host" 0:12000 --sets mapped,pack
+  "./build/bin/llama-server -m T-DeepSeek-V4.1-Flash-1214-00001-of-00005.gguf ... --no-host" 0:12000 --sets mapped,pack,four
 ```
