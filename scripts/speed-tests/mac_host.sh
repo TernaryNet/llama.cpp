@@ -1,5 +1,5 @@
 #!/bin/bash
-# mac_host.sh WORK: the calculator's part of one day on a rented Mac (Apple silicon, 32 GB). For each model: build its
+# mac_host.sh WORK: the calculator's part of one day on a rented Mac (Apple silicon, 24 or 32 GB). For each model: build its
 # release with Metal, fetch the file, run its corners, then a real chat with and without the draft model. Goes on after a
 # failure; the same line again goes on where it stopped. No administrator rights. Everything it fetches is public.
 # Written for the bash 3.2 that macOS brings.
