@@ -1,109 +1,91 @@
 name: CI (apple)
 
+# scratch branch, by hand only: the kernels of the fork's packed types on a hosted Mac. Its virtual GPU declines matrix products, so
+# the decoders are tested as they are (GET_ROWS, CPY) and the products only with the two features switched on by a patch of the clone.
+
 on:
-  workflow_dispatch: # allows manual triggering
-  push:
-    branches:
-      - master
-    paths: [
-      '.github/workflows/build-apple.yml',
-      '**/CMakeLists.txt',
-      '**/.cmake',
-      '**/*.h',
-      '**/*.hpp',
-      '**/*.c',
-      '**/*.cpp',
-      '**/*.swift',
-      '**/*.m',
-      '**/*.metal'
-    ]
+  workflow_dispatch:
+    inputs:
+      branches:
+        description: 'JSON list of branches with scripts/fork-metal-check.sh'
+        default: '["metal-nine-types","metal-nine-types-2"]'
+      forms:
+        description: 'forms of the kernels'
+        default: '00 10 20 30 01 11 21 02 12 22'
 
-  pull_request:
-    types: [opened, synchronize, reopened]
-    paths: [
-      '.github/workflows/build-apple.yml',
-      'ggml/src/ggml-metal/**',
-      'ggml/src/ggml-rpc/**'
-    ]
-
-cache-mode: none
 permissions:
   contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref && github.ref || github.run_id }}
-  cancel-in-progress: true
 
 env:
   GGML_NLOOP: 3
   GGML_N_THREADS: 1
-  GGML_SCHED_DEBUG_REALLOC: 1
-  LLAMA_ARG_LOG_COLORS: 1
-  LLAMA_ARG_LOG_PREFIX: 1
-  LLAMA_ARG_LOG_TIMESTAMPS: 1
 
 jobs:
-  macos-latest-arm64:
+  check:
     runs-on: macos-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        branch: ${{ fromJSON(inputs.branches) }}
 
     steps:
       - name: Clone
-        id: checkout
         uses: actions/checkout@v6
-
-      - name: ccache
-        uses: ggml-org/ccache-action@v1.2.24
         with:
-          restore: false
-          save: false
-
-      - name: ccache-buckets-restore
-        uses: ./.github/actions/ccache-buckets
-        env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
-        with:
-          key: apple-arm64
-          folder: llama.cpp
-          hf_bucket: ggml-org/cache
+          ref: ${{ matrix.branch }}
+          persist-credentials: false
 
       - name: Build
-        id: cmake_build
-        run: |
-          sysctl -a
-          cmake -B build \
-            -DCMAKE_BUILD_RPATH="@loader_path" \
-            -DLLAMA_FATAL_WARNINGS=ON \
-            -DLLAMA_BUILD_BORINGSSL=ON \
-            -DGGML_METAL_EMBED_LIBRARY=OFF \
-            -DGGML_METAL_SHADER_DEBUG=ON \
-            -DGGML_RPC=ON \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.3
-          time cmake --build build --config Release -j $(sysctl -n hw.logicalcpu)
-
-      - name: ccache-buckets-save
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
-        uses: ./.github/actions/ccache-buckets
         env:
-          HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
+          FORK_ONLY: build
+        run: scripts/fork-metal-check.sh || { tail -60 results-metal/build.txt; exit 1; }
+
+      # the source is compiled at run time, anew for each form
+      - name: Decoders in every form
+        continue-on-error: true
+        env:
+          FORK_ONLY: test
+          FORK_FORMS: ${{ inputs.forms }}
+        run: |
+          code=0; scripts/fork-metal-check.sh || code=$?
+          grep -aE 'GPU (name|family)|error' results-metal/test.*.txt | sort -u | head -40 || true
+          mkdir -p results/decoders && mv results-metal/* results/decoders/
+          exit $code
+
+      - name: Build with the features switched on
+        run: |
+          f=ggml/src/ggml-metal/ggml-metal-device.m
+          perl -pi -e 's/(has_simdgroup_reduction\s+\|?=) \[dev->mtl_device supportsFamily:\w+\]/$1 true/; s/(has_simdgroup_mm =) \[dev->mtl_device supportsFamily:\w+\]/$1 true/' $f
+          git diff --stat; grep -nE 'props.has_simdgroup_(reduction|mm) +\|?= ' $f
+          cmake --build build-metal -j "$(sysctl -n hw.logicalcpu)" --target test-backend-ops
+
+      # a control first: if a stock type is wrong here, the rest says nothing
+      - name: Products of a stock type
+        continue-on-error: true
+        run: |
+          code=0
+          perl -e 'alarm 900; exec @ARGV' build-metal/bin/test-backend-ops test -b MTL0 -o MUL_MAT -p 'type_a=(q4_0|q2_0)[,)]?' > control.txt 2>&1 || code=$?
+          tail -5 control.txt; grep -ac 'OK' control.txt || true; grep -a 'FAIL' control.txt | head -10 || true
+          mkdir -p results && mv control.txt results/
+          exit $code
+
+      - name: Products in every form
+        continue-on-error: true
+        env:
+          FORK_ONLY: test
+          FORK_FORMS: ${{ inputs.forms }}
+        run: |
+          code=0; scripts/fork-metal-check.sh || code=$?
+          mkdir -p results/products && mv results-metal/* results/products/
+          exit $code
+
+      - name: Results
+        if: always()
+        run: for f in results/*/summary.txt; do echo "== $f"; cat "$f"; done; grep -ahE 'FAIL|error' results/*/*.txt results/*.txt | sort | uniq -c | sort -rn | head -60 || true
+
+      - uses: actions/upload-artifact@v7
+        if: always()
         with:
-          key: apple-arm64
-          folder: llama.cpp
-          evict-old-files: 1d
-          hf_bucket: ggml-org/cache
-          save: true
-
-      - name: Check for leaks
-        run: |
-          cmd=(./build/bin/test-thread-safety -hf ggml-org/gemma-3-270m-qat-GGUF -ngl 99 -p "$(printf 'hello %.0s' {1..128})" -n 16 -c 512 -ub 32 -np 2 -t 2 -lv 1)
-          leaks -atExit -- "${cmd[@]}"
-          # Graphics devices are leaked by Metal in Apple code sometimes, so we ignore those leaks
-          OBJC_DEBUG_MISSING_POOLS=YES "${cmd[@]}" 2>&1 | awk '{ print } index($0, "autoreleased with no pool in place") && !/class [a-zA-Z0-9]+Device autoreleased/ { found = 1 } END { exit found }'
-
-      - name: Test
-        id: cmake_test
-        run: |
-          cd build
-          # Metal Paravirtual devices are difficult to support -> disable
-          # ref: https://github.com/ggml-org/llama.cpp/pull/19802#issuecomment-4013704023
-          ctest -L main -E "test-llama-archs|test-llama-context|test-speculative-rejection-sampling" --verbose --timeout 900
-
+          name: results-${{ matrix.branch }}
+          path: results
