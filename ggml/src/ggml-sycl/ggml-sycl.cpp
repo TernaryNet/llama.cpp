@@ -5703,8 +5703,8 @@ static void mmid_counting_sort_rows(
     for (int64_t iid1 = 0; iid1 < ids->ne[1]; iid1++) {
         for (int64_t id = 0; id < n_ids; id++) {
             const int32_t row_id_i = *(const int32_t *) (ids_host + iid1*ids->nb[1] + id*ids->nb[0]);
-            GGML_ASSERT(row_id_i == -1 || (row_id_i >= 0 && row_id_i < n_as));
-            if (row_id_i == -1) {
+            GGML_ASSERT(row_id_i < n_as);
+            if (row_id_i < 0) {
                 continue;
             }
             expert_counts[row_id_i]++;
@@ -5723,10 +5723,10 @@ static void mmid_counting_sort_rows(
     for (int64_t iid1 = 0; iid1 < ids->ne[1]; iid1++) {
         for (int64_t id = 0; id < n_ids; id++) {
             const int32_t row_id_i = *(const int32_t *) (ids_host + iid1*ids->nb[1] + id*ids->nb[0]);
-            GGML_ASSERT(row_id_i == -1 || (row_id_i >= 0 && row_id_i < n_as));
+            GGML_ASSERT(row_id_i < n_as);
 
             // a skipped slot has no expert, its dst row is zeroed instead
-            if (row_id_i == -1) {
+            if (row_id_i < 0) {
                 skipped_row_dst.push_back({(int32_t) id, (int32_t) iid1});
                 continue;
             }
@@ -5791,7 +5791,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         if (ggml_sycl_grouped_dequant_gemm_device(src0->type, reordered, src0->data, nb02, src1_rows,
                 ggml_sycl_src1_prec(dst), dst_rows, (const int32_t *) ids->data, ids->nb[1], n_as, n_ids,
                 ids->ne[1], ne01, ne10, ctx.pool(), stream)) {
-            // the device schedule drops skipped slots (id == -1), so their dst rows are zeroed here
+            // the device schedule drops skipped slots (id < 0), so their dst rows are zeroed here
             const char * ids_data = (const char *) ids->data;
             const size_t ids_nb1  = ids->nb[1];
             char *       dst_data = (char *) dst->data;
@@ -5801,7 +5801,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                 [=](sycl::nd_item<2> item) {
                     const int64_t iid1 = item.get_group(0);
                     const int64_t id   = item.get_group(1);
-                    if (*(const int32_t *) (ids_data + iid1*ids_nb1 + id*sizeof(int32_t)) != -1) {
+                    if (*(const int32_t *) (ids_data + iid1*ids_nb1 + id*sizeof(int32_t)) >= 0) {
                         return;
                     }
                     float * row = (float *) (dst_data + id*nb1 + iid1*nb2);
@@ -5851,7 +5851,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         for (int64_t iid1 = 0; iid1 < ids->ne[1]; iid1++) {
             for (int64_t id = 0; id < n_ids; id++) {
                 const int32_t i02 = *(const int32_t *) (ids_host.data() + iid1*ids->nb[1] + id*ids->nb[0]);
-                GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
+                GGML_ASSERT(i02 < n_as);
 
                 const int64_t i11 = id % ne11;
                 const int64_t i12 = iid1;
@@ -5859,7 +5859,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
                 const int64_t i1 = id;
                 const int64_t i2 = i12;
 
-            if (i02 == -1) { // skipped slot
+            if (i02 < 0) { // skipped slot
                 SYCL_CHECK(CHECK_TRY_ERROR(
                         stream->memset(dst_original + i1*nb1 + i2*nb2, 0, ne0*sizeof(float))));
                 continue;
