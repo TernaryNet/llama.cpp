@@ -226,7 +226,7 @@ static inline int simd_gemm_rows_next(int n) {
 
 // asks for the bytes i0 .. i1 of a row that is needed soon
 static inline void simd_gemm_fetch(const void * row, int64_t i0, int64_t i1) {
-#if defined(__GNUC__)
+#if defined(__GNUC__) || defined(__clang__)
     for (int64_t i = i0; i < i1; i += 64) {
         __builtin_prefetch((const char *) row + i, 0, 2);
     }
