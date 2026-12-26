@@ -11,17 +11,19 @@ $off = '-DBUILD_SHARED_LIBS=OFF', '-DGGML_OPENMP=OFF', '-DLLAMA_CURL=OFF', '-DLL
 $clang = '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', "-DCMAKE_TOOLCHAIN_FILE=$PWD/src/cmake/x64-windows-llvm.cmake"
 # the developer's command prompt, which docs/build.md asks for
 cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" x64 > nul && set" | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { Set-Item "env:$($matches[1])" $matches[2] } }
-git -C src worktree add -q "$PWD/each" HEAD
-git -C each apply "$PWD/kit/bench/each.patch"
-if ($LASTEXITCODE -ne 0) { Write-Output '!! each.patch does not fit'; exit 1 }
+foreach ($x in 'each', 'more') {
+    git -C src worktree add -q "$PWD/$x" HEAD
+    git -C $x apply "$PWD/kit/bench/$x.patch"
+    if ($LASTEXITCODE -ne 0) { Write-Output "!! $x.patch does not fit"; exit 1 }
+}
 New-Item -ItemType Directory -Force asm > $null
 $kinds = [ordered] @{
     avx512  = '/arch:AVX512', '/D__AVX512VBMI__', '/D__AVX512VNNI__', '/D__AVXVNNI__'
     avxvnni = '/arch:AVX2', '/D__AVXVNNI__'
     avx2    = '/arch:AVX2'
 }
-$ok = @{ src = $true; each = $true }
-foreach ($t in 'src', 'each') { foreach ($k in $kinds.Keys) { foreach ($f in 'repack-fork', 'ops') {
+$ok = @{ src = $true; each = $true; more = $true }
+foreach ($t in 'src', 'each', 'more') { foreach ($k in $kinds.Keys) { foreach ($f in 'repack-fork', 'ops') {
     $s = Get-Date
     $o = & cl /nologo /c /O2 /Ob2 /DNDEBUG /std:c++17 /EHsc /MD /DGGML_USE_CPU_REPACK /DGGML_SCHED_MAX_COPIES=4 /D_CRT_SECURE_NO_WARNINGS @($kinds[$k]) "-I$t/ggml/src" "-I$t/ggml/src/ggml-cpu" "-I$t/ggml/include" /FAs "/Faasm/$f.$t.$k.asm" "/Foasm/x.obj" "$t/ggml/src/ggml-cpu/$f.cpp" 2>&1
     if ($LASTEXITCODE -ne 0) { Write-Output "!! listing $f $t $k`:"; $o | Select-Object -First 12 | ForEach-Object { "$_" }; $ok[$t] = $false } else { Write-Output "listing $f $t $k`: $([int] ((Get-Item "asm/$f.$t.$k.asm").Length/1KB)) KB, $([int] ((Get-Date) - $s).TotalSeconds) s" }
@@ -33,15 +35,17 @@ $builds = [ordered] @{
     msvc_avx2    = $avx2
     each_native  = @('-DGGML_NATIVE=ON')
     each_avx2    = $avx2
+    more_native  = @('-DGGML_NATIVE=ON')
+    more_avx2    = $avx2
     clang_native = $clang + '-DGGML_NATIVE=ON'
     clang_avx2   = $clang + $avx2
 }
 $exe = [ordered] @{}
 foreach ($b in $builds.Keys) {
-    if ($b.StartsWith('each') -and -not $ok['each']) { continue }
+    if ((-not $ok['each'] -and $b.StartsWith('each')) -or (-not $ok['more'] -and $b.StartsWith('more'))) { continue }
     $s = Get-Date
     $kit = @('-A', 'x64')
-    $t = if ($b.StartsWith('each')) { 'each' } else { 'src' }
+    $t = if ($b.StartsWith('each')) { 'each' } elseif ($b.StartsWith('more')) { 'more' } else { 'src' }
     if ($b.StartsWith('clang')) {
         $kit = $clang
     }
