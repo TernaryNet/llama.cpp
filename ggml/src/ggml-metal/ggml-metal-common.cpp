@@ -41,12 +41,28 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
            has_simdgroup_mm && ne11 > 8 && ne00 >= 32;
 }
 
+// the fewest src1 rows an expert has in the mean at which the matrix kernels beat the mat-vec kernels (measured on an M4)
+static int64_t ggml_metal_mul_mm_id_rows_min(enum ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_U27_1:
+        case GGML_TYPE_U9_1:
+        case GGML_TYPE_T3_2:
+        case GGML_TYPE_T3_1:
+        case GGML_TYPE_P5_1:
+            return 4;
+        default:
+            return 0;
+    }
+}
+
 bool ggml_metal_op_mul_mat_id_use_mm(const struct ggml_tensor * op, bool has_simdgroup_mm) {
     const int64_t ne00 = op->src[0]->ne[0];
     const int64_t ne02 = op->src[0]->ne[2];
     const int64_t ne21 = op->src[2]->ne[1];
 
-    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32;
+    const int64_t n_slots = op->src[2]->ne[0]*ne21;
+
+    return has_simdgroup_mm && ne00 >= 64 && ne02 <= 1024 && ne21 >= 32 && n_slots >= ggml_metal_mul_mm_id_rows_min(op->src[0]->type)*ne02;
 }
 
 // the most src1 rows of the few-row MMA kernels
@@ -131,13 +147,17 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
         case GGML_TYPE_F32:
             return 6;
         // this mat-vec takes two rows of src1 a thread and decodes a chunk once: up to 8 rows it is the faster
-        case GGML_TYPE_U27_1:
         case GGML_TYPE_U27_2:
+            return 9;
+        // measured on an M4 and an M1
         case GGML_TYPE_U81_1:
+            return 5;
+        case GGML_TYPE_U27_1:
+        case GGML_TYPE_U9_1:
         case GGML_TYPE_T3_2:
         case GGML_TYPE_T3_1:
         case GGML_TYPE_P5_1:
-            return 9;
+            return 3;
         case GGML_TYPE_TQ2_0:
             return 5;
         case GGML_TYPE_BF16:
