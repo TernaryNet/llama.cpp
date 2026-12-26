@@ -35,8 +35,11 @@ on:
         description: 'operations of the speed cases for the pair'
         default: 'MUL_MAT'
       pair_columns:
-        description: 'yes: the clones get speed cases for the types of this fork with 1 to 9, 12 and 16 columns'
+        description: 'yes: the clones get speed cases for the types of this fork with 1 to 9, 12 and 16 columns; experts: 1 to 4 columns, and experts with 2 to 96 tokens'
         default: ''
+      pair_column_types:
+        description: 'the types of these speed cases'
+        default: 'T3_1 T3_2 P5_1 U9_1 U27_1 U81_1 Q4_0'
 
 permissions:
   contents: read
@@ -56,17 +59,23 @@ jobs:
       CASES: ${{ inputs.pair_cases }}
       TYPES: ${{ inputs.pair_tests }}
       COLUMNS: ${{ inputs.pair_columns }}
+      COLUMN_TYPES: ${{ inputs.pair_column_types }}
       OPS: ${{ inputs.pair_ops }}
     steps:
       - name: Clone and build both
         run: |
+          export LIST=$(printf 'GGML_TYPE_%s, ' $COLUMN_TYPES)
           for b in $PAIR; do
             git clone -q --depth 1 -b "$b" "https://github.com/$GITHUB_REPOSITORY" "src-$b"
             f="src-$b/ggml/src/ggml-metal/ggml-metal-device.m"
             perl -pi -e 's/(has_simdgroup_reduction\s+\|?=) \[dev->mtl_device supportsFamily:\w+\]/$1 true/; s/(has_simdgroup_mm =) \[dev->mtl_device supportsFamily:\w+\]/$1 true/' "$f"
             if [ "$COLUMNS" = yes ]; then
-              perl -pi -e 's/^    for \(int bs : \{1, 2, 3, 4, 5, 8, 512\}\) \{$/    for (int bs : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16}) for (ggml_type t : {GGML_TYPE_T3_1, GGML_TYPE_T3_2, GGML_TYPE_P5_1, GGML_TYPE_U9_1, GGML_TYPE_U27_1, GGML_TYPE_U81_1, GGML_TYPE_Q4_0}) {\n        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 4096, bs, 14336, {1, 1}, {1, 1}));\n        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 2048, bs, 4096, {1, 1}, {1, 1}));\n    }\n    for (int bs : {512}) {/' "src-$b/tests/test-backend-ops.cpp"
+              perl -pi -e 's/^    for \(int bs : \{1, 2, 3, 4, 5, 8, 512\}\) \{$/    for (int bs : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16}) for (ggml_type t : {$ENV{LIST}}) {\n        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 4096, bs, 14336, {1, 1}, {1, 1}));\n        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 2048, bs, 4096, {1, 1}, {1, 1}));\n    }\n    for (int bs : {512}) {/' "src-$b/tests/test-backend-ops.cpp"
               grep -c 'for (int bs : {512}) {' "src-$b/tests/test-backend-ops.cpp"
+            fi
+            if [ "$COLUMNS" = experts ]; then
+              perl -0pi -e 's/(make_test_cases_perf\(\) \{\n\s+std::vector<std::unique_ptr<test_case>> test_cases;\n)/$1    for (ggml_type t : {$ENV{LIST}}) {\n        for (int bs : {1, 2, 3, 4}) {\n            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 2048, bs, 4096, {1, 1}, {1, 1}));\n        }\n        for (int bs : {2, 8, 24, 32, 48, 64, 96}) {\n            test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 128, 8, false, 1152, bs, 2304));\n        }\n    }\n/' "src-$b/tests/test-backend-ops.cpp"
+              grep -c 'for (int bs : {2, 8, 24, 32, 48, 64, 96}) {' "src-$b/tests/test-backend-ops.cpp"
             fi
             git -C "src-$b" log -1 --format="$b %h %s"; git -C "src-$b" diff --stat
             cmake -S "src-$b" -B "build-$b" -DCMAKE_BUILD_TYPE=Release -DLLAMA_BUILD_SERVER=OFF -DLLAMA_OPENSSL=OFF > cfg.txt 2>&1 || { tail -30 cfg.txt; exit 1; }
