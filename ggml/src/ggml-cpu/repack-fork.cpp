@@ -549,8 +549,11 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
 // that passes through it. (clang does not define __GNUC__ in a build for Windows with Microsoft's headers)
 #if defined(__GNUC__) || defined(__clang__)
 #define FORK_IN_REG(v) __asm__("" : "+v"(v))
-#else
+#elif defined(_MSC_VER)
+// Microsoft's compiler has no such means
 #define FORK_IN_REG(v) (void) 0
+#else
+#error "FORK_IN_REG: this compiler needs a way to keep a vector in a register"
 #endif
 
 // The next tile's size out of left groups or columns: the most a tile takes, and the last three tiles even (at 4 a tile,
