@@ -630,5 +630,6 @@ MUL_MV_MMA_GEN("t3_2",    block_t3_2,    32,    dequantize_t3_2)
 MUL_MV_MMA_GEN("p5_1",    block_p5_1,    8,     dequantize_p5_1)
 MUL_MV_MMA_GEN("u9_1",    block_u9_1,    8,     dequantize_u9_1)
 MUL_MV_MMA_GEN("t3_1",    block_t3_1,    8,     dequantize_t3_1)
+MUL_MV_MMA_GEN("t3_7",    block_t3_7,    40,    dequantize_t3_7)
 
 #undef MUL_MV_MMA_GEN
