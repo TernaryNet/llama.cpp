@@ -49,7 +49,18 @@ jobs:
   ubuntu-arm64-dotprod:
     # the fork types' aarch64 kernels (vec_dot and the 16-row repack) need dotprod: the arm64 entry of the ubuntu job
     # builds without it (GGML_NATIVE=OFF), where the repack tests skip. This job builds with it and requires that they
-    # run.
+    # run. The repack kernels have a form for the dot product alone and one for the int8 matrix multiply, with SVE2's
+    # high-byte multiply where there is SVE2: a build of each, and the instructions that show which one it is. The
+    # runner's processor has them all.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: 'armv8.2-a+dotprod'
+            insns: 'sdot'
+          - arch: 'armv9-a+dotprod+i8mm+sve2'
+            insns: 'smmla umulh'
+
     runs-on: ubuntu-26.04-arm
 
     steps:
@@ -68,7 +79,7 @@ jobs:
         run: |
           cmake -B build \
             -DGGML_NATIVE=OFF \
-            -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod \
+            -DGGML_CPU_ARM_ARCH=${{ matrix.arch }} \
             -DLLAMA_FATAL_WARNINGS=ON
           time cmake --build build --config Release -j $(nproc) --target test-fork-vec-dot test-fork-repack test-fork-decode
 
@@ -84,6 +95,12 @@ jobs:
             OK*) ;;
             *) echo "test-fork-repack did not run its cases (no dotprod kernels in this build?)"; exit 1 ;;
           esac
+          # and they must be the form this build is for
+          for insn in ${{ matrix.insns }}; do
+            n=$(objdump -d ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/repack-fork.cpp.o | grep -cw "$insn" || true)
+            echo "$insn: $n in the repack kernels"
+            [ "$n" -gt 0 ]
+          done
 
   ubuntu:
     strategy:
