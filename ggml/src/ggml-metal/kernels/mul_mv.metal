@@ -3533,9 +3533,9 @@ void kernel_mul_mv_u27_1_f32_impl(
     const short n1 = min((int) nr1, (int) args.ne11 - r1*nr1);
 
     device const uint8_t * x  = (device const uint8_t *) (src0 + offset0);
-    device const float4  * y4  = (device const float4  *) (src1 + offset1) + 8*ix;
-    // the second row, as far from the first in every chunk
-    const uint64_t y4d = n1 > 1 ? args.nb11/16 : 0;
+    device const char    * y  = src1 + offset1 + ix*32*sizeof(float);
+    // the second row in bytes from the first, src1 can be a view with any stride
+    const uint64_t nb1 = n1 > 1 ? args.nb11 : 0;
 
     const uint4 sh = uint4(0u, 8u, 16u, 24u);
 
@@ -3545,9 +3545,11 @@ void kernel_mul_mv_u27_1_f32_impl(
         float4 yl[8*nr1];
         float  sumy[nr1];
         for (short j = 0; j < nr1; ++j) {
+            device const float4 * y4 = (device const float4 *) (y + j*nb1);
+
             float4 ys = 0.0f;
             for (short i = 0; i < 8; ++i) {
-                yl[8*j + i] = y4[j*y4d + i];
+                yl[8*j + i] = y4[i];
                 ys += yl[8*j + i];
             }
             sumy[j] = ys.x + ys.y + ys.z + ys.w;
@@ -3683,7 +3685,7 @@ void kernel_mul_mv_u27_1_f32_impl(
             }
         }
 
-        y4 += 8*ntx;
+        y += ntx*32*sizeof(float);
     }
 
     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)(r1*nr1)*args.ne0;
