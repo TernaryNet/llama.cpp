@@ -13,9 +13,12 @@
 struct act { int8_t y[32]; int32_t start[4]; int32_t pad[3]; float d; };
 static_assert(sizeof(act) == 64, "");
 typedef void (__attribute__((sysv_abi)) * tile_fn)(const __m256i (*)[8][2], const act * const *, int64_t, int, int, const __m256 *, float *);
+#define Y(n) extern "C" void __attribute__((ms_abi)) n(const __m256i (*)[8][2], const act * const *, int64_t, int, int, const __m256 *, float *); \
+    static void __attribute__((sysv_abi)) n##_(const __m256i (* w)[8][2], const act * const * a, int64_t s, int c0, int c1, const __m256 * D, float * o) { n(w, a, s, c0, c1, D, o); }
 #define X(n) extern "C" void __attribute__((sysv_abi)) n(const __m256i (*)[8][2], const act * const *, int64_t, int, int, const __m256 *, float *);
 #include "tile2.inc"
 #undef X
+#undef Y
 static double hz() {
     const auto t0 = std::chrono::steady_clock::now(); uint64_t x = 3; const long N = 24000000;
     for (long i = 0; i < N/8; i++) __asm__ volatile("imul %0,%0\nimul %0,%0\nimul %0,%0\nimul %0,%0\nimul %0,%0\nimul %0,%0\nimul %0,%0\nimul %0,%0\n" : "+r"(x));
@@ -41,6 +44,7 @@ int main() {
     for (int j = 0; j < 4; j++) for (int c = 0; c < 64; c++) { for (int i = 0; i < 32; i++) A[j][c].y[i] = (int8_t) ((i*37 + j*11 + c*5) % 255 - 127); A[j][c].start[0] = 0x4B400000 - 100; A[j][c].d = 1e-3f; }
     struct { const char * n; tile_fn f; } F[] = {
 #define X(n) { #n, n },
+#define Y(n) { #n, n##_ },
 #include "tile2.inc"
     };
     float want[64]; int bad = 0;

@@ -663,423 +663,6 @@ gcc_each:
 	.long	-884998144
 	.long	-884998144
 	.p2align 6
-	.globl gcc_nopin
-gcc_nopin:
-	endbr64
-	pushq	%rbp
-	movq	%rsi, %rax
-	movq	%rdi, %r11
-	movq	%rsp, %rbp
-	pushq	%r13
-	pushq	%r12
-	pushq	%rbx
-	movl	%ecx, %ebx
-	andq	$-32, %rsp
-	subq	$1920, %rsp
-	movq	(%rsi), %rdi
-	movq	16(%rbp), %r10
-	movq	8(%rsi), %rsi
-	movq	16(%rax), %rcx
-	movq	24(%rax), %r13
-	cmpl	%r8d, %ebx
-	jge	.Lgcc_nopin_262
-	movslq	%ebx, %r12
-	subl	%ebx, %r8d
-	vxorps	%xmm6, %xmm6, %xmm6
-	vbroadcastss	.Lgcc_nopin_C16(%rip), %ymm15
-	vmovaps	%ymm6, 1664(%rsp)
-	leaq	(%r12,%rdx,4), %rax
-	addq	%r12, %r8
-	salq	$6, %rax
-	salq	$9, %r8
-	vmovaps	%ymm6, 1696(%rsp)
-	addq	%rax, %rdi
-	addq	%rax, %rsi
-	addq	%rax, %rcx
-	addq	%r11, %r8
-	vmovaps	%ymm6, 1728(%rsp)
-	leaq	0(%r13,%rax), %rdx
-	movq	%r12, %rax
-	vmovaps	%ymm6, 1760(%rsp)
-	salq	$9, %rax
-	vmovaps	%ymm6, 1792(%rsp)
-	addq	%r11, %rax
-	movl	$1, %r11d
-	vmovaps	%ymm6, 1824(%rsp)
-	vmovd	%r11d, %xmm14
-	vmovaps	%ymm6, 1856(%rsp)
-	vpbroadcastw	%xmm14, %ymm14
-	vmovaps	%ymm6, 1888(%rsp)
-	.p2align 4,,10
-	.p2align 3
-.Lgcc_nopin_261:
-	vmovdqa	(%rax), %ymm2
-	vmovdqa	32(%rax), %ymm1
-	addq	$64, %rdi
-	addq	$512, %rax
-	vpbroadcastd	(%rsi), %ymm3
-	addq	$64, %rcx
-	addq	$64, %rsi
-	addq	$64, %rdx
-	vpbroadcastd	-64(%rdi), %ymm0
-	vpmaddubsw	%ymm3, %ymm2, %ymm4
-	vpmaddubsw	%ymm3, %ymm1, %ymm3
-	vmovdqa	%ymm3, %ymm10
-	vpbroadcastd	-64(%rcx), %ymm3
-	vmovdqa	%ymm4, %ymm6
-	vpmaddubsw	%ymm0, %ymm2, %ymm7
-	vpmaddubsw	%ymm0, %ymm1, %ymm0
-	vpmaddubsw	%ymm3, %ymm2, %ymm4
-	vpmaddubsw	%ymm3, %ymm1, %ymm3
-	vmovdqa	%ymm3, %ymm13
-	vpbroadcastd	-64(%rdx), %ymm3
-	vpmaddubsw	%ymm3, %ymm2, %ymm2
-	vpmaddubsw	%ymm3, %ymm1, %ymm1
-	vmovdqa	%ymm6, 1632(%rsp)
-	vpbroadcastd	-60(%rdi), %ymm3
-	vmovdqa	%ymm4, %ymm6
-	vmovdqa	%ymm2, %ymm12
-	vmovdqa	-448(%rax), %ymm2
-	vmovdqa	%ymm6, 1600(%rsp)
-	vmovdqa	%ymm1, %ymm6
-	vmovdqa	-416(%rax), %ymm1
-	vpmaddubsw	%ymm3, %ymm2, %ymm5
-	vmovdqa	%ymm6, 1568(%rsp)
-	vpmaddubsw	%ymm3, %ymm1, %ymm4
-	vpbroadcastd	-60(%rsi), %ymm3
-	vmovdqa	%ymm5, 1536(%rsp)
-	vpmaddubsw	%ymm3, %ymm2, %ymm8
-	vpmaddubsw	%ymm3, %ymm1, %ymm6
-	vpbroadcastd	-60(%rcx), %ymm3
-	vmovdqa	%ymm4, 1504(%rsp)
-	vmovdqa	%ymm8, 1472(%rsp)
-	vpmaddubsw	%ymm3, %ymm2, %ymm5
-	vpmaddubsw	%ymm3, %ymm1, %ymm4
-	vpbroadcastd	-60(%rdx), %ymm3
-	vmovdqa	%ymm6, 1440(%rsp)
-	vmovdqa	%ymm4, 1376(%rsp)
-	vpmaddubsw	%ymm3, %ymm2, %ymm2
-	vpmaddubsw	%ymm3, %ymm1, %ymm1
-	vpbroadcastd	-56(%rdi), %ymm3
-	vmovdqa	%ymm5, 1408(%rsp)
-	vmovdqa	%ymm2, 1344(%rsp)
-	vmovdqa	-384(%rax), %ymm2
-	vmovdqa	%ymm1, 1312(%rsp)
-	vpmaddubsw	%ymm3, %ymm2, %ymm1
-	vmovdqa	%ymm1, 1280(%rsp)
-	vmovdqa	-352(%rax), %ymm1
-	vpmaddubsw	%ymm3, %ymm1, %ymm3
-	vmovdqa	%ymm3, 1248(%rsp)
-	vpbroadcastd	-56(%rsi), %ymm3
-	vpmaddubsw	%ymm3, %ymm2, %ymm8
-	vpmaddubsw	%ymm3, %ymm1, %ymm4
-	vpbroadcastd	-56(%rcx), %ymm3
-	vmovdqa	%ymm8, 1216(%rsp)
-	vmovdqa	%ymm4, 1184(%rsp)
-	vpmaddubsw	%ymm3, %ymm2, %ymm8
-	vpmaddubsw	%ymm3, %ymm1, %ymm3
-	vmovdqa	%ymm8, 1152(%rsp)
-	vmovdqa	%ymm3, 1120(%rsp)
-	vpbroadcastd	-56(%rdx), %ymm3
-	vpmaddubsw	%ymm3, %ymm1, %ymm1
-	vpmaddubsw	%ymm3, %ymm2, %ymm5
-	vpbroadcastd	-52(%rdi), %ymm3
-	vmovdqa	-320(%rax), %ymm2
-	vmovdqa	%ymm1, 1056(%rsp)
-	vmovdqa	-288(%rax), %ymm1
-	vmovdqa	%ymm5, 1088(%rsp)
-	vpmaddubsw	%ymm3, %ymm2, %ymm4
-	vmovdqa	%ymm4, 1024(%rsp)
-	vpmaddubsw	%ymm3, %ymm1, %ymm9
-	vpbroadcastd	-52(%rsi), %ymm3
-	vmovdqa	%ymm9, 992(%rsp)
-	vpmaddubsw	%ymm3, %ymm1, %ymm8
-	vpmaddubsw	%ymm3, %ymm2, %ymm9
-	vpbroadcastd	-52(%rcx), %ymm3
-	vmovdqa	%ymm9, 960(%rsp)
-	vmovdqa	%ymm8, 928(%rsp)
-	vpmaddubsw	%ymm3, %ymm2, %ymm4
-	vpmaddubsw	%ymm3, %ymm1, %ymm3
-	vmovdqa	%ymm3, 864(%rsp)
-	vpbroadcastd	-52(%rdx), %ymm3
-	vmovdqa	%ymm4, 896(%rsp)
-	vpmaddubsw	%ymm3, %ymm2, %ymm2
-	vpmaddubsw	%ymm3, %ymm1, %ymm1
-	vpbroadcastd	-48(%rdi), %ymm3
-	vmovdqa	%ymm2, 832(%rsp)
-	vmovdqa	-256(%rax), %ymm2
-	vmovdqa	%ymm1, 800(%rsp)
-	vpmaddubsw	%ymm3, %ymm2, %ymm1
-	vmovdqa	%ymm1, %ymm9
-	vmovdqa	-224(%rax), %ymm1
-	vpmaddubsw	%ymm3, %ymm1, %ymm8
-	vpbroadcastd	-48(%rsi), %ymm3
-	vmovdqa	%ymm8, 768(%rsp)
-	vpmaddubsw	%ymm3, %ymm2, %ymm6
-	vpmaddubsw	%ymm3, %ymm1, %ymm5
-	vpbroadcastd	-48(%rcx), %ymm3
-	vmovdqa	%ymm6, 736(%rsp)
-	vpbroadcastd	-44(%rdi), %ymm6
-	vmovdqa	%ymm5, 704(%rsp)
-	vpmaddubsw	%ymm3, %ymm2, %ymm4
-	vpmaddubsw	%ymm3, %ymm1, %ymm3
-	vmovdqa	%ymm3, 640(%rsp)
-	vpbroadcastd	-48(%rdx), %ymm3
-	vmovdqa	%ymm4, 672(%rsp)
-	vpmaddubsw	%ymm3, %ymm2, %ymm2
-	vpmaddubsw	%ymm3, %ymm1, %ymm1
-	vmovdqa	%ymm1, 576(%rsp)
-	vmovdqa	%ymm2, 608(%rsp)
-	vmovdqa	-192(%rax), %ymm2
-	vpbroadcastd	-44(%rsi), %ymm3
-	vpmaddubsw	%ymm6, %ymm2, %ymm1
-	vpmaddubsw	%ymm3, %ymm2, %ymm8
-	vmovdqa	%ymm1, 544(%rsp)
-	vmovdqa	-160(%rax), %ymm1
-	vmovdqa	%ymm8, 512(%rsp)
-	vpmaddubsw	%ymm3, %ymm1, %ymm5
-	vpbroadcastd	-44(%rcx), %ymm3
-	vpmaddubsw	%ymm6, %ymm1, %ymm6
-	vmovdqa	%ymm5, 480(%rsp)
-	vpmaddubsw	%ymm3, %ymm2, %ymm4
-	vpmaddubsw	%ymm3, %ymm1, %ymm8
-	vpbroadcastd	-44(%rdx), %ymm3
-	vmovdqa	%ymm4, 448(%rsp)
-	vpbroadcastd	-40(%rsi), %ymm4
-	vpmaddubsw	%ymm3, %ymm1, %ymm1
-	vpmaddubsw	%ymm3, %ymm2, %ymm2
-	vmovdqa	-128(%rax), %ymm3
-	vmovdqa	%ymm8, 416(%rsp)
-	vmovdqa	%ymm1, 352(%rsp)
-	vpbroadcastd	-40(%rdi), %ymm1
-	vmovdqa	%ymm2, 384(%rsp)
-	vpmaddubsw	%ymm4, %ymm3, %ymm5
-	vmovdqa	%ymm5, 288(%rsp)
-	vpmaddubsw	%ymm1, %ymm3, %ymm2
-	vmovdqa	%ymm2, 320(%rsp)
-	vmovdqa	-96(%rax), %ymm2
-	vpmaddubsw	%ymm4, %ymm2, %ymm4
-	vpmaddubsw	%ymm1, %ymm2, %ymm1
-	vmovdqa	%ymm4, 256(%rsp)
-	vpbroadcastd	-40(%rcx), %ymm4
-	vpmaddubsw	%ymm4, %ymm3, %ymm8
-	vpmaddubsw	%ymm4, %ymm2, %ymm5
-	vpbroadcastd	-40(%rdx), %ymm4
-	vmovdqa	%ymm5, 192(%rsp)
-	vpbroadcastd	-36(%rdi), %ymm5
-	vpmaddubsw	%ymm4, %ymm3, %ymm3
-	vpmaddubsw	%ymm4, %ymm2, %ymm2
-	vmovdqa	%ymm8, 224(%rsp)
-	vmovdqa	%ymm3, 160(%rsp)
-	vmovdqa	-64(%rax), %ymm3
-	vmovdqa	%ymm2, 128(%rsp)
-	vmovdqa	-32(%rax), %ymm2
-	vpmaddubsw	%ymm5, %ymm3, %ymm4
-	vmovdqa	%ymm4, 96(%rsp)
-	vpbroadcastd	-36(%rsi), %ymm4
-	vpmaddubsw	%ymm5, %ymm2, %ymm5
-	vpaddw	%ymm5, %ymm1, %ymm1
-	vpmaddubsw	%ymm4, %ymm3, %ymm8
-	vpmaddubsw	%ymm4, %ymm2, %ymm4
-	vmovdqa	%ymm8, 64(%rsp)
-	vpbroadcastd	-36(%rcx), %ymm8
-	vpmaddubsw	%ymm8, %ymm3, %ymm11
-	vmovdqa	%ymm11, 32(%rsp)
-	vpmaddubsw	%ymm8, %ymm2, %ymm11
-	vpbroadcastd	-36(%rdx), %ymm8
-	vpaddw	1504(%rsp), %ymm0, %ymm0
-	vpaddw	256(%rsp), %ymm4, %ymm4
-	vpbroadcastd	-32(%rsi), %ymm5
-	vpmaddubsw	%ymm8, %ymm3, %ymm3
-	vpmaddubsw	%ymm8, %ymm2, %ymm8
-	vmovdqa	%ymm3, (%rsp)
-	vmovdqa	1024(%rsp), %ymm3
-	vpaddw	1280(%rsp), %ymm3, %ymm2
-	vpaddw	1536(%rsp), %ymm7, %ymm3
-	vmovdqa	96(%rsp), %ymm7
-	vpaddw	%ymm3, %ymm2, %ymm2
-	vmovdqa	544(%rsp), %ymm3
-	vpaddw	%ymm9, %ymm3, %ymm3
-	vmovdqa	992(%rsp), %ymm9
-	vpaddw	%ymm3, %ymm2, %ymm2
-	vpaddw	320(%rsp), %ymm7, %ymm3
-	vpbroadcastd	-32(%rdi), %ymm7
-	vpaddw	%ymm3, %ymm2, %ymm2
-	vpmaddwd	%ymm14, %ymm2, %ymm3
-	vpaddw	1248(%rsp), %ymm9, %ymm2
-	vmovdqa	960(%rsp), %ymm9
-	vpaddd	%ymm7, %ymm3, %ymm3
-	vpaddw	%ymm0, %ymm2, %ymm2
-	vpaddw	768(%rsp), %ymm6, %ymm0
-	vpaddw	1440(%rsp), %ymm10, %ymm6
-	vmovdqa	896(%rsp), %ymm10
-	vpaddw	%ymm0, %ymm2, %ymm2
-	vpaddw	1216(%rsp), %ymm9, %ymm0
-	vmovdqa	928(%rsp), %ymm9
-	vpaddw	%ymm1, %ymm2, %ymm2
-	vpmaddwd	%ymm14, %ymm2, %ymm2
-	vpaddd	%ymm7, %ymm2, %ymm2
-	vmovdqa	1472(%rsp), %ymm7
-	vpaddw	1632(%rsp), %ymm7, %ymm1
-	vmovdqa	512(%rsp), %ymm7
-	vpaddw	%ymm1, %ymm0, %ymm0
-	vpaddw	736(%rsp), %ymm7, %ymm1
-	vpaddw	%ymm1, %ymm0, %ymm0
-	vmovdqa	64(%rsp), %ymm1
-	vaddps	%ymm3, %ymm15, %ymm3
-	vpaddw	288(%rsp), %ymm1, %ymm1
-	vpaddw	%ymm1, %ymm0, %ymm0
-	vaddps	%ymm2, %ymm15, %ymm2
-	vpmaddwd	%ymm14, %ymm0, %ymm1
-	vpaddw	1184(%rsp), %ymm9, %ymm0
-	vpaddd	%ymm5, %ymm1, %ymm1
-	vpaddw	%ymm6, %ymm0, %ymm0
-	vmovdqa	480(%rsp), %ymm6
-	vpaddw	704(%rsp), %ymm6, %ymm6
-	vpaddw	%ymm6, %ymm0, %ymm0
-	vaddps	%ymm1, %ymm15, %ymm1
-	vpaddw	%ymm4, %ymm0, %ymm0
-	vmovdqa	1600(%rsp), %ymm4
-	vpaddw	1408(%rsp), %ymm4, %ymm4
-	vpmaddwd	%ymm14, %ymm0, %ymm0
-	vpaddd	%ymm5, %ymm0, %ymm0
-	vpaddw	1152(%rsp), %ymm10, %ymm5
-	vmovdqa	448(%rsp), %ymm6
-	vpaddw	1376(%rsp), %ymm13, %ymm7
-	vmovdqa	32(%rsp), %ymm9
-	vmovdqa	864(%rsp), %ymm10
-	vpaddw	%ymm5, %ymm4, %ymm4
-	vpaddw	672(%rsp), %ymm6, %ymm5
-	vpaddw	1120(%rsp), %ymm10, %ymm6
-	vmovdqa	416(%rsp), %ymm13
-	vmovdqa	832(%rsp), %ymm10
-	vpaddw	%ymm5, %ymm4, %ymm4
-	vpaddw	224(%rsp), %ymm9, %ymm5
-	vmovdqa	384(%rsp), %ymm9
-	vpaddw	%ymm7, %ymm6, %ymm6
-	vpaddw	640(%rsp), %ymm13, %ymm7
-	vpaddw	128(%rsp), %ymm8, %ymm8
-	vpaddw	%ymm5, %ymm4, %ymm4
-	vpbroadcastd	-32(%rcx), %ymm5
-	vpaddw	%ymm7, %ymm6, %ymm6
-	vpmaddwd	%ymm14, %ymm4, %ymm4
-	vpaddw	192(%rsp), %ymm11, %ymm7
-	vpaddd	%ymm5, %ymm4, %ymm4
-	vpaddw	%ymm7, %ymm6, %ymm6
-	vaddps	%ymm0, %ymm15, %ymm0
-	vpaddw	1344(%rsp), %ymm12, %ymm7
-	vpmaddwd	%ymm14, %ymm6, %ymm6
-	vmovdqa	1568(%rsp), %ymm12
-	vpaddd	%ymm5, %ymm6, %ymm6
-	vpaddw	1088(%rsp), %ymm10, %ymm5
-	vmovdqa	800(%rsp), %ymm10
-	vpaddw	%ymm7, %ymm5, %ymm5
-	vaddps	%ymm4, %ymm15, %ymm4
-	vpaddw	608(%rsp), %ymm9, %ymm7
-	vmovdqa	(%rsp), %ymm9
-	vpaddw	%ymm7, %ymm5, %ymm5
-	vaddps	%ymm6, %ymm15, %ymm6
-	vpaddw	160(%rsp), %ymm9, %ymm7
-	vpaddw	1056(%rsp), %ymm10, %ymm9
-	vpaddw	1312(%rsp), %ymm12, %ymm10
-	vmovdqa	352(%rsp), %ymm12
-	vpaddw	%ymm7, %ymm5, %ymm5
-	vpbroadcastd	-32(%rdx), %ymm7
-	vpaddw	%ymm10, %ymm9, %ymm9
-	vpmaddwd	%ymm14, %ymm5, %ymm5
-	vpaddw	576(%rsp), %ymm12, %ymm10
-	vpaddd	%ymm7, %ymm5, %ymm5
-	vpaddw	%ymm10, %ymm9, %ymm9
-	vaddps	%ymm5, %ymm15, %ymm5
-	vpaddw	%ymm8, %ymm9, %ymm9
-	vpmaddwd	%ymm14, %ymm9, %ymm9
-	vpaddd	%ymm7, %ymm9, %ymm9
-	vbroadcastss	-4(%rdi), %ymm7
-	vfmadd213ps	1856(%rsp), %ymm7, %ymm2
-	vfmadd213ps	1888(%rsp), %ymm7, %ymm3
-	vaddps	%ymm9, %ymm15, %ymm9
-	vmovaps	%ymm2, 1856(%rsp)
-	vbroadcastss	-4(%rsi), %ymm2
-	vmovaps	%ymm3, 1888(%rsp)
-	vfmadd213ps	1824(%rsp), %ymm2, %ymm1
-	vfmadd213ps	1792(%rsp), %ymm2, %ymm0
-	vmovaps	%ymm0, 1792(%rsp)
-	vbroadcastss	-4(%rcx), %ymm0
-	vfmadd213ps	1760(%rsp), %ymm0, %ymm4
-	vfmadd213ps	1728(%rsp), %ymm0, %ymm6
-	vbroadcastss	-4(%rdx), %ymm0
-	vmovaps	%ymm1, 1824(%rsp)
-	vfmadd213ps	1696(%rsp), %ymm0, %ymm5
-	vfmadd213ps	1664(%rsp), %ymm0, %ymm9
-	vmovaps	%ymm4, 1760(%rsp)
-	vmovaps	%ymm6, 1728(%rsp)
-	vmovaps	%ymm5, 1696(%rsp)
-	vmovaps	%ymm9, 1664(%rsp)
-	cmpq	%rax, %r8
-	jne	.Lgcc_nopin_261
-	vmovaps	%ymm3, %ymm0
-.Lgcc_nopin_260:
-	vmovaps	(%r10), %ymm6
-	vfmadd132ps	(%r9), %ymm6, %ymm0
-	vmovaps	32(%r10), %ymm7
-	vmovaps	64(%r10), %ymm5
-	vmovaps	96(%r10), %ymm6
-	vmovaps	%ymm0, (%r10)
-	vmovaps	1856(%rsp), %ymm0
-	vfmadd132ps	32(%r9), %ymm7, %ymm0
-	vmovaps	128(%r10), %ymm7
-	vmovaps	%ymm0, 32(%r10)
-	vmovaps	1824(%rsp), %ymm0
-	vfmadd132ps	(%r9), %ymm5, %ymm0
-	vmovaps	160(%r10), %ymm5
-	vmovaps	%ymm0, 64(%r10)
-	vmovaps	1792(%rsp), %ymm0
-	vfmadd132ps	32(%r9), %ymm6, %ymm0
-	vmovaps	192(%r10), %ymm6
-	vmovaps	%ymm0, 96(%r10)
-	vmovaps	1760(%rsp), %ymm0
-	vfmadd132ps	(%r9), %ymm7, %ymm0
-	vmovaps	224(%r10), %ymm7
-	vmovaps	%ymm0, 128(%r10)
-	vmovaps	1728(%rsp), %ymm0
-	vfmadd132ps	32(%r9), %ymm5, %ymm0
-	vmovaps	%ymm0, 160(%r10)
-	vmovaps	1696(%rsp), %ymm0
-	vfmadd132ps	(%r9), %ymm6, %ymm0
-	vmovaps	%ymm0, 192(%r10)
-	vmovaps	1664(%rsp), %ymm0
-	vfmadd132ps	32(%r9), %ymm7, %ymm0
-	vmovaps	%ymm0, 224(%r10)
-	vzeroupper
-	leaq	-24(%rbp), %rsp
-	popq	%rbx
-	popq	%r12
-	popq	%r13
-	popq	%rbp
-	ret
-.Lgcc_nopin_262:
-	vxorps	%xmm5, %xmm5, %xmm5
-	vmovaps	%ymm5, 1664(%rsp)
-	vmovaps	%ymm5, %ymm0
-	vmovaps	%ymm5, 1696(%rsp)
-	vmovaps	%ymm5, 1728(%rsp)
-	vmovaps	%ymm5, 1760(%rsp)
-	vmovaps	%ymm5, 1792(%rsp)
-	vmovaps	%ymm5, 1824(%rsp)
-	vmovaps	%ymm5, 1856(%rsp)
-	vmovaps	%ymm5, 1888(%rsp)
-	jmp	.Lgcc_nopin_260
-	.p2align 5
-.Lgcc_nopin_C16:
-	.long	-884998144
-	.long	-884998144
-	.long	-884998144
-	.long	-884998144
-	.long	-884998144
-	.long	-884998144
-	.long	-884998144
-	.long	-884998144
-	.p2align 6
 	.globl clang_base
 clang_base:
 .Lclang_base_func_begin63:
@@ -1666,1124 +1249,6 @@ clang_base:
 	.long	0xcb400000
 	.p2align 5
 .Lclang_base_CPI63_2:
-	.short	1
-	.p2align 6
-	.globl clang_each
-clang_each:
-.Lclang_each_func_begin63:
-	pushq	%rbp
-	movq	%rsp, %rbp
-	andq	$-32, %rsp
-	subq	$288, %rsp
-.Lclang_each_tmp6367:
-	movq	16(%rbp), %rax
-.Lclang_each_tmp6368:
-	vxorps	%xmm1, %xmm1, %xmm1
-.Lclang_each_tmp6369:
-	vxorps	%xmm7, %xmm7, %xmm7
-	vxorps	%xmm4, %xmm4, %xmm4
-	vxorps	%xmm0, %xmm0, %xmm0
-	vmovaps	%ymm0, (%rsp)
-	vxorps	%xmm14, %xmm14, %xmm14
-	vxorps	%xmm6, %xmm6, %xmm6
-	vxorps	%xmm8, %xmm8, %xmm8
-	vxorps	%xmm9, %xmm9, %xmm9
-.Lclang_each_tmp6370:
-	subl	%ecx, %r8d
-.Lclang_each_tmp6371:
-	jle	.Lclang_each_BB63_3
-.Lclang_each_tmp6372:
-	shlq	$8, %rdx
-.Lclang_each_tmp6373:
-	movslq	%ecx, %rcx
-.Lclang_each_tmp6374:
-	movq	%rcx, %r10
-	shlq	$9, %r10
-	addq	%r10, %rdi
-.Lclang_each_tmp6375:
-	addq	$480, %rdi
-	shlq	$6, %rcx
-	addq	%rdx, %rcx
-	movq	(%rsi), %rdx
-	addq	%rcx, %rdx
-	movq	8(%rsi), %r10
-	addq	%rcx, %r10
-	movq	16(%rsi), %r11
-	addq	%rcx, %r11
-	addq	24(%rsi), %rcx
-	xorl	%esi, %esi
-.Lclang_each_tmp6376:
-	vmovaps	%ymm0, (%rsp)
-.Lclang_each_tmp6377:
-	.p2align	4
-.Lclang_each_BB63_2:
-	vmovaps	%ymm6, 32(%rsp)
-.Lclang_each_tmp6378:
-	vmovaps	%ymm9, 64(%rsp)
-.Lclang_each_tmp6379:
-	vmovaps	%ymm8, 96(%rsp)
-.Lclang_each_tmp6380:
-	vmovaps	%ymm4, 128(%rsp)
-.Lclang_each_tmp6381:
-	vmovaps	%ymm14, 160(%rsp)
-.Lclang_each_tmp6382:
-	vmovaps	%ymm7, 192(%rsp)
-.Lclang_each_tmp6383:
-	vmovaps	%ymm1, 224(%rsp)
-.Lclang_each_tmp6384:
-	vpbroadcastd	(%rdx,%rsi), %ymm0
-.Lclang_each_tmp6385:
-	vmovdqa	-480(%rdi,%rsi,8), %ymm1
-	vmovdqa	-448(%rdi,%rsi,8), %ymm8
-.Lclang_each_tmp6386:
-	vmovdqa	-416(%rdi,%rsi,8), %ymm11
-.Lclang_each_tmp6387:
-	vmovdqa	-384(%rdi,%rsi,8), %ymm10
-.Lclang_each_tmp6388:
-	vpmaddubsw	%ymm0, %ymm1, %ymm9
-.Lclang_each_tmp6389:
-	vpmaddubsw	%ymm0, %ymm8, %ymm12
-.Lclang_each_tmp6390:
-.Lclang_each_tmp6391:
-.Lclang_each_tmp6392:
-	vpbroadcastd	(%r10,%rsi), %ymm0
-.Lclang_each_tmp6393:
-	vpmaddubsw	%ymm0, %ymm1, %ymm14
-.Lclang_each_tmp6394:
-	vpmaddubsw	%ymm0, %ymm8, %ymm15
-.Lclang_each_tmp6395:
-.Lclang_each_tmp6396:
-.Lclang_each_tmp6397:
-	vpbroadcastd	(%r11,%rsi), %ymm0
-.Lclang_each_tmp6398:
-	vpmaddubsw	%ymm0, %ymm1, %ymm13
-.Lclang_each_tmp6399:
-	vpmaddubsw	%ymm0, %ymm8, %ymm3
-.Lclang_each_tmp6400:
-.Lclang_each_tmp6401:
-.Lclang_each_tmp6402:
-	vpbroadcastd	(%rcx,%rsi), %ymm0
-.Lclang_each_tmp6403:
-	vpmaddubsw	%ymm0, %ymm1, %ymm2
-.Lclang_each_tmp6404:
-	vpmaddubsw	%ymm0, %ymm8, %ymm1
-.Lclang_each_tmp6405:
-.Lclang_each_tmp6406:
-.Lclang_each_tmp6407:
-	vpbroadcastd	4(%rdx,%rsi), %ymm8
-.Lclang_each_tmp6408:
-	vpmaddubsw	%ymm8, %ymm11, %ymm0
-.Lclang_each_tmp6409:
-	vpaddw	%ymm0, %ymm9, %ymm0
-.Lclang_each_tmp6410:
-	vpmaddubsw	%ymm8, %ymm10, %ymm8
-.Lclang_each_tmp6411:
-	vpaddw	%ymm12, %ymm8, %ymm8
-.Lclang_each_tmp6412:
-.Lclang_each_tmp6413:
-.Lclang_each_tmp6414:
-	vpbroadcastd	4(%r10,%rsi), %ymm12
-.Lclang_each_tmp6415:
-	vpmaddubsw	%ymm12, %ymm11, %ymm9
-	vpaddw	%ymm14, %ymm9, %ymm9
-.Lclang_each_tmp6416:
-	vpmaddubsw	%ymm12, %ymm10, %ymm12
-.Lclang_each_tmp6417:
-	vpaddw	%ymm15, %ymm12, %ymm12
-.Lclang_each_tmp6418:
-.Lclang_each_tmp6419:
-.Lclang_each_tmp6420:
-	vpbroadcastd	4(%r11,%rsi), %ymm14
-.Lclang_each_tmp6421:
-	vpmaddubsw	%ymm14, %ymm11, %ymm15
-	vpaddw	%ymm13, %ymm15, %ymm13
-.Lclang_each_tmp6422:
-	vpmaddubsw	%ymm14, %ymm10, %ymm14
-.Lclang_each_tmp6423:
-	vpaddw	%ymm3, %ymm14, %ymm14
-.Lclang_each_tmp6424:
-.Lclang_each_tmp6425:
-.Lclang_each_tmp6426:
-	vpbroadcastd	4(%rcx,%rsi), %ymm3
-.Lclang_each_tmp6427:
-	vpmaddubsw	%ymm3, %ymm11, %ymm11
-	vpaddw	%ymm2, %ymm11, %ymm11
-.Lclang_each_tmp6428:
-	vpmaddubsw	%ymm3, %ymm10, %ymm2
-	vpaddw	%ymm1, %ymm2, %ymm10
-.Lclang_each_tmp6429:
-.Lclang_each_tmp6430:
-.Lclang_each_tmp6431:
-	vmovdqa	-352(%rdi,%rsi,8), %ymm1
-	vmovdqa	-320(%rdi,%rsi,8), %ymm2
-.Lclang_each_tmp6432:
-	vpbroadcastd	8(%rdx,%rsi), %ymm3
-.Lclang_each_tmp6433:
-	vpmaddubsw	%ymm3, %ymm1, %ymm15
-	vpaddw	%ymm0, %ymm15, %ymm0
-.Lclang_each_tmp6434:
-	vpmaddubsw	%ymm3, %ymm2, %ymm3
-.Lclang_each_tmp6435:
-	vpaddw	%ymm3, %ymm8, %ymm8
-.Lclang_each_tmp6436:
-.Lclang_each_tmp6437:
-.Lclang_each_tmp6438:
-	vpbroadcastd	8(%r10,%rsi), %ymm3
-.Lclang_each_tmp6439:
-	vpmaddubsw	%ymm3, %ymm1, %ymm15
-	vpaddw	%ymm9, %ymm15, %ymm9
-.Lclang_each_tmp6440:
-	vpmaddubsw	%ymm3, %ymm2, %ymm3
-.Lclang_each_tmp6441:
-	vpaddw	%ymm3, %ymm12, %ymm12
-.Lclang_each_tmp6442:
-.Lclang_each_tmp6443:
-.Lclang_each_tmp6444:
-	vpbroadcastd	8(%r11,%rsi), %ymm3
-.Lclang_each_tmp6445:
-	vpmaddubsw	%ymm3, %ymm1, %ymm15
-	vpaddw	%ymm13, %ymm15, %ymm13
-.Lclang_each_tmp6446:
-	vpmaddubsw	%ymm3, %ymm2, %ymm3
-.Lclang_each_tmp6447:
-	vpaddw	%ymm3, %ymm14, %ymm14
-.Lclang_each_tmp6448:
-.Lclang_each_tmp6449:
-.Lclang_each_tmp6450:
-	vpbroadcastd	8(%rcx,%rsi), %ymm3
-.Lclang_each_tmp6451:
-	vpmaddubsw	%ymm3, %ymm1, %ymm1
-	vpaddw	%ymm1, %ymm11, %ymm11
-.Lclang_each_tmp6452:
-	vpmaddubsw	%ymm3, %ymm2, %ymm1
-	vpaddw	%ymm1, %ymm10, %ymm10
-.Lclang_each_tmp6453:
-.Lclang_each_tmp6454:
-.Lclang_each_tmp6455:
-	vmovdqa	-288(%rdi,%rsi,8), %ymm1
-	vmovdqa	-256(%rdi,%rsi,8), %ymm2
-.Lclang_each_tmp6456:
-	vpbroadcastd	12(%rdx,%rsi), %ymm3
-.Lclang_each_tmp6457:
-	vpmaddubsw	%ymm3, %ymm1, %ymm15
-	vpaddw	%ymm0, %ymm15, %ymm0
-.Lclang_each_tmp6458:
-	vpmaddubsw	%ymm3, %ymm2, %ymm3
-.Lclang_each_tmp6459:
-	vpaddw	%ymm3, %ymm8, %ymm8
-.Lclang_each_tmp6460:
-.Lclang_each_tmp6461:
-.Lclang_each_tmp6462:
-	vpbroadcastd	12(%r10,%rsi), %ymm3
-.Lclang_each_tmp6463:
-	vpmaddubsw	%ymm3, %ymm1, %ymm15
-	vpaddw	%ymm9, %ymm15, %ymm9
-.Lclang_each_tmp6464:
-	vpmaddubsw	%ymm3, %ymm2, %ymm3
-.Lclang_each_tmp6465:
-	vpaddw	%ymm3, %ymm12, %ymm12
-.Lclang_each_tmp6466:
-.Lclang_each_tmp6467:
-.Lclang_each_tmp6468:
-	vpbroadcastd	12(%r11,%rsi), %ymm3
-.Lclang_each_tmp6469:
-	vpmaddubsw	%ymm3, %ymm1, %ymm15
-	vpaddw	%ymm13, %ymm15, %ymm13
-.Lclang_each_tmp6470:
-	vpmaddubsw	%ymm3, %ymm2, %ymm3
-.Lclang_each_tmp6471:
-	vpaddw	%ymm3, %ymm14, %ymm14
-.Lclang_each_tmp6472:
-.Lclang_each_tmp6473:
-.Lclang_each_tmp6474:
-	vpbroadcastd	12(%rcx,%rsi), %ymm3
-.Lclang_each_tmp6475:
-	vpmaddubsw	%ymm3, %ymm1, %ymm1
-	vpaddw	%ymm1, %ymm11, %ymm11
-.Lclang_each_tmp6476:
-	vpmaddubsw	%ymm3, %ymm2, %ymm1
-	vpaddw	%ymm1, %ymm10, %ymm10
-.Lclang_each_tmp6477:
-.Lclang_each_tmp6478:
-.Lclang_each_tmp6479:
-	vmovdqa	-224(%rdi,%rsi,8), %ymm1
-	vmovdqa	-192(%rdi,%rsi,8), %ymm2
-.Lclang_each_tmp6480:
-	vpbroadcastd	16(%rdx,%rsi), %ymm3
-.Lclang_each_tmp6481:
-	vpmaddubsw	%ymm3, %ymm1, %ymm15
-	vpaddw	%ymm0, %ymm15, %ymm0
-.Lclang_each_tmp6482:
-	vpmaddubsw	%ymm3, %ymm2, %ymm3
-.Lclang_each_tmp6483:
-	vpaddw	%ymm3, %ymm8, %ymm8
-.Lclang_each_tmp6484:
-.Lclang_each_tmp6485:
-.Lclang_each_tmp6486:
-	vpbroadcastd	16(%r10,%rsi), %ymm3
-.Lclang_each_tmp6487:
-	vpmaddubsw	%ymm3, %ymm1, %ymm15
-	vpaddw	%ymm9, %ymm15, %ymm9
-.Lclang_each_tmp6488:
-	vpmaddubsw	%ymm3, %ymm2, %ymm3
-.Lclang_each_tmp6489:
-	vpaddw	%ymm3, %ymm12, %ymm12
-.Lclang_each_tmp6490:
-.Lclang_each_tmp6491:
-.Lclang_each_tmp6492:
-	vpbroadcastd	16(%r11,%rsi), %ymm3
-.Lclang_each_tmp6493:
-	vpmaddubsw	%ymm3, %ymm1, %ymm15
-	vpaddw	%ymm13, %ymm15, %ymm13
-.Lclang_each_tmp6494:
-	vpmaddubsw	%ymm3, %ymm2, %ymm3
-.Lclang_each_tmp6495:
-	vpaddw	%ymm3, %ymm14, %ymm14
-.Lclang_each_tmp6496:
-.Lclang_each_tmp6497:
-.Lclang_each_tmp6498:
-	vpbroadcastd	16(%rcx,%rsi), %ymm3
-.Lclang_each_tmp6499:
-	vpmaddubsw	%ymm3, %ymm1, %ymm1
-	vpaddw	%ymm1, %ymm11, %ymm11
-.Lclang_each_tmp6500:
-	vpmaddubsw	%ymm3, %ymm2, %ymm1
-	vpaddw	%ymm1, %ymm10, %ymm10
-.Lclang_each_tmp6501:
-.Lclang_each_tmp6502:
-.Lclang_each_tmp6503:
-	vmovdqa	-160(%rdi,%rsi,8), %ymm4
-	vmovdqa	-128(%rdi,%rsi,8), %ymm5
-.Lclang_each_tmp6504:
-	vpbroadcastd	20(%rdx,%rsi), %ymm1
-.Lclang_each_tmp6505:
-	vpmaddubsw	%ymm1, %ymm4, %ymm2
-	vpaddw	%ymm0, %ymm2, %ymm15
-.Lclang_each_tmp6506:
-	vpmaddubsw	%ymm1, %ymm5, %ymm0
-	vpaddw	%ymm0, %ymm8, %ymm1
-.Lclang_each_tmp6507:
-.Lclang_each_tmp6508:
-.Lclang_each_tmp6509:
-	vpbroadcastd	20(%r10,%rsi), %ymm0
-.Lclang_each_tmp6510:
-	vpmaddubsw	%ymm0, %ymm4, %ymm2
-	vpaddw	%ymm2, %ymm9, %ymm2
-.Lclang_each_tmp6511:
-	vpmaddubsw	%ymm0, %ymm5, %ymm0
-.Lclang_each_tmp6512:
-	vpaddw	%ymm0, %ymm12, %ymm12
-.Lclang_each_tmp6513:
-.Lclang_each_tmp6514:
-.Lclang_each_tmp6515:
-	vpbroadcastd	20(%r11,%rsi), %ymm0
-.Lclang_each_tmp6516:
-	vpmaddubsw	%ymm0, %ymm4, %ymm3
-	vpaddw	%ymm3, %ymm13, %ymm13
-.Lclang_each_tmp6517:
-	vpmaddubsw	%ymm0, %ymm5, %ymm0
-.Lclang_each_tmp6518:
-	vpaddw	%ymm0, %ymm14, %ymm3
-.Lclang_each_tmp6519:
-.Lclang_each_tmp6520:
-.Lclang_each_tmp6521:
-	vpbroadcastd	20(%rcx,%rsi), %ymm8
-.Lclang_each_tmp6522:
-	vpmaddubsw	%ymm8, %ymm4, %ymm0
-	vpaddw	%ymm0, %ymm11, %ymm0
-.Lclang_each_tmp6523:
-	vpmaddubsw	%ymm8, %ymm5, %ymm4
-	vpaddw	%ymm4, %ymm10, %ymm11
-.Lclang_each_tmp6524:
-.Lclang_each_tmp6525:
-.Lclang_each_tmp6526:
-	vmovdqa	-96(%rdi,%rsi,8), %ymm4
-	vmovdqa	-64(%rdi,%rsi,8), %ymm5
-.Lclang_each_tmp6527:
-	vpbroadcastd	24(%rdx,%rsi), %ymm9
-.Lclang_each_tmp6528:
-	vpmaddubsw	%ymm9, %ymm4, %ymm8
-	vpaddw	%ymm15, %ymm8, %ymm8
-.Lclang_each_tmp6529:
-	vpmaddubsw	%ymm9, %ymm5, %ymm9
-.Lclang_each_tmp6530:
-	vpaddw	%ymm1, %ymm9, %ymm9
-.Lclang_each_tmp6531:
-.Lclang_each_tmp6532:
-.Lclang_each_tmp6533:
-	vpbroadcastd	24(%r10,%rsi), %ymm1
-.Lclang_each_tmp6534:
-	vpmaddubsw	%ymm1, %ymm4, %ymm10
-	vpaddw	%ymm2, %ymm10, %ymm14
-.Lclang_each_tmp6535:
-	vpmaddubsw	%ymm1, %ymm5, %ymm1
-.Lclang_each_tmp6536:
-	vpaddw	%ymm1, %ymm12, %ymm10
-.Lclang_each_tmp6537:
-.Lclang_each_tmp6538:
-.Lclang_each_tmp6539:
-	vpbroadcastd	24(%r11,%rsi), %ymm1
-.Lclang_each_tmp6540:
-	vpmaddubsw	%ymm1, %ymm4, %ymm2
-	vpaddw	%ymm2, %ymm13, %ymm12
-.Lclang_each_tmp6541:
-	vpmaddubsw	%ymm1, %ymm5, %ymm1
-.Lclang_each_tmp6542:
-	vpaddw	%ymm3, %ymm1, %ymm13
-.Lclang_each_tmp6543:
-	vpbroadcastd	24(%rcx,%rsi), %ymm1
-.Lclang_each_tmp6544:
-.Lclang_each_tmp6545:
-	vpmaddubsw	%ymm1, %ymm4, %ymm2
-	vpaddw	%ymm0, %ymm2, %ymm0
-.Lclang_each_tmp6546:
-	vpmaddubsw	%ymm1, %ymm5, %ymm1
-.Lclang_each_tmp6547:
-	vpaddw	%ymm1, %ymm11, %ymm11
-.Lclang_each_tmp6548:
-	vmovdqa	-32(%rdi,%rsi,8), %ymm1
-.Lclang_each_tmp6549:
-	vpbroadcastd	28(%rdx,%rsi), %ymm3
-.Lclang_each_tmp6550:
-	vmovdqa	(%rdi,%rsi,8), %ymm2
-.Lclang_each_tmp6551:
-	vpmaddubsw	%ymm3, %ymm1, %ymm4
-	vpaddw	%ymm4, %ymm8, %ymm8
-.Lclang_each_tmp6552:
-	vpmaddubsw	%ymm3, %ymm2, %ymm3
-.Lclang_each_tmp6553:
-	vpaddw	%ymm3, %ymm9, %ymm9
-.Lclang_each_tmp6554:
-	vpbroadcastd	28(%r10,%rsi), %ymm3
-.Lclang_each_tmp6555:
-	vpmaddubsw	%ymm3, %ymm1, %ymm4
-	vpaddw	%ymm4, %ymm14, %ymm6
-.Lclang_each_tmp6556:
-	vpmaddubsw	%ymm3, %ymm2, %ymm3
-.Lclang_each_tmp6557:
-	vpbroadcastd	28(%r11,%rsi), %ymm4
-.Lclang_each_tmp6558:
-	vpaddw	%ymm3, %ymm10, %ymm15
-.Lclang_each_tmp6559:
-	vpmaddubsw	%ymm4, %ymm1, %ymm3
-	vpaddw	%ymm3, %ymm12, %ymm12
-.Lclang_each_tmp6560:
-.Lclang_each_tmp6561:
-	vpmaddubsw	%ymm4, %ymm2, %ymm3
-	vmovaps	128(%rsp), %ymm4
-.Lclang_each_tmp6562:
-	vmovaps	160(%rsp), %ymm14
-	vpaddw	%ymm3, %ymm13, %ymm13
-	vpbroadcastd	28(%rcx,%rsi), %ymm3
-.Lclang_each_tmp6563:
-.Lclang_each_tmp6564:
-	vpmaddubsw	%ymm3, %ymm1, %ymm1
-	vpaddw	%ymm0, %ymm1, %ymm10
-	vpmaddubsw	%ymm3, %ymm2, %ymm0
-	vmovaps	192(%rsp), %ymm7
-.Lclang_each_tmp6565:
-	vpaddw	%ymm0, %ymm11, %ymm11
-.Lclang_each_tmp6566:
-	vpbroadcastd	32(%rdx,%rsi), %ymm0
-.Lclang_each_tmp6567:
-.Lclang_each_tmp6568:
-.Lclang_each_tmp6569:
-.Lclang_each_tmp6570:
-.Lclang_each_tmp6571:
-.Lclang_each_tmp6572:
-.Lclang_each_tmp6573:
-.Lclang_each_tmp6574:
-.Lclang_each_tmp6575:
-	vpbroadcastw	.Lclang_each_CPI63_2(%rip), %ymm3
-.Lclang_each_tmp6576:
-	vpmaddwd	%ymm3, %ymm8, %ymm1
-	vmovaps	96(%rsp), %ymm8
-	vpaddd	%ymm0, %ymm1, %ymm1
-.Lclang_each_tmp6577:
-	vpmaddwd	%ymm3, %ymm9, %ymm2
-	vmovaps	64(%rsp), %ymm9
-	vpaddd	%ymm0, %ymm2, %ymm0
-.Lclang_each_tmp6578:
-.Lclang_each_tmp6579:
-	vbroadcastss	60(%rdx,%rsi), %ymm2
-.Lclang_each_tmp6580:
-	vbroadcastss	.Lclang_each_CPI63_1(%rip), %ymm5
-.Lclang_each_tmp6581:
-	vaddps	%ymm5, %ymm1, %ymm1
-.Lclang_each_tmp6582:
-	vfmadd231ps	%ymm1, %ymm2, %ymm9
-.Lclang_each_tmp6583:
-.Lclang_each_tmp6584:
-	vaddps	%ymm5, %ymm0, %ymm0
-.Lclang_each_tmp6585:
-	vfmadd231ps	%ymm0, %ymm2, %ymm8
-.Lclang_each_tmp6586:
-	vpbroadcastd	32(%r10,%rsi), %ymm0
-.Lclang_each_tmp6587:
-	vpmaddwd	%ymm3, %ymm6, %ymm1
-	vpaddd	%ymm0, %ymm1, %ymm1
-.Lclang_each_tmp6588:
-	vpmaddwd	%ymm3, %ymm15, %ymm2
-.Lclang_each_tmp6589:
-	vpaddd	%ymm0, %ymm2, %ymm0
-.Lclang_each_tmp6590:
-	vbroadcastss	60(%r10,%rsi), %ymm2
-.Lclang_each_tmp6591:
-.Lclang_each_tmp6592:
-	vaddps	%ymm5, %ymm1, %ymm1
-.Lclang_each_tmp6593:
-	vmovaps	32(%rsp), %ymm6
-	vfmadd231ps	%ymm1, %ymm2, %ymm6
-.Lclang_each_tmp6594:
-.Lclang_each_tmp6595:
-	vaddps	%ymm5, %ymm0, %ymm0
-.Lclang_each_tmp6596:
-	vfmadd231ps	%ymm0, %ymm2, %ymm14
-.Lclang_each_tmp6597:
-	vpbroadcastd	32(%r11,%rsi), %ymm0
-.Lclang_each_tmp6598:
-	vpmaddwd	%ymm3, %ymm12, %ymm1
-	vpaddd	%ymm0, %ymm1, %ymm1
-.Lclang_each_tmp6599:
-	vpmaddwd	%ymm3, %ymm13, %ymm2
-.Lclang_each_tmp6600:
-	vpaddd	%ymm0, %ymm2, %ymm0
-.Lclang_each_tmp6601:
-.Lclang_each_tmp6602:
-	vbroadcastss	60(%r11,%rsi), %ymm2
-.Lclang_each_tmp6603:
-	vaddps	%ymm5, %ymm1, %ymm1
-.Lclang_each_tmp6604:
-	vmovaps	(%rsp), %ymm12
-	vfmadd231ps	%ymm1, %ymm2, %ymm12
-.Lclang_each_tmp6605:
-	vmovaps	%ymm12, (%rsp)
-.Lclang_each_tmp6606:
-.Lclang_each_tmp6607:
-	vaddps	%ymm5, %ymm0, %ymm0
-.Lclang_each_tmp6608:
-	vfmadd231ps	%ymm0, %ymm2, %ymm4
-.Lclang_each_tmp6609:
-	vpbroadcastd	32(%rcx,%rsi), %ymm0
-.Lclang_each_tmp6610:
-	vpmaddwd	%ymm3, %ymm10, %ymm1
-	vpaddd	%ymm0, %ymm1, %ymm1
-.Lclang_each_tmp6611:
-	vpmaddwd	%ymm3, %ymm11, %ymm2
-.Lclang_each_tmp6612:
-	vpaddd	%ymm0, %ymm2, %ymm0
-.Lclang_each_tmp6613:
-	vbroadcastss	60(%rcx,%rsi), %ymm2
-.Lclang_each_tmp6614:
-.Lclang_each_tmp6615:
-	vaddps	%ymm5, %ymm1, %ymm1
-.Lclang_each_tmp6616:
-	vfmadd231ps	%ymm1, %ymm2, %ymm7
-.Lclang_each_tmp6617:
-	vmovaps	224(%rsp), %ymm1
-.Lclang_each_tmp6618:
-.Lclang_each_tmp6619:
-	vaddps	%ymm5, %ymm0, %ymm0
-.Lclang_each_tmp6620:
-	vfmadd231ps	%ymm0, %ymm2, %ymm1
-.Lclang_each_tmp6621:
-	addq	$64, %rsi
-	addl	$-1, %r8d
-.Lclang_each_tmp6622:
-	jne	.Lclang_each_BB63_2
-.Lclang_each_tmp6623:
-.Lclang_each_BB63_3:
-	vmovaps	(%r9), %ymm0
-	vfmadd213ps	(%rax), %ymm9, %ymm0
-	vmovaps	%ymm0, (%rax)
-.Lclang_each_tmp6624:
-	vmovaps	32(%r9), %ymm0
-	vfmadd213ps	32(%rax), %ymm8, %ymm0
-	vmovaps	%ymm0, 32(%rax)
-.Lclang_each_tmp6625:
-	vmovaps	(%r9), %ymm0
-	vfmadd213ps	64(%rax), %ymm6, %ymm0
-	vmovaps	%ymm0, 64(%rax)
-.Lclang_each_tmp6626:
-	vmovaps	32(%r9), %ymm0
-	vfmadd213ps	96(%rax), %ymm14, %ymm0
-	vmovaps	%ymm0, 96(%rax)
-.Lclang_each_tmp6627:
-	vmovaps	(%r9), %ymm0
-	vmovaps	(%rsp), %ymm2
-	vfmadd213ps	128(%rax), %ymm2, %ymm0
-	vmovaps	%ymm0, 128(%rax)
-.Lclang_each_tmp6628:
-	vmovaps	32(%r9), %ymm0
-	vfmadd213ps	160(%rax), %ymm4, %ymm0
-	vmovaps	%ymm0, 160(%rax)
-.Lclang_each_tmp6629:
-	vmovaps	(%r9), %ymm0
-	vfmadd213ps	192(%rax), %ymm7, %ymm0
-	vmovaps	%ymm0, 192(%rax)
-.Lclang_each_tmp6630:
-	vmovaps	32(%r9), %ymm0
-	vfmadd213ps	224(%rax), %ymm1, %ymm0
-	vmovaps	%ymm0, 224(%rax)
-.Lclang_each_tmp6631:
-	movq	%rbp, %rsp
-.Lclang_each_tmp6632:
-	popq	%rbp
-	vzeroupper
-.Lclang_each_tmp6633:
-	retq
-.Lclang_each_tmp6634:
-.Lclang_each_func_end63:
-	.p2align 5
-.Lclang_each_CPI63_1:
-	.long	0xcb400000
-	.p2align 5
-.Lclang_each_CPI63_2:
-	.short	1
-	.p2align 6
-	.globl clang_nopin
-clang_nopin:
-.Lclang_nopin_func_begin63:
-	pushq	%rbp
-	movq	%rsp, %rbp
-	andq	$-32, %rsp
-	subq	$864, %rsp
-.Lclang_nopin_tmp6240:
-	movq	16(%rbp), %rax
-.Lclang_nopin_tmp6241:
-	vxorps	%xmm1, %xmm1, %xmm1
-.Lclang_nopin_tmp6242:
-	vxorps	%xmm3, %xmm3, %xmm3
-	vxorps	%xmm12, %xmm12, %xmm12
-	vxorps	%xmm7, %xmm7, %xmm7
-	vxorps	%xmm0, %xmm0, %xmm0
-	vmovaps	%ymm0, 96(%rsp)
-	vmovaps	%ymm0, 64(%rsp)
-	vmovaps	%ymm0, 32(%rsp)
-	vmovaps	%ymm0, (%rsp)
-.Lclang_nopin_tmp6243:
-	subl	%ecx, %r8d
-.Lclang_nopin_tmp6244:
-	jle	.Lclang_nopin_BB63_3
-.Lclang_nopin_tmp6245:
-	shlq	$8, %rdx
-.Lclang_nopin_tmp6246:
-	movslq	%ecx, %rcx
-.Lclang_nopin_tmp6247:
-	movq	%rcx, %r10
-	shlq	$9, %r10
-	addq	%r10, %rdi
-.Lclang_nopin_tmp6248:
-	addq	$480, %rdi
-	shlq	$6, %rcx
-	addq	%rdx, %rcx
-	movq	(%rsi), %rdx
-	addq	%rcx, %rdx
-	movq	8(%rsi), %r10
-	addq	%rcx, %r10
-	movq	16(%rsi), %r11
-	addq	%rcx, %r11
-	addq	24(%rsi), %rcx
-	xorl	%esi, %esi
-.Lclang_nopin_tmp6249:
-	vmovaps	%ymm0, 96(%rsp)
-	vmovaps	%ymm0, 64(%rsp)
-	vmovaps	%ymm0, 32(%rsp)
-	vmovaps	%ymm0, (%rsp)
-.Lclang_nopin_tmp6250:
-	.p2align	4
-.Lclang_nopin_BB63_2:
-	vmovaps	%ymm7, 704(%rsp)
-.Lclang_nopin_tmp6251:
-	vmovaps	%ymm12, 736(%rsp)
-.Lclang_nopin_tmp6252:
-	vmovaps	%ymm3, 768(%rsp)
-.Lclang_nopin_tmp6253:
-	vmovaps	%ymm1, 800(%rsp)
-.Lclang_nopin_tmp6254:
-	vpbroadcastd	(%rdx,%rsi), %ymm0
-.Lclang_nopin_tmp6255:
-	vmovdqa	-480(%rdi,%rsi,8), %ymm2
-	vmovdqa	-448(%rdi,%rsi,8), %ymm3
-.Lclang_nopin_tmp6256:
-	vmovdqa	-416(%rdi,%rsi,8), %ymm5
-.Lclang_nopin_tmp6257:
-	vmovdqa	%ymm5, 352(%rsp)
-	vmovdqa	-384(%rdi,%rsi,8), %ymm6
-	vmovdqa	%ymm6, 672(%rsp)
-.Lclang_nopin_tmp6258:
-	vpmaddubsw	%ymm0, %ymm2, %ymm1
-.Lclang_nopin_tmp6259:
-	vpmaddubsw	%ymm0, %ymm3, %ymm0
-.Lclang_nopin_tmp6260:
-.Lclang_nopin_tmp6261:
-.Lclang_nopin_tmp6262:
-	vpbroadcastd	(%r10,%rsi), %ymm4
-.Lclang_nopin_tmp6263:
-	vpmaddubsw	%ymm4, %ymm2, %ymm11
-.Lclang_nopin_tmp6264:
-	vpmaddubsw	%ymm4, %ymm3, %ymm15
-.Lclang_nopin_tmp6265:
-	vpbroadcastd	(%r11,%rsi), %ymm4
-.Lclang_nopin_tmp6266:
-	vpmaddubsw	%ymm4, %ymm2, %ymm9
-.Lclang_nopin_tmp6267:
-	vpmaddubsw	%ymm4, %ymm3, %ymm10
-.Lclang_nopin_tmp6268:
-	vpbroadcastd	(%rcx,%rsi), %ymm4
-.Lclang_nopin_tmp6269:
-	vpmaddubsw	%ymm4, %ymm2, %ymm2
-.Lclang_nopin_tmp6270:
-	vmovdqa	%ymm2, 128(%rsp)
-	vpmaddubsw	%ymm4, %ymm3, %ymm7
-.Lclang_nopin_tmp6271:
-	vpbroadcastd	4(%rdx,%rsi), %ymm2
-.Lclang_nopin_tmp6272:
-	vpmaddubsw	%ymm2, %ymm5, %ymm3
-.Lclang_nopin_tmp6273:
-	vpmaddubsw	%ymm2, %ymm6, %ymm2
-.Lclang_nopin_tmp6274:
-	vmovdqa	-352(%rdi,%rsi,8), %ymm8
-	vmovdqa	-320(%rdi,%rsi,8), %ymm6
-.Lclang_nopin_tmp6275:
-	vmovdqa	%ymm6, 640(%rsp)
-.Lclang_nopin_tmp6276:
-	vpbroadcastd	8(%rdx,%rsi), %ymm4
-.Lclang_nopin_tmp6277:
-	vpmaddubsw	%ymm4, %ymm8, %ymm5
-	vpaddw	%ymm3, %ymm5, %ymm3
-	vpaddw	%ymm1, %ymm3, %ymm1
-.Lclang_nopin_tmp6278:
-	vpmaddubsw	%ymm4, %ymm6, %ymm3
-	vpaddw	%ymm2, %ymm3, %ymm2
-	vpaddw	%ymm0, %ymm2, %ymm0
-.Lclang_nopin_tmp6279:
-	vpbroadcastd	12(%rdx,%rsi), %ymm2
-.Lclang_nopin_tmp6280:
-	vmovdqa	-288(%rdi,%rsi,8), %ymm3
-	vmovdqa	%ymm3, 608(%rsp)
-.Lclang_nopin_tmp6281:
-	vpmaddubsw	%ymm2, %ymm3, %ymm3
-.Lclang_nopin_tmp6282:
-	vpbroadcastd	16(%rdx,%rsi), %ymm4
-.Lclang_nopin_tmp6283:
-	vmovdqa	-224(%rdi,%rsi,8), %ymm5
-	vmovdqa	%ymm5, 288(%rsp)
-.Lclang_nopin_tmp6284:
-	vpmaddubsw	%ymm4, %ymm5, %ymm5
-	vpaddw	%ymm3, %ymm5, %ymm3
-.Lclang_nopin_tmp6285:
-	vmovdqa	-256(%rdi,%rsi,8), %ymm5
-.Lclang_nopin_tmp6286:
-	vmovdqa	%ymm5, 576(%rsp)
-.Lclang_nopin_tmp6287:
-	vpmaddubsw	%ymm2, %ymm5, %ymm2
-.Lclang_nopin_tmp6288:
-	vmovdqa	-192(%rdi,%rsi,8), %ymm5
-	vmovdqa	%ymm5, 256(%rsp)
-.Lclang_nopin_tmp6289:
-	vpmaddubsw	%ymm4, %ymm5, %ymm4
-.Lclang_nopin_tmp6290:
-	vpaddw	%ymm2, %ymm4, %ymm2
-.Lclang_nopin_tmp6291:
-	vmovdqa	-160(%rdi,%rsi,8), %ymm12
-.Lclang_nopin_tmp6292:
-	vpbroadcastd	20(%rdx,%rsi), %ymm6
-.Lclang_nopin_tmp6293:
-	vpmaddubsw	%ymm6, %ymm12, %ymm4
-	vpaddw	%ymm3, %ymm4, %ymm3
-	vpaddw	%ymm1, %ymm3, %ymm1
-.Lclang_nopin_tmp6294:
-	vmovdqa	-128(%rdi,%rsi,8), %ymm3
-.Lclang_nopin_tmp6295:
-	vmovdqa	%ymm3, 512(%rsp)
-.Lclang_nopin_tmp6296:
-	vpmaddubsw	%ymm6, %ymm3, %ymm3
-	vpaddw	%ymm2, %ymm3, %ymm2
-	vpaddw	%ymm0, %ymm2, %ymm4
-.Lclang_nopin_tmp6297:
-	vpbroadcastd	24(%rdx,%rsi), %ymm3
-.Lclang_nopin_tmp6298:
-	vmovdqa	-96(%rdi,%rsi,8), %ymm0
-	vmovdqa	%ymm0, 320(%rsp)
-.Lclang_nopin_tmp6299:
-	vpmaddubsw	%ymm3, %ymm0, %ymm2
-.Lclang_nopin_tmp6300:
-	vpbroadcastd	28(%rdx,%rsi), %ymm0
-.Lclang_nopin_tmp6301:
-	vmovdqa	-32(%rdi,%rsi,8), %ymm5
-	vmovdqa	%ymm5, 224(%rsp)
-.Lclang_nopin_tmp6302:
-	vpmaddubsw	%ymm0, %ymm5, %ymm14
-	vpaddw	%ymm2, %ymm14, %ymm2
-	vpaddw	%ymm1, %ymm2, %ymm1
-.Lclang_nopin_tmp6303:
-	vmovdqa	-64(%rdi,%rsi,8), %ymm2
-.Lclang_nopin_tmp6304:
-	vmovdqa	%ymm2, 192(%rsp)
-.Lclang_nopin_tmp6305:
-	vpmaddubsw	%ymm3, %ymm2, %ymm14
-.Lclang_nopin_tmp6306:
-	vmovdqa	(%rdi,%rsi,8), %ymm2
-	vmovdqa	%ymm2, 160(%rsp)
-.Lclang_nopin_tmp6307:
-	vpmaddubsw	%ymm0, %ymm2, %ymm0
-.Lclang_nopin_tmp6308:
-	vpaddw	%ymm0, %ymm14, %ymm0
-	vpaddw	%ymm4, %ymm0, %ymm4
-.Lclang_nopin_tmp6309:
-	vpbroadcastd	32(%rdx,%rsi), %ymm14
-.Lclang_nopin_tmp6310:
-	vpbroadcastw	.Lclang_nopin_CPI63_2(%rip), %ymm13
-.Lclang_nopin_tmp6311:
-	vpmaddwd	%ymm1, %ymm13, %ymm0
-	vpaddd	%ymm0, %ymm14, %ymm0
-.Lclang_nopin_tmp6312:
-	vpmaddwd	%ymm4, %ymm13, %ymm1
-.Lclang_nopin_tmp6313:
-	vpaddd	%ymm1, %ymm14, %ymm1
-.Lclang_nopin_tmp6314:
-.Lclang_nopin_tmp6315:
-.Lclang_nopin_tmp6316:
-.Lclang_nopin_tmp6317:
-	vmovaps	%ymm9, 448(%rsp)
-.Lclang_nopin_tmp6318:
-	vmovaps	%ymm10, 480(%rsp)
-	vmovaps	128(%rsp), %ymm2
-.Lclang_nopin_tmp6319:
-	vmovaps	%ymm2, 128(%rsp)
-.Lclang_nopin_tmp6320:
-	vmovaps	%ymm7, 544(%rsp)
-.Lclang_nopin_tmp6321:
-.Lclang_nopin_tmp6322:
-	vbroadcastss	.Lclang_nopin_CPI63_1(%rip), %ymm7
-.Lclang_nopin_tmp6323:
-	vaddps	%ymm7, %ymm0, %ymm0
-.Lclang_nopin_tmp6324:
-	vbroadcastss	60(%rdx,%rsi), %ymm4
-.Lclang_nopin_tmp6325:
-	vmovaps	(%rsp), %ymm3
-.Lclang_nopin_tmp6326:
-	vfmadd231ps	%ymm0, %ymm4, %ymm3
-.Lclang_nopin_tmp6327:
-	vmovaps	%ymm3, (%rsp)
-.Lclang_nopin_tmp6328:
-.Lclang_nopin_tmp6329:
-	vaddps	%ymm7, %ymm1, %ymm0
-.Lclang_nopin_tmp6330:
-	vmovaps	32(%rsp), %ymm1
-	vfmadd231ps	%ymm0, %ymm4, %ymm1
-.Lclang_nopin_tmp6331:
-	vmovaps	%ymm1, 32(%rsp)
-.Lclang_nopin_tmp6332:
-	vpbroadcastd	4(%r10,%rsi), %ymm0
-.Lclang_nopin_tmp6333:
-	vmovdqa	352(%rsp), %ymm6
-	vpmaddubsw	%ymm0, %ymm6, %ymm1
-	vpbroadcastd	8(%r10,%rsi), %ymm4
-.Lclang_nopin_tmp6334:
-	vmovdqa	%ymm8, %ymm9
-	vmovdqa	%ymm8, 416(%rsp)
-	vpmaddubsw	%ymm4, %ymm8, %ymm14
-	vpaddw	%ymm1, %ymm14, %ymm1
-	vpaddw	%ymm1, %ymm11, %ymm1
-	vmovdqa	672(%rsp), %ymm3
-	vpmaddubsw	%ymm0, %ymm3, %ymm0
-	vmovdqa	640(%rsp), %ymm8
-	vpmaddubsw	%ymm4, %ymm8, %ymm4
-.Lclang_nopin_tmp6335:
-	vpaddw	%ymm0, %ymm4, %ymm0
-	vpaddw	%ymm0, %ymm15, %ymm0
-	vpbroadcastd	12(%r10,%rsi), %ymm4
-.Lclang_nopin_tmp6336:
-	vmovdqa	608(%rsp), %ymm5
-	vpmaddubsw	%ymm4, %ymm5, %ymm11
-	vpbroadcastd	16(%r10,%rsi), %ymm14
-.Lclang_nopin_tmp6337:
-	vmovdqa	288(%rsp), %ymm2
-	vpmaddubsw	%ymm14, %ymm2, %ymm15
-	vpaddw	%ymm11, %ymm15, %ymm11
-	vmovdqa	576(%rsp), %ymm10
-	vpmaddubsw	%ymm4, %ymm10, %ymm4
-	vmovdqa	256(%rsp), %ymm7
-	vpmaddubsw	%ymm14, %ymm7, %ymm14
-.Lclang_nopin_tmp6338:
-	vpaddw	%ymm4, %ymm14, %ymm4
-	vpbroadcastd	20(%r10,%rsi), %ymm14
-.Lclang_nopin_tmp6339:
-	vmovdqa	%ymm12, 384(%rsp)
-	vpmaddubsw	%ymm14, %ymm12, %ymm15
-	vpaddw	%ymm11, %ymm15, %ymm11
-	vpaddw	%ymm1, %ymm11, %ymm1
-	vmovdqa	512(%rsp), %ymm13
-	vpmaddubsw	%ymm14, %ymm13, %ymm11
-	vpaddw	%ymm4, %ymm11, %ymm4
-	vpaddw	%ymm0, %ymm4, %ymm0
-	vpbroadcastd	24(%r10,%rsi), %ymm4
-.Lclang_nopin_tmp6340:
-	vpbroadcastd	28(%r10,%rsi), %ymm11
-.Lclang_nopin_tmp6341:
-	vmovdqa	320(%rsp), %ymm14
-	vpmaddubsw	%ymm4, %ymm14, %ymm14
-	vmovdqa	224(%rsp), %ymm15
-	vpmaddubsw	%ymm11, %ymm15, %ymm15
-	vpaddw	%ymm14, %ymm15, %ymm14
-	vpaddw	%ymm1, %ymm14, %ymm1
-	vmovdqa	192(%rsp), %ymm14
-	vpmaddubsw	%ymm4, %ymm14, %ymm4
-	vmovdqa	160(%rsp), %ymm14
-	vpmaddubsw	%ymm11, %ymm14, %ymm11
-.Lclang_nopin_tmp6342:
-	vpaddw	%ymm4, %ymm11, %ymm4
-	vpaddw	%ymm0, %ymm4, %ymm0
-	vpbroadcastw	.Lclang_nopin_CPI63_2(%rip), %ymm11
-.Lclang_nopin_tmp6343:
-	vpmaddwd	%ymm1, %ymm11, %ymm1
-.Lclang_nopin_tmp6344:
-	vpbroadcastd	32(%r10,%rsi), %ymm4
-.Lclang_nopin_tmp6345:
-	vpaddd	%ymm4, %ymm1, %ymm1
-.Lclang_nopin_tmp6346:
-	vpmaddwd	%ymm0, %ymm11, %ymm0
-	vpaddd	%ymm4, %ymm0, %ymm0
-.Lclang_nopin_tmp6347:
-.Lclang_nopin_tmp6348:
-	vbroadcastss	.Lclang_nopin_CPI63_1(%rip), %ymm14
-.Lclang_nopin_tmp6349:
-	vaddps	%ymm1, %ymm14, %ymm1
-.Lclang_nopin_tmp6350:
-	vbroadcastss	60(%r10,%rsi), %ymm4
-.Lclang_nopin_tmp6351:
-	vmovaps	64(%rsp), %ymm11
-.Lclang_nopin_tmp6352:
-	vfmadd231ps	%ymm1, %ymm4, %ymm11
-.Lclang_nopin_tmp6353:
-	vmovaps	%ymm11, 64(%rsp)
-.Lclang_nopin_tmp6354:
-.Lclang_nopin_tmp6355:
-	vaddps	%ymm0, %ymm14, %ymm0
-.Lclang_nopin_tmp6356:
-	vmovaps	96(%rsp), %ymm1
-	vfmadd231ps	%ymm0, %ymm4, %ymm1
-.Lclang_nopin_tmp6357:
-	vmovaps	%ymm1, 96(%rsp)
-.Lclang_nopin_tmp6358:
-	vpbroadcastd	4(%r11,%rsi), %ymm0
-.Lclang_nopin_tmp6359:
-	vpmaddubsw	%ymm0, %ymm6, %ymm1
-	vpbroadcastd	8(%r11,%rsi), %ymm4
-.Lclang_nopin_tmp6360:
-	vpmaddubsw	%ymm4, %ymm9, %ymm11
-	vpaddw	%ymm1, %ymm11, %ymm1
-	vpaddw	448(%rsp), %ymm1, %ymm1
-	vpmaddubsw	%ymm0, %ymm3, %ymm0
-	vmovdqa	%ymm3, %ymm6
-	vpmaddubsw	%ymm4, %ymm8, %ymm4
-.Lclang_nopin_tmp6361:
-	vpaddw	%ymm0, %ymm4, %ymm0
-	vpaddw	480(%rsp), %ymm0, %ymm0
-	vpbroadcastd	12(%r11,%rsi), %ymm4
-.Lclang_nopin_tmp6362:
-	vpmaddubsw	%ymm4, %ymm5, %ymm11
-	vmovdqa	%ymm5, %ymm9
-	vpbroadcastd	16(%r11,%rsi), %ymm14
-.Lclang_nopin_tmp6363:
-	vpmaddubsw	%ymm14, %ymm2, %ymm15
-	vpaddw	%ymm11, %ymm15, %ymm11
-	vpmaddubsw	%ymm4, %ymm10, %ymm4
-	vmovdqa	%ymm10, %ymm5
-	vpmaddubsw	%ymm14, %ymm7, %ymm14
-.Lclang_nopin_tmp6364:
-	vpaddw	%ymm4, %ymm14, %ymm4
-	vpbroadcastd	20(%r11,%rsi), %ymm14
-.Lclang_nopin_tmp6365:
-	vpmaddubsw	%ymm14, %ymm12, %ymm15
-	vpaddw	%ymm11, %ymm15, %ymm11
-	vpaddw	%ymm1, %ymm11, %ymm1
-	vpmaddubsw	%ymm14, %ymm13, %ymm11
-	vpaddw	%ymm4, %ymm11, %ymm4
-	vpaddw	%ymm0, %ymm4, %ymm0
-	vpbroadcastd	24(%r11,%rsi), %ymm4
-.Lclang_nopin_tmp6366:
-	vpbroadcastd	28(%r11,%rsi), %ymm11
-.Lclang_nopin_tmp6367:
-	vmovdqa	320(%rsp), %ymm2
-	vpmaddubsw	%ymm4, %ymm2, %ymm14
-	vmovdqa	224(%rsp), %ymm3
-	vpmaddubsw	%ymm11, %ymm3, %ymm15
-	vpaddw	%ymm14, %ymm15, %ymm14
-	vmovaps	704(%rsp), %ymm7
-	vpaddw	%ymm1, %ymm14, %ymm1
-	vmovaps	736(%rsp), %ymm12
-	vmovdqa	192(%rsp), %ymm14
-	vpmaddubsw	%ymm4, %ymm14, %ymm4
-	vmovdqa	160(%rsp), %ymm15
-	vpmaddubsw	%ymm11, %ymm15, %ymm11
-.Lclang_nopin_tmp6368:
-	vpaddw	%ymm4, %ymm11, %ymm4
-	vpaddw	%ymm0, %ymm4, %ymm0
-	vpbroadcastw	.Lclang_nopin_CPI63_2(%rip), %ymm10
-.Lclang_nopin_tmp6369:
-	vpmaddwd	%ymm1, %ymm10, %ymm1
-.Lclang_nopin_tmp6370:
-	vpbroadcastd	32(%r11,%rsi), %ymm4
-.Lclang_nopin_tmp6371:
-	vpaddd	%ymm4, %ymm1, %ymm1
-.Lclang_nopin_tmp6372:
-	vpmaddwd	%ymm0, %ymm10, %ymm0
-	vpaddd	%ymm4, %ymm0, %ymm0
-.Lclang_nopin_tmp6373:
-.Lclang_nopin_tmp6374:
-	vbroadcastss	.Lclang_nopin_CPI63_1(%rip), %ymm10
-.Lclang_nopin_tmp6375:
-	vaddps	%ymm1, %ymm10, %ymm1
-.Lclang_nopin_tmp6376:
-	vbroadcastss	60(%r11,%rsi), %ymm4
-.Lclang_nopin_tmp6377:
-	vfmadd231ps	%ymm1, %ymm4, %ymm7
-.Lclang_nopin_tmp6378:
-.Lclang_nopin_tmp6379:
-	vaddps	%ymm0, %ymm10, %ymm0
-.Lclang_nopin_tmp6380:
-	vfmadd231ps	%ymm0, %ymm4, %ymm12
-.Lclang_nopin_tmp6381:
-	vpbroadcastd	4(%rcx,%rsi), %ymm0
-.Lclang_nopin_tmp6382:
-	vmovdqa	352(%rsp), %ymm1
-	vpmaddubsw	%ymm0, %ymm1, %ymm1
-	vpmaddubsw	%ymm0, %ymm6, %ymm0
-.Lclang_nopin_tmp6383:
-	vpbroadcastd	8(%rcx,%rsi), %ymm4
-.Lclang_nopin_tmp6384:
-	vmovdqa	416(%rsp), %ymm6
-	vpmaddubsw	%ymm4, %ymm6, %ymm11
-	vpaddw	%ymm1, %ymm11, %ymm1
-	vpaddw	128(%rsp), %ymm1, %ymm1
-	vpmaddubsw	%ymm4, %ymm8, %ymm4
-.Lclang_nopin_tmp6385:
-	vpaddw	%ymm0, %ymm4, %ymm0
-	vpaddw	544(%rsp), %ymm0, %ymm0
-.Lclang_nopin_tmp6386:
-	vpbroadcastd	12(%rcx,%rsi), %ymm4
-.Lclang_nopin_tmp6387:
-	vpmaddubsw	%ymm4, %ymm9, %ymm10
-	vpmaddubsw	%ymm4, %ymm5, %ymm4
-.Lclang_nopin_tmp6388:
-	vpbroadcastd	16(%rcx,%rsi), %ymm9
-.Lclang_nopin_tmp6389:
-	vmovdqa	288(%rsp), %ymm5
-	vpmaddubsw	%ymm9, %ymm5, %ymm11
-	vpaddw	%ymm10, %ymm11, %ymm10
-	vmovdqa	256(%rsp), %ymm5
-	vpmaddubsw	%ymm9, %ymm5, %ymm9
-.Lclang_nopin_tmp6390:
-	vpaddw	%ymm4, %ymm9, %ymm4
-	vpbroadcastd	20(%rcx,%rsi), %ymm9
-.Lclang_nopin_tmp6391:
-	vmovdqa	384(%rsp), %ymm5
-	vpmaddubsw	%ymm9, %ymm5, %ymm8
-	vpaddw	%ymm10, %ymm8, %ymm8
-	vpaddw	%ymm1, %ymm8, %ymm1
-	vpmaddubsw	%ymm9, %ymm13, %ymm5
-	vpaddw	%ymm4, %ymm5, %ymm4
-	vpaddw	%ymm0, %ymm4, %ymm0
-.Lclang_nopin_tmp6392:
-	vpbroadcastd	24(%rcx,%rsi), %ymm4
-.Lclang_nopin_tmp6393:
-	vpmaddubsw	%ymm4, %ymm2, %ymm5
-	vpmaddubsw	%ymm4, %ymm14, %ymm2
-	vpbroadcastd	28(%rcx,%rsi), %ymm4
-.Lclang_nopin_tmp6394:
-	vpmaddubsw	%ymm4, %ymm3, %ymm6
-	vpaddw	%ymm5, %ymm6, %ymm5
-	vpaddw	%ymm1, %ymm5, %ymm1
-	vpmaddubsw	%ymm4, %ymm15, %ymm3
-	vpaddw	%ymm2, %ymm3, %ymm2
-	vmovaps	768(%rsp), %ymm3
-	vpaddw	%ymm0, %ymm2, %ymm0
-.Lclang_nopin_tmp6395:
-	vpbroadcastd	32(%rcx,%rsi), %ymm2
-.Lclang_nopin_tmp6396:
-	vpbroadcastw	.Lclang_nopin_CPI63_2(%rip), %ymm4
-.Lclang_nopin_tmp6397:
-	vpmaddwd	%ymm4, %ymm1, %ymm1
-	vpaddd	%ymm2, %ymm1, %ymm1
-.Lclang_nopin_tmp6398:
-	vpmaddwd	%ymm4, %ymm0, %ymm0
-.Lclang_nopin_tmp6399:
-	vpaddd	%ymm2, %ymm0, %ymm0
-.Lclang_nopin_tmp6400:
-	vbroadcastss	60(%rcx,%rsi), %ymm2
-.Lclang_nopin_tmp6401:
-.Lclang_nopin_tmp6402:
-	vbroadcastss	.Lclang_nopin_CPI63_1(%rip), %ymm4
-.Lclang_nopin_tmp6403:
-	vaddps	%ymm4, %ymm1, %ymm1
-.Lclang_nopin_tmp6404:
-	vfmadd231ps	%ymm1, %ymm2, %ymm3
-.Lclang_nopin_tmp6405:
-	vmovaps	800(%rsp), %ymm1
-.Lclang_nopin_tmp6406:
-.Lclang_nopin_tmp6407:
-	vaddps	%ymm4, %ymm0, %ymm0
-.Lclang_nopin_tmp6408:
-	vfmadd231ps	%ymm0, %ymm2, %ymm1
-.Lclang_nopin_tmp6409:
-	addq	$64, %rsi
-	addl	$-1, %r8d
-.Lclang_nopin_tmp6410:
-	jne	.Lclang_nopin_BB63_2
-.Lclang_nopin_tmp6411:
-.Lclang_nopin_BB63_3:
-	vmovaps	(%r9), %ymm0
-	vmovaps	(%rsp), %ymm2
-	vfmadd213ps	(%rax), %ymm2, %ymm0
-	vmovaps	%ymm0, (%rax)
-.Lclang_nopin_tmp6412:
-	vmovaps	32(%r9), %ymm0
-	vmovaps	32(%rsp), %ymm2
-	vfmadd213ps	32(%rax), %ymm2, %ymm0
-	vmovaps	%ymm0, 32(%rax)
-.Lclang_nopin_tmp6413:
-	vmovaps	(%r9), %ymm0
-	vmovaps	64(%rsp), %ymm2
-	vfmadd213ps	64(%rax), %ymm2, %ymm0
-	vmovaps	%ymm0, 64(%rax)
-.Lclang_nopin_tmp6414:
-	vmovaps	32(%r9), %ymm0
-	vmovaps	96(%rsp), %ymm2
-	vfmadd213ps	96(%rax), %ymm2, %ymm0
-	vmovaps	%ymm0, 96(%rax)
-.Lclang_nopin_tmp6415:
-	vmovaps	(%r9), %ymm0
-	vfmadd213ps	128(%rax), %ymm7, %ymm0
-	vmovaps	%ymm0, 128(%rax)
-.Lclang_nopin_tmp6416:
-	vmovaps	32(%r9), %ymm0
-	vfmadd213ps	160(%rax), %ymm12, %ymm0
-	vmovaps	%ymm0, 160(%rax)
-.Lclang_nopin_tmp6417:
-	vmovaps	(%r9), %ymm0
-	vfmadd213ps	192(%rax), %ymm3, %ymm0
-	vmovaps	%ymm0, 192(%rax)
-.Lclang_nopin_tmp6418:
-	vmovaps	32(%r9), %ymm0
-	vfmadd213ps	224(%rax), %ymm1, %ymm0
-	vmovaps	%ymm0, 224(%rax)
-.Lclang_nopin_tmp6419:
-	movq	%rbp, %rsp
-.Lclang_nopin_tmp6420:
-	popq	%rbp
-	vzeroupper
-.Lclang_nopin_tmp6421:
-	retq
-.Lclang_nopin_tmp6422:
-.Lclang_nopin_func_end63:
-	.p2align 5
-.Lclang_nopin_CPI63_1:
-	.long	0xcb400000
-	.p2align 5
-.Lclang_nopin_CPI63_2:
 	.short	1
 	.p2align 6
 	.globl hand_A
@@ -4621,3 +3086,1224 @@ hand_M:
 	.long 0x00010001,0x00010001,0x00010001,0x00010001,0x00010001,0x00010001,0x00010001,0x00010001
 .Lhand_M_bias:
 	.long 0x4B400000,0x4B400000,0x4B400000,0x4B400000,0x4B400000,0x4B400000,0x4B400000,0x4B400000
+	.p2align 6
+	.globl win_base
+win_base:
+.Lwin_base_func_begin72:
+	pushq	%rbp
+	pushq	%rsi
+	pushq	%rdi
+	subq	$448, %rsp
+	leaq	128(%rsp), %rbp
+	vmovaps	%xmm15, 304(%rbp)
+	vmovdqa	%xmm14, 288(%rbp)
+	vmovaps	%xmm13, 272(%rbp)
+	vmovdqa	%xmm12, 256(%rbp)
+	vmovdqa	%xmm11, 240(%rbp)
+	vmovaps	%xmm10, 224(%rbp)
+	vmovaps	%xmm9, 208(%rbp)
+	vmovaps	%xmm8, 192(%rbp)
+	vmovaps	%xmm7, 176(%rbp)
+	vmovaps	%xmm6, 160(%rbp)
+	andq	$-32, %rsp
+.Lwin_base_tmp5973:
+	movq	400(%rbp), %rax
+	movq	392(%rbp), %r10
+	movl	384(%rbp), %r11d
+.Lwin_base_tmp5974:
+	vxorps	%xmm1, %xmm1, %xmm1
+.Lwin_base_tmp5975:
+	vxorps	%xmm15, %xmm15, %xmm15
+	vxorps	%xmm4, %xmm4, %xmm4
+	vxorps	%xmm6, %xmm6, %xmm6
+	vxorps	%xmm7, %xmm7, %xmm7
+	vxorps	%xmm13, %xmm13, %xmm13
+	vxorps	%xmm8, %xmm8, %xmm8
+	vxorps	%xmm9, %xmm9, %xmm9
+.Lwin_base_tmp5976:
+	subl	%r9d, %r11d
+	jle	.Lwin_base_BB72_3
+.Lwin_base_tmp5977:
+	shlq	$8, %r8
+.Lwin_base_tmp5978:
+	movslq	%r9d, %r9
+.Lwin_base_tmp5979:
+	movq	%r9, %rsi
+	shlq	$9, %rsi
+	addq	%rsi, %rcx
+.Lwin_base_tmp5980:
+	addq	$480, %rcx
+	shlq	$6, %r9
+	addq	%r8, %r9
+	movq	(%rdx), %r8
+	addq	%r9, %r8
+	movq	8(%rdx), %rsi
+	addq	%r9, %rsi
+	movq	16(%rdx), %rdi
+	addq	%r9, %rdi
+	addq	24(%rdx), %r9
+	xorl	%edx, %edx
+.Lwin_base_tmp5981:
+	.p2align	4
+.Lwin_base_BB72_2:
+	vmovaps	%ymm7, 64(%rsp)
+.Lwin_base_tmp5982:
+	vmovaps	%ymm9, 96(%rsp)
+.Lwin_base_tmp5983:
+	vmovaps	%ymm8, 128(%rsp)
+.Lwin_base_tmp5984:
+	vmovaps	%ymm13, 160(%rsp)
+.Lwin_base_tmp5985:
+	vmovaps	%ymm4, 192(%rsp)
+.Lwin_base_tmp5986:
+	vmovaps	%ymm15, 224(%rsp)
+.Lwin_base_tmp5987:
+	vmovaps	%ymm1, 256(%rsp)
+.Lwin_base_tmp5988:
+	vpbroadcastd	(%r8,%rdx), %ymm0
+.Lwin_base_tmp5989:
+	vmovdqa	-480(%rcx,%rdx,8), %ymm1
+.Lwin_base_tmp5990:
+	vmovdqa	-448(%rcx,%rdx,8), %ymm2
+.Lwin_base_tmp5991:
+	vmovdqa	-416(%rcx,%rdx,8), %ymm10
+	vmovdqa	-384(%rcx,%rdx,8), %ymm11
+.Lwin_base_tmp5992:
+	vpmaddubsw	%ymm0, %ymm2, %ymm8
+.Lwin_base_tmp5993:
+	vpmaddubsw	%ymm0, %ymm1, %ymm0
+.Lwin_base_tmp5994:
+.Lwin_base_tmp5995:
+.Lwin_base_tmp5996:
+	vpbroadcastd	(%rsi,%rdx), %ymm3
+.Lwin_base_tmp5997:
+	vpmaddubsw	%ymm3, %ymm2, %ymm9
+.Lwin_base_tmp5998:
+	vpmaddubsw	%ymm3, %ymm1, %ymm13
+.Lwin_base_tmp5999:
+.Lwin_base_tmp6000:
+.Lwin_base_tmp6001:
+	vpbroadcastd	(%rdi,%rdx), %ymm3
+.Lwin_base_tmp6002:
+	vpmaddubsw	%ymm3, %ymm2, %ymm4
+.Lwin_base_tmp6003:
+	vpmaddubsw	%ymm3, %ymm1, %ymm3
+.Lwin_base_tmp6004:
+.Lwin_base_tmp6005:
+.Lwin_base_tmp6006:
+	vpbroadcastd	(%r9,%rdx), %ymm12
+.Lwin_base_tmp6007:
+	vpmaddubsw	%ymm12, %ymm2, %ymm2
+.Lwin_base_tmp6008:
+	vpmaddubsw	%ymm12, %ymm1, %ymm1
+.Lwin_base_tmp6009:
+.Lwin_base_tmp6010:
+.Lwin_base_tmp6011:
+	vpbroadcastd	4(%r8,%rdx), %ymm12
+.Lwin_base_tmp6012:
+	vpmaddubsw	%ymm12, %ymm11, %ymm14
+.Lwin_base_tmp6013:
+	vpaddw	%ymm8, %ymm14, %ymm8
+	vpmaddubsw	%ymm12, %ymm10, %ymm12
+.Lwin_base_tmp6014:
+	vpaddw	%ymm0, %ymm12, %ymm0
+.Lwin_base_tmp6015:
+.Lwin_base_tmp6016:
+.Lwin_base_tmp6017:
+	vpbroadcastd	4(%rsi,%rdx), %ymm14
+.Lwin_base_tmp6018:
+	vpmaddubsw	%ymm14, %ymm11, %ymm12
+.Lwin_base_tmp6019:
+	vpaddw	%ymm9, %ymm12, %ymm12
+.Lwin_base_tmp6020:
+	vpmaddubsw	%ymm14, %ymm10, %ymm9
+.Lwin_base_tmp6021:
+	vpaddw	%ymm13, %ymm9, %ymm9
+.Lwin_base_tmp6022:
+.Lwin_base_tmp6023:
+.Lwin_base_tmp6024:
+	vpbroadcastd	4(%rdi,%rdx), %ymm13
+.Lwin_base_tmp6025:
+	vpmaddubsw	%ymm13, %ymm11, %ymm14
+.Lwin_base_tmp6026:
+	vpaddw	%ymm4, %ymm14, %ymm14
+.Lwin_base_tmp6027:
+	vpmaddubsw	%ymm13, %ymm10, %ymm4
+.Lwin_base_tmp6028:
+	vpaddw	%ymm3, %ymm4, %ymm13
+.Lwin_base_tmp6029:
+.Lwin_base_tmp6030:
+.Lwin_base_tmp6031:
+	vpbroadcastd	4(%r9,%rdx), %ymm3
+.Lwin_base_tmp6032:
+	vpmaddubsw	%ymm3, %ymm11, %ymm4
+.Lwin_base_tmp6033:
+	vpaddw	%ymm2, %ymm4, %ymm11
+	vpmaddubsw	%ymm3, %ymm10, %ymm2
+.Lwin_base_tmp6034:
+	vpaddw	%ymm1, %ymm2, %ymm10
+.Lwin_base_tmp6035:
+.Lwin_base_tmp6036:
+.Lwin_base_tmp6037:
+	vmovdqa	-352(%rcx,%rdx,8), %ymm1
+	vmovdqa	-320(%rcx,%rdx,8), %ymm2
+.Lwin_base_tmp6038:
+	vpbroadcastd	8(%r8,%rdx), %ymm3
+.Lwin_base_tmp6039:
+	vpmaddubsw	%ymm3, %ymm2, %ymm4
+.Lwin_base_tmp6040:
+	vpaddw	%ymm4, %ymm8, %ymm8
+	vpmaddubsw	%ymm3, %ymm1, %ymm3
+.Lwin_base_tmp6041:
+	vpaddw	%ymm0, %ymm3, %ymm0
+.Lwin_base_tmp6042:
+.Lwin_base_tmp6043:
+.Lwin_base_tmp6044:
+	vpbroadcastd	8(%rsi,%rdx), %ymm3
+.Lwin_base_tmp6045:
+	vpmaddubsw	%ymm3, %ymm2, %ymm4
+.Lwin_base_tmp6046:
+	vpaddw	%ymm4, %ymm12, %ymm12
+	vpmaddubsw	%ymm3, %ymm1, %ymm3
+.Lwin_base_tmp6047:
+	vpaddw	%ymm3, %ymm9, %ymm9
+.Lwin_base_tmp6048:
+.Lwin_base_tmp6049:
+.Lwin_base_tmp6050:
+	vpbroadcastd	8(%rdi,%rdx), %ymm3
+.Lwin_base_tmp6051:
+	vpmaddubsw	%ymm3, %ymm2, %ymm4
+.Lwin_base_tmp6052:
+	vpaddw	%ymm4, %ymm14, %ymm14
+	vpmaddubsw	%ymm3, %ymm1, %ymm3
+.Lwin_base_tmp6053:
+	vpaddw	%ymm3, %ymm13, %ymm13
+.Lwin_base_tmp6054:
+.Lwin_base_tmp6055:
+.Lwin_base_tmp6056:
+	vpbroadcastd	8(%r9,%rdx), %ymm3
+.Lwin_base_tmp6057:
+	vpmaddubsw	%ymm3, %ymm2, %ymm2
+.Lwin_base_tmp6058:
+	vpaddw	%ymm2, %ymm11, %ymm11
+	vpmaddubsw	%ymm3, %ymm1, %ymm1
+.Lwin_base_tmp6059:
+	vpaddw	%ymm1, %ymm10, %ymm10
+.Lwin_base_tmp6060:
+.Lwin_base_tmp6061:
+.Lwin_base_tmp6062:
+	vmovdqa	-288(%rcx,%rdx,8), %ymm1
+.Lwin_base_tmp6063:
+	vmovdqa	-256(%rcx,%rdx,8), %ymm2
+.Lwin_base_tmp6064:
+	vpbroadcastd	12(%r8,%rdx), %ymm3
+.Lwin_base_tmp6065:
+	vpmaddubsw	%ymm3, %ymm2, %ymm4
+.Lwin_base_tmp6066:
+	vpaddw	%ymm4, %ymm8, %ymm8
+	vpmaddubsw	%ymm3, %ymm1, %ymm3
+.Lwin_base_tmp6067:
+	vpaddw	%ymm0, %ymm3, %ymm0
+.Lwin_base_tmp6068:
+.Lwin_base_tmp6069:
+.Lwin_base_tmp6070:
+	vpbroadcastd	12(%rsi,%rdx), %ymm3
+.Lwin_base_tmp6071:
+	vpmaddubsw	%ymm3, %ymm2, %ymm4
+.Lwin_base_tmp6072:
+	vpaddw	%ymm4, %ymm12, %ymm12
+	vpmaddubsw	%ymm3, %ymm1, %ymm3
+.Lwin_base_tmp6073:
+	vpaddw	%ymm3, %ymm9, %ymm9
+.Lwin_base_tmp6074:
+.Lwin_base_tmp6075:
+.Lwin_base_tmp6076:
+	vpbroadcastd	12(%rdi,%rdx), %ymm3
+.Lwin_base_tmp6077:
+	vpmaddubsw	%ymm3, %ymm2, %ymm4
+.Lwin_base_tmp6078:
+	vpaddw	%ymm4, %ymm14, %ymm14
+	vpmaddubsw	%ymm3, %ymm1, %ymm3
+.Lwin_base_tmp6079:
+	vpaddw	%ymm3, %ymm13, %ymm13
+.Lwin_base_tmp6080:
+.Lwin_base_tmp6081:
+.Lwin_base_tmp6082:
+	vpbroadcastd	12(%r9,%rdx), %ymm3
+.Lwin_base_tmp6083:
+	vpmaddubsw	%ymm3, %ymm2, %ymm2
+.Lwin_base_tmp6084:
+	vpaddw	%ymm2, %ymm11, %ymm11
+	vpmaddubsw	%ymm3, %ymm1, %ymm1
+.Lwin_base_tmp6085:
+	vpaddw	%ymm1, %ymm10, %ymm10
+.Lwin_base_tmp6086:
+.Lwin_base_tmp6087:
+.Lwin_base_tmp6088:
+	vmovdqa	-224(%rcx,%rdx,8), %ymm1
+.Lwin_base_tmp6089:
+	vmovdqa	-192(%rcx,%rdx,8), %ymm2
+.Lwin_base_tmp6090:
+	vpbroadcastd	16(%r8,%rdx), %ymm3
+.Lwin_base_tmp6091:
+	vpmaddubsw	%ymm3, %ymm2, %ymm4
+.Lwin_base_tmp6092:
+	vpaddw	%ymm4, %ymm8, %ymm8
+	vpmaddubsw	%ymm3, %ymm1, %ymm3
+.Lwin_base_tmp6093:
+	vpaddw	%ymm0, %ymm3, %ymm0
+.Lwin_base_tmp6094:
+.Lwin_base_tmp6095:
+.Lwin_base_tmp6096:
+	vpbroadcastd	16(%rsi,%rdx), %ymm3
+.Lwin_base_tmp6097:
+	vpmaddubsw	%ymm3, %ymm2, %ymm4
+.Lwin_base_tmp6098:
+	vpaddw	%ymm4, %ymm12, %ymm12
+	vpmaddubsw	%ymm3, %ymm1, %ymm3
+.Lwin_base_tmp6099:
+	vpaddw	%ymm3, %ymm9, %ymm9
+.Lwin_base_tmp6100:
+.Lwin_base_tmp6101:
+.Lwin_base_tmp6102:
+	vpbroadcastd	16(%rdi,%rdx), %ymm3
+.Lwin_base_tmp6103:
+	vpmaddubsw	%ymm3, %ymm2, %ymm4
+.Lwin_base_tmp6104:
+	vpaddw	%ymm4, %ymm14, %ymm14
+	vpmaddubsw	%ymm3, %ymm1, %ymm3
+.Lwin_base_tmp6105:
+	vpaddw	%ymm3, %ymm13, %ymm13
+.Lwin_base_tmp6106:
+.Lwin_base_tmp6107:
+.Lwin_base_tmp6108:
+	vpbroadcastd	16(%r9,%rdx), %ymm3
+.Lwin_base_tmp6109:
+	vpmaddubsw	%ymm3, %ymm2, %ymm2
+.Lwin_base_tmp6110:
+	vpaddw	%ymm2, %ymm11, %ymm11
+	vpmaddubsw	%ymm3, %ymm1, %ymm1
+.Lwin_base_tmp6111:
+	vpaddw	%ymm1, %ymm10, %ymm10
+.Lwin_base_tmp6112:
+.Lwin_base_tmp6113:
+.Lwin_base_tmp6114:
+	vmovdqa	-160(%rcx,%rdx,8), %ymm1
+.Lwin_base_tmp6115:
+	vmovdqa	-128(%rcx,%rdx,8), %ymm2
+.Lwin_base_tmp6116:
+	vpbroadcastd	20(%r8,%rdx), %ymm3
+.Lwin_base_tmp6117:
+	vpmaddubsw	%ymm3, %ymm2, %ymm4
+.Lwin_base_tmp6118:
+	vpaddw	%ymm4, %ymm8, %ymm8
+	vpmaddubsw	%ymm3, %ymm1, %ymm3
+.Lwin_base_tmp6119:
+	vpaddw	%ymm0, %ymm3, %ymm0
+.Lwin_base_tmp6120:
+.Lwin_base_tmp6121:
+.Lwin_base_tmp6122:
+	vpbroadcastd	20(%rsi,%rdx), %ymm3
+.Lwin_base_tmp6123:
+	vpmaddubsw	%ymm3, %ymm2, %ymm4
+.Lwin_base_tmp6124:
+	vpaddw	%ymm4, %ymm12, %ymm12
+	vpmaddubsw	%ymm3, %ymm1, %ymm3
+.Lwin_base_tmp6125:
+	vpaddw	%ymm3, %ymm9, %ymm9
+.Lwin_base_tmp6126:
+.Lwin_base_tmp6127:
+.Lwin_base_tmp6128:
+	vpbroadcastd	20(%rdi,%rdx), %ymm3
+.Lwin_base_tmp6129:
+	vpmaddubsw	%ymm3, %ymm2, %ymm4
+.Lwin_base_tmp6130:
+	vpaddw	%ymm4, %ymm14, %ymm14
+	vpmaddubsw	%ymm3, %ymm1, %ymm3
+.Lwin_base_tmp6131:
+	vpaddw	%ymm3, %ymm13, %ymm13
+.Lwin_base_tmp6132:
+.Lwin_base_tmp6133:
+.Lwin_base_tmp6134:
+	vpbroadcastd	20(%r9,%rdx), %ymm3
+.Lwin_base_tmp6135:
+	vpmaddubsw	%ymm3, %ymm2, %ymm2
+.Lwin_base_tmp6136:
+	vpaddw	%ymm2, %ymm11, %ymm15
+	vpmaddubsw	%ymm3, %ymm1, %ymm1
+.Lwin_base_tmp6137:
+	vpaddw	%ymm1, %ymm10, %ymm11
+.Lwin_base_tmp6138:
+.Lwin_base_tmp6139:
+.Lwin_base_tmp6140:
+	vmovdqa	-96(%rcx,%rdx,8), %ymm4
+	vmovaps	%ymm6, %ymm7
+.Lwin_base_tmp6141:
+	vmovdqa	-64(%rcx,%rdx,8), %ymm5
+.Lwin_base_tmp6142:
+	vpbroadcastd	24(%r8,%rdx), %ymm1
+.Lwin_base_tmp6143:
+	vpmaddubsw	%ymm1, %ymm5, %ymm2
+.Lwin_base_tmp6144:
+	vpaddw	%ymm2, %ymm8, %ymm8
+	vpmaddubsw	%ymm1, %ymm4, %ymm1
+.Lwin_base_tmp6145:
+	vpaddw	%ymm0, %ymm1, %ymm1
+.Lwin_base_tmp6146:
+.Lwin_base_tmp6147:
+.Lwin_base_tmp6148:
+	vpbroadcastd	24(%rsi,%rdx), %ymm0
+.Lwin_base_tmp6149:
+	vpmaddubsw	%ymm0, %ymm5, %ymm2
+.Lwin_base_tmp6150:
+	vpaddw	%ymm2, %ymm12, %ymm3
+	vpmaddubsw	%ymm0, %ymm4, %ymm0
+.Lwin_base_tmp6151:
+	vpaddw	%ymm0, %ymm9, %ymm2
+.Lwin_base_tmp6152:
+.Lwin_base_tmp6153:
+.Lwin_base_tmp6154:
+	vpbroadcastd	24(%rdi,%rdx), %ymm0
+.Lwin_base_tmp6155:
+	vpmaddubsw	%ymm0, %ymm5, %ymm9
+.Lwin_base_tmp6156:
+	vpaddw	%ymm14, %ymm9, %ymm14
+	vpmaddubsw	%ymm0, %ymm4, %ymm0
+.Lwin_base_tmp6157:
+	vpaddw	%ymm0, %ymm13, %ymm10
+.Lwin_base_tmp6158:
+.Lwin_base_tmp6159:
+.Lwin_base_tmp6160:
+	vpbroadcastd	24(%r9,%rdx), %ymm9
+.Lwin_base_tmp6161:
+	vpmaddubsw	%ymm9, %ymm5, %ymm0
+.Lwin_base_tmp6162:
+	vpaddw	%ymm0, %ymm15, %ymm0
+.Lwin_base_tmp6163:
+	vpmaddubsw	%ymm9, %ymm4, %ymm4
+.Lwin_base_tmp6164:
+	vpaddw	%ymm4, %ymm11, %ymm12
+.Lwin_base_tmp6165:
+	vmovdqa	-32(%rcx,%rdx,8), %ymm4
+.Lwin_base_tmp6166:
+	vmovdqa	(%rcx,%rdx,8), %ymm5
+.Lwin_base_tmp6167:
+	vpbroadcastd	28(%r8,%rdx), %ymm9
+.Lwin_base_tmp6168:
+	vpmaddubsw	%ymm9, %ymm5, %ymm11
+.Lwin_base_tmp6169:
+	vpaddw	%ymm8, %ymm11, %ymm8
+	vpmaddubsw	%ymm9, %ymm4, %ymm9
+.Lwin_base_tmp6170:
+	vpaddw	%ymm1, %ymm9, %ymm9
+.Lwin_base_tmp6171:
+	vpbroadcastd	28(%rsi,%rdx), %ymm1
+.Lwin_base_tmp6172:
+	vpmaddubsw	%ymm1, %ymm5, %ymm11
+.Lwin_base_tmp6173:
+	vpaddw	%ymm3, %ymm11, %ymm11
+.Lwin_base_tmp6174:
+	vmovaps	224(%rsp), %ymm15
+	vpmaddubsw	%ymm1, %ymm4, %ymm1
+.Lwin_base_tmp6175:
+	vpaddw	%ymm2, %ymm1, %ymm6
+.Lwin_base_tmp6176:
+	vpbroadcastd	28(%rdi,%rdx), %ymm1
+.Lwin_base_tmp6177:
+	vpmaddubsw	%ymm1, %ymm5, %ymm2
+.Lwin_base_tmp6178:
+	vpaddw	%ymm2, %ymm14, %ymm3
+.Lwin_base_tmp6179:
+.Lwin_base_tmp6180:
+	vpmaddubsw	%ymm1, %ymm4, %ymm1
+.Lwin_base_tmp6181:
+	vpaddw	%ymm1, %ymm10, %ymm14
+.Lwin_base_tmp6182:
+	vpbroadcastd	28(%r9,%rdx), %ymm1
+.Lwin_base_tmp6183:
+	vpmaddubsw	%ymm1, %ymm5, %ymm2
+.Lwin_base_tmp6184:
+	vmovaps	%ymm7, %ymm10
+.Lwin_base_tmp6185:
+	vmovaps	64(%rsp), %ymm7
+	vmovaps	160(%rsp), %ymm13
+	vpaddw	%ymm0, %ymm2, %ymm2
+.Lwin_base_tmp6186:
+	vpmaddubsw	%ymm1, %ymm4, %ymm0
+.Lwin_base_tmp6187:
+	vmovaps	192(%rsp), %ymm4
+	vpaddw	%ymm0, %ymm12, %ymm12
+.Lwin_base_tmp6188:
+	vpbroadcastd	32(%r8,%rdx), %ymm0
+.Lwin_base_tmp6189:
+.Lwin_base_tmp6190:
+.Lwin_base_tmp6191:
+.Lwin_base_tmp6192:
+	vmovaps	%ymm11, (%rsp)
+.Lwin_base_tmp6193:
+	vmovaps	%ymm3, 32(%rsp)
+.Lwin_base_tmp6194:
+	vmovdqa	%ymm2, %ymm11
+	vpbroadcastw	.Lwin_base_CPI72_2(%rip), %ymm3
+.Lwin_base_tmp6195:
+	vpmaddwd	%ymm3, %ymm9, %ymm1
+.Lwin_base_tmp6196:
+	vmovaps	96(%rsp), %ymm9
+	vpaddd	%ymm0, %ymm1, %ymm1
+.Lwin_base_tmp6197:
+	vpmaddwd	%ymm3, %ymm8, %ymm2
+	vmovaps	128(%rsp), %ymm8
+	vpaddd	%ymm0, %ymm2, %ymm0
+.Lwin_base_tmp6198:
+.Lwin_base_tmp6199:
+	vbroadcastss	60(%r8,%rdx), %ymm2
+.Lwin_base_tmp6200:
+	vbroadcastss	.Lwin_base_CPI72_1(%rip), %ymm5
+.Lwin_base_tmp6201:
+	vaddps	%ymm5, %ymm1, %ymm1
+.Lwin_base_tmp6202:
+	vfmadd231ps	%ymm1, %ymm2, %ymm9
+.Lwin_base_tmp6203:
+.Lwin_base_tmp6204:
+	vaddps	%ymm5, %ymm0, %ymm0
+.Lwin_base_tmp6205:
+	vfmadd231ps	%ymm0, %ymm2, %ymm8
+.Lwin_base_tmp6206:
+	vpbroadcastd	32(%rsi,%rdx), %ymm0
+.Lwin_base_tmp6207:
+	vpmaddwd	%ymm3, %ymm6, %ymm1
+	vpaddd	%ymm0, %ymm1, %ymm1
+.Lwin_base_tmp6208:
+	vpmaddwd	(%rsp), %ymm3, %ymm2
+.Lwin_base_tmp6209:
+	vpaddd	%ymm0, %ymm2, %ymm0
+.Lwin_base_tmp6210:
+	vbroadcastss	60(%rsi,%rdx), %ymm2
+.Lwin_base_tmp6211:
+.Lwin_base_tmp6212:
+	vaddps	%ymm5, %ymm1, %ymm1
+.Lwin_base_tmp6213:
+	vfmadd231ps	%ymm1, %ymm2, %ymm13
+.Lwin_base_tmp6214:
+.Lwin_base_tmp6215:
+	vaddps	%ymm5, %ymm0, %ymm0
+.Lwin_base_tmp6216:
+	vfmadd231ps	%ymm0, %ymm2, %ymm7
+.Lwin_base_tmp6217:
+	vpbroadcastd	32(%rdi,%rdx), %ymm0
+.Lwin_base_tmp6218:
+	vpmaddwd	%ymm3, %ymm14, %ymm1
+	vpaddd	%ymm0, %ymm1, %ymm1
+.Lwin_base_tmp6219:
+	vpmaddwd	32(%rsp), %ymm3, %ymm2
+.Lwin_base_tmp6220:
+	vpaddd	%ymm0, %ymm2, %ymm0
+.Lwin_base_tmp6221:
+.Lwin_base_tmp6222:
+	vbroadcastss	60(%rdi,%rdx), %ymm2
+.Lwin_base_tmp6223:
+	vaddps	%ymm5, %ymm1, %ymm1
+.Lwin_base_tmp6224:
+	vfmadd231ps	%ymm1, %ymm2, %ymm10
+.Lwin_base_tmp6225:
+	vmovaps	%ymm10, %ymm6
+.Lwin_base_tmp6226:
+.Lwin_base_tmp6227:
+	vaddps	%ymm5, %ymm0, %ymm0
+.Lwin_base_tmp6228:
+	vfmadd231ps	%ymm0, %ymm2, %ymm4
+.Lwin_base_tmp6229:
+	vpbroadcastd	32(%r9,%rdx), %ymm0
+.Lwin_base_tmp6230:
+	vpmaddwd	%ymm3, %ymm12, %ymm1
+	vpaddd	%ymm0, %ymm1, %ymm1
+.Lwin_base_tmp6231:
+	vpmaddwd	%ymm3, %ymm11, %ymm2
+.Lwin_base_tmp6232:
+	vpaddd	%ymm0, %ymm2, %ymm0
+.Lwin_base_tmp6233:
+	vbroadcastss	60(%r9,%rdx), %ymm2
+.Lwin_base_tmp6234:
+.Lwin_base_tmp6235:
+	vaddps	%ymm5, %ymm1, %ymm1
+.Lwin_base_tmp6236:
+	vfmadd231ps	%ymm1, %ymm2, %ymm15
+.Lwin_base_tmp6237:
+	vmovaps	256(%rsp), %ymm1
+.Lwin_base_tmp6238:
+.Lwin_base_tmp6239:
+	vaddps	%ymm5, %ymm0, %ymm0
+.Lwin_base_tmp6240:
+	vfmadd231ps	%ymm0, %ymm2, %ymm1
+.Lwin_base_tmp6241:
+	addq	$64, %rdx
+	addl	$-1, %r11d
+	jne	.Lwin_base_BB72_2
+.Lwin_base_tmp6242:
+.Lwin_base_BB72_3:
+	vmovaps	(%r10), %ymm0
+	vfmadd213ps	(%rax), %ymm9, %ymm0
+	vmovaps	%ymm0, (%rax)
+.Lwin_base_tmp6243:
+	vmovaps	32(%r10), %ymm0
+	vfmadd213ps	32(%rax), %ymm8, %ymm0
+	vmovaps	%ymm0, 32(%rax)
+.Lwin_base_tmp6244:
+	vmovaps	(%r10), %ymm0
+	vfmadd213ps	64(%rax), %ymm13, %ymm0
+	vmovaps	%ymm0, 64(%rax)
+.Lwin_base_tmp6245:
+	vmovaps	32(%r10), %ymm0
+	vfmadd213ps	96(%rax), %ymm7, %ymm0
+	vmovaps	%ymm0, 96(%rax)
+.Lwin_base_tmp6246:
+	vmovaps	(%r10), %ymm0
+	vfmadd213ps	128(%rax), %ymm6, %ymm0
+	vmovaps	%ymm0, 128(%rax)
+.Lwin_base_tmp6247:
+	vmovaps	32(%r10), %ymm0
+	vfmadd213ps	160(%rax), %ymm4, %ymm0
+	vmovaps	%ymm0, 160(%rax)
+.Lwin_base_tmp6248:
+	vmovaps	(%r10), %ymm0
+	vfmadd213ps	192(%rax), %ymm15, %ymm0
+	vmovaps	%ymm0, 192(%rax)
+.Lwin_base_tmp6249:
+	vmovaps	32(%r10), %ymm0
+	vfmadd213ps	224(%rax), %ymm1, %ymm0
+	vmovaps	%ymm0, 224(%rax)
+.Lwin_base_tmp6250:
+	vmovaps	160(%rbp), %xmm6
+.Lwin_base_tmp6251:
+	vmovaps	176(%rbp), %xmm7
+.Lwin_base_tmp6252:
+	vmovaps	192(%rbp), %xmm8
+.Lwin_base_tmp6253:
+	vmovaps	208(%rbp), %xmm9
+.Lwin_base_tmp6254:
+	vmovaps	224(%rbp), %xmm10
+	vmovaps	240(%rbp), %xmm11
+	vmovaps	256(%rbp), %xmm12
+	vmovaps	272(%rbp), %xmm13
+.Lwin_base_tmp6255:
+	vmovaps	288(%rbp), %xmm14
+	vmovaps	304(%rbp), %xmm15
+.Lwin_base_tmp6256:
+	leaq	320(%rbp), %rsp
+	popq	%rdi
+	popq	%rsi
+	popq	%rbp
+	vzeroupper
+.Lwin_base_tmp6257:
+	retq
+.Lwin_base_tmp6258:
+.Lwin_base_func_end72:
+	.p2align 5
+.Lwin_base_CPI72_1:
+	.long	0xcb400000
+	.p2align 5
+.Lwin_base_CPI72_2:
+	.short	1
+	.p2align 6
+	.globl win_each
+win_each:
+.Lwin_each_func_begin72:
+	pushq	%rbp
+	pushq	%rsi
+	pushq	%rdi
+	subq	$416, %rsp
+	leaq	128(%rsp), %rbp
+	vmovdqa	%xmm15, 272(%rbp)
+	vmovaps	%xmm14, 256(%rbp)
+	vmovdqa	%xmm13, 240(%rbp)
+	vmovaps	%xmm12, 224(%rbp)
+	vmovdqa	%xmm11, 208(%rbp)
+	vmovdqa	%xmm10, 192(%rbp)
+	vmovaps	%xmm9, 176(%rbp)
+	vmovaps	%xmm8, 160(%rbp)
+	vmovaps	%xmm7, 144(%rbp)
+	vmovaps	%xmm6, 128(%rbp)
+	andq	$-32, %rsp
+.Lwin_each_tmp5879:
+	movq	368(%rbp), %rax
+	movq	360(%rbp), %r10
+	movl	352(%rbp), %r11d
+.Lwin_each_tmp5880:
+	vxorps	%xmm1, %xmm1, %xmm1
+.Lwin_each_tmp5881:
+	vxorps	%xmm7, %xmm7, %xmm7
+	vxorps	%xmm4, %xmm4, %xmm4
+	vxorps	%xmm0, %xmm0, %xmm0
+	vmovaps	%ymm0, (%rsp)
+	vxorps	%xmm14, %xmm14, %xmm14
+	vxorps	%xmm6, %xmm6, %xmm6
+	vxorps	%xmm8, %xmm8, %xmm8
+	vxorps	%xmm9, %xmm9, %xmm9
+.Lwin_each_tmp5882:
+	subl	%r9d, %r11d
+	jle	.Lwin_each_BB72_3
+.Lwin_each_tmp5883:
+	shlq	$8, %r8
+.Lwin_each_tmp5884:
+	movslq	%r9d, %r9
+.Lwin_each_tmp5885:
+	movq	%r9, %rsi
+	shlq	$9, %rsi
+	addq	%rsi, %rcx
+.Lwin_each_tmp5886:
+	addq	$480, %rcx
+	shlq	$6, %r9
+	addq	%r8, %r9
+	movq	(%rdx), %r8
+	addq	%r9, %r8
+	movq	8(%rdx), %rsi
+	addq	%r9, %rsi
+	movq	16(%rdx), %rdi
+	addq	%r9, %rdi
+	addq	24(%rdx), %r9
+	xorl	%edx, %edx
+.Lwin_each_tmp5887:
+	vmovaps	%ymm0, (%rsp)
+.Lwin_each_tmp5888:
+	.p2align	4
+.Lwin_each_BB72_2:
+	vmovaps	%ymm6, 32(%rsp)
+.Lwin_each_tmp5889:
+	vmovaps	%ymm9, 64(%rsp)
+.Lwin_each_tmp5890:
+	vmovaps	%ymm8, 96(%rsp)
+.Lwin_each_tmp5891:
+	vmovaps	%ymm4, 128(%rsp)
+.Lwin_each_tmp5892:
+	vmovaps	%ymm14, 160(%rsp)
+.Lwin_each_tmp5893:
+	vmovaps	%ymm7, 192(%rsp)
+.Lwin_each_tmp5894:
+	vmovaps	%ymm1, 224(%rsp)
+.Lwin_each_tmp5895:
+	vpbroadcastd	(%r8,%rdx), %ymm0
+.Lwin_each_tmp5896:
+	vmovdqa	-480(%rcx,%rdx,8), %ymm1
+	vmovdqa	-448(%rcx,%rdx,8), %ymm8
+.Lwin_each_tmp5897:
+	vmovdqa	-416(%rcx,%rdx,8), %ymm11
+.Lwin_each_tmp5898:
+	vmovdqa	-384(%rcx,%rdx,8), %ymm10
+.Lwin_each_tmp5899:
+	vpmaddubsw	%ymm0, %ymm1, %ymm9
+.Lwin_each_tmp5900:
+	vpmaddubsw	%ymm0, %ymm8, %ymm12
+.Lwin_each_tmp5901:
+.Lwin_each_tmp5902:
+.Lwin_each_tmp5903:
+	vpbroadcastd	(%rsi,%rdx), %ymm0
+.Lwin_each_tmp5904:
+	vpmaddubsw	%ymm0, %ymm1, %ymm14
+.Lwin_each_tmp5905:
+	vpmaddubsw	%ymm0, %ymm8, %ymm15
+.Lwin_each_tmp5906:
+.Lwin_each_tmp5907:
+.Lwin_each_tmp5908:
+	vpbroadcastd	(%rdi,%rdx), %ymm0
+.Lwin_each_tmp5909:
+	vpmaddubsw	%ymm0, %ymm1, %ymm13
+.Lwin_each_tmp5910:
+	vpmaddubsw	%ymm0, %ymm8, %ymm3
+.Lwin_each_tmp5911:
+.Lwin_each_tmp5912:
+.Lwin_each_tmp5913:
+	vpbroadcastd	(%r9,%rdx), %ymm0
+.Lwin_each_tmp5914:
+	vpmaddubsw	%ymm0, %ymm1, %ymm2
+.Lwin_each_tmp5915:
+	vpmaddubsw	%ymm0, %ymm8, %ymm1
+.Lwin_each_tmp5916:
+.Lwin_each_tmp5917:
+.Lwin_each_tmp5918:
+	vpbroadcastd	4(%r8,%rdx), %ymm8
+.Lwin_each_tmp5919:
+	vpmaddubsw	%ymm8, %ymm11, %ymm0
+.Lwin_each_tmp5920:
+	vpaddw	%ymm0, %ymm9, %ymm0
+.Lwin_each_tmp5921:
+	vpmaddubsw	%ymm8, %ymm10, %ymm8
+.Lwin_each_tmp5922:
+	vpaddw	%ymm12, %ymm8, %ymm8
+.Lwin_each_tmp5923:
+.Lwin_each_tmp5924:
+.Lwin_each_tmp5925:
+	vpbroadcastd	4(%rsi,%rdx), %ymm12
+.Lwin_each_tmp5926:
+	vpmaddubsw	%ymm12, %ymm11, %ymm9
+	vpaddw	%ymm14, %ymm9, %ymm9
+.Lwin_each_tmp5927:
+	vpmaddubsw	%ymm12, %ymm10, %ymm12
+.Lwin_each_tmp5928:
+	vpaddw	%ymm15, %ymm12, %ymm12
+.Lwin_each_tmp5929:
+.Lwin_each_tmp5930:
+.Lwin_each_tmp5931:
+	vpbroadcastd	4(%rdi,%rdx), %ymm14
+.Lwin_each_tmp5932:
+	vpmaddubsw	%ymm14, %ymm11, %ymm15
+	vpaddw	%ymm13, %ymm15, %ymm13
+.Lwin_each_tmp5933:
+	vpmaddubsw	%ymm14, %ymm10, %ymm14
+.Lwin_each_tmp5934:
+	vpaddw	%ymm3, %ymm14, %ymm14
+.Lwin_each_tmp5935:
+.Lwin_each_tmp5936:
+.Lwin_each_tmp5937:
+	vpbroadcastd	4(%r9,%rdx), %ymm3
+.Lwin_each_tmp5938:
+	vpmaddubsw	%ymm3, %ymm11, %ymm11
+	vpaddw	%ymm2, %ymm11, %ymm11
+.Lwin_each_tmp5939:
+	vpmaddubsw	%ymm3, %ymm10, %ymm2
+	vpaddw	%ymm1, %ymm2, %ymm10
+.Lwin_each_tmp5940:
+.Lwin_each_tmp5941:
+.Lwin_each_tmp5942:
+	vmovdqa	-352(%rcx,%rdx,8), %ymm1
+	vmovdqa	-320(%rcx,%rdx,8), %ymm2
+.Lwin_each_tmp5943:
+	vpbroadcastd	8(%r8,%rdx), %ymm3
+.Lwin_each_tmp5944:
+	vpmaddubsw	%ymm3, %ymm1, %ymm15
+	vpaddw	%ymm0, %ymm15, %ymm0
+.Lwin_each_tmp5945:
+	vpmaddubsw	%ymm3, %ymm2, %ymm3
+.Lwin_each_tmp5946:
+	vpaddw	%ymm3, %ymm8, %ymm8
+.Lwin_each_tmp5947:
+.Lwin_each_tmp5948:
+.Lwin_each_tmp5949:
+	vpbroadcastd	8(%rsi,%rdx), %ymm3
+.Lwin_each_tmp5950:
+	vpmaddubsw	%ymm3, %ymm1, %ymm15
+	vpaddw	%ymm9, %ymm15, %ymm9
+.Lwin_each_tmp5951:
+	vpmaddubsw	%ymm3, %ymm2, %ymm3
+.Lwin_each_tmp5952:
+	vpaddw	%ymm3, %ymm12, %ymm12
+.Lwin_each_tmp5953:
+.Lwin_each_tmp5954:
+.Lwin_each_tmp5955:
+	vpbroadcastd	8(%rdi,%rdx), %ymm3
+.Lwin_each_tmp5956:
+	vpmaddubsw	%ymm3, %ymm1, %ymm15
+	vpaddw	%ymm13, %ymm15, %ymm13
+.Lwin_each_tmp5957:
+	vpmaddubsw	%ymm3, %ymm2, %ymm3
+.Lwin_each_tmp5958:
+	vpaddw	%ymm3, %ymm14, %ymm14
+.Lwin_each_tmp5959:
+.Lwin_each_tmp5960:
+.Lwin_each_tmp5961:
+	vpbroadcastd	8(%r9,%rdx), %ymm3
+.Lwin_each_tmp5962:
+	vpmaddubsw	%ymm3, %ymm1, %ymm1
+	vpaddw	%ymm1, %ymm11, %ymm11
+.Lwin_each_tmp5963:
+	vpmaddubsw	%ymm3, %ymm2, %ymm1
+	vpaddw	%ymm1, %ymm10, %ymm10
+.Lwin_each_tmp5964:
+.Lwin_each_tmp5965:
+.Lwin_each_tmp5966:
+	vmovdqa	-288(%rcx,%rdx,8), %ymm1
+	vmovdqa	-256(%rcx,%rdx,8), %ymm2
+.Lwin_each_tmp5967:
+	vpbroadcastd	12(%r8,%rdx), %ymm3
+.Lwin_each_tmp5968:
+	vpmaddubsw	%ymm3, %ymm1, %ymm15
+	vpaddw	%ymm0, %ymm15, %ymm0
+.Lwin_each_tmp5969:
+	vpmaddubsw	%ymm3, %ymm2, %ymm3
+.Lwin_each_tmp5970:
+	vpaddw	%ymm3, %ymm8, %ymm8
+.Lwin_each_tmp5971:
+.Lwin_each_tmp5972:
+.Lwin_each_tmp5973:
+	vpbroadcastd	12(%rsi,%rdx), %ymm3
+.Lwin_each_tmp5974:
+	vpmaddubsw	%ymm3, %ymm1, %ymm15
+	vpaddw	%ymm9, %ymm15, %ymm9
+.Lwin_each_tmp5975:
+	vpmaddubsw	%ymm3, %ymm2, %ymm3
+.Lwin_each_tmp5976:
+	vpaddw	%ymm3, %ymm12, %ymm12
+.Lwin_each_tmp5977:
+.Lwin_each_tmp5978:
+.Lwin_each_tmp5979:
+	vpbroadcastd	12(%rdi,%rdx), %ymm3
+.Lwin_each_tmp5980:
+	vpmaddubsw	%ymm3, %ymm1, %ymm15
+	vpaddw	%ymm13, %ymm15, %ymm13
+.Lwin_each_tmp5981:
+	vpmaddubsw	%ymm3, %ymm2, %ymm3
+.Lwin_each_tmp5982:
+	vpaddw	%ymm3, %ymm14, %ymm14
+.Lwin_each_tmp5983:
+.Lwin_each_tmp5984:
+.Lwin_each_tmp5985:
+	vpbroadcastd	12(%r9,%rdx), %ymm3
+.Lwin_each_tmp5986:
+	vpmaddubsw	%ymm3, %ymm1, %ymm1
+	vpaddw	%ymm1, %ymm11, %ymm11
+.Lwin_each_tmp5987:
+	vpmaddubsw	%ymm3, %ymm2, %ymm1
+	vpaddw	%ymm1, %ymm10, %ymm10
+.Lwin_each_tmp5988:
+.Lwin_each_tmp5989:
+.Lwin_each_tmp5990:
+	vmovdqa	-224(%rcx,%rdx,8), %ymm1
+	vmovdqa	-192(%rcx,%rdx,8), %ymm2
+.Lwin_each_tmp5991:
+	vpbroadcastd	16(%r8,%rdx), %ymm3
+.Lwin_each_tmp5992:
+	vpmaddubsw	%ymm3, %ymm1, %ymm15
+	vpaddw	%ymm0, %ymm15, %ymm0
+.Lwin_each_tmp5993:
+	vpmaddubsw	%ymm3, %ymm2, %ymm3
+.Lwin_each_tmp5994:
+	vpaddw	%ymm3, %ymm8, %ymm8
+.Lwin_each_tmp5995:
+.Lwin_each_tmp5996:
+.Lwin_each_tmp5997:
+	vpbroadcastd	16(%rsi,%rdx), %ymm3
+.Lwin_each_tmp5998:
+	vpmaddubsw	%ymm3, %ymm1, %ymm15
+	vpaddw	%ymm9, %ymm15, %ymm9
+.Lwin_each_tmp5999:
+	vpmaddubsw	%ymm3, %ymm2, %ymm3
+.Lwin_each_tmp6000:
+	vpaddw	%ymm3, %ymm12, %ymm12
+.Lwin_each_tmp6001:
+.Lwin_each_tmp6002:
+.Lwin_each_tmp6003:
+	vpbroadcastd	16(%rdi,%rdx), %ymm3
+.Lwin_each_tmp6004:
+	vpmaddubsw	%ymm3, %ymm1, %ymm15
+	vpaddw	%ymm13, %ymm15, %ymm13
+.Lwin_each_tmp6005:
+	vpmaddubsw	%ymm3, %ymm2, %ymm3
+.Lwin_each_tmp6006:
+	vpaddw	%ymm3, %ymm14, %ymm14
+.Lwin_each_tmp6007:
+.Lwin_each_tmp6008:
+.Lwin_each_tmp6009:
+	vpbroadcastd	16(%r9,%rdx), %ymm3
+.Lwin_each_tmp6010:
+	vpmaddubsw	%ymm3, %ymm1, %ymm1
+	vpaddw	%ymm1, %ymm11, %ymm11
+.Lwin_each_tmp6011:
+	vpmaddubsw	%ymm3, %ymm2, %ymm1
+	vpaddw	%ymm1, %ymm10, %ymm10
+.Lwin_each_tmp6012:
+.Lwin_each_tmp6013:
+.Lwin_each_tmp6014:
+	vmovdqa	-160(%rcx,%rdx,8), %ymm4
+	vmovdqa	-128(%rcx,%rdx,8), %ymm5
+.Lwin_each_tmp6015:
+	vpbroadcastd	20(%r8,%rdx), %ymm1
+.Lwin_each_tmp6016:
+	vpmaddubsw	%ymm1, %ymm4, %ymm2
+	vpaddw	%ymm0, %ymm2, %ymm15
+.Lwin_each_tmp6017:
+	vpmaddubsw	%ymm1, %ymm5, %ymm0
+	vpaddw	%ymm0, %ymm8, %ymm1
+.Lwin_each_tmp6018:
+.Lwin_each_tmp6019:
+.Lwin_each_tmp6020:
+	vpbroadcastd	20(%rsi,%rdx), %ymm0
+.Lwin_each_tmp6021:
+	vpmaddubsw	%ymm0, %ymm4, %ymm2
+	vpaddw	%ymm2, %ymm9, %ymm2
+.Lwin_each_tmp6022:
+	vpmaddubsw	%ymm0, %ymm5, %ymm0
+.Lwin_each_tmp6023:
+	vpaddw	%ymm0, %ymm12, %ymm12
+.Lwin_each_tmp6024:
+.Lwin_each_tmp6025:
+.Lwin_each_tmp6026:
+	vpbroadcastd	20(%rdi,%rdx), %ymm0
+.Lwin_each_tmp6027:
+	vpmaddubsw	%ymm0, %ymm4, %ymm3
+	vpaddw	%ymm3, %ymm13, %ymm13
+.Lwin_each_tmp6028:
+	vpmaddubsw	%ymm0, %ymm5, %ymm0
+.Lwin_each_tmp6029:
+	vpaddw	%ymm0, %ymm14, %ymm3
+.Lwin_each_tmp6030:
+.Lwin_each_tmp6031:
+.Lwin_each_tmp6032:
+	vpbroadcastd	20(%r9,%rdx), %ymm8
+.Lwin_each_tmp6033:
+	vpmaddubsw	%ymm8, %ymm4, %ymm0
+	vpaddw	%ymm0, %ymm11, %ymm0
+.Lwin_each_tmp6034:
+	vpmaddubsw	%ymm8, %ymm5, %ymm4
+	vpaddw	%ymm4, %ymm10, %ymm11
+.Lwin_each_tmp6035:
+.Lwin_each_tmp6036:
+.Lwin_each_tmp6037:
+	vmovdqa	-96(%rcx,%rdx,8), %ymm4
+	vmovdqa	-64(%rcx,%rdx,8), %ymm5
+.Lwin_each_tmp6038:
+	vpbroadcastd	24(%r8,%rdx), %ymm9
+.Lwin_each_tmp6039:
+	vpmaddubsw	%ymm9, %ymm4, %ymm8
+	vpaddw	%ymm15, %ymm8, %ymm8
+.Lwin_each_tmp6040:
+	vpmaddubsw	%ymm9, %ymm5, %ymm9
+.Lwin_each_tmp6041:
+	vpaddw	%ymm1, %ymm9, %ymm9
+.Lwin_each_tmp6042:
+.Lwin_each_tmp6043:
+.Lwin_each_tmp6044:
+	vpbroadcastd	24(%rsi,%rdx), %ymm1
+.Lwin_each_tmp6045:
+	vpmaddubsw	%ymm1, %ymm4, %ymm10
+	vpaddw	%ymm2, %ymm10, %ymm14
+.Lwin_each_tmp6046:
+	vpmaddubsw	%ymm1, %ymm5, %ymm1
+.Lwin_each_tmp6047:
+	vpaddw	%ymm1, %ymm12, %ymm10
+.Lwin_each_tmp6048:
+.Lwin_each_tmp6049:
+.Lwin_each_tmp6050:
+	vpbroadcastd	24(%rdi,%rdx), %ymm1
+.Lwin_each_tmp6051:
+	vpmaddubsw	%ymm1, %ymm4, %ymm2
+	vpaddw	%ymm2, %ymm13, %ymm12
+.Lwin_each_tmp6052:
+	vpmaddubsw	%ymm1, %ymm5, %ymm1
+.Lwin_each_tmp6053:
+	vpaddw	%ymm3, %ymm1, %ymm13
+.Lwin_each_tmp6054:
+	vpbroadcastd	24(%r9,%rdx), %ymm1
+.Lwin_each_tmp6055:
+.Lwin_each_tmp6056:
+	vpmaddubsw	%ymm1, %ymm4, %ymm2
+	vpaddw	%ymm0, %ymm2, %ymm0
+.Lwin_each_tmp6057:
+	vpmaddubsw	%ymm1, %ymm5, %ymm1
+.Lwin_each_tmp6058:
+	vpaddw	%ymm1, %ymm11, %ymm11
+.Lwin_each_tmp6059:
+	vmovdqa	-32(%rcx,%rdx,8), %ymm1
+.Lwin_each_tmp6060:
+	vpbroadcastd	28(%r8,%rdx), %ymm3
+.Lwin_each_tmp6061:
+	vmovdqa	(%rcx,%rdx,8), %ymm2
+.Lwin_each_tmp6062:
+	vpmaddubsw	%ymm3, %ymm1, %ymm4
+	vpaddw	%ymm4, %ymm8, %ymm8
+.Lwin_each_tmp6063:
+	vpmaddubsw	%ymm3, %ymm2, %ymm3
+.Lwin_each_tmp6064:
+	vpaddw	%ymm3, %ymm9, %ymm9
+.Lwin_each_tmp6065:
+	vpbroadcastd	28(%rsi,%rdx), %ymm3
+.Lwin_each_tmp6066:
+	vpmaddubsw	%ymm3, %ymm1, %ymm4
+	vpaddw	%ymm4, %ymm14, %ymm6
+.Lwin_each_tmp6067:
+	vpmaddubsw	%ymm3, %ymm2, %ymm3
+.Lwin_each_tmp6068:
+	vpbroadcastd	28(%rdi,%rdx), %ymm4
+.Lwin_each_tmp6069:
+	vpaddw	%ymm3, %ymm10, %ymm15
+.Lwin_each_tmp6070:
+	vpmaddubsw	%ymm4, %ymm1, %ymm3
+	vpaddw	%ymm3, %ymm12, %ymm12
+.Lwin_each_tmp6071:
+.Lwin_each_tmp6072:
+	vpmaddubsw	%ymm4, %ymm2, %ymm3
+	vmovaps	128(%rsp), %ymm4
+.Lwin_each_tmp6073:
+	vmovaps	160(%rsp), %ymm14
+	vpaddw	%ymm3, %ymm13, %ymm13
+	vpbroadcastd	28(%r9,%rdx), %ymm3
+.Lwin_each_tmp6074:
+.Lwin_each_tmp6075:
+	vpmaddubsw	%ymm3, %ymm1, %ymm1
+	vpaddw	%ymm0, %ymm1, %ymm10
+	vpmaddubsw	%ymm3, %ymm2, %ymm0
+	vmovaps	192(%rsp), %ymm7
+.Lwin_each_tmp6076:
+	vpaddw	%ymm0, %ymm11, %ymm11
+.Lwin_each_tmp6077:
+	vpbroadcastd	32(%r8,%rdx), %ymm0
+.Lwin_each_tmp6078:
+.Lwin_each_tmp6079:
+.Lwin_each_tmp6080:
+.Lwin_each_tmp6081:
+.Lwin_each_tmp6082:
+.Lwin_each_tmp6083:
+.Lwin_each_tmp6084:
+.Lwin_each_tmp6085:
+.Lwin_each_tmp6086:
+	vpbroadcastw	.Lwin_each_CPI72_2(%rip), %ymm3
+.Lwin_each_tmp6087:
+	vpmaddwd	%ymm3, %ymm8, %ymm1
+	vmovaps	96(%rsp), %ymm8
+	vpaddd	%ymm0, %ymm1, %ymm1
+.Lwin_each_tmp6088:
+	vpmaddwd	%ymm3, %ymm9, %ymm2
+	vmovaps	64(%rsp), %ymm9
+	vpaddd	%ymm0, %ymm2, %ymm0
+.Lwin_each_tmp6089:
+.Lwin_each_tmp6090:
+	vbroadcastss	60(%r8,%rdx), %ymm2
+.Lwin_each_tmp6091:
+	vbroadcastss	.Lwin_each_CPI72_1(%rip), %ymm5
+.Lwin_each_tmp6092:
+	vaddps	%ymm5, %ymm1, %ymm1
+.Lwin_each_tmp6093:
+	vfmadd231ps	%ymm1, %ymm2, %ymm9
+.Lwin_each_tmp6094:
+.Lwin_each_tmp6095:
+	vaddps	%ymm5, %ymm0, %ymm0
+.Lwin_each_tmp6096:
+	vfmadd231ps	%ymm0, %ymm2, %ymm8
+.Lwin_each_tmp6097:
+	vpbroadcastd	32(%rsi,%rdx), %ymm0
+.Lwin_each_tmp6098:
+	vpmaddwd	%ymm3, %ymm6, %ymm1
+	vpaddd	%ymm0, %ymm1, %ymm1
+.Lwin_each_tmp6099:
+	vpmaddwd	%ymm3, %ymm15, %ymm2
+.Lwin_each_tmp6100:
+	vpaddd	%ymm0, %ymm2, %ymm0
+.Lwin_each_tmp6101:
+	vbroadcastss	60(%rsi,%rdx), %ymm2
+.Lwin_each_tmp6102:
+.Lwin_each_tmp6103:
+	vaddps	%ymm5, %ymm1, %ymm1
+.Lwin_each_tmp6104:
+	vmovaps	32(%rsp), %ymm6
+	vfmadd231ps	%ymm1, %ymm2, %ymm6
+.Lwin_each_tmp6105:
+.Lwin_each_tmp6106:
+	vaddps	%ymm5, %ymm0, %ymm0
+.Lwin_each_tmp6107:
+	vfmadd231ps	%ymm0, %ymm2, %ymm14
+.Lwin_each_tmp6108:
+	vpbroadcastd	32(%rdi,%rdx), %ymm0
+.Lwin_each_tmp6109:
+	vpmaddwd	%ymm3, %ymm12, %ymm1
+	vpaddd	%ymm0, %ymm1, %ymm1
+.Lwin_each_tmp6110:
+	vpmaddwd	%ymm3, %ymm13, %ymm2
+.Lwin_each_tmp6111:
+	vpaddd	%ymm0, %ymm2, %ymm0
+.Lwin_each_tmp6112:
+.Lwin_each_tmp6113:
+	vbroadcastss	60(%rdi,%rdx), %ymm2
+.Lwin_each_tmp6114:
+	vaddps	%ymm5, %ymm1, %ymm1
+.Lwin_each_tmp6115:
+	vmovaps	(%rsp), %ymm12
+	vfmadd231ps	%ymm1, %ymm2, %ymm12
+.Lwin_each_tmp6116:
+	vmovaps	%ymm12, (%rsp)
+.Lwin_each_tmp6117:
+.Lwin_each_tmp6118:
+	vaddps	%ymm5, %ymm0, %ymm0
+.Lwin_each_tmp6119:
+	vfmadd231ps	%ymm0, %ymm2, %ymm4
+.Lwin_each_tmp6120:
+	vpbroadcastd	32(%r9,%rdx), %ymm0
+.Lwin_each_tmp6121:
+	vpmaddwd	%ymm3, %ymm10, %ymm1
+	vpaddd	%ymm0, %ymm1, %ymm1
+.Lwin_each_tmp6122:
+	vpmaddwd	%ymm3, %ymm11, %ymm2
+.Lwin_each_tmp6123:
+	vpaddd	%ymm0, %ymm2, %ymm0
+.Lwin_each_tmp6124:
+	vbroadcastss	60(%r9,%rdx), %ymm2
+.Lwin_each_tmp6125:
+.Lwin_each_tmp6126:
+	vaddps	%ymm5, %ymm1, %ymm1
+.Lwin_each_tmp6127:
+	vfmadd231ps	%ymm1, %ymm2, %ymm7
+.Lwin_each_tmp6128:
+	vmovaps	224(%rsp), %ymm1
+.Lwin_each_tmp6129:
+.Lwin_each_tmp6130:
+	vaddps	%ymm5, %ymm0, %ymm0
+.Lwin_each_tmp6131:
+	vfmadd231ps	%ymm0, %ymm2, %ymm1
+.Lwin_each_tmp6132:
+	addq	$64, %rdx
+	addl	$-1, %r11d
+	jne	.Lwin_each_BB72_2
+.Lwin_each_tmp6133:
+.Lwin_each_BB72_3:
+	vmovaps	(%r10), %ymm0
+	vfmadd213ps	(%rax), %ymm9, %ymm0
+	vmovaps	%ymm0, (%rax)
+.Lwin_each_tmp6134:
+	vmovaps	32(%r10), %ymm0
+	vfmadd213ps	32(%rax), %ymm8, %ymm0
+	vmovaps	%ymm0, 32(%rax)
+.Lwin_each_tmp6135:
+	vmovaps	(%r10), %ymm0
+	vfmadd213ps	64(%rax), %ymm6, %ymm0
+	vmovaps	%ymm0, 64(%rax)
+.Lwin_each_tmp6136:
+	vmovaps	32(%r10), %ymm0
+	vfmadd213ps	96(%rax), %ymm14, %ymm0
+	vmovaps	%ymm0, 96(%rax)
+.Lwin_each_tmp6137:
+	vmovaps	(%r10), %ymm0
+	vmovaps	(%rsp), %ymm2
+	vfmadd213ps	128(%rax), %ymm2, %ymm0
+	vmovaps	%ymm0, 128(%rax)
+.Lwin_each_tmp6138:
+	vmovaps	32(%r10), %ymm0
+	vfmadd213ps	160(%rax), %ymm4, %ymm0
+	vmovaps	%ymm0, 160(%rax)
+.Lwin_each_tmp6139:
+	vmovaps	(%r10), %ymm0
+	vfmadd213ps	192(%rax), %ymm7, %ymm0
+	vmovaps	%ymm0, 192(%rax)
+.Lwin_each_tmp6140:
+	vmovaps	32(%r10), %ymm0
+	vfmadd213ps	224(%rax), %ymm1, %ymm0
+	vmovaps	%ymm0, 224(%rax)
+.Lwin_each_tmp6141:
+	vmovaps	128(%rbp), %xmm6
+.Lwin_each_tmp6142:
+	vmovaps	144(%rbp), %xmm7
+.Lwin_each_tmp6143:
+	vmovaps	160(%rbp), %xmm8
+.Lwin_each_tmp6144:
+	vmovaps	176(%rbp), %xmm9
+.Lwin_each_tmp6145:
+	vmovaps	192(%rbp), %xmm10
+	vmovaps	208(%rbp), %xmm11
+	vmovaps	224(%rbp), %xmm12
+	vmovaps	240(%rbp), %xmm13
+	vmovaps	256(%rbp), %xmm14
+.Lwin_each_tmp6146:
+	vmovaps	272(%rbp), %xmm15
+.Lwin_each_tmp6147:
+	leaq	288(%rbp), %rsp
+.Lwin_each_tmp6148:
+	popq	%rdi
+	popq	%rsi
+	popq	%rbp
+	vzeroupper
+.Lwin_each_tmp6149:
+	retq
+.Lwin_each_tmp6150:
+.Lwin_each_func_end72:
+	.p2align 5
+.Lwin_each_CPI72_1:
+	.long	0xcb400000
+	.p2align 5
+.Lwin_each_CPI72_2:
+	.short	1
