@@ -21,6 +21,7 @@
 #include "ggml-cpu.h"
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -305,6 +306,21 @@ static ggml_tensor * clip_chain(ggml_context * ctx, ggml_tensor * cur, ggml_tens
     return cur;
 }
 
+// the tolerance of these cases on the CPU. The op adds a row's squares up in order, in double. The chain does as well, except in a
+// build with Apple's Accelerate library: there SUM_ROWS is vDSP_sve, which adds floats in an order of its own. The op is then
+// some units in the last place from the chain
+static double clip_tol() {
+    ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto * features = reg ? (ggml_backend_get_features_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_features") : nullptr;
+    for (ggml_backend_feature * f = features ? features(reg) : nullptr; f && f->name; f++) {
+        if (strcmp(f->name, "ACCELERATE") == 0) {
+            return 4*FLT_EPSILON;
+        }
+    }
+    return 0.0;
+}
+
 static void add_clip_cases(std::vector<fuse_case> & cases) {
     struct shape { const char * what; int64_t m, rows; bool scale; float thr; };
     for (int64_t T : {1, 512}) {
@@ -316,7 +332,8 @@ static void add_clip_cases(std::vector<fuse_case> & cases) {
                 fuse_case c;
                 c.name = std::string("clip_rows ") + sh.what + ", T=" + std::to_string(T) + (post ? ", x tau" : "");
                 c.op = "CLIP_ROWS";
-                c.tol = 0.0;
+                c.tol = clip_tol();
+                c.tol_other = 0.0;
                 auto st = std::make_shared<std::vector<ggml_tensor *>>();
                 c.build = [=](ggml_context * ctx, bool fused) -> ggml_tensor * {
                     if (!fused) {
@@ -348,7 +365,7 @@ static void add_clip_cases(std::vector<fuse_case> & cases) {
     fuse_case c;
     c.name = "clip_rows a sum halfway between two floats";
     c.op = "CLIP_ROWS";
-    c.tol = 0.0;
+    c.tol = clip_tol();
     c.tol_other = 1e-6;
     auto x = std::make_shared<ggml_tensor *>();
     c.build = [=](ggml_context * ctx, bool fused) -> ggml_tensor * {
