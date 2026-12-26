@@ -1303,9 +1303,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                 nr0 = N_R0_U9_1;
             } break;
         case GGML_TYPE_T3_1:
-        case GGML_TYPE_P5_0:
-        case GGML_TYPE_T3_3:
-        case GGML_TYPE_P5_2:
         case GGML_TYPE_P5_4:
         case GGML_TYPE_T3_7:
             {
@@ -1331,9 +1328,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
         case GGML_TYPE_T3_2:
         case GGML_TYPE_T3_1:
         case GGML_TYPE_P5_1:
-        case GGML_TYPE_P5_0:
-        case GGML_TYPE_T3_3:
-        case GGML_TYPE_P5_2:
         case GGML_TYPE_P5_4:
         case GGML_TYPE_T3_7:
             // GGML_METAL_FORK_NR1=1: one row, for measurements
@@ -1671,9 +1665,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 nr0 = N_R0_U9_1;
             } break;
         case GGML_TYPE_T3_1:
-        case GGML_TYPE_P5_0:
-        case GGML_TYPE_T3_3:
-        case GGML_TYPE_P5_2:
         case GGML_TYPE_P5_4:
         case GGML_TYPE_T3_7:
             {

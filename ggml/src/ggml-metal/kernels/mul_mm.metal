@@ -700,9 +700,6 @@ template [[host_name("kernel_mul_mm_t3_2_f32_prec_bf16")]]    kernel mul_mm_t ke
 template [[host_name("kernel_mul_mm_p5_1_f32_prec_bf16")]]    kernel mul_mm_t kernel_mul_mm<bfloat, bfloat, block_p5_1,    8,     dequantize_p5_1,    float, float>;
 template [[host_name("kernel_mul_mm_u9_1_f32_prec_bf16")]]    kernel mul_mm_t kernel_mul_mm<bfloat, bfloat, block_u9_1,    8,     dequantize_u9_1,    float, float>;
 template [[host_name("kernel_mul_mm_t3_1_f32_prec_bf16")]]    kernel mul_mm_t kernel_mul_mm<bfloat, bfloat, block_t3_1,    8,     dequantize_t3_1,    float, float>;
-template [[host_name("kernel_mul_mm_p5_0_f32_prec_bf16")]]    kernel mul_mm_t kernel_mul_mm<bfloat, bfloat, block_p5_0,    4,     dequantize_p5_0,    float, float>;
-template [[host_name("kernel_mul_mm_t3_3_f32_prec_bf16")]]    kernel mul_mm_t kernel_mul_mm<bfloat, bfloat, block_t3_3,    8,     dequantize_t3_3,    float, float>;
-template [[host_name("kernel_mul_mm_p5_2_f32_prec_bf16")]]    kernel mul_mm_t kernel_mul_mm<bfloat, bfloat, block_p5_2,    8,     dequantize_p5_2,    float, float>;
 template [[host_name("kernel_mul_mm_p5_4_f32_prec_bf16")]]    kernel mul_mm_t kernel_mul_mm<bfloat, bfloat, block_p5_4,    40,    dequantize_p5_4,    float, float>;
 template [[host_name("kernel_mul_mm_t3_7_f32_prec_bf16")]]    kernel mul_mm_t kernel_mul_mm<bfloat, bfloat, block_t3_7,    40,    dequantize_t3_7,    float, float>;
 #endif
@@ -738,9 +735,6 @@ template [[host_name("kernel_mul_mm_t3_2_f32_prec_f32")]]    kernel mul_mm_t ker
 template [[host_name("kernel_mul_mm_p5_1_f32_prec_f32")]]    kernel mul_mm_t kernel_mul_mm<float, float, block_p5_1,    8,     dequantize_p5_1,    float, float>;
 template [[host_name("kernel_mul_mm_u9_1_f32_prec_f32")]]    kernel mul_mm_t kernel_mul_mm<float, float, block_u9_1,    8,     dequantize_u9_1,    float, float>;
 template [[host_name("kernel_mul_mm_t3_1_f32_prec_f32")]]    kernel mul_mm_t kernel_mul_mm<float, float, block_t3_1,    8,     dequantize_t3_1,    float, float>;
-template [[host_name("kernel_mul_mm_p5_0_f32_prec_f32")]]    kernel mul_mm_t kernel_mul_mm<float, float, block_p5_0,    4,     dequantize_p5_0,    float, float>;
-template [[host_name("kernel_mul_mm_t3_3_f32_prec_f32")]]    kernel mul_mm_t kernel_mul_mm<float, float, block_t3_3,    8,     dequantize_t3_3,    float, float>;
-template [[host_name("kernel_mul_mm_p5_2_f32_prec_f32")]]    kernel mul_mm_t kernel_mul_mm<float, float, block_p5_2,    8,     dequantize_p5_2,    float, float>;
 template [[host_name("kernel_mul_mm_p5_4_f32_prec_f32")]]    kernel mul_mm_t kernel_mul_mm<float, float, block_p5_4,    40,    dequantize_p5_4,    float, float>;
 template [[host_name("kernel_mul_mm_t3_7_f32_prec_f32")]]    kernel mul_mm_t kernel_mul_mm<float, float, block_t3_7,    40,    dequantize_t3_7,    float, float>;
 
@@ -779,9 +773,6 @@ template [[host_name("kernel_mul_mm_t3_2_f32")]]    kernel mul_mm_t kernel_mul_m
 template [[host_name("kernel_mul_mm_p5_1_f32")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_p5_1,    8,     dequantize_p5_1,    float, float>;
 template [[host_name("kernel_mul_mm_u9_1_f32")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_u9_1,    8,     dequantize_u9_1,    float, float>;
 template [[host_name("kernel_mul_mm_t3_1_f32")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_t3_1,    8,     dequantize_t3_1,    float, float>;
-template [[host_name("kernel_mul_mm_p5_0_f32")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_p5_0,    4,     dequantize_p5_0,    float, float>;
-template [[host_name("kernel_mul_mm_t3_3_f32")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_t3_3,    8,     dequantize_t3_3,    float, float>;
-template [[host_name("kernel_mul_mm_p5_2_f32")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_p5_2,    8,     dequantize_p5_2,    float, float>;
 template [[host_name("kernel_mul_mm_p5_4_f32")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_p5_4,    40,    dequantize_p5_4,    float, float>;
 template [[host_name("kernel_mul_mm_t3_7_f32")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_t3_7,    40,    dequantize_t3_7,    float, float>;
 
@@ -817,9 +808,6 @@ template [[host_name("kernel_mul_mm_t3_2_f16")]]    kernel mul_mm_t kernel_mul_m
 template [[host_name("kernel_mul_mm_p5_1_f16")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_p5_1,    8,     dequantize_p5_1,    float, half>;
 template [[host_name("kernel_mul_mm_u9_1_f16")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_u9_1,    8,     dequantize_u9_1,    float, half>;
 template [[host_name("kernel_mul_mm_t3_1_f16")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_t3_1,    8,     dequantize_t3_1,    float, half>;
-template [[host_name("kernel_mul_mm_p5_0_f16")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_p5_0,    4,     dequantize_p5_0,    float, half>;
-template [[host_name("kernel_mul_mm_t3_3_f16")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_t3_3,    8,     dequantize_t3_3,    float, half>;
-template [[host_name("kernel_mul_mm_p5_2_f16")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_p5_2,    8,     dequantize_p5_2,    float, half>;
 template [[host_name("kernel_mul_mm_p5_4_f16")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_p5_4,    40,    dequantize_p5_4,    float, half>;
 template [[host_name("kernel_mul_mm_t3_7_f16")]]    kernel mul_mm_t kernel_mul_mm<half, half, block_t3_7,    40,    dequantize_t3_7,    float, half>;
 
@@ -869,9 +857,6 @@ template [[host_name("kernel_mul_mm_id_t3_2_f32")]]    kernel mul_mm_id kernel_m
 template [[host_name("kernel_mul_mm_id_p5_1_f32")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_p5_1,    8,     dequantize_p5_1,    float, float>;
 template [[host_name("kernel_mul_mm_id_u9_1_f32")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_u9_1,    8,     dequantize_u9_1,    float, float>;
 template [[host_name("kernel_mul_mm_id_t3_1_f32")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_t3_1,    8,     dequantize_t3_1,    float, float>;
-template [[host_name("kernel_mul_mm_id_p5_0_f32")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_p5_0,    4,     dequantize_p5_0,    float, float>;
-template [[host_name("kernel_mul_mm_id_t3_3_f32")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_t3_3,    8,     dequantize_t3_3,    float, float>;
-template [[host_name("kernel_mul_mm_id_p5_2_f32")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_p5_2,    8,     dequantize_p5_2,    float, float>;
 template [[host_name("kernel_mul_mm_id_p5_4_f32")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_p5_4,    40,    dequantize_p5_4,    float, float>;
 template [[host_name("kernel_mul_mm_id_t3_7_f32")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_t3_7,    40,    dequantize_t3_7,    float, float>;
 
@@ -909,9 +894,6 @@ template [[host_name("kernel_mul_mm_id_t3_2_f32_prec_bf16")]]    kernel mul_mm_i
 template [[host_name("kernel_mul_mm_id_p5_1_f32_prec_bf16")]]    kernel mul_mm_id kernel_mul_mm_id<bfloat, bfloat, block_p5_1,    8,     dequantize_p5_1,    float, float>;
 template [[host_name("kernel_mul_mm_id_u9_1_f32_prec_bf16")]]    kernel mul_mm_id kernel_mul_mm_id<bfloat, bfloat, block_u9_1,    8,     dequantize_u9_1,    float, float>;
 template [[host_name("kernel_mul_mm_id_t3_1_f32_prec_bf16")]]    kernel mul_mm_id kernel_mul_mm_id<bfloat, bfloat, block_t3_1,    8,     dequantize_t3_1,    float, float>;
-template [[host_name("kernel_mul_mm_id_p5_0_f32_prec_bf16")]]    kernel mul_mm_id kernel_mul_mm_id<bfloat, bfloat, block_p5_0,    4,     dequantize_p5_0,    float, float>;
-template [[host_name("kernel_mul_mm_id_t3_3_f32_prec_bf16")]]    kernel mul_mm_id kernel_mul_mm_id<bfloat, bfloat, block_t3_3,    8,     dequantize_t3_3,    float, float>;
-template [[host_name("kernel_mul_mm_id_p5_2_f32_prec_bf16")]]    kernel mul_mm_id kernel_mul_mm_id<bfloat, bfloat, block_p5_2,    8,     dequantize_p5_2,    float, float>;
 template [[host_name("kernel_mul_mm_id_p5_4_f32_prec_bf16")]]    kernel mul_mm_id kernel_mul_mm_id<bfloat, bfloat, block_p5_4,    40,    dequantize_p5_4,    float, float>;
 template [[host_name("kernel_mul_mm_id_t3_7_f32_prec_bf16")]]    kernel mul_mm_id kernel_mul_mm_id<bfloat, bfloat, block_t3_7,    40,    dequantize_t3_7,    float, float>;
 #endif
@@ -948,9 +930,6 @@ template [[host_name("kernel_mul_mm_id_t3_2_f32_prec_f32")]]   kernel mul_mm_id 
 template [[host_name("kernel_mul_mm_id_p5_1_f32_prec_f32")]]   kernel mul_mm_id kernel_mul_mm_id<float, float, block_p5_1,    8,     dequantize_p5_1,    float, float>;
 template [[host_name("kernel_mul_mm_id_u9_1_f32_prec_f32")]]   kernel mul_mm_id kernel_mul_mm_id<float, float, block_u9_1,    8,     dequantize_u9_1,    float, float>;
 template [[host_name("kernel_mul_mm_id_t3_1_f32_prec_f32")]]   kernel mul_mm_id kernel_mul_mm_id<float, float, block_t3_1,    8,     dequantize_t3_1,    float, float>;
-template [[host_name("kernel_mul_mm_id_p5_0_f32_prec_f32")]]   kernel mul_mm_id kernel_mul_mm_id<float, float, block_p5_0,    4,     dequantize_p5_0,    float, float>;
-template [[host_name("kernel_mul_mm_id_t3_3_f32_prec_f32")]]   kernel mul_mm_id kernel_mul_mm_id<float, float, block_t3_3,    8,     dequantize_t3_3,    float, float>;
-template [[host_name("kernel_mul_mm_id_p5_2_f32_prec_f32")]]   kernel mul_mm_id kernel_mul_mm_id<float, float, block_p5_2,    8,     dequantize_p5_2,    float, float>;
 template [[host_name("kernel_mul_mm_id_p5_4_f32_prec_f32")]]   kernel mul_mm_id kernel_mul_mm_id<float, float, block_p5_4,    40,    dequantize_p5_4,    float, float>;
 template [[host_name("kernel_mul_mm_id_t3_7_f32_prec_f32")]]   kernel mul_mm_id kernel_mul_mm_id<float, float, block_t3_7,    40,    dequantize_t3_7,    float, float>;
 
@@ -995,8 +974,5 @@ template [[host_name("kernel_mul_mm_id_t3_2_f16")]]    kernel mul_mm_id kernel_m
 template [[host_name("kernel_mul_mm_id_p5_1_f16")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_p5_1,    8,     dequantize_p5_1,    float, half>;
 template [[host_name("kernel_mul_mm_id_u9_1_f16")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_u9_1,    8,     dequantize_u9_1,    float, half>;
 template [[host_name("kernel_mul_mm_id_t3_1_f16")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_t3_1,    8,     dequantize_t3_1,    float, half>;
-template [[host_name("kernel_mul_mm_id_p5_0_f16")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_p5_0,    4,     dequantize_p5_0,    float, half>;
-template [[host_name("kernel_mul_mm_id_t3_3_f16")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_t3_3,    8,     dequantize_t3_3,    float, half>;
-template [[host_name("kernel_mul_mm_id_p5_2_f16")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_p5_2,    8,     dequantize_p5_2,    float, half>;
 template [[host_name("kernel_mul_mm_id_p5_4_f16")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_p5_4,    40,    dequantize_p5_4,    float, half>;
 template [[host_name("kernel_mul_mm_id_t3_7_f16")]]    kernel mul_mm_id kernel_mul_mm_id<half, half, block_t3_7,    40,    dequantize_t3_7,    float, half>;

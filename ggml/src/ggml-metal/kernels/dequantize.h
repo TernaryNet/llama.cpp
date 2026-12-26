@@ -990,55 +990,74 @@ void dequantize_t3_1(device const block_t3_1 * xb, short il, thread type4x4 & re
     reg = (type4x4) reg_f;
 }
 
-// The packed ternary and five-level types below are read by rounding. A stored number b of K bits holds digits in base B = 3 or 5, the first
-// the most significant: its first m digits, as one number, are floor(b B^m / 2^K). Let c_j = digit j - (B - 1)/2 be the codes, symmetric
-// about 0, and p_m = c_0 B^(m-1) + ... + c_(m-1) the number of the first m codes. With v = b / 2^K - 1/2, p_m is the integer nearest to
-// v B^m + 1/512, for every b of up to 8 bits. So c_j = p_(j+1) - B p_j, and a product does not need the codes:
+// for measurements: the integers of the decoders, GGML_METAL_FORK_DEC=16 for 16 bits
+#if GGML_METAL_FORK_DEC == 16
+#define FORK_U4 ushort4
+#else
+#define FORK_U4 uint4
+#endif
+
+// The packed ternary and five-level types below. A stored number b of K bits holds digits in base B = 3 or 5, the first the most
+// significant: digit j is ((b B^j mod 2^K) B) >> K, and the codes are c_j = digit j - (B - 1)/2.
+//
+// The matrix kernels need the 16 codes of a type4x4 one by one, and take them from that rule. A mat-vec does not need them: with
+// p_m = c_0 B^(m-1) + ... + c_(m-1), the first m codes as one number,
 //     sum_j c_j y_j = sum_(m = 1..n) p_m (y_(m-1) - B y_m),   y_n = 0,
-// where the brackets are the same for all rows of weights.
+// where the brackets are the same for all rows of weights, and p_m is one rounding: the integer nearest to (b / 2^K - 1/2) B^m + 1/512,
+// for every b of up to 8 bits.
 
 static inline float4 fork_v(uchar4 b) { return float4(b)*(1.0f/256.0f) - 0.5f; }
-static inline float3 fork_v(uchar3 b) { return float3(b)*(1.0f/256.0f) - 0.5f; }
 
-// the integer nearest to v pw + 1/512, for up to 9 bits: the sum is exact, and an fp16 from 1024 to 2047 has no bits for a fraction, so that the
-// conversion rounds
+// the integer nearest to v pw + 1/512, for |v pw| < 511: the sum is exact, and an fp16 from 1024 to 2047 has no bits for a fraction, so that
+// the conversion rounds
 #define FORK_ROUND_FN(N) \
 static inline float##N fork_round(float##N v, float##N pw) { \
     _Pragma("METAL fp math_mode(safe)") \
     return float##N(half##N(fma(v, pw, float##N(1536.0f + 1.0f/512.0f))) - 1536.0h); \
 }
 FORK_ROUND_FN(2)
-FORK_ROUND_FN(3)
 FORK_ROUND_FN(4)
 #undef FORK_ROUND_FN
+
+// digit j of the four bytes whose b B^j mod 256 is m, and m for digit j + 1
+template <short B>
+static inline float4 fork_digit(thread FORK_U4 & m) {
+    const FORK_U4 p = m*FORK_U4(B);
+    m = p & FORK_U4(255);
+    return float4(p >> FORK_U4(8));
+}
 
 // bytes at any address
 static inline uchar4 fork_u8x4(device const uint8_t * p) { return uchar4(*(device const packed_uchar4 *) p); }
 static inline uchar3 fork_u8x3(device const uint8_t * p) { return uchar3(*(device const packed_uchar3 *) p); }
 static inline uchar2 fork_u8x2(device const uint8_t * p) { return uchar2(*(device const packed_uchar2 *) p); }
 
-// the 32 weights of a chunk in base 3, by bytes: weight 4i + k (i = 0..4) is digit i of byte w[k]; 20 + k and 24 + k are digit k of x[0]
-// and x[1]; 28 and 29 digit 4 of x[0] and x[1]; 30 + k is digit j of a byte whose v 3^j is h[k]
+// a chunk of 32 weights in base 3, as T3_1 has them: weight 4i + k (i = 0..4) is digit i of byte w[k]; 20 + k and 24 + k are digit k of
+// x[0] and x[1]; 28 and 29 digit 4 of x[0] and x[1]; 30 + k is digit j of a byte y[k], with s[k] = 3^j
 struct fork_base3 {
-    struct state {
-        float4 w;
-        float2 x;
-        float2 h;
+    struct chunk {
+        uchar4 w;
+        uchar2 x;
+        uchar2 y;
+        float2 s;
     };
 
     // p_m of the chunk, one for each weight, and in p[8].xy the two before the weights 30 and 31
-    static void prefixes(thread const state & s, thread float4 * p) {
+    static void prefixes(thread const chunk & b, thread float4 * p) {
         const float4 pw = float4(3.0f, 9.0f, 27.0f, 81.0f);
-        p[0]    = fork_round(s.w, float4(3.0f));
-        p[1]    = fork_round(s.w, float4(9.0f));
-        p[2]    = fork_round(s.w, float4(27.0f));
-        p[3]    = fork_round(s.w, float4(81.0f));
-        p[4]    = fork_round(s.w, float4(243.0f));
-        p[5]    = fork_round(float4(s.x.x), pw);
-        p[6]    = fork_round(float4(s.x.y), pw);
-        p[7]    = fork_round(float4(s.x, s.h), float4(243.0f, 243.0f, 3.0f, 3.0f));
+        const float4 w  = fork_v(b.w);
+        const float4 v  = fork_v(uchar4(b.x, b.y));
+        const float2 h  = v.zw*b.s;
+        p[0]    = fork_round(w, float4(3.0f));
+        p[1]    = fork_round(w, float4(9.0f));
+        p[2]    = fork_round(w, float4(27.0f));
+        p[3]    = fork_round(w, float4(81.0f));
+        p[4]    = fork_round(w, float4(243.0f));
+        p[5]    = fork_round(float4(v.x), pw);
+        p[6]    = fork_round(float4(v.y), pw);
+        p[7]    = fork_round(float4(v.xy, h), float4(243.0f, 243.0f, 3.0f, 3.0f));
         p[8]    = 0.0f;
-        p[8].xy = fork_round(s.h, float2(1.0f));
+        p[8].xy = fork_round(h, float2(1.0f));
     }
 
     // the brackets for the 32 values y
@@ -1065,48 +1084,50 @@ struct fork_base3 {
     }
 
     // the codes of the weights 16h .. 16h + 15
-    static void codes(thread const state & s, short h, thread float4 * q) {
-        const float4 pw = float4(3.0f, 9.0f, 27.0f, 81.0f);
+    static void codes(thread const chunk & b, short h, thread float4 * q) {
+        const FORK_U4 w = FORK_U4(b.w);
         if (h == 0) {
-            const float4 p1 = fork_round(s.w, float4(3.0f));
-            const float4 p2 = fork_round(s.w, float4(9.0f));
-            const float4 p3 = fork_round(s.w, float4(27.0f));
-            const float4 p4 = fork_round(s.w, float4(81.0f));
-            q[0] = p1;
-            q[1] = p2 - 3.0f*p1;
-            q[2] = p3 - 3.0f*p2;
-            q[3] = p4 - 3.0f*p3;
+            FORK_U4 m = w;
+            FOR_UNROLL (short i = 0; i < 4; ++i) {
+                q[i] = fork_digit<3>(m) - 1.0f;
+            }
         } else {
-            const float4 a = fork_round(float4(s.x.x), pw);
-            const float4 b = fork_round(float4(s.x.y), pw);
-            q[0] = fork_round(s.w, float4(243.0f)) - 3.0f*fork_round(s.w, float4(81.0f));
-            q[1] = a - 3.0f*float4(0.0f, a.xyz);
-            q[2] = b - 3.0f*float4(0.0f, b.xyz);
-            q[3] = fork_round(float4(s.x, s.h), float4(243.0f, 243.0f, 3.0f, 3.0f)) - 3.0f*float4(a.w, b.w, fork_round(s.h, float2(1.0f)));
+            const FORK_U4 pw = FORK_U4(1, 3, 9, 27);
+            FORK_U4 m0 = (w*FORK_U4(81)) & FORK_U4(255);
+            FORK_U4 m1 = (FORK_U4(b.x.x)*pw) & FORK_U4(255);
+            FORK_U4 m2 = (FORK_U4(b.x.y)*pw) & FORK_U4(255);
+            FORK_U4 m3 = (FORK_U4(uchar4(b.x, b.y))*FORK_U4(float4(81.0f, 81.0f, b.s))) & FORK_U4(255);
+            q[0] = fork_digit<3>(m0) - 1.0f;
+            q[1] = fork_digit<3>(m1) - 1.0f;
+            q[2] = fork_digit<3>(m2) - 1.0f;
+            q[3] = fork_digit<3>(m3) - 1.0f;
         }
     }
 };
 
-// a chunk of a 128-weight or 64-weight ternary part: its bytes w, its bytes x, and the four-trit byte it shares with its neighbour, which
-// holds the weights 30 and 31 as digits 0 and 1 of an even chunk (o = 0) and as digits 2 and 3 of an odd one
-static inline fork_base3::state fork_part(device const uint8_t * w, device const uint8_t * x, uint8_t qh, short o) {
-    fork_base3::state s;
-    s.w = fork_v(fork_u8x4(w));
-    const float4 v = fork_v(uchar4(fork_u8x2(x), qh, qh));
-    s.x = v.xy;
-    s.h = v.zw*(o == 0 ? float2(1.0f, 3.0f) : float2(9.0f, 27.0f));
-    return s;
+// a chunk of a 128-weight ternary part: its bytes w, its bytes x, and the four-trit byte it shares with its neighbour, which holds the
+// weights 30 and 31 as digits 0 and 1 of an even chunk (o = 0) and as digits 2 and 3 of an odd one
+static inline fork_base3::chunk fork_part(device const uint8_t * w, device const uint8_t * x, uint8_t qh, short o) {
+    fork_base3::chunk b;
+    b.w = fork_u8x4(w);
+    b.x = fork_u8x2(x);
+    b.y = uchar2(qh);
+    b.s = o == 0 ? float2(1.0f, 3.0f) : float2(9.0f, 27.0f);
+    return b;
 }
 
-// the first 24 weights of a chunk in base 5 as P5_1 has them: weight 4i + k is digit i of byte a[k] (i = 0..2), digit i - 3 of b[k] (i = 3..5)
+// the first 24 weights of a chunk in base 5 as P5_1 has them: weight 4i + k is digit i of byte a[k] (i = 0..2), digit i - 3 of b[k]
+// (i = 3..5), bit 0 of the bytes apart
 struct fork_base5_ab {
-    static void prefixes(float4 a, float4 b, thread float4 * p) {
-        p[0] = fork_round(a, float4(5.0f));
-        p[1] = fork_round(a, float4(25.0f));
-        p[2] = fork_round(a, float4(125.0f));
-        p[3] = fork_round(b, float4(5.0f));
-        p[4] = fork_round(b, float4(25.0f));
-        p[5] = fork_round(b, float4(125.0f));
+    static void prefixes(uchar4 a, uchar4 b, thread float4 * p) {
+        const float4 va = fork_v(a & uchar4(0xFE));
+        const float4 vb = fork_v(b & uchar4(0xFE));
+        p[0] = fork_round(va, float4(5.0f));
+        p[1] = fork_round(va, float4(25.0f));
+        p[2] = fork_round(va, float4(125.0f));
+        p[3] = fork_round(vb, float4(5.0f));
+        p[4] = fork_round(vb, float4(25.0f));
+        p[5] = fork_round(vb, float4(125.0f));
     }
 
     static void inputs(thread const float4 * y, thread float4 * z) {
@@ -1126,56 +1147,19 @@ struct fork_base5_ab {
         return s.x + s.y + s.z + s.w;
     }
 
-    static void codes_0(float4 a, float4 b, thread float4 * q) {
-        const float4 p1 = fork_round(a, float4(5.0f));
-        const float4 p2 = fork_round(a, float4(25.0f));
-        q[0] = p1;
-        q[1] = p2 - 5.0f*p1;
-        q[2] = fork_round(a, float4(125.0f)) - 5.0f*p2;
-        q[3] = fork_round(b, float4(5.0f));
-    }
-
-    static void codes_1(float4 b, thread float4 * q) {
-        const float4 p2 = fork_round(b, float4(25.0f));
-        q[0] = p2 - 5.0f*fork_round(b, float4(5.0f));
-        q[1] = fork_round(b, float4(125.0f)) - 5.0f*p2;
-    }
-};
-
-// P5_1's chunk: the weights 24 + k and 28 + k are the two digits of the five-bit number p[k]
-struct fork_base5_pairs {
-    struct state {
-        float4 a;
-        float4 b;
-        float4 p;
-    };
-
-    static void prefixes(thread const state & s, thread float4 * p) {
-        fork_base5_ab::prefixes(s.a, s.b, p);
-        p[6] = fork_round(s.p, float4(5.0f));
-        p[7] = fork_round(s.p, float4(25.0f));
-        p[8] = 0.0f;
-    }
-
-    static void inputs(thread const float4 * y, thread float4 * z) {
-        fork_base5_ab::inputs(y, z);
-        z[6] = y[6] - 5.0f*y[7];
-        z[7] = y[7];
-        z[8] = 0.0f;
-    }
-
-    static float product(thread const float4 * p, thread const float4 * z) {
-        return fork_base5_ab::product(p, z);
-    }
-
-    static void codes(thread const state & s, short h, thread float4 * q) {
+    // the codes of the weights 0..15, or of 16..23
+    static void codes(uchar4 a, uchar4 b, short h, thread float4 * q) {
+        FORK_U4 ma = FORK_U4(a & uchar4(0xFE));
+        FORK_U4 mb = FORK_U4(b & uchar4(0xFE));
         if (h == 0) {
-            fork_base5_ab::codes_0(s.a, s.b, q);
+            q[0] = fork_digit<5>(ma) - 2.0f;
+            q[1] = fork_digit<5>(ma) - 2.0f;
+            q[2] = fork_digit<5>(ma) - 2.0f;
+            q[3] = fork_digit<5>(mb) - 2.0f;
         } else {
-            fork_base5_ab::codes_1(s.b, q);
-            const float4 p1 = fork_round(s.p, float4(5.0f));
-            q[2] = p1;
-            q[3] = fork_round(s.p, float4(25.0f)) - 5.0f*p1;
+            mb = (mb*FORK_U4(5)) & FORK_U4(255);
+            q[0] = fork_digit<5>(mb) - 2.0f;
+            q[1] = fork_digit<5>(mb) - 2.0f;
         }
     }
 };
@@ -1195,7 +1179,7 @@ static inline void fork_prefixes(device const typename Q::block * xb, short c, t
 
 template <typename Q, typename type4x4>
 static inline void fork_dequantize(device const typename Q::block * xb, short il, thread type4x4 & reg) {
-    // il counts chunks of 16 weights
+    // il counts groups of 16 weights
     const short c = il/2;
     const short h = il%2;
 
@@ -1222,152 +1206,22 @@ static inline void fork_dequantize(device const typename Q::block * xb, short il
 
 constexpr constant static float fork_pow3[5] = { 1.0f, 3.0f, 9.0f, 27.0f, 81.0f };
 
-// P5_0's chunk: weight 3k + i is digit i of byte k; the bytes 0..3, 4..7 and 8..10 are v0, v1 and v2
-struct fork_base5_bytes {
-    struct state {
-        float4 v0;
-        float4 v1;
-        float3 v2;
-    };
-
-    static void prefixes(thread const state & s, thread float4 * p) {
-        p[0]     = fork_round(s.v0, float4(5.0f));
-        p[1]     = fork_round(s.v0, float4(25.0f));
-        p[2]     = fork_round(s.v0, float4(125.0f));
-        p[3]     = fork_round(s.v1, float4(5.0f));
-        p[4]     = fork_round(s.v1, float4(25.0f));
-        p[5]     = fork_round(s.v1, float4(125.0f));
-        p[6]     = 0.0f;
-        p[7]     = 0.0f;
-        p[8]     = 0.0f;
-        p[6].xyz = fork_round(s.v2, float3(5.0f));
-        p[7].xyz = fork_round(s.v2, float3(25.0f));
-        p[8].xy  = fork_round(s.v2.xy, float2(125.0f));
-    }
-
-    static void inputs(thread const float4 * y, thread float4 * z) {
-        // the values of the digits 0, 1 and 2 of four bytes
-        const float4 a0 = float4(y[0].x, y[0].w, y[1].z, y[2].y);
-        const float4 a1 = float4(y[0].y, y[1].x, y[1].w, y[2].z);
-        const float4 a2 = float4(y[0].z, y[1].y, y[2].x, y[2].w);
-        const float4 b0 = float4(y[3].x, y[3].w, y[4].z, y[5].y);
-        const float4 b1 = float4(y[3].y, y[4].x, y[4].w, y[5].z);
-        const float4 b2 = float4(y[3].z, y[4].y, y[5].x, y[5].w);
-        z[0] = a0 - 5.0f*a1;
-        z[1] = a1 - 5.0f*a2;
-        z[2] = a2;
-        z[3] = b0 - 5.0f*b1;
-        z[4] = b1 - 5.0f*b2;
-        z[5] = b2;
-        // the last byte has two weights
-        z[6] = float4(y[6].x - 5.0f*y[6].y, y[6].w - 5.0f*y[7].x, y[7].z - 5.0f*y[7].w, 0.0f);
-        z[7] = float4(y[6].y - 5.0f*y[6].z, y[7].x - 5.0f*y[7].y, y[7].w, 0.0f);
-        z[8] = float4(y[6].z, y[7].y, 0.0f, 0.0f);
-    }
-
-    static float product(thread const float4 * p, thread const float4 * z) {
-        float4 s = p[0]*z[0];
-        FOR_UNROLL (short i = 1; i < 6; ++i) {
-            s += p[i]*z[i];
-        }
-        s.xyz += p[6].xyz*z[6].xyz;
-        s.xyz += p[7].xyz*z[7].xyz;
-        s.xy  += p[8].xy *z[8].xy;
-        return s.x + s.y + s.z + s.w;
-    }
-
-    static float4 digits(float4 v, float4 pw) {
-        return fork_round(v, 5.0f*pw) - 5.0f*fork_round(v, pw);
-    }
-
-    static void codes(thread const state & s, short h, thread float4 * q) {
-        // digit 0, 1 or 2 of a byte: 5^0, 5^1, 5^2
-        const float4 pw0 = float4( 1.0f,  5.0f, 25.0f,  1.0f);
-        const float4 pw1 = float4( 5.0f, 25.0f,  1.0f,  5.0f);
-        const float4 pw2 = float4(25.0f,  1.0f,  5.0f, 25.0f);
-        if (h == 0) {
-            q[0] = digits(s.v0.xxxy, pw0);
-            q[1] = digits(s.v0.yyzz, pw1);
-            q[2] = digits(s.v0.zwww, pw2);
-            q[3] = digits(float4(s.v1.xxx, s.v1.y), pw0);
-        } else {
-            q[0] = digits(s.v1.yyzz, pw1);
-            q[1] = digits(s.v1.zwww, pw2);
-            q[2] = digits(float4(s.v2.xxx, s.v2.y), pw0);
-            q[3] = digits(s.v2.yyzz, pw1);
-        }
-    }
-};
-
-struct fork_p5_0 {
-    typedef block_p5_0 block;
-    typedef fork_base5_bytes layout;
-    enum { chunks = QK_P5_0/32, parts = 1 };
-    static float scale(device const block * xb, short) { return xb->d; }
-    static fork_base5_bytes::state load(device const block * xb, short c, short) {
-        device const uint8_t * b = xb->qs + P5_0_HALF_BYTES*c;
-        fork_base5_bytes::state s;
-        s.v0 = fork_v(fork_u8x4(b));
-        s.v1 = fork_v(fork_u8x4(b + 4));
-        s.v2 = fork_v(fork_u8x3(b + 8));
-        return s;
-    }
-};
-
-struct fork_t3_3 {
-    typedef block_t3_3 block;
-    typedef fork_base3 layout;
-    enum { chunks = QK_T3_3/32, parts = 1 };
-    static float scale(device const block * xb, short c) { return xb->d[c/2]; }
-    static fork_base3::state load(device const block * xb, short c, short) {
-        return fork_part(xb->qs + 4*c, xb->qs + 16 + 2*c, xb->qh[c/2], c%2);
-    }
-};
-
-// P5_1's code bytes: a and b are the upper seven bits of the chunk's bytes 0..3 and 4..7, and the pair P_k is bit 0 of byte k, bit 0 of byte
-// 4 + k, and the bits 12c + 3k .. 12c + 3k + 2 of the 48-bit field in qs[32..37] (lowest first)
-static inline fork_base5_pairs::state fork_p5_1_chunk(device const uint8_t * qs, short c) {
-    const uchar4 a  = fork_u8x4(qs + 8*c);
-    const uchar4 b  = fork_u8x4(qs + 8*c + 4);
-    const short  o  = 12*c;
-    const uchar2 h  = fork_u8x2(qs + 32 + o/8);
-    const uint   hw = ((uint) h.x | ((uint) h.y << 8)) >> (o%8);
-    // three bits at 3k, moved to the bits 2..4
-    const ushort4 p = (ushort4(hw << 2, hw >> 1, hw >> 4, hw >> 7) & ushort4(28)) | ushort4(a & uchar4(1)) | (ushort4(b & uchar4(1)) << 1);
-
-    fork_base5_pairs::state s;
-    s.a = fork_v(a & uchar4(0xFE));
-    s.b = fork_v(b & uchar4(0xFE));
-    s.p = float4(p)*(1.0f/32.0f) - 0.5f;
-    return s;
-}
-
-struct fork_p5_2 {
-    typedef block_p5_2 block;
-    typedef fork_base5_pairs layout;
-    enum { chunks = QK_P5_2/32, parts = 1 };
-    static float scale(device const block * xb, short c) { return xb->d[c/2]; }
-    static fork_base5_pairs::state load(device const block * xb, short c, short) { return fork_p5_1_chunk(xb->qs, c); }
-};
-
-// P5_4's chunk: the weights 24..29 are the six digits of a 14-bit number, whose p_6 is s, 30 and 31 the two of the five-bit number of p
+// P5_4's chunk: the weights 24..29 are the six digits of the 14-bit number s, 30 and 31 the two of the five-bit number t
 struct fork_base5_six {
-    struct state {
-        float4 a;
-        float4 b;
-        float  s;
-        float  p;
+    struct chunk {
+        uchar4 a;
+        uchar4 b;
+        uint   s;
+        uint   t;
     };
 
-    // the numbers of the first codes of both: p_m = the integer nearest to p_6 / 5^(6 - m)
-    static void six(thread const state & s, thread float4 & r, thread float4 & t) {
-        r = rint(s.s*float4(1.0f/3125.0f, 1.0f/625.0f, 1.0f/125.0f, 1.0f/25.0f));
-        t = float4(rint(s.s*(1.0f/5.0f)), s.s, fork_round(float2(s.p), float2(5.0f, 25.0f)));
-    }
-
-    static void prefixes(thread const state & s, thread float4 * p) {
-        fork_base5_ab::prefixes(s.a, s.b, p);
-        six(s, p[6], p[7]);
+    static void prefixes(thread const chunk & b, thread float4 * p) {
+        fork_base5_ab::prefixes(b.a, b.b, p);
+        // of s: p_6 by an integer multiplication, and p_m the integer nearest to p_6 / 5^(6 - m)
+        const float p6 = (float) ((b.s*15625u) >> 14) - 7812.0f;
+        const float v  = (float) b.t*(1.0f/32.0f) - 0.5f;
+        p[6] = rint(p6*float4(1.0f/3125.0f, 1.0f/625.0f, 1.0f/125.0f, 1.0f/25.0f));
+        p[7] = float4(rint(p6*(1.0f/5.0f)), p6, fork_round(float2(v), float2(5.0f, 25.0f)));
         p[8] = 0.0f;
     }
 
@@ -1382,16 +1236,14 @@ struct fork_base5_six {
         return fork_base5_ab::product(p, z);
     }
 
-    static void codes(thread const state & s, short h, thread float4 * q) {
-        if (h == 0) {
-            fork_base5_ab::codes_0(s.a, s.b, q);
-        } else {
-            fork_base5_ab::codes_1(s.b, q);
-            float4 r;
-            float4 t;
-            six(s, r, t);
-            q[2] = r - 5.0f*float4(0.0f, r.xyz);
-            q[3] = t - 5.0f*float4(r.w, t.x, 0.0f, t.z);
+    static void codes(thread const chunk & b, short h, thread float4 * q) {
+        fork_base5_ab::codes(b.a, b.b, h, q);
+        if (h != 0) {
+            // t as the top five of 14 bits
+            const uint4 m2 = uint4(b.s, b.s*5u, b.s*25u, b.s*125u) & 0x3FFFu;
+            const uint4 m3 = uint4(b.s*625u, b.s*3125u, b.t << 9, (b.t*5u) << 9) & 0x3FFFu;
+            q[2] = float4((m2*5u) >> 14) - 2.0f;
+            q[3] = float4((m3*5u) >> 14) - 2.0f;
         }
     }
 };
@@ -1401,22 +1253,19 @@ struct fork_p5_4 {
     typedef fork_base5_six layout;
     enum { chunks = QK_P5_4/32, parts = 1 };
     static float scale(device const block * xb, short c) { return xb->d[c/2]; }
-    static fork_base5_six::state load(device const block * xb, short c, short) {
-        const uchar4 a = fork_u8x4(xb->qs + 8*c);
-        const uchar4 b = fork_u8x4(xb->qs + 8*c + 4);
-        // X = S | P << 14: bit k (k < 8) is bit 0 of byte k of the chunk, the bits 8..18 are the bits 11c .. 11c + 10 of qx (28 bytes).
-        // The eleven bits begin at bit r of byte n and end before bit 18: the last chunk's end with the last byte but one
+    static fork_base5_six::chunk load(device const block * xb, short c, short) {
+        fork_base5_six::chunk b;
+        b.a = fork_u8x4(xb->qs + 8*c);
+        b.b = fork_u8x4(xb->qs + 8*c + 4);
+        // s | t << 14: bit k (k < 8) is bit 0 of byte k of the chunk, the bits 8..18 are the bits 11c .. 11c + 10 of qx (28 bytes).
+        // The eleven bits begin at bit r of byte n and end before bit 18 from there; the last chunk's end with the last byte but one
         const short  o = 11*c;
         const uchar3 x = fork_u8x3(xb->qx + min(o/8, 25));
         const uint   u = (((uint) x.x | ((uint) x.y << 8) | ((uint) x.z << 16)) >> (o - 8*min(o/8, 25))) & 0x7FFu;
-        const uint   l = dot(float4(a & uchar4(1)), float4(1.0f, 2.0f, 4.0f, 8.0f)) + dot(float4(b & uchar4(1)), float4(16.0f, 32.0f, 64.0f, 128.0f));
-
-        fork_base5_six::state s;
-        s.a = fork_v(a & uchar4(0xFE));
-        s.b = fork_v(b & uchar4(0xFE));
-        s.s = (float) (((l | ((u & 63u) << 8))*15625u) >> 14) - 7812.0f;
-        s.p = (float) (u >> 6)*(1.0f/32.0f) - 0.5f;
-        return s;
+        const uint   l = dot(float4(b.a & uchar4(1)), float4(1.0f, 2.0f, 4.0f, 8.0f)) + dot(float4(b.b & uchar4(1)), float4(16.0f, 32.0f, 64.0f, 128.0f));
+        b.s = l | ((u & 63u) << 8);
+        b.t = u >> 6;
+        return b;
     }
 };
 
@@ -1425,20 +1274,71 @@ struct fork_t3_7 {
     typedef fork_base3 layout;
     enum { chunks = QK_T3_7/32, parts = 1 };
     static float scale(device const block * xb, short c) { return xb->d[c/2]; }
-    static fork_base3::state load(device const block * xb, short c, short) {
+    static fork_base3::chunk load(device const block * xb, short c, short) {
         // the weights 30 and 31 are the digits n % 5 of the bytes n / 5 of qx, n = 2c, 2c + 1
         const short2 n = short2(2*c, 2*c + 1);
-        const short2 b = n/short2(5);
-        const short2 j = n - short2(5)*b;
-        const float4 v = fork_v(uchar4(fork_u8x2(xb->qp + 2*c), xb->qx[b.x], xb->qx[b.y]));
+        const short2 k = n/short2(5);
+        const short2 j = n - short2(5)*k;
 
-        fork_base3::state s;
-        s.w = fork_v(fork_u8x4(xb->qq + 4*c));
-        s.x = v.xy;
-        s.h = v.zw*float2(fork_pow3[j.x], fork_pow3[j.y]);
-        return s;
+        fork_base3::chunk b;
+        b.w = fork_u8x4(xb->qq + 4*c);
+        b.x = fork_u8x2(xb->qp + 2*c);
+        b.y = uchar2(xb->qx[k.x], xb->qx[k.y]);
+        b.s = float2(fork_pow3[j.x], fork_pow3[j.y]);
+        return b;
     }
 };
+
+// P5_1's chunk: the weights 24 + k and 28 + k are the two digits of the five-bit number t[k]
+struct fork_base5_pairs {
+    struct chunk {
+        uchar4  a;
+        uchar4  b;
+        ushort4 t;
+    };
+
+    static void prefixes(thread const chunk & b, thread float4 * p) {
+        fork_base5_ab::prefixes(b.a, b.b, p);
+        const float4 v = float4(b.t)*(1.0f/32.0f) - 0.5f;
+        p[6] = fork_round(v, float4(5.0f));
+        p[7] = fork_round(v, float4(25.0f));
+        p[8] = 0.0f;
+    }
+
+    static void inputs(thread const float4 * y, thread float4 * z) {
+        fork_base5_ab::inputs(y, z);
+        z[6] = y[6] - 5.0f*y[7];
+        z[7] = y[7];
+        z[8] = 0.0f;
+    }
+
+    static float product(thread const float4 * p, thread const float4 * z) {
+        return fork_base5_ab::product(p, z);
+    }
+
+    static void codes(thread const chunk & b, short h, thread float4 * q) {
+        fork_base5_ab::codes(b.a, b.b, h, q);
+        if (h != 0) {
+            FORK_U4 m = FORK_U4(b.t << ushort4(3));
+            q[2] = fork_digit<5>(m) - 2.0f;
+            q[3] = fork_digit<5>(m) - 2.0f;
+        }
+    }
+};
+
+// P5_1's code bytes: a and b are the chunk's bytes 0..3 and 4..7, and the pair t[k] is bit 0 of byte k, bit 0 of byte 4 + k, and the bits
+// 12c + 3k .. 12c + 3k + 2 of the 48-bit field in qs[32..37] (lowest first)
+static inline fork_base5_pairs::chunk fork_p5_1_chunk(device const uint8_t * qs, short c) {
+    fork_base5_pairs::chunk b;
+    b.a = fork_u8x4(qs + 8*c);
+    b.b = fork_u8x4(qs + 8*c + 4);
+    const short  o  = 12*c;
+    const uchar2 h  = fork_u8x2(qs + 32 + o/8);
+    const uint   hw = ((uint) h.x | ((uint) h.y << 8)) >> (o%8);
+    // three bits at 3k, moved to the bits 2..4
+    b.t = (ushort4(hw << 2, hw >> 1, hw >> 4, hw >> 7) & ushort4(28)) | ushort4(b.a & uchar4(1)) | (ushort4(b.b & uchar4(1)) << 1);
+    return b;
+}
 
 // the types that have kernels already, in the same form (for a comparison of the two forms)
 struct fork_t3_1 {
@@ -1446,7 +1346,7 @@ struct fork_t3_1 {
     typedef fork_base3 layout;
     enum { chunks = QK_T3_1/32, parts = 1 };
     static float scale(device const block * xb, short) { return xb->d; }
-    static fork_base3::state load(device const block * xb, short c, short) {
+    static fork_base3::chunk load(device const block * xb, short c, short) {
         return fork_part(xb->qs + 4*c, xb->qs + 16 + 2*c, xb->qh[c/2], c%2);
     }
 };
@@ -1456,7 +1356,7 @@ struct fork_t3_2 {
     typedef fork_base3 layout;
     enum { chunks = QK_T3_2/32, parts = 1 };
     static float scale(device const block * xb, short c) { return t3_2_grid[xb->k[c/4]]; }
-    static fork_base3::state load(device const block * xb, short c, short) {
+    static fork_base3::chunk load(device const block * xb, short c, short) {
         const short s = c/4;
         const short e = c%4;
         return fork_part(xb->qs[s] + 4*e, xb->qs[s] + 16 + 2*e, xb->qh[s][e/2], e%2);
@@ -1468,7 +1368,7 @@ struct fork_p5_1 {
     typedef fork_base5_pairs layout;
     enum { chunks = QK_P5_1/32, parts = 1 };
     static float scale(device const block * xb, short) { return xb->d; }
-    static fork_base5_pairs::state load(device const block * xb, short c, short) { return fork_p5_1_chunk(xb->qs, c); }
+    static fork_base5_pairs::chunk load(device const block * xb, short c, short) { return fork_p5_1_chunk(xb->qs, c); }
 };
 
 struct fork_u9_1 {
@@ -1476,7 +1376,7 @@ struct fork_u9_1 {
     typedef fork_base3 layout;
     enum { chunks = QK_U9_1/32, parts = 2 };
     static float scale(device const block * xb, short) { return xb->d; }
-    static fork_base3::state load(device const block * xb, short c, short part) {
+    static fork_base3::chunk load(device const block * xb, short c, short part) {
         return part == 0 ? fork_part(xb->qsa + 4*c, xb->qsa + 16 + 2*c, xb->qha[c/2], c%2) :
                            fork_part(xb->qsb + 4*c, xb->qsb + 16 + 2*c, xb->qhb[c/2], c%2);
     }
@@ -1487,7 +1387,7 @@ struct fork_u27_1 {
     typedef fork_base3 layout;
     enum { chunks = QK_U27_1/32, parts = 3 };
     static float scale(device const block * xb, short) { return xb->d; }
-    static fork_base3::state load(device const block * xb, short c, short part) {
+    static fork_base3::chunk load(device const block * xb, short c, short part) {
         return part == 0 ? fork_part(xb->qsa + 4*c, xb->qsa + 16 + 2*c, xb->qha[c/2], c%2) :
                part == 1 ? fork_part(xb->qsb + 4*c, xb->qsb + 16 + 2*c, xb->qhb[c/2], c%2) :
                            fork_part(xb->qsc + 4*c, xb->qsc + 16 + 2*c, xb->qhc[c/2], c%2);
@@ -1499,28 +1399,13 @@ struct fork_u81_1 {
     typedef fork_base3 layout;
     enum { chunks = QK_U81_1/32, parts = 4 };
     static float scale(device const block * xb, short) { return xb->d; }
-    static fork_base3::state load(device const block * xb, short c, short part) {
+    static fork_base3::chunk load(device const block * xb, short c, short part) {
         return part == 0 ? fork_part(xb->qsa + 4*c, xb->qsa + 16 + 2*c, xb->qha[c/2], c%2) :
                part == 1 ? fork_part(xb->qsb + 4*c, xb->qsb + 16 + 2*c, xb->qhb[c/2], c%2) :
                part == 2 ? fork_part(xb->qsc + 4*c, xb->qsc + 16 + 2*c, xb->qhc[c/2], c%2) :
                            fork_part(xb->qse + 4*c, xb->qse + 16 + 2*c, xb->qhe[c/2], c%2);
     }
 };
-
-template <typename type4x4>
-void dequantize_p5_0(device const block_p5_0 * xb, short il, thread type4x4 & reg) {
-    fork_dequantize<fork_p5_0>(xb, il, reg);
-}
-
-template <typename type4x4>
-void dequantize_t3_3(device const block_t3_3 * xb, short il, thread type4x4 & reg) {
-    fork_dequantize<fork_t3_3>(xb, il, reg);
-}
-
-template <typename type4x4>
-void dequantize_p5_2(device const block_p5_2 * xb, short il, thread type4x4 & reg) {
-    fork_dequantize<fork_p5_2>(xb, il, reg);
-}
 
 template <typename type4x4>
 void dequantize_p5_4(device const block_p5_4 * xb, short il, thread type4x4 & reg) {
