@@ -40,6 +40,9 @@ on:
       pair_column_types:
         description: 'the types of these speed cases'
         default: 'T3_1 T3_2 P5_1 U9_1 U27_1 U81_1 Q4_0'
+      pair_column_sizes:
+        description: 'their matrices, rows x length of a row; the length must be a multiple of the block (640 for T3_7 and P5_4)'
+        default: '4096x14336 2048x4096'
 
 permissions:
   contents: read
@@ -60,17 +63,19 @@ jobs:
       TYPES: ${{ inputs.pair_tests }}
       COLUMNS: ${{ inputs.pair_columns }}
       COLUMN_TYPES: ${{ inputs.pair_column_types }}
+      COLUMN_SIZES: ${{ inputs.pair_column_sizes }}
       OPS: ${{ inputs.pair_ops }}
     steps:
       - name: Clone and build both
         run: |
           export LIST=$(printf 'GGML_TYPE_%s, ' $COLUMN_TYPES)
+          export SIZES=$(for z in $COLUMN_SIZES; do echo "        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, ${z%x*}, bs, ${z#*x}, {1, 1}, {1, 1}));"; done)
           for b in $PAIR; do
             git clone -q --depth 1 -b "$b" "https://github.com/$GITHUB_REPOSITORY" "src-$b"
             f="src-$b/ggml/src/ggml-metal/ggml-metal-device.m"
             perl -pi -e 's/(has_simdgroup_reduction\s+\|?=) \[dev->mtl_device supportsFamily:\w+\]/$1 true/; s/(has_simdgroup_mm =) \[dev->mtl_device supportsFamily:\w+\]/$1 true/' "$f"
             if [ "$COLUMNS" = yes ]; then
-              perl -pi -e 's/^    for \(int bs : \{1, 2, 3, 4, 5, 8, 512\}\) \{$/    for (int bs : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16}) for (ggml_type t : {$ENV{LIST}}) {\n        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 4096, bs, 14336, {1, 1}, {1, 1}));\n        test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 2048, bs, 4096, {1, 1}, {1, 1}));\n    }\n    for (int bs : {512}) {/' "src-$b/tests/test-backend-ops.cpp"
+              perl -pi -e 's/^    for \(int bs : \{1, 2, 3, 4, 5, 8, 512\}\) \{$/    for (int bs : {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16}) for (ggml_type t : {$ENV{LIST}}) {\n$ENV{SIZES}\n    }\n    for (int bs : {512}) {/' "src-$b/tests/test-backend-ops.cpp"
               grep -c 'for (int bs : {512}) {' "src-$b/tests/test-backend-ops.cpp"
             fi
             if [ "$COLUMNS" = experts ]; then
@@ -92,6 +97,7 @@ jobs:
         run: |
           for r in 1 2 3; do for b in $PAIR; do
             build-$b/bin/test-backend-ops perf -b MTL0 -o "$OPS" -p "$CASES" > "results/perf.$b.$r.txt" 2>&1 || echo "$b $r exit $?"
+            grep -a 'GGML_ASSERT' "results/perf.$b.$r.txt" || true
             echo "== $b $r"; grep -a 'us/run' "results/perf.$b.$r.txt" | sed -E 's/,bs=.*pad=[^:]*:/ /; s/ +/ /g'
           done; done
       - uses: actions/upload-artifact@v7
