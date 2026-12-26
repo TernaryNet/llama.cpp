@@ -974,6 +974,23 @@ struct lines_ahead {
     static constexpr int  LINES    = (int) ((SB_BYTES + 63)/64);
     static constexpr bool IN_PARTS = LINES > 16;
 
+#if defined(_MSC_VER) && !defined(__clang__)
+    // Of a loop of fixed length that does nothing but ask, Microsoft's compiler makes ONE request. So N of them without a loop
+    template <size_t... L>
+    static FORK_INLINE void ask_l1(const char * p, std::index_sequence<L...>) { (_mm_prefetch(p + 64*L, _MM_HINT_T0), ...); }
+    template <size_t... L>
+    static FORK_INLINE void ask_l2(const char * p, std::index_sequence<L...>) { (_mm_prefetch(p + 64*L, _MM_HINT_T1), ...); }
+
+    template <int N>
+    FORK_INLINE void lines(int64_t first) const {
+        if (p1 != nullptr) {
+            ask_l1((const char *) p1 + 64*first, std::make_index_sequence<N>{});
+        }
+        if (p2 != nullptr) {
+            ask_l2((const char *) p2 + 64*first, std::make_index_sequence<N>{});
+        }
+    }
+#else
     template <int N>
     FORK_INLINE void lines(int64_t first) const {
         // loops of a fixed length: with the bounds of a step in variables, clang's code for them cost the kernel up to a fifth of
@@ -991,6 +1008,8 @@ struct lines_ahead {
             }
         }
     }
+#endif
+
     // before the first step
     FORK_INLINE void ask() const {
         if constexpr (!IN_PARTS) {
@@ -1060,6 +1079,16 @@ static bool asks_ahead(size_t /* sb_bytes */, int64_t /* nc */) { return true; }
 // (20, 24, 21, 25), (22, 26, 23, 27), (28 .. 31) (act_chunk::y4[5..7]); P5 and U5 have all their weights in order.
 
 static FORK_INLINE __m512i load64(const void * p) { return _mm512_loadu_si512(p); }
+
+// a word of four activations in every lane. Microsoft's compiler takes the integer through a general register, and that uses a
+// port which the products need; the float it takes from memory
+static FORK_INLINE __m512i all_lanes(const int32_t & w) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    return _mm512_castps_si512(_mm512_set1_ps(reinterpret_cast<const float &>(w)));
+#else
+    return _mm512_set1_epi32(w);
+#endif
+}
 
 // Digits come several at a time. mul_bytes gives both halves of a byte vector as 16-bit products with m < 128
 // (vpmaddubsw takes it signed): l holds the even bytes', h the odd bytes'. A product with 3^n (5^n for P5) has the first
@@ -1216,83 +1245,86 @@ static FORK_INLINE void p5_digits(__m512i v, __m512i * W) {
 
 // FORM: how weights 24 .. 31 of a chunk are there (p5_form)
 template <int SCALE, int FORM>
-static FORK_INLINE void decode_p5(const uint8_t * sb, int k, __m512i W[2][8]) {
-    for (int c = 0; c < 2; c++) {
-        const uint8_t * cd = sb + scale_bytes(SCALE) + P5_CHUNK*(2*k + c);
-        const __m512i a = load64(cd);
-        const __m512i b = load64(cd + 64);
-        // the pair fields: bit 0 from the A byte, bit 1 from the B byte's bit 0, bits 2 .. 4 from the three masks
-        __m512i g = _mm512_setzero_si512();
-        if constexpr (FORM == P5_CODES) {
-            W[c][6] = load64(sb + scale_bytes(SCALE) + P5_PART_BYTES + 128*(2*k + c));
-            W[c][7] = load64(sb + scale_bytes(SCALE) + P5_PART_BYTES + 128*(2*k + c) + 64);
-        } else if constexpr (FORM == P5_PAIRS) {
-            g = load64(sb + scale_bytes(SCALE) + P5_PART_BYTES + 64*(2*k + c));
-        } else {
-            uint64_t m[3];
-            memcpy(m, cd + 128, sizeof(m));
-            g = _mm512_maskz_mov_epi8(_cvtu64_mask64(m[0]), _mm512_set1_epi8(4));
-            g = _mm512_mask_add_epi8(g, _cvtu64_mask64(m[1]), g, _mm512_set1_epi8(8));
-            g = _mm512_mask_add_epi8(g, _cvtu64_mask64(m[2]), g, _mm512_set1_epi8(16));
-        }
-        if constexpr (FORM != P5_CODES) {
-            // bit 0 of a and the bits above it of 2 b, then the bits above bit 1 from g
-            g = _mm512_ternarylogic_epi32(_mm512_ternarylogic_epi32(a, _mm512_add_epi8(b, b), _mm512_set1_epi8(1), 0xE4), g, _mm512_set1_epi8(3), 0xE4);
-        }
-#if defined(__AVX512VBMI__)
-        // vpermi2b reads the low 7 bits of its index
-        const __m512i ia = _mm512_srli_epi16(a, 1), ib = _mm512_srli_epi16(b, 1);
-        for (int n = 0; n < 3; n++) {
-            const __m512i t0 = load64(k_p5.byte[n][0]), t1 = load64(k_p5.byte[n][1]);
-            W[c][n]     = _mm512_permutex2var_epi8(t0, ia, t1);
-            W[c][3 + n] = _mm512_permutex2var_epi8(t0, ib, t1);
-        }
-        if constexpr (FORM != P5_CODES) {
-            W[c][6] = _mm512_permutexvar_epi8(g, load64(k_p5.pair[0]));
-            W[c][7] = _mm512_permutexvar_epi8(g, load64(k_p5.pair[1]));
-        }
-#else
-        const __m512i kfe = _mm512_set1_epi8((char) 0xFE);
-        p5_digits<3>(_mm512_and_si512(a, kfe), &W[c][0]);
-        p5_digits<3>(_mm512_and_si512(b, kfe), &W[c][3]);
-        if constexpr (FORM != P5_CODES) {
-            // the fields are below 32: no bit crosses a byte
-            p5_digits<2>(_mm512_slli_epi16(g, 3), &W[c][6]);
-        }
-#endif
+static FORK_INLINE void decode_p5(const uint8_t * sb, int c, __m512i W[8]) {
+    const uint8_t * cd = sb + scale_bytes(SCALE) + P5_CHUNK*c;
+    const __m512i a = load64(cd);
+    const __m512i b = load64(cd + 64);
+    // the pair fields: bit 0 from the A byte, bit 1 from the B byte's bit 0, bits 2 .. 4 from the three masks
+    __m512i g = _mm512_setzero_si512();
+    if constexpr (FORM == P5_CODES) {
+        W[6] = load64(sb + scale_bytes(SCALE) + P5_PART_BYTES + 128*c);
+        W[7] = load64(sb + scale_bytes(SCALE) + P5_PART_BYTES + 128*c + 64);
+    } else if constexpr (FORM == P5_PAIRS) {
+        g = load64(sb + scale_bytes(SCALE) + P5_PART_BYTES + 64*c);
+    } else {
+        uint64_t m[3];
+        memcpy(m, cd + 128, sizeof(m));
+        g = _mm512_maskz_mov_epi8(_cvtu64_mask64(m[0]), _mm512_set1_epi8(4));
+        g = _mm512_mask_add_epi8(g, _cvtu64_mask64(m[1]), g, _mm512_set1_epi8(8));
+        g = _mm512_mask_add_epi8(g, _cvtu64_mask64(m[2]), g, _mm512_set1_epi8(16));
     }
+    if constexpr (FORM != P5_CODES) {
+        // bit 0 of a and the bits above it of 2 b, then the bits above bit 1 from g
+        g = _mm512_ternarylogic_epi32(_mm512_ternarylogic_epi32(a, _mm512_add_epi8(b, b), _mm512_set1_epi8(1), 0xE4), g, _mm512_set1_epi8(3), 0xE4);
+    }
+#if defined(__AVX512VBMI__)
+    // vpermi2b reads the low 7 bits of its index
+    const __m512i ia = _mm512_srli_epi16(a, 1), ib = _mm512_srli_epi16(b, 1);
+    for (int n = 0; n < 3; n++) {
+        const __m512i t0 = load64(k_p5.byte[n][0]), t1 = load64(k_p5.byte[n][1]);
+        W[n]     = _mm512_permutex2var_epi8(t0, ia, t1);
+        W[3 + n] = _mm512_permutex2var_epi8(t0, ib, t1);
+    }
+    if constexpr (FORM != P5_CODES) {
+        W[6] = _mm512_permutexvar_epi8(g, load64(k_p5.pair[0]));
+        W[7] = _mm512_permutexvar_epi8(g, load64(k_p5.pair[1]));
+    }
+#else
+    const __m512i kfe = _mm512_set1_epi8((char) 0xFE);
+    p5_digits<3>(_mm512_and_si512(a, kfe), &W[0]);
+    p5_digits<3>(_mm512_and_si512(b, kfe), &W[3]);
+    if constexpr (FORM != P5_CODES) {
+        // the fields are below 32: no bit crosses a byte
+        p5_digits<2>(_mm512_slli_epi16(g, 3), &W[6]);
+    }
+#endif
 }
 
 // U5: code vector q of chunk c = its nibble array's low nibbles (codes 0-31), then the high (32-63), with bit 4 from the
 // bit-4 bytes (bit q of each byte). 16-bit shifts are safe here: after the mask, bit 4 of a byte only ever comes from
 // its own byte for the shifts 4 - q (q <= 4) and q - 4 (q > 4).
-template <int SCALE>
-static FORK_INLINE void decode_u5(const uint8_t * sb, int k, __m512i W[2][8]) {
-    const __m512i lo4 = _mm512_set1_epi8(0x0F);
-    const __m512i lo5 = _mm512_set1_epi8(0x1F);
+template <int Q>
+static FORK_INLINE __m512i u5_codes_of(const uint8_t * cd, __m512i hb) {
     // the 32 bytes in both halves, the upper half shifted down by a nibble
-    const __m512i sh  = _mm512_setr_epi64(0, 0, 0, 0, 4, 4, 4, 4);
-    for (int c = 0; c < 2; c++) {
-        const uint8_t * cd = sb + scale_bytes(SCALE) + U5_CHUNK*(2*k + c);
-        __m512i hb = load64(cd + 256);
-        FORK_IN_REG(hb);
-        FORK_UNROLL
-        for (int q = 0; q < 8; q++) {
-            const __m512i n = _mm512_srlv_epi64(_mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i *) (cd + 32*q))), sh);
-            const __m512i h = q <= 4 ? _mm512_slli_epi16(hb, q <= 4 ? 4 - q : 0) : _mm512_srli_epi16(hb, q > 4 ? q - 4 : 0);
-            // bits 0 .. 3 of n, bit 4 of h
-            W[c][q] = _mm512_and_si512(_mm512_ternarylogic_epi32(n, h, lo4, 0xE4), lo5);
-        }
-    }
+    const __m512i n = _mm512_srlv_epi64(_mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i *) (cd + 32*Q))), _mm512_setr_epi64(0, 0, 0, 0, 4, 4, 4, 4));
+    const __m512i h = Q <= 4 ? _mm512_slli_epi16(hb, Q <= 4 ? 4 - Q : 0) : _mm512_srli_epi16(hb, Q > 4 ? Q - 4 : 0);
+    // bits 0 .. 3 of n, bit 4 of h
+    return _mm512_and_si512(_mm512_ternarylogic_epi32(n, h, _mm512_set1_epi8(0x0F), 0xE4), _mm512_set1_epi8(0x1F));
+}
+template <int SCALE>
+static FORK_INLINE void decode_u5(const uint8_t * sb, int c, __m512i W[8]) {
+    const uint8_t * cd = sb + scale_bytes(SCALE) + U5_CHUNK*c;
+    __m512i hb = load64(cd + 256);
+    FORK_IN_REG(hb);
+    W[0] = u5_codes_of<0>(cd, hb);
+    W[1] = u5_codes_of<1>(cd, hb);
+    W[2] = u5_codes_of<2>(cd, hb);
+    W[3] = u5_codes_of<3>(cd, hb);
+    W[4] = u5_codes_of<4>(cd, hb);
+    W[5] = u5_codes_of<5>(cd, hb);
+    W[6] = u5_codes_of<6>(cd, hb);
+    W[7] = u5_codes_of<7>(cd, hb);
 }
 
 // W[c] = the code vectors of chunk 2k + c of a sub-block
 template <int NPARTS, int SCALE, int FORM = P5_MASKS>
 static FORK_INLINE void decode_pair(const uint8_t * sb, int k, __m512i W[2][8]) {
     if constexpr (NPARTS == P5) {
-        decode_p5<SCALE, FORM>(sb, k, W);
+        decode_p5<SCALE, FORM>(sb, 2*k,     W[0]);
+        decode_p5<SCALE, FORM>(sb, 2*k + 1, W[1]);
     } else if constexpr (NPARTS == U5 || NPARTS == Q5) {
-        decode_u5<SCALE>(sb, k, W);
+        decode_u5<SCALE>(sb, 2*k,     W[0]);
+        decode_u5<SCALE>(sb, 2*k + 1, W[1]);
     } else if constexpr (NPARTS == Q8) {
         FORK_UNROLL
         for (int q = 0; q < 16; q++) {
@@ -1357,7 +1389,7 @@ static FORK_INLINE void chunk_dot(const __m512i (*W)[NC][8], const act_chunk * c
     __m512i tot[NT][NG][NS];
     FORK_UNROLL
     for (int j = 0; j < NT; j++) {
-        const __m512i t = _mm512_set1_epi32(a[j][c].start[0]);
+        const __m512i t = all_lanes(a[j][c].start[0]);
         FORK_UNROLL
         for (int g = 0; g < NG; g++) {
             tot[j][g][NS - 1] = _mm512_setzero_si512();
@@ -1373,7 +1405,7 @@ static FORK_INLINE void chunk_dot(const __m512i (*W)[NC][8], const act_chunk * c
         }
         FORK_UNROLL
         for (int j = 0; j < NT; j++) {
-            const __m512i y = _mm512_set1_epi32(a[j][c].y4[q]);
+            const __m512i y = all_lanes(a[j][c].y4[q]);
             FORK_UNROLL
             for (int g = 0; g < NG; g++) {
                 tot[j][g][q % NS] = _mm512_dpbusd_epi32(tot[j][g][q % NS], w[g], y);
@@ -3408,14 +3440,26 @@ static FORK_INLINE __m256i high_bytes2(prod2 t) {
     return _mm256_or_si256(_mm256_srli_epi16(t.l, 8), _mm256_and_si256(t.h, _mm256_set1_epi16((short) 0xFF00)));
 }
 
-// the number of two trits (0 .. 8) to the first and to the second, times the part's multiplier
+// the number of two trits (0 .. 8) to the first and to the second, times the part's multiplier M
+template <int M>
+struct trit_bytes2 {
+    alignas(32) uint8_t d[32];
+    alignas(32) uint8_t e[32];
+    constexpr trit_bytes2() : d{}, e{} {
+        for (int i = 0; i < 32; i++) {
+            const int p = i % 16;
+            d[i] = (uint8_t) (p < 9 ? M*(p/3) : 0);
+            e[i] = (uint8_t) (p < 9 ? M*(p % 3) : 0);
+        }
+    }
+};
+template <int M> static constexpr trit_bytes2<M> k_trits2;
+
 struct trit_tables2 {
     __m256i d, e;
-    explicit trit_tables2(int m) {
-        const char a = (char) m, b = (char) (2*m);
-        d = _mm256_setr_epi8(0, 0, 0, a, a, a, b, b, b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, a, a, a, b, b, b, 0, 0, 0, 0, 0, 0, 0);
-        e = _mm256_setr_epi8(0, a, b, 0, a, b, 0, a, b, 0, 0, 0, 0, 0, 0, 0, 0, a, b, 0, a, b, 0, a, b, 0, 0, 0, 0, 0, 0, 0);
-    }
+    template <int M>
+    explicit FORK_INLINE trit_tables2(const trit_bytes2<M> & t) :
+        d(_mm256_loadu_si256((const __m256i *) t.d)), e(_mm256_loadu_si256((const __m256i *) t.e)) {}
 };
 
 // the five digits of every byte of b, times the part's multiplier, set (the first part) or added to D[0 .. 4]
@@ -3478,48 +3522,43 @@ static FORK_INLINE __m256i p5_pairs2(const uint8_t * cd, int h, __m256i a, __m25
 // chunk c of a P5 sub-block, as 8 code vectors of two row halves (weights in order)
 // FORM: see the AVX-512 decode_p5
 template <int SCALE, int FORM>
-static FORK_INLINE void decode_chunk2_p5(const uint8_t * sb, int c, __m256i Wc[8][2]) {
+static FORK_INLINE void decode_half2_p5(const uint8_t * sb, int c, int h, __m256i Wc[8][2]) {
     const uint8_t * cd = sb + scale_bytes(SCALE) + P5_CHUNK*c;
     const uint8_t * pairs = FORM == P5_PAIRS ? sb + scale_bytes(SCALE) + P5_PART_BYTES + 64*c : nullptr;
     const __m256i kfe = _mm256_set1_epi8((char) 0xFE);
-#if defined(__clang__)
-    // else it keeps all code vectors on the stack; GCC unrolls the loop by itself
-    FORK_UNROLL
-#endif
-    for (int h = 0; h < 2; h++) {
-        const __m256i a = load_half(cd, h);
-        const __m256i b = load_half(cd + 64, h);
-        p5_digits2<3>(_mm256_and_si256(a, kfe), Wc, 0, h);
-        p5_digits2<3>(_mm256_and_si256(b, kfe), Wc, 3, h);
-        if constexpr (FORM == P5_CODES) {
-            const uint8_t * codes = sb + scale_bytes(SCALE) + P5_PART_BYTES + 128*c + 32*h;
-            Wc[6][h] = _mm256_loadu_si256((const __m256i *) codes);
-            Wc[7][h] = _mm256_loadu_si256((const __m256i *) (codes + 64));
-        } else {
-            p5_digits2<2>(p5_pairs2(cd, h, a, b, pairs), Wc, 6, h);
-        }
+    const __m256i a = load_half(cd, h);
+    const __m256i b = load_half(cd + 64, h);
+    p5_digits2<3>(_mm256_and_si256(a, kfe), Wc, 0, h);
+    p5_digits2<3>(_mm256_and_si256(b, kfe), Wc, 3, h);
+    if constexpr (FORM == P5_CODES) {
+        const uint8_t * codes = sb + scale_bytes(SCALE) + P5_PART_BYTES + 128*c + 32*h;
+        Wc[6][h] = _mm256_loadu_si256((const __m256i *) codes);
+        Wc[7][h] = _mm256_loadu_si256((const __m256i *) (codes + 64));
+    } else {
+        p5_digits2<2>(p5_pairs2(cd, h, a, b, pairs), Wc, 6, h);
     }
 }
 
 // U5: row half h of code vector q = the low nibbles of bytes 16h .. 16h+15 of its nibble array (rows 4h .. 4h+3), then their
 // high nibbles (rows 8+4h .. 11+4h), with bit 4 from bytes 16h .. and 32+16h .. of the bit-4 bytes (see decode_u5)
-template <int SCALE>
-static FORK_INLINE void decode_chunk2_u5(const uint8_t * sb, int c, __m256i Wc[8][2]) {
-    const uint8_t * cd  = sb + scale_bytes(SCALE) + U5_CHUNK*c;
-    const __m256i   lo4 = _mm256_set1_epi8(0x0F);
-    const __m256i   b4  = _mm256_set1_epi8(0x10);
+template <int Q>
+static FORK_INLINE __m256i u5_codes_of2(const uint8_t * cd, int h, __m256i hb) {
     // the 16 bytes in both lanes, the upper lane shifted down by a nibble
-    const __m256i   sh  = _mm256_setr_epi64x(0, 0, 4, 4);
-    for (int h = 0; h < 2; h++) {
-        __m256i hb = load_half(cd + 256, h);
-        FORK_IN_REG(hb);
-        FORK_UNROLL
-        for (int q = 0; q < 8; q++) {
-            const __m256i n = _mm256_srlv_epi64(_mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) (cd + 32*q + 16*h))), sh);
-            const __m256i x = q <= 4 ? _mm256_slli_epi16(hb, q <= 4 ? 4 - q : 0) : _mm256_srli_epi16(hb, q > 4 ? q - 4 : 0);
-            Wc[q][h] = _mm256_or_si256(_mm256_and_si256(n, lo4), _mm256_and_si256(x, b4));
-        }
-    }
+    const __m256i n = _mm256_srlv_epi64(_mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *) (cd + 32*Q + 16*h))), _mm256_setr_epi64x(0, 0, 4, 4));
+    const __m256i x = Q <= 4 ? _mm256_slli_epi16(hb, Q <= 4 ? 4 - Q : 0) : _mm256_srli_epi16(hb, Q > 4 ? Q - 4 : 0);
+    return _mm256_or_si256(_mm256_and_si256(n, _mm256_set1_epi8(0x0F)), _mm256_and_si256(x, _mm256_set1_epi8(0x10)));
+}
+static FORK_INLINE void decode_half2_u5(const uint8_t * cd, int h, __m256i Wc[8][2]) {
+    __m256i hb = load_half(cd + 256, h);
+    FORK_IN_REG(hb);
+    Wc[0][h] = u5_codes_of2<0>(cd, h, hb);
+    Wc[1][h] = u5_codes_of2<1>(cd, h, hb);
+    Wc[2][h] = u5_codes_of2<2>(cd, h, hb);
+    Wc[3][h] = u5_codes_of2<3>(cd, h, hb);
+    Wc[4][h] = u5_codes_of2<4>(cd, h, hb);
+    Wc[5][h] = u5_codes_of2<5>(cd, h, hb);
+    Wc[6][h] = u5_codes_of2<6>(cd, h, hb);
+    Wc[7][h] = u5_codes_of2<7>(cd, h, hb);
 }
 
 // parts P .. NPARTS - 1 of chunk c of a base-3 sub-block, added up: the quads' digits of the two row halves, the pair
@@ -3527,7 +3566,7 @@ static FORK_INLINE void decode_chunk2_u5(const uint8_t * sb, int c, __m256i Wc[8
 template <int NPARTS, int P, size_t SCALE_BYTES>
 static FORK_INLINE void trit_parts2(const uint8_t * sb, int c, __m256i W0[5], __m256i W1[5], __m256i D[5], __m256i & DQ) {
     if constexpr (P < NPARTS) {
-        const trit_tables2 T(part_mult(NPARTS, P));
+        const trit_tables2 T(k_trits2<part_mult(NPARTS, P)>);
         const uint8_t * pd   = sb + SCALE_BYTES + P*PART_BYTES;
         const uint8_t * quad = pd + 32 + 96*c;
         trits2<P == 0>(load_half(quad, 0), T, W0);
@@ -3547,9 +3586,12 @@ static FORK_INLINE void trit_parts2(const uint8_t * sb, int c, __m256i W0[5], __
 template <int NPARTS, int SCALE, int FORM = P5_MASKS>
 static FORK_INLINE void decode_chunk2(const uint8_t * sb, int c, __m256i Wc[8][2]) {
     if constexpr (NPARTS == P5) {
-        decode_chunk2_p5<SCALE, FORM>(sb, c, Wc);
+        decode_half2_p5<SCALE, FORM>(sb, c, 0, Wc);
+        decode_half2_p5<SCALE, FORM>(sb, c, 1, Wc);
     } else if constexpr (NPARTS == U5 || NPARTS == Q5) {
-        decode_chunk2_u5<SCALE>(sb, c, Wc);
+        const uint8_t * cd = sb + scale_bytes(SCALE) + U5_CHUNK*c;
+        decode_half2_u5(cd, 0, Wc);
+        decode_half2_u5(cd, 1, Wc);
     } else if constexpr (NPARTS == Q8) {
         FORK_UNROLL
         for (int q = 0; q < 8; q++) {
@@ -3627,6 +3669,22 @@ static constexpr bool pins_sums(int nt, int g) {
     return nt >= 1 && g >= 1;
 #endif
 }
+
+// the 16-bit sums of one column: the code vectors N .. G - 1 at W, whose activations start at y4[q0]
+template <int N, int G>
+static FORK_INLINE void products2(const __m256i W[][2], const act_chunk & a, int q0, __m256i s16[2]) {
+    if constexpr (N < G) {
+        const __m256i y  = _mm256_set1_epi32(a.y4[q0 + N]);
+        const __m256i p0 = _mm256_maddubs_epi16(W[N][0], y), p1 = _mm256_maddubs_epi16(W[N][1], y);
+        s16[0] = N == 0 ? p0 : _mm256_add_epi16(s16[0], p0);
+        s16[1] = N == 0 ? p1 : _mm256_add_epi16(s16[1], p1);
+        if constexpr (pins_sums(1, G)) {
+            FORK_IN_REG(s16[0]);
+            FORK_IN_REG(s16[1]);
+        }
+        products2<N + 1, G>(W, a, q0, s16);
+    }
+}
 #endif
 
 // fsum[j][h] += (the sum over a chunk's 32 weights of code times activation) * d8, for the code vectors Wc of the chunk
@@ -3670,19 +3728,32 @@ static FORK_INLINE void chunk_dot2(const __m256i Wc[8][2], const act_chunk * con
     FORK_UNROLL
     for (int q0 = 0; q0 < 8; q0 += G) {
         __m256i s16[NT][2];
-        FORK_UNROLL
-        for (int q = q0; q < q0 + G; q++) {
-            const __m256i w0 = Wc[q][0], w1 = Wc[q][1];
+        if constexpr (NT == 1) {
+            products2<0, G>(Wc + q0, a[0][c], q0, s16[0]);
+        } else {
             FORK_UNROLL
             for (int j = 0; j < NT; j++) {
-                const __m256i y  = _mm256_set1_epi32(a[j][c].y4[q]);
-                const __m256i p0 = _mm256_maddubs_epi16(w0, y), p1 = _mm256_maddubs_epi16(w1, y);
-                s16[j][0] = q == q0 ? p0 : _mm256_add_epi16(s16[j][0], p0);
-                s16[j][1] = q == q0 ? p1 : _mm256_add_epi16(s16[j][1], p1);
-                // added in this order: GCC would widen the chain and spill the products
+                const __m256i y = _mm256_set1_epi32(a[j][c].y4[q0]);
+                s16[j][0] = _mm256_maddubs_epi16(Wc[q0][0], y);
+                s16[j][1] = _mm256_maddubs_epi16(Wc[q0][1], y);
                 if constexpr (pins_sums(NT, G)) {
                     FORK_IN_REG(s16[j][0]);
                     FORK_IN_REG(s16[j][1]);
+                }
+            }
+            FORK_UNROLL
+            for (int q = q0 + 1; q < q0 + G; q++) {
+                const __m256i w0 = Wc[q][0], w1 = Wc[q][1];
+                FORK_UNROLL
+                for (int j = 0; j < NT; j++) {
+                    const __m256i y = _mm256_set1_epi32(a[j][c].y4[q]);
+                    s16[j][0] = _mm256_add_epi16(s16[j][0], _mm256_maddubs_epi16(w0, y));
+                    s16[j][1] = _mm256_add_epi16(s16[j][1], _mm256_maddubs_epi16(w1, y));
+                    // added in this order: GCC would widen the chain and spill the products
+                    if constexpr (pins_sums(NT, G)) {
+                        FORK_IN_REG(s16[j][0]);
+                        FORK_IN_REG(s16[j][1]);
+                    }
                 }
             }
         }

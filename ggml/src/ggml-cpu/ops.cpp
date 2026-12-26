@@ -13438,7 +13438,10 @@ static inline float ggml_gated_delta_net_row_decay(
     const GGML_GDN_VEC vg = GGML_GDN_VEC_SET1(g0);
 
     GGML_GDN_VEC ar[GGML_GDN_ARR];
-    GGML_GDN_VEC sum[GGML_GDN_ARR] = { GGML_GDN_VEC_ZERO };
+    GGML_GDN_VEC sum[GGML_GDN_ARR];
+    for (int l = 0; l < GGML_GDN_ARR; l++) {
+        sum[l] = GGML_GDN_VEC_ZERO;
+    }
     for (int64_t i = 0; i < S_v; i += GGML_GDN_STEP) {
         for (int l = 0; l < GGML_GDN_ARR; l++) {
             ar[l] = GGML_GDN_VEC_LOAD(src + i + l*GGML_GDN_EPR);
@@ -13473,7 +13476,10 @@ static inline void ggml_gated_delta_net_row_update(
     const GGML_GDN_VEC vd = GGML_GDN_VEC_SET1(delta);
 
     GGML_GDN_VEC ar[GGML_GDN_ARR];
-    GGML_GDN_VEC out[GGML_GDN_ARR] = { GGML_GDN_VEC_ZERO };
+    GGML_GDN_VEC out[GGML_GDN_ARR];
+    for (int l = 0; l < GGML_GDN_ARR; l++) {
+        out[l] = GGML_GDN_VEC_ZERO;
+    }
     for (int64_t i = 0; i < S_v; i += GGML_GDN_STEP) {
         for (int l = 0; l < GGML_GDN_ARR; l++) {
             ar[l] = GGML_GDN_VEC_LOAD(src + i + l*GGML_GDN_EPR);
@@ -13514,8 +13520,14 @@ static inline float ggml_gated_delta_net_row_step(
     const GGML_GDN_VEC vg = GGML_GDN_VEC_SET1(g1);
 
     GGML_GDN_VEC ar[GGML_GDN_ARR];
-    GGML_GDN_VEC out[GGML_GDN_ARR] = { GGML_GDN_VEC_ZERO };
-    GGML_GDN_VEC sum[GGML_GDN_ARR] = { GGML_GDN_VEC_ZERO };
+    GGML_GDN_VEC out[GGML_GDN_ARR];
+    for (int l = 0; l < GGML_GDN_ARR; l++) {
+        out[l] = GGML_GDN_VEC_ZERO;
+    }
+    GGML_GDN_VEC sum[GGML_GDN_ARR];
+    for (int l = 0; l < GGML_GDN_ARR; l++) {
+        sum[l] = GGML_GDN_VEC_ZERO;
+    }
     for (int64_t i = 0; i < S_v; i += GGML_GDN_STEP) {
         for (int l = 0; l < GGML_GDN_ARR; l++) {
             ar[l] = GGML_GDN_VEC_LOAD(row + i + l*GGML_GDN_EPR);
