@@ -12600,6 +12600,7 @@ struct test_fp8_round : public test_case {
         std::uniform_int_distribution<int> mag(-30, 20);
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
             if (t->type != GGML_TYPE_F32 || strcmp(t->name, "a") != 0) {
+                init_tensor_uniform(t); // the sentinels
                 continue;
             }
             std::vector<float> data(ggml_nelements(t));
