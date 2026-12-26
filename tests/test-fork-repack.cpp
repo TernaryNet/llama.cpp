@@ -1584,8 +1584,14 @@ int main(int argc, char ** argv) {
             record("MUL_MAT view, twice the row stride, refused", view_case(backend, repack_buft, tc.type, tc.K, 0, 2, true));
             record("MUL_MAT view, row stride 0, refused", view_case(backend, repack_buft, tc.type, tc.K, 0, 0, true));
             record("MUL_MAT view twice as wide as the rows, refused", view_case(backend, repack_buft, tc.type, tc.K, 0, 1, true, 2*tc.K));
-            // a grown U27_1 (a 2-D one, in U27_2's groups) has no rows nb[1] apart: a view of it only from its first row
-            const bool grown = tc.type == GGML_TYPE_U27_1 || tc.K % SUB_K != 0;
+            // a grown U27_1 (a 2-D one, in U27_2's groups) has no rows nb[1] apart: a view of it only from its first row. On Arm a
+            // U81_1 grows too, into bytes
+#if defined(__aarch64__) || defined(_M_ARM64)
+            const bool bytes = tc.type == GGML_TYPE_U81_1;
+#else
+            const bool bytes = false;
+#endif
+            const bool grown = tc.type == GGML_TYPE_U27_1 || bytes || tc.K % SUB_K != 0;
             record(grown ? "MUL_MAT view at row 16 refused" : "MUL_MAT view at row 16 accepted",
                    view_case(backend, repack_buft, tc.type, tc.K, 16, 1, grown));
             record(grown ? "view in 3 dimensions: no traits" : "view in 3 dimensions: traits", view3d_case(repack_buft, tc.type, tc.K, grown));
