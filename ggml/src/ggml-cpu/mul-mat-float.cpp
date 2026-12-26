@@ -29,7 +29,7 @@
 #if GGML_USE_LLAMAFILE
 #if defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__) && defined(__F16C__))
 #define MUL_MAT_FLOAT_X86
-#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(_MSC_VER)
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !(defined(_MSC_VER) && !defined(__clang__))
 #define MUL_MAT_FLOAT_NEON
 #endif
 #endif

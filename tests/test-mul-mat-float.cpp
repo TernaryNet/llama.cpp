@@ -118,7 +118,7 @@ static float rand_act(value_mode mode) {
 
 // Whether this build promises that a column's result does not depend on the number of columns computed with it.
 static bool batch_invariant(ggml_type type) {
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(_MSC_VER)
+#if defined(__aarch64__) && defined(__ARM_NEON) && !(defined(_MSC_VER) && !defined(__clang__))
     // these weights take the matrix kernel at every number of columns, or the dot product at every one (where
     // column_alone_by_rows: at every number from two up)
     return type == GGML_TYPE_F32 || type == GGML_TYPE_F16 || type == GGML_TYPE_BF16;
@@ -142,7 +142,7 @@ static bool batch_invariant(ggml_type type) {
 #endif
 #endif
 static bool column_alone_by_rows() {
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(_MSC_VER)
+#if defined(__aarch64__) && defined(__ARM_NEON) && !(defined(_MSC_VER) && !defined(__clang__))
     return SGEMM_FORK_COLUMN_BY_ROWS != 0;
 #else
     return false;

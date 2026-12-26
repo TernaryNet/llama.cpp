@@ -450,7 +450,7 @@ void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_
     r = _mm_add_ps(r, _mm_movehl_ps(r, r));
     r = _mm_add_ss(r, _mm_movehdup_ps(r));
     sumf = _mm_cvtss_f32(r);
-#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(_MSC_VER)
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !(defined(_MSC_VER) && !defined(__clang__))
     // fork: x is widened to F32 in the register, as in the AVX bodies above, over eight sums of four. The body
     // below converts 64 values one by one into a buffer and calls the F32 dot product on it.
     float32x4_t acc[8];

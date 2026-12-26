@@ -70,7 +70,8 @@
 #endif
 
 // fork: the builds that get the float kernels the fork adds for aarch64
-#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(_MSC_VER)
+// (fork: here and below clang for Windows, which has _MSC_VER too, counts as clang)
+#if defined(__aarch64__) && defined(__ARM_NEON) && !(defined(_MSC_VER) && !defined(__clang__))
 #define SGEMM_FORK_AARCH64
 // fork: BF16 weights through the BF16 dot instruction. SGEMM_FORK_NO_BFDOT keeps a build that has the instruction
 // on the kernel of one that has not (to compare the two: their last bits differ).
@@ -200,7 +201,7 @@ template <>
 inline float32x4_t madd(float32x4_t a, float32x4_t b, float32x4_t c) {
     return vfmaq_f32(c, b, a);
 }
-#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !defined(_MSC_VER)
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !(defined(_MSC_VER) && !defined(__clang__))
 template <>
 inline float16x8_t madd(float16x8_t a, float16x8_t b, float16x8_t c) {
     return vfmaq_f16(c, b, a);
@@ -269,7 +270,7 @@ inline float hsum(float32x4_t x) {
 }
 #endif // __ARM_NEON
 
-#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !defined(_MSC_VER)
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !(defined(_MSC_VER) && !defined(__clang__))
 inline float hsum(float16x8_t x) {
     return vaddvq_f32(vaddq_f32(vcvt_f32_f16(vget_low_f16(x)),
                                 vcvt_f32_f16(vget_high_f16(x))));
@@ -340,7 +341,7 @@ template <typename T, typename U> T load(const U *);
 template <> inline float32x4_t load(const float *p) {
     return vld1q_f32(p);
 }
-#if !defined(_MSC_VER)
+#if !(defined(_MSC_VER) && !defined(__clang__))
 // FIXME: this should check for __ARM_FEATURE_FP16_VECTOR_ARITHMETIC
 template <> inline float16x8_t load(const ggml_fp16_t *p) {
     return vld1q_f16((const float16_t *)p);
@@ -4701,7 +4702,7 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
                 (float *)C, ldc};
             return tb.matmul(m, n);
         }
-#elif defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !defined(_MSC_VER)
+#elif defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) && !(defined(_MSC_VER) && !defined(__clang__))
         // fork: F32 columns take the kernel of a build without half-precision arithmetic (the branch below): a
         // weight is widened in the register and every sum is F32. Upstream has no kernel for them here.
         if (Btype == GGML_TYPE_F32) {
@@ -4720,7 +4721,7 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
                 (float *)C, ldc};
             return tb.matmul(m, n);
         }
-#elif defined(__ARM_NEON) && !defined(_MSC_VER)
+#elif defined(__ARM_NEON) && !(defined(_MSC_VER) && !defined(__clang__))
         if (Btype == GGML_TYPE_F32) {
             tinyBLAS<4, float32x4_t, float32x4_t, ggml_fp16_t, float, float> tb{ params,
                 k, (const ggml_fp16_t *)A, lda,
