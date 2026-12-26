@@ -7354,6 +7354,14 @@ static bool graph_mul_mat_hi_prec_act(ggml_cgraph * gf, ggml_op op) {
     return false;
 }
 
+// fork: the CPU kernels quantize the activations to 8 bits, other backends may not. The error of that alone exceeds the bound where
+// all output values are close to zero, which happens by chance if they are few (one: every tenth time). Such a case with one of
+// this fork's types gets positive inputs, which keep the sums large. The cases with more values have weights of both signs,
+// and so has test-fork-decode.
+static bool few_fork_outputs(ggml_type type, int64_t n_outputs) {
+    return type >= GGML_TYPE_P5_0 && n_outputs < 8;
+}
+
 // GGML_OP_MUL_MAT
 struct test_mul_mat : public test_case {
     const ggml_type type_a;
@@ -7418,6 +7426,13 @@ struct test_mul_mat : public test_case {
 
     bool use_weight_context() override {
         return weights;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        const bool few = few_fork_outputs(type_a, m*n*bs[0]*nr[0]*bs[1]*nr[1]);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, few ? 0.1f : -1.0f, 1.0f);
+        }
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -7908,11 +7923,13 @@ struct test_mul_mat_id : public test_case {
             std::vector<float> prefix(storage->ne[0], NAN);
             ggml_backend_tensor_set(storage, prefix.data(), 0, prefix.size()*sizeof(float));
         }
-        if (scale_gran == 3) {
+        if (scale_gran == 3 || few_fork_outputs(type_a, m*n*n_used)) {
             // skipped slots stay zero with an infinite scale, positive inputs keep the other slots at +inf
             for (const char * name : {"as", "b"}) {
                 init_tensor_uniform(ggml_get_tensor(ctx, name), 0.1f, 1.0f);
             }
+        }
+        if (scale_gran == 3) {
             const float inf = INFINITY;
             ggml_backend_tensor_set(ggml_get_tensor(ctx, "s"), &inf, 0, sizeof(float));
         }
