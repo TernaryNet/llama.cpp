@@ -300,6 +300,7 @@ struct vk_matmul_pipeline_pair {
     vk_pipeline aligned;
     uint32_t align;
     uint32_t narrow_n_max = 0;
+    uint32_t n_max = 0; // fork: a tile for products of at most so many columns
 };
 
 struct vk_tile_config {
@@ -307,6 +308,7 @@ struct vk_tile_config {
     std::array<uint32_t, 3> wg_denoms;
     uint32_t align;
     uint32_t narrow_n_max = 0;
+    uint32_t n_max = 0; // fork: a tile for products of at most so many columns
 };
 
 using matmul_tile_selector_t = std::function<uint32_t(
@@ -888,6 +890,8 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    // fork: 2, 4 or 8 rows side by side in a subgroup: [MUL_MAT_ID][Q8_1 column][log2(rows) - 1]
+    vk_pipeline pipeline_mul_mat_vec_subgroup_rows[2][2][3][GGML_TYPE_COUNT];
 
     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
