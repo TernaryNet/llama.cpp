@@ -938,6 +938,37 @@ static void ggml_vk_create_pipeline_func(vk_device& device, vk_pipeline& pipelin
     device->compile_cv.notify_all();
 }
 
+#ifndef _WIN32
+// With NVIDIA's driver 615 a thread of the driver can still compile shaders when the program ends. The driver's libraries then shut down
+// under that thread, and the program crashes or hangs behind its complete results. So the device is released first of all when the program
+// ends, if no backend and no buffer uses it any more. A static destructor would come too late: the driver's libraries were loaded after
+// this one, so they shut down before it.
+static void ggml_vk_release_devices_at_exit() {
+    for (vk_device & device : vk_instance.devices) {
+        if (!device || !device->release_at_exit || !device->device) {
+            continue;
+        }
+        const int own_buffers = (device->sync_staging != nullptr) + (device->iq_grid_buf != nullptr);
+        if (device->n_backends == 0 && device->n_buffers == own_buffers) {
+            device->release();
+        }
+    }
+}
+#endif
+
+// functions registered with atexit run in the reverse order: register again when the driver may have loaded or set up more since the last
+// time, that is after new pipelines (with the device's compile_mutex held)
+static void ggml_vk_register_release_at_exit(vk_device_struct & device) {
+#ifndef _WIN32
+    if (device.release_at_exit && device.n_pipelines_registered != device.all_pipelines.size()) {
+        device.n_pipelines_registered = device.all_pipelines.size();
+        std::atexit(ggml_vk_release_devices_at_exit);
+    }
+#else
+    GGML_UNUSED(device);
+#endif
+}
+
 void ggml_vk_destroy_pipeline(vk::Device& device, vk_pipeline& pipeline) {
     VK_LOG_DEBUG("ggml_pipeline_destroy_pipeline(" << pipeline->name << ")");
     device.destroyPipelineLayout(pipeline->layout);
@@ -6234,6 +6265,10 @@ vk_device ggml_vk_get_device(size_t idx) {
             device->mmvq_mode = 1;
         }
 
+#ifndef _WIN32
+        device->release_at_exit = device->driver_id == vk::DriverId::eNvidiaProprietary && (device->properties.driverVersion >> 22) >= 615;
+#endif
+
         // publish the device only when it is fully built
         vk_instance.devices[idx] = device;
 
@@ -6804,6 +6839,7 @@ void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx) {
     ctx->name = GGML_VK_NAME + std::to_string(idx);
 
     ctx->device = ggml_vk_get_device(idx);
+    ctx->device->n_backends++;
 
     ctx->semaphore_idx = 0;
     ctx->binary_semaphore_idx = 0;
@@ -16145,8 +16181,14 @@ void ggml_backend_vk_free(ggml_backend_t backend) {
 
     ggml_vk_cleanup(ctx);
 
+    vk_device device = ctx->device;
     delete ctx;
     delete backend;
+
+    if (--device->n_backends == 0) {
+        std::lock_guard<std::mutex> guard(device->compile_mutex);
+        ggml_vk_register_release_at_exit(*device);
+    }
 }
 
 static ggml_backend_buffer_type_t ggml_backend_vk_get_default_buffer_type(ggml_backend_t backend) {
@@ -20123,7 +20165,11 @@ void vk_queue_handle_unsynchronized::submit(vk::ArrayProxy<const vk::SubmitInfo>
 }
 
 vk_device_struct::~vk_device_struct() {
-    // the build failed before the device was created, nothing to destroy
+    release();
+}
+
+void vk_device_struct::release() {
+    // the build failed before the device was created, or it is released already: nothing to destroy
     if (!device) {
         return;
     }
@@ -20156,6 +20202,7 @@ vk_device_struct::~vk_device_struct() {
     device.destroyDescriptorSetLayout(dsl);
 
     device.destroy();
+    device = nullptr;
 }
 
 void vk_perf_logger::print_timings(bool force) {

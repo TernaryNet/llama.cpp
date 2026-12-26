@@ -1202,6 +1202,15 @@ struct vk_device_struct {
 
     std::unique_ptr<vk_memory_logger> memory_logger;
 
+    // release the device when the program ends, see ggml_vk_release_devices_at_exit
+    bool release_at_exit {};
+    // what still uses the device: backends, and buffers without the two that belong to the device itself
+    std::atomic<int> n_backends {};
+    std::atomic<int> n_buffers {};
+    // pipelines compiled when ggml_vk_release_devices_at_exit was registered last
+    size_t n_pipelines_registered {};
+
+    void release();
     ~vk_device_struct();
 
 };
@@ -1240,6 +1249,7 @@ struct vk_buffer_struct {
 
         // bump before destroying, so a thread that sees the buffer gone also sees the new count
         device->buffer_destroy_count.fetch_add(1, std::memory_order_release);
+        device->n_buffers--;
         device->device.freeMemory(device_memory);
         device->device.destroyBuffer(buffer);
     }
