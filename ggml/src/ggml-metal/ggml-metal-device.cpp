@@ -1341,10 +1341,8 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
         case GGML_TYPE_T3_2:
         case GGML_TYPE_T3_1:
         case GGML_TYPE_P5_1:
-        case GGML_TYPE_T3_4:
-        case GGML_TYPE_U9_2:
-            // GGML_METAL_FORK_NR1=1: one row, for measurements
-            nr1 = ne11 >= 2 && !getenv("GGML_METAL_FORK_NR1") ? 2 : 1;
+            // for measurements: one row with GGML_METAL_FORK_NR1=1, and in the form of the newer types
+            nr1 = ne11 >= 2 && !getenv("GGML_METAL_FORK_NR1") && !getenv("GGML_METAL_FORK_ALL") ? 2 : 1;
             break;
         default:
             break;
