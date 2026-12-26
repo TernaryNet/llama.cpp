@@ -1272,8 +1272,13 @@ int main(int argc, char ** argv) {
             record("MUL_MAT view, twice the row stride, refused", view_case(backend, repack_buft, tc.type, tc.K, 0, 2, true));
             record("MUL_MAT view, row stride 0, refused", view_case(backend, repack_buft, tc.type, tc.K, 0, 0, true));
             record("MUL_MAT view twice as wide as the rows, refused", view_case(backend, repack_buft, tc.type, tc.K, 0, 1, true, 2*tc.K));
-            // a grown U27_1 (a 2-D one, in U27_2's groups) has no rows nb[1] apart: a view of it only from its first row
-            const bool grown = tc.type == GGML_TYPE_U27_1;
+            // a weight that grows in its repack has no rows nb[1] apart: a view of it only from its first row. A U81_1 grows on x86
+#if defined(__aarch64__) || defined(_M_ARM64)
+            const bool codes = false;
+#else
+            const bool codes = tc.type == GGML_TYPE_U81_1;
+#endif
+            const bool grown = tc.type == GGML_TYPE_U27_1 || codes;
             record(grown ? "MUL_MAT view at row 16 refused" : "MUL_MAT view at row 16 accepted",
                    view_case(backend, repack_buft, tc.type, tc.K, 16, 1, grown));
             record(grown ? "view in 3 dimensions: no traits" : "view in 3 dimensions: traits", view3d_case(repack_buft, tc.type, tc.K, grown));
@@ -1285,7 +1290,7 @@ int main(int argc, char ** argv) {
             record(grown ? "view of a stack, matrices 16 rows apart: no traits" : "view of a stack, matrices 16 rows apart: traits",
                    stack_view_case(repack_buft, tc.type, tc.K, 2, grown));
             record("view of a stack's first matrix in 2 dimensions: traits", stack_view_case(repack_buft, tc.type, tc.K, 3, false));
-            if (grown) {
+            if (tc.type == GGML_TYPE_U27_1) {
                 // the whole room, rows padded or not, in place too
                 for (int64_t M : {48, 40, 7, 260}) {
                     for (bool inplace : {false, true}) {
