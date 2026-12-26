@@ -55,6 +55,7 @@
 #include <cstdint>
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <new>
 #include <thread>
@@ -4516,6 +4517,8 @@ class expert_traits : public ggml::cpu::repack::tensor_traits_base {
     // groups g0 .. g1 - 1 of expert e against n columns, the outputs from out[j]. then: the groups that the thread goes on with
     virtual void dot(const ggml_tensor * w, int64_t e, int64_t g0, int64_t g1, int n, const act_chunk * const * act, float * const * out, const uint8_t * then) const = 0;
     virtual const uint8_t * group_at(const ggml_tensor * w, int64_t e, int64_t g) const = 0;
+    // whether the products of a layer that begin with one of these weights are computed in one step
+    virtual bool in_one_step() const;
 
     size_t fused_size(int n_threads, const struct ggml_cgraph * cgraph, int node_n) override;
     int    fused_compute(ggml_compute_params * params, const struct ggml_cgraph * cgraph, int node_n, ggml_cpu_forward_t forward) override;
@@ -5953,12 +5956,26 @@ class expert_block {
     }
 };
 
+// weights in memory: the step is faster than the products one by one on x86 and not on Arm (Neoverse N2), where
+// GGML_CPU_FUSE_EXPERTS=1 asks for it
+bool expert_traits::in_one_step() const {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    static const bool asked = []() {
+        const char * env = getenv("GGML_CPU_FUSE_EXPERTS");
+        return env != nullptr && atoi(env) == 1;
+    }();
+    return asked;
+#else
+    return true;
+#endif
+}
+
 size_t expert_traits::fused_size(int n_threads, const struct ggml_cgraph * cgraph, int node_n) {
-    return expert_block(cgraph, node_n).work_size(n_threads);
+    return in_one_step() ? expert_block(cgraph, node_n).work_size(n_threads) : 0;
 }
 
 int expert_traits::fused_compute(ggml_compute_params * params, const struct ggml_cgraph * cgraph, int node_n, ggml_cpu_forward_t forward) {
-    return expert_block(cgraph, node_n).compute(params, forward);
+    return in_one_step() ? expert_block(cgraph, node_n).compute(params, forward) : 0;
 }
 
 // Whether Q8_0 is repacked: where there is vpdpbusd. With AVX2 alone one column of repacked weights that come from memory takes up to
