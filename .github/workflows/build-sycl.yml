@@ -48,7 +48,9 @@ jobs:
           source /opt/intel/oneapi/setvars.sh > /dev/null
           cd src && git log -1 --format='%h %s'
           # the backend takes GPUs only: for this test the processor counts as one
-          sed -i 's/return d.is_gpu();/return true;/' ggml/src/ggml-sycl/dpct/helper.hpp && git diff --stat
+          sed -i 's/return d.is_gpu();/return true;/' ggml/src/ggml-sycl/dpct/helper.hpp
+          # a build option of Intel's GPU compiler that the compiler for processors refuses
+          sed -i '/PRIVATE -Xs -ze-intel-greater-than-4GB-buffer-required/d' ggml/src/ggml-sycl/CMakeLists.txt && git diff --stat
           cp ../kit/toy/toy_q4e.cpp tests/
           printf 'add_executable(toy-q4e toy_q4e.cpp)\ntarget_include_directories(toy-q4e PRIVATE ${PROJECT_SOURCE_DIR}/src)\ntarget_link_libraries(toy-q4e PRIVATE llama)\n' >> tests/CMakeLists.txt
           cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_SYCL=ON -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx -DGGML_SYCL_DNN=OFF \

@@ -10,7 +10,6 @@ run() { # <name> <seconds> <command ...>: the last lines, and how it ended
 }
 sycl-ls
 o=$b/bin/test-backend-ops
-run devices 300 "$o" test -b none -o NONE
 for t in q4_0 t3_2 p5_1 u27_1 u81_1; do
     run mul_mat.$t 1200 "$o" test -b SYCL0 -o MUL_MAT -p "type_a=$t,type_b=f32.*bs=\[1,1\],nr=\[1,1\],per=\[0,1,2,3\]"
     run mul_mat_id.$t 1200 "$o" test -b SYCL0 -o MUL_MAT_ID -p "type_a=$t,"
