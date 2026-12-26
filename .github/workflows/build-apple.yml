@@ -31,6 +31,9 @@ on:
       pair_cases:
         description: 'pattern of the cases for the pair'
         default: 'type_a=(t3_1|p5_1|u9_1|u27_1|u81_1|q4_0),type_b=f32,m=4096,n=[1-8],k=14336,|type_a=t3_2,type_b=f32,m=12288,n=[14],k=2048,'
+      pair_ops:
+        description: 'operations of the speed cases for the pair'
+        default: 'MUL_MAT'
       pair_columns:
         description: 'yes: the clones get speed cases for the types of this fork with 1 to 9, 12 and 16 columns'
         default: ''
@@ -53,6 +56,7 @@ jobs:
       CASES: ${{ inputs.pair_cases }}
       TYPES: ${{ inputs.pair_tests }}
       COLUMNS: ${{ inputs.pair_columns }}
+      OPS: ${{ inputs.pair_ops }}
     steps:
       - name: Clone and build both
         run: |
@@ -78,7 +82,7 @@ jobs:
       - name: Speed in turns
         run: |
           for r in 1 2 3; do for b in $PAIR; do
-            build-$b/bin/test-backend-ops perf -b MTL0 -o MUL_MAT -p "$CASES" > "results/perf.$b.$r.txt" 2>&1 || echo "$b $r exit $?"
+            build-$b/bin/test-backend-ops perf -b MTL0 -o "$OPS" -p "$CASES" > "results/perf.$b.$r.txt" 2>&1 || echo "$b $r exit $?"
             echo "== $b $r"; grep -a 'us/run' "results/perf.$b.$r.txt" | sed -E 's/,bs=.*pad=[^:]*:/ /; s/ +/ /g'
           done; done
       - uses: actions/upload-artifact@v7
