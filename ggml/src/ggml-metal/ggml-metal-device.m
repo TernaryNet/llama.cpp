@@ -472,8 +472,8 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
     [prep setObject:@"1" forKey:@"GGML_METAL_EMBED_LIBRARY"];
 #endif
 
-    // for measurements: the forms of the fork's kernels
-    for (NSString * name in @[@"GGML_METAL_FORK_ROUND", @"GGML_METAL_FORK_LOAD", @"GGML_METAL_FORK_ALL"]) {
+    // for measurements: the older types with kernels of their own in the form of the newer ones
+    for (NSString * name in @[@"GGML_METAL_FORK_ALL"]) {
         const char * value = getenv([name UTF8String]);
         if (value) {
             [prep setObject:[NSString stringWithUTF8String:value] forKey:name];
