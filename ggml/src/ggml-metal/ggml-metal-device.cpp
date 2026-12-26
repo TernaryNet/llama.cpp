@@ -1054,7 +1054,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm(ggml_meta
     return res;
 }
 
-// the mat-vec of the fork's block types (U27_1, U27_2, U81_1, T3_2, T3_1, P5_1): rows of fewer than 32 chunks are split over the
+// the mat-vec of the fork's block types (U27_1, U27_2, U81_1, U9_1, T3_2, T3_1, P5_1): rows of fewer than 32 chunks are split over the
 // lanes of a simdgroup. A product of few rows is bound by the length of a thread's loop and not by the GPU, so its
 // simdgroups take fewer rows each.
 static void ggml_metal_part_mv_shape(int64_t ne00, int64_t n_rows, int & nr0, bool & split) {
@@ -1298,10 +1298,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
                 ggml_metal_part_mv_shape(ne00, ne01, nr0, split);
             } break;
         case GGML_TYPE_U9_1:
-            {
-                nsg = N_SG_U9_1;
-                nr0 = N_R0_U9_1;
-            } break;
         case GGML_TYPE_T3_1:
             {
                 nsg = N_SG_U27_1;
@@ -1319,14 +1315,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
     const int16_t r3 = (int16_t) (ne13 / ne03);
 
     snprintf(base, 256, "kernel_mul_mv_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
-    // these kernels take two rows of src1 a thread (the weights of a chunk are decoded once)
+    // this kernel takes two rows of src1 a thread (the weights of a chunk are decoded once)
     switch (tsrc0) {
-        case GGML_TYPE_U27_1:
         case GGML_TYPE_U27_2:
-        case GGML_TYPE_U81_1:
-        case GGML_TYPE_T3_2:
-        case GGML_TYPE_T3_1:
-        case GGML_TYPE_P5_1:
             nr1 = ne11 >= 2 ? 2 : 1;
             break;
         default:
@@ -1657,10 +1648,6 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 ggml_metal_part_mv_shape(ne00, (int64_t) ne01*op->src[2]->ne[0]*op->src[2]->ne[1], nr0, split);
             } break;
         case GGML_TYPE_U9_1:
-            {
-                nsg = N_SG_U9_1;
-                nr0 = N_R0_U9_1;
-            } break;
         case GGML_TYPE_T3_1:
             {
                 nsg = N_SG_U27_1;
