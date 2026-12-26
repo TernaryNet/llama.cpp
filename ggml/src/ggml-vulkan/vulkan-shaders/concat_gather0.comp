@@ -1,0 +1,41 @@
+#version 450
+
+// Row r of the result is row rows[r] of the two sources, a on top of b:
+//
+//   dst[r, it] = row < n_a ? a[row, it] : b[row - n_a, it],  row = rows[r]
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_a;
+    uint n_r;
+
+    uint nba0; uint nba1;    // a
+    uint nbb0; uint nbb1;    // b
+    uint nbr0;               // rows
+    uint nbd0; uint nbd1;    // dst
+
+    uint a_offset;
+    uint b_offset;
+    uint r_offset;
+    uint d_offset;
+};
+
+layout(binding = 0, std430) readonly buffer A { float data_a[]; };
+layout(binding = 1, std430) readonly buffer B { float data_b[]; };
+layout(binding = 2, std430) readonly buffer R { uint  data_r[]; };
+layout(binding = 3, std430) writeonly buffer D { float data_d[]; };
+
+void main() {
+    const uint ir = gl_GlobalInvocationID.x;
+    const uint it = gl_WorkGroupID.y;
+    if (ir >= n_r) {
+        return;
+    }
+
+    const uint row = data_r[r_offset + ir * nbr0];
+    data_d[d_offset + ir * nbd0 + it * nbd1] = row < n_a ?
+        data_a[a_offset + row * nba0 + it * nba1] :
+        data_b[b_offset + (row - n_a) * nbb0 + it * nbb1];
+}

@@ -2744,21 +2744,30 @@ struct test_concat_gather0_op : public test_case {
     const int n_a, n_b; // rows of the two parts
     const int n_t;      // columns
     const int n_r;      // rows gathered (0: all of them, permuted)
+    const bool v;       // views: the parts with an offset and a gap after each column, the index with an offset
 
     std::string vars() override {
-        return VARS_TO_STR4(n_a, n_b, n_t, n_r);
+        return VARS_TO_STR5(n_a, n_b, n_t, n_r, v);
     }
 
-    test_concat_gather0_op(int n_a = 40960, int n_b = 207360, int n_t = 1, int n_r = 0)
-        : n_a(n_a), n_b(n_b), n_t(n_t), n_r(n_r) {}
+    test_concat_gather0_op(int n_a = 40960, int n_b = 207360, int n_t = 1, int n_r = 0, bool v = false)
+        : n_a(n_a), n_b(n_b), n_t(n_t), n_r(n_r), v(v) {}
+
+    ggml_tensor * build_part(ggml_context * ctx, int n, const char * name) {
+        ggml_tensor * part = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, v ? n + 3 : n, n_t);
+        ggml_set_name(part, name);
+        return v ? ggml_view_2d(ctx, part, n, n_t, part->nb[1], sizeof(float)) : part;
+    }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_a, n_t);
-        ggml_set_name(a, "a");
-        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_b, n_t);
-        ggml_set_name(b, "b");
-        ggml_tensor * rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_r > 0 ? n_r : n_a + n_b);
+        ggml_tensor * a = build_part(ctx, n_a, "a");
+        ggml_tensor * b = build_part(ctx, n_b, "b");
+        const int n = n_r > 0 ? n_r : n_a + n_b;
+        ggml_tensor * rows = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, v ? n + 1 : n);
         ggml_set_name(rows, "rows");
+        if (v) {
+            rows = ggml_view_1d(ctx, rows, n, sizeof(int32_t));
+        }
         ggml_tensor * out = ggml_concat_gather0(ctx, a, b, rows);
         ggml_set_name(out, "out");
         return out;
@@ -2766,6 +2775,9 @@ struct test_concat_gather0_op : public test_case {
 
     void initialize_tensors(ggml_context * ctx) override {
         for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (ggml_is_view_op(t->op)) {
+                continue;
+            }
             if (t->type == GGML_TYPE_I32) {
                 std::vector<int> data(ggml_nelements(t));
                 std::mt19937 rng(1234);
@@ -2775,8 +2787,9 @@ struct test_concat_gather0_op : public test_case {
                         data[i] = (int) (rng() % (uint32_t) (n_a + n_b));
                     }
                 } else {
+                    // the entry in front of a view is a row, too
                     for (size_t i = 0; i < data.size(); i++) {
-                        data[i] = (int) i;
+                        data[i] = (int) (i % (size_t) (n_a + n_b));
                     }
                     std::shuffle(data.begin(), data.end(), rng);
                 }
@@ -13562,6 +13575,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_concat_gather0_op(40960, 207360, 512));
     test_cases.emplace_back(new test_concat_gather0_op(5, 11, 2));
     test_cases.emplace_back(new test_concat_gather0_op(7, 9, 4, 33));
+    test_cases.emplace_back(new test_concat_gather0_op(40960, 207360, 3, 0, true));
+    test_cases.emplace_back(new test_concat_gather0_op(5, 11, 2, 0, true));
+    test_cases.emplace_back(new test_concat_gather0_op(7, 9, 4, 33, true));
     for (ggml_type type : {GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
                           GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS}) {
         test_cases.emplace_back(new test_get_rows_after_mul_mat(type));
