@@ -33,7 +33,7 @@
 // processors before Haswell and small ones up to 2020: no FMA or half floats, so the weights are widened once for all columns
 // of a job, and one column keeps the dot product
 #define MUL_MAT_FLOAT_SSE
-#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(_MSC_VER)
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !(defined(_MSC_VER) && !defined(__clang__))
 #define MUL_MAT_FLOAT_NEON
 #endif
 #endif
@@ -118,7 +118,7 @@ struct f32_step {
 };
 
 // Two exact products a sum and a step. Not on Intel's cores with AMX, where this instruction does half the products of
-// the F32 kernel in the same time.
+// the F32 kernel in the same time. Nor on Apple's, which start one such instruction a cycle and four of the F32 ones (M4).
 #if defined(__AVX512BF16__) && !defined(__AMX_TILE__)
 #define MUL_MAT_FLOAT_BFDOT
 struct bf16_dot_step {
@@ -128,7 +128,7 @@ struct bf16_dot_step {
     static inline vec madd(V a, V b, vec c) { return _mm512_dpbf16_ps(c, a, b); }
     static inline V   load(const ggml_bf16_t * p) { return m512bh(_mm512_loadu_si512(p)); }
 };
-#elif defined(MUL_MAT_FLOAT_NEON) && defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC) && !defined(SGEMM_FORK_NO_BFDOT)
+#elif defined(MUL_MAT_FLOAT_NEON) && defined(__ARM_FEATURE_BF16_VECTOR_ARITHMETIC) && !defined(SGEMM_FORK_NO_BFDOT) && !defined(__APPLE__)
 #define MUL_MAT_FLOAT_BFDOT
 struct bf16_dot_step {
     typedef ggml_bf16_t  X;
