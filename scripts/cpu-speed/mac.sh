@@ -1,9 +1,9 @@
 #!/bin/bash
 # mac.sh: the CPU kernels on an Apple M4 (4 fast cores, 6 slow ones): branches of this repository, the public T-Qwen4, no Metal.
-#   Needs: Xcode command line tools, cmake, python3; bench.cpp beside it.
-#   Run:   MODEL=<T-Qwen4 ...-00001-of-00002.gguf> PLE=<...-00002-of-00002.gguf> bash <this directory>/mac.sh     in an empty directory; about 80 minutes, alone on the machine
+#   Needs: Xcode command line tools, cmake, python3; bench.cpp, encoder.cpp, edit.py and session.py beside it.
+#   Run:   MODEL=<T-Qwen4 ...-00001-of-00002.gguf> PLE=<...-00002-of-00002.gguf> bash <this directory>/mac.sh     in an empty directory; about 85 minutes, alone on the machine
 #   Keeps: cpu_speed_mac.txt (the report; its last line starts with "cpu_speed_mac: done") and logs/ beside it; the trees are removed. Without MODEL only step A runs.
-#   env: STEPS ("A B C D E V"), QUICK=1 (a few minutes, to see that everything runs), FAKE_BENCH=<program> (a rehearsal without a model), WORK (kept if it is given), LIMIT_S (longest time of one program, 900)
+#   env: STEPS ("A B C D E V F"), QUICK=1 (a few minutes, to see that everything runs), FAKE_BENCH=<program> (a rehearsal without a model), WORK (kept if it is given), LIMIT_S (longest time of one program, 900)
 # Builds, all with Release, without Metal, BLAS and OpenMP:
 #   base   qwen4 05390988c                  rows   cpu-plain-rows 85edb38b3 (faster NEON kernels, the even shares, products with weights that are not repacked)
 #   share  cpu-repack-share-out 88c0b7bee: rows, and a slow thread hands out a part of its share
@@ -17,6 +17,7 @@
 #   D. T-Qwen4, repacked: next with 1 to 10 threads
 #   E. T-Qwen4, repacked: next with the file mapped and with --load-mode none
 #   V. no model: two layers of T-Qwen4's vision encoder (encoder.cpp): base, next
+#   F. T-Qwen4 by llama-server, next: an answer that copies its question but for one name (edit.py): without drafts, with the draft head, with drafts from the text
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=${REPO:-https://github.com/TernaryNet/llama.cpp}
@@ -25,7 +26,7 @@ SHA_rows=85edb38b3b6ccf6335529fcdcce74cc63c1deff2
 SHA_share=88c0b7bee085f1b1cd05d5f31ce6d8e7eac30b9a
 SHA_rel=7e927804233956317cd350fb9cc5d4f6e2ee5cb4
 SHA_next=e3f423926ed2e5b887ea617b60eacd860e113b29
-STEPS=${STEPS:-"A B C D E V"}
+STEPS=${STEPS:-"A B C D E V F"}
 MODEL=${MODEL:-} PLE=${PLE:-} QUICK=${QUICK:-0} LIMIT_S=${LIMIT_S:-900} FAKE_BENCH=${FAKE_BENCH:-}
 OUT=$PWD T=$PWD/cpu_speed_mac.txt
 mkdir -p "$OUT/logs"
@@ -36,7 +37,7 @@ bad() { N_BAD=$((N_BAD + 1)); log "!! $*"; }
 if [ -n "${WORK:-}" ]; then mkdir -p "$WORK"; W=$(cd "$WORK" && pwd); else W=$(mktemp -d "${TMPDIR:-/tmp}/cpu_speed.XXXXXX") || exit 1; trap 'rm -rf "${W:?}"' EXIT; fi
 limit() { perl -e 'alarm shift; exec @ARGV or exit 127' "$LIMIT_S" "$@"; }
 has() { case " $STEPS " in *" $1 "*) return 0 ;; esac; return 1; }
-for f in bench.cpp encoder.cpp; do [ -r "$HERE/$f" ] || { bad "no $f beside the script"; exit 1; }; done
+for f in bench.cpp encoder.cpp edit.py session.py; do [ -r "$HERE/$f" ] || { bad "no $f beside the script"; exit 1; }; done
 for f in "$MODEL" "$PLE"; do [ -z "$f" ] || [ -r "$f" ] || { bad "$f is not readable"; exit 1; }; done
 FAST=${FAST:-$(sysctl -n hw.perflevel0.physicalcpu 2> /dev/null || echo 4)}
 ALL=${ALL:-$(sysctl -n hw.physicalcpu 2> /dev/null || echo 8)}
@@ -205,10 +206,27 @@ sys.exit(0 if v else 1)
 PY
     [ "${PIPESTATUS[0]}" = 0 ] || bad "step V: no results"
 }
+step_F() {
+    local r x l
+    log ""; log "== F. a file with one name changed, T-Qwen4 by llama-server, $FAST threads: form, round, prompt, answer (tokens a second), tokens, drafted, accepted, right lines"
+    cmake --build "$W/b_next" -j "$J" --target llama-server > "$OUT/logs/build_server.log" 2>&1 || { bad "build of the server: $(grep -m 1 'error' "$OUT/logs/build_server.log" | cut -c1-200)"; return; }
+    : > "$OUT/logs/f.txt"
+    for r in 0 1; do for x in $(order "$r" none mtp ngram); do
+        case $x in
+            none) l="" ;;
+            mtp) l="--spec-type draft-mtp --spec-draft-n-max 1" ;;
+            ngram) l="--spec-type ngram-simple --spec-draft-n-max 32 --spec-ngram-simple-size-n 8 --spec-ngram-simple-size-m 32" ;;
+        esac
+        # shellcheck disable=SC2086
+        (cd "$OUT/logs" && limit python3 -B "$HERE/edit.py" "$W/b_next/bin/llama-server" 18094 "$HERE/session.py" 1 -- -m "$MODEL" ${PLE:+--ple "$PLE"} -ngl 0 -t "$FAST" -c 8192 $l) | sed "s/^/$x $r /" | tee -a "$OUT/logs/f.txt"
+        [ "${PIPESTATUS[0]}" = 0 ] || bad "step F: $x, round $r: $(tail -n 1 "$OUT/logs/f.txt" | cut -c1-200)"
+    done; [ "$QUICK" = 1 ] && break; done
+    sed 's/^/  /' "$OUT/logs/f.txt" >> "$T"
+}
 for s in $STEPS; do
     case $s in
         A|V) step_$s ;;
-        B|C|D|E) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
+        B|C|D|E|F) if [ -n "$MODEL" ]; then step_$s; else log "no MODEL: step $s left out"; fi ;;
         *) bad "no step $s" ;;
     esac
     log "-- step $s ended $(date -u +%T); $(uptime | sed 's/.*load/load/')"
