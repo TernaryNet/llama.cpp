@@ -25,7 +25,7 @@
 #   n0     cpu-kernels-nemochonk-all c7f781846, for T-NemoChonk-Nano; nc: cpu-delta-net-cells-nemochonk d5d42db67, n0 with what dc has more than d0
 #   thr    qwen4-default-threads 488031763: the number of threads that the programs choose by themselves
 #   fa     cpu-flash-attn-few 5007593b7: base, and an attention that reads only the cells that a token sees
-#   old    cpu-no-avx2 5155b7250: all, and the packed types' kernels in builds without AVX2
+#   old    cpu-repack-no-avx2 9dda4d027: qwen4 83c603f92 and the packed types' kernels in builds without AVX2 (for OLD give SHA_base=83c603f92... too)
 #   gz     base, and denormal numbers count as zero in GATED_DELTA_NET (denormals.patch); allz: all with the same
 # Steps:
 #   K. T-Qwen4, repacked: 48 generated tokens with 1 thread up to all hardware threads: rows, ask
@@ -89,23 +89,23 @@
 #   L. T-Qwen4, repacked, generated tokens, one thread a large core: far with other distances of its requests, with huge pages, and bound to the large cores
 set -u
 REPO=${REPO:-https://github.com/TernaryNet/llama.cpp}
-SHA_base=05390988ca02784af6a4b252f19313c97701fc9d
-SHA_rows=85edb38b3b6ccf6335529fcdcce74cc63c1deff2
-SHA_share=88c0b7bee085f1b1cd05d5f31ce6d8e7eac30b9a
-SHA_block=51589542f5aefb954258bfeb0f76c9147f4a5e50
-SHA_all=ded7796581e40260c7506dbc4fcd5b266abdcbaf
-SHA_q8=4e575c48ed5049df9506e1c85fa5f25cdb75c727
-SHA_thr=488031763379e4dad7dfa3c8ab41a2c9db2b262b
-SHA_fa=5007593b796c9c282b83099cfc964a338acb2213
-SHA_old=5155b72500eb42e43ff3a5f03577f58719a57ed8
-SHA_next=7f273be62c2fe9d8be74267bfdee90cab0109880
-SHA_d0=e080f41c663ade27c406ffb65e19f8057ef53319
-SHA_dp=0643878b3b879b2c1d1293b270c6aca330d0c20f
-SHA_dc=91d3716c0e039555566e395db5f7cb7fb44a133c
-SHA_f0=b0ab9687d39350d3a028841c2ac177418ad6c363
-SHA_f1=5b11d3e4e0b28846e216bd2501ee9aa77f9d429a
-SHA_n0=c7f781846c97b8ccbaf4153c5e4ebba8ce757433
-SHA_nc=d5d42db6777ba63c348893b48f17643a8e8502f2
+SHA_base=${SHA_base:-05390988ca02784af6a4b252f19313c97701fc9d}
+SHA_rows=${SHA_rows:-85edb38b3b6ccf6335529fcdcce74cc63c1deff2}
+SHA_share=${SHA_share:-88c0b7bee085f1b1cd05d5f31ce6d8e7eac30b9a}
+SHA_block=${SHA_block:-51589542f5aefb954258bfeb0f76c9147f4a5e50}
+SHA_all=${SHA_all:-ded7796581e40260c7506dbc4fcd5b266abdcbaf}
+SHA_q8=${SHA_q8:-4e575c48ed5049df9506e1c85fa5f25cdb75c727}
+SHA_thr=${SHA_thr:-488031763379e4dad7dfa3c8ab41a2c9db2b262b}
+SHA_fa=${SHA_fa:-5007593b796c9c282b83099cfc964a338acb2213}
+SHA_old=${SHA_old:-9dda4d0273299b0153e7f5d644fc9b1d5fefb2df}
+SHA_next=${SHA_next:-7f273be62c2fe9d8be74267bfdee90cab0109880}
+SHA_d0=${SHA_d0:-e080f41c663ade27c406ffb65e19f8057ef53319}
+SHA_dp=${SHA_dp:-0643878b3b879b2c1d1293b270c6aca330d0c20f}
+SHA_dc=${SHA_dc:-91d3716c0e039555566e395db5f7cb7fb44a133c}
+SHA_f0=${SHA_f0:-b0ab9687d39350d3a028841c2ac177418ad6c363}
+SHA_f1=${SHA_f1:-5b11d3e4e0b28846e216bd2501ee9aa77f9d429a}
+SHA_n0=${SHA_n0:-c7f781846c97b8ccbaf4153c5e4ebba8ce757433}
+SHA_nc=${SHA_nc:-d5d42db6777ba63c348893b48f17643a8e8502f2}
 HERE=$(cd "$(dirname "$0")" && pwd)
 if [ -z "${STEPS:-}" ]; then STEPS="K B C Q D"; ! grep -q GenuineIntel /proc/cpuinfo || STEPS="B C D Q"; fi
 MODEL=${MODEL:-} PLE=${PLE:-} MODEL_8=${MODEL_8:-} MODEL_5=${MODEL_5:-} MODEL_N=${MODEL_N:-} QUICK=${QUICK:-0} FAKE_BENCH=${FAKE_BENCH:-}
