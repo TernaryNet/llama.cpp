@@ -30,6 +30,8 @@ foreach ($t in 'base', 'next') {
         Select-String -Path cfg.txt -Pattern 'Adding CPU backend variant' | ForEach-Object { "$t $w`: $($_.Line)" }
         cmake --build "b_${t}_$w" -j $n --target ggml > build.txt 2>&1
         if ($LASTEXITCODE -ne 0) { Write-Output "!! $t, $w`: build fails"; Select-String -Path build.txt -Pattern 'error' | Select-Object -First 8 | ForEach-Object { $_.Line }; exit 1 }
+        # MinGW's linker looks for lib<name>.a
+        if ($w -eq 'gcc') { Get-ChildItem -Path "b_${t}_$w/ggml/src" -Filter 'ggml*.a' | ForEach-Object { Copy-Item $_.FullName "$($_.DirectoryName)/lib$($_.Name)" -Force } }
         cmake -S kit/bench -B "v_${t}_$w" @how "-DSRC=$PWD/$t" "-DBUILD=$PWD/b_${t}_$w" -DPROGRAMS=vit > v.txt 2>&1
         cmake --build "v_${t}_$w" >> v.txt 2>&1
         if ($LASTEXITCODE -ne 0) { Write-Output "!! $t, $w`: the test does not build"; Get-Content v.txt -Tail 20; exit 1 }

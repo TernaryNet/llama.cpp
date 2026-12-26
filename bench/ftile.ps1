@@ -35,6 +35,8 @@ foreach ($w in 'clang', 'gcc') { foreach ($a in 'avx2', 'native') {
         if ($t -eq 'new') { git -C src apply "$PWD/kit/bench/ftile.patch"; if ($LASTEXITCODE -ne 0) { Write-Output '!! the patch does not fit'; exit 1 } }
         cmake --build "b_$s" -j $n --target ggml > build.txt 2>&1
         if ($LASTEXITCODE -ne 0) { Write-Output "!! $s, $t`: build fails"; Select-String -Path build.txt -Pattern 'error' | Select-Object -First 8 | ForEach-Object { $_.Line }; exit 1 }
+        # MinGW's linker looks for lib<name>.a
+        if ($w -eq 'gcc') { Get-ChildItem -Path "b_$s/ggml/src" -Filter 'ggml*.a' | ForEach-Object { Copy-Item $_.FullName "$($_.DirectoryName)/lib$($_.Name)" -Force } }
         "$s, $t`: $((Select-String -Path build.txt -Pattern '^\[\d+/\d+\]').Count) steps"
         Get-ChildItem -Path "v_$s" -Recurse -Filter 'vit.exe' | Remove-Item
         cmake --build "v_$s" >> v.txt 2>&1
