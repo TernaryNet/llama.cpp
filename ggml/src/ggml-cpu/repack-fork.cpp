@@ -20,7 +20,8 @@
 //   Pair j (5 bits) is the fraction byte P << 3 of weights 32c + 24 + j (digit 0) and 32c + 28 + j (digit 1).
 // P5_2 is P5_1 with two scales, of weights 0..63 and 64..127 (64 scale bytes, as T3_3's). P5_4 and T3_7 are repacked as
 // P5_2 and T3_3 (see t3_7_sub).
-// On Arm a U81_1 of whole groups is stored as bytes instead: its 32 scale bytes and 2048 of weights (see Q8 below).
+// A U81_1 of whole groups is stored with whole codes instead, after its 32 scale bytes: as bytes on Arm (Q8 below), with 7 bits
+// on x86 (U7).
 // A group is 16 times the bytes of a row and every row keeps its scale and codes, so the tensor keeps its size and
 // strides (an expert of a 3-d tensor starts where it did). The types that grow have longer rows: see is_grown.
 //
@@ -164,8 +165,14 @@ static constexpr int Q8_OFFSET     = 0;
 static constexpr int Q8_OFFSET     = 128;
 #endif
 
+// U7 is U81_1 on x86: its codes 0 .. 80 with 7 bits. For each chunk 7 x 64 bytes: byte j of vector q = 0 .. 6 is code j of code
+// vector q, and its bit 7 is bit q of code j of vector 7. A row's 128 weights take 114 bytes, its four base-3 parts 108, whole bytes 130.
+static constexpr int U7            = 7;
+static constexpr int U7_CHUNK      = 7*64;
+static constexpr int U7_PART_BYTES = 4*U7_CHUNK;
+
 static constexpr size_t part_bytes(int nparts) {
-    return nparts == P5 ? P5_PART_BYTES : nparts == U5 || nparts == Q5 ? U5_PART_BYTES : nparts == Q8 ? Q8_PART_BYTES : nparts*PART_BYTES;
+    return nparts == U7 ? U7_PART_BYTES : nparts == P5 ? P5_PART_BYTES : nparts == U5 || nparts == Q5 ? U5_PART_BYTES : nparts == Q8 ? Q8_PART_BYTES : nparts*PART_BYTES;
 }
 
 // bytes after a sub-block's parts that keep the plain stride: U81_1's two pad bytes a row (108 bytes a block)
@@ -225,7 +232,7 @@ static_assert(32*40*128 < (1 << 22), "a chunk's sum of codes fits under the bias
 // p5_4_numbers
 template <int NPARTS, bool NUMBERS = false>
 static void act_row(const float * x, act_chunk * a, int64_t K) {
-    constexpr bool natural = NPARTS == P5 || NPARTS == U5 || NPARTS == Q5 || NPARTS == Q8;
+    constexpr bool natural = NPARTS == P5 || NPARTS == U5 || NPARTS == U7 || NPARTS == Q5 || NPARTS == Q8;
 #if defined(GGML_FORK_REPACK_512) || defined(GGML_FORK_REPACK_AVX2)
     const __m256i order = _mm256_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
                                            0, 1, 2, 3, 4, 8, 5, 9, 6, 10, 7, 11, 12, 13, 14, 15);
@@ -665,8 +672,13 @@ static constexpr int q8_place(int q, int r) {
     return 16*(8*(q/2) + 2*(r/4) + q % 2) + 4*(r % 4);
 #endif
 }
+static constexpr int U81_FORM = Q8;
+#else
+static constexpr int U81_FORM = U7;
+#endif
 
-// sub-block s of 16 rows of U81_1 (the first at row0, rsz bytes each) into the Q8 sub-block at sb: its weights as bytes
+// sub-block s of 16 rows of U81_1 (the first at row0, rsz bytes each) into the sub-block at sb whose codes need no decoding of digits:
+// as bytes on Arm, with 7 bits on x86
 static void repack_u81_sub(const uint8_t * row0, size_t rsz, int64_t s, uint8_t * sb) {
     sub_src rows[ROWS];
     for (int r = 0; r < ROWS; r++) {
@@ -674,17 +686,24 @@ static void repack_u81_sub(const uint8_t * row0, size_t rsz, int64_t s, uint8_t 
         memcpy(sb + 2*r, rows[r].scale, 2);
     }
     for (int c = 0; c < 4; c++) {
-        uint8_t * cd = sb + scale_bytes(SC_F16) + Q8_CHUNK*c;
+        uint8_t * cd = sb + scale_bytes(SC_F16) + part_bytes(U81_FORM)/4*c;
         u5_codes codes;
         base3_codes<4>(rows, c, codes);
+#if defined(GGML_FORK_REPACK_NEON)
         for (int q = 0; q < 8; q++) {
             for (int j = 0; j < 4*ROWS; j++) {
                 cd[q8_place(q, j/4) + j % 4] = (uint8_t) (codes[q][j] - code_offset(4));
             }
         }
+#else
+        for (int q = 0; q < 7; q++) {
+            for (int j = 0; j < 4*ROWS; j++) {
+                cd[64*q + j] = (uint8_t) (codes[q][j] | ((codes[7][j] >> q) & 1) << 7);
+            }
+        }
+#endif
     }
 }
-#endif
 
 // 16 rows of rsz bytes at row0, nsub sub-blocks each, into the group at grp by the vector code of the type; false: this build has
 // none. The bytes are those of the code below
@@ -742,12 +761,10 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
                     repack_u5_sub(t->type, tmp.data(), rsz, s, sb);
                     continue;
                 }
-#if defined(GGML_FORK_REPACK_NEON)
-                if (td.nparts == Q8) {
+                if (td.nparts == U81_FORM) {
                     repack_u81_sub(tmp.data(), rsz, s, sb);
                     continue;
                 }
-#endif
                 for (int r = 0; r < ROWS; r++) {
                     sub_room room;
                     sub_src ss;
@@ -1316,6 +1333,22 @@ static FORK_INLINE void decode_u5(const uint8_t * sb, int c, __m512i W[8]) {
     W[7] = u5_codes_of<7>(cd, hb);
 }
 
+// U7: vectors 0 .. 6 are the low 7 bits; the top bits, shifted in one after the other, are vector 7. (A shift of 16-bit lanes carries
+// nothing from byte to byte: the bits that would cross are still zero.)
+template <int SCALE>
+static FORK_INLINE void decode_u7(const uint8_t * sb, int c, __m512i W[8]) {
+    const __m512i low = _mm512_set1_epi8(0x7F), top = _mm512_set1_epi8((char) 0x80);
+    __m512i t = _mm512_setzero_si512();
+    FORK_UNROLL
+    for (int q = 0; q < 7; q++) {
+        __m512i v = load64(sb + scale_bytes(SCALE) + U7_CHUNK*c + 64*q);
+        FORK_IN_REG(v);
+        W[q] = _mm512_and_si512(v, low);
+        t = _mm512_ternarylogic_epi32(_mm512_srli_epi16(t, 1), v, top, 0xF8);  // a | (b & c)
+    }
+    W[7] = _mm512_srli_epi16(t, 1);
+}
+
 // W[c] = the code vectors of chunk 2k + c of a sub-block
 template <int NPARTS, int SCALE, int FORM = P5_MASKS>
 static FORK_INLINE void decode_pair(const uint8_t * sb, int k, __m512i W[2][8]) {
@@ -1325,6 +1358,9 @@ static FORK_INLINE void decode_pair(const uint8_t * sb, int k, __m512i W[2][8]) 
     } else if constexpr (NPARTS == U5 || NPARTS == Q5) {
         decode_u5<SCALE>(sb, 2*k,     W[0]);
         decode_u5<SCALE>(sb, 2*k + 1, W[1]);
+    } else if constexpr (NPARTS == U7) {
+        decode_u7<SCALE>(sb, 2*k,     W[0]);
+        decode_u7<SCALE>(sb, 2*k + 1, W[1]);
     } else if constexpr (NPARTS == Q8) {
         FORK_UNROLL
         for (int q = 0; q < 16; q++) {
@@ -3561,6 +3597,20 @@ static FORK_INLINE void decode_half2_u5(const uint8_t * cd, int h, __m256i Wc[8]
     Wc[7][h] = u5_codes_of2<7>(cd, h, hb);
 }
 
+// U7: row half h of the chunk at cd, see decode_u7 of the AVX-512 section
+static FORK_INLINE void decode_half2_u7(const uint8_t * cd, int h, __m256i Wc[8][2]) {
+    const __m256i low = _mm256_set1_epi8(0x7F), top = _mm256_set1_epi8((char) 0x80);
+    __m256i t = _mm256_setzero_si256();
+    FORK_UNROLL
+    for (int q = 0; q < 7; q++) {
+        __m256i v = load_half(cd + 64*q, h);
+        FORK_IN_REG(v);
+        Wc[q][h] = _mm256_and_si256(v, low);
+        t = _mm256_or_si256(_mm256_srli_epi16(t, 1), _mm256_and_si256(v, top));
+    }
+    Wc[7][h] = _mm256_srli_epi16(t, 1);
+}
+
 // parts P .. NPARTS - 1 of chunk c of a base-3 sub-block, added up: the quads' digits of the two row halves, the pair
 // bytes' digits and qh's digit c
 template <int NPARTS, int P, size_t SCALE_BYTES>
@@ -3592,6 +3642,9 @@ static FORK_INLINE void decode_chunk2(const uint8_t * sb, int c, __m256i Wc[8][2
         const uint8_t * cd = sb + scale_bytes(SCALE) + U5_CHUNK*c;
         decode_half2_u5(cd, 0, Wc);
         decode_half2_u5(cd, 1, Wc);
+    } else if constexpr (NPARTS == U7) {
+        decode_half2_u7(sb + scale_bytes(SCALE) + U7_CHUNK*c, 0, Wc);
+        decode_half2_u7(sb + scale_bytes(SCALE) + U7_CHUNK*c, 1, Wc);
     } else if constexpr (NPARTS == Q8) {
         FORK_UNROLL
         for (int q = 0; q < 8; q++) {
@@ -3652,7 +3705,7 @@ static constexpr int depth16(int nparts) {
 #if defined(__AVXVNNI__)
     return nparts >= 0 ? 8 : 0;
 #else
-    return nparts == Q8 ? 0 : nparts == 4 ? 1 : nparts == 3 || nparts == U5 || nparts == Q5 ? 4 : 8;
+    return nparts == Q8 ? 0 : nparts == 4 || nparts == U7 ? 1 : nparts == 3 || nparts == U5 || nparts == Q5 ? 4 : 8;
 #endif
 }
 static constexpr int max_digits(int nparts) {
@@ -3820,7 +3873,7 @@ static FORK_NOINLINE void group_dot1_2(const uint8_t * grp, int64_t nsub, const 
     for (int64_t s = 0; s < nsub; s++) {
         const act_chunk * a = act + 4*s;
         const uint8_t * sb = grp + s*SB_BYTES;
-        lines_ahead<SB_BYTES, NPARTS == U5 || NPARTS == Q5 || NPARTS == Q8> ahead;
+        lines_ahead<SB_BYTES, NPARTS == U5 || NPARTS == U7 || NPARTS == Q5 || NPARTS == Q8> ahead;
         if constexpr (ASK) {
             ahead = { order, sb, 0, s };
         }
@@ -3911,7 +3964,7 @@ static void groups_dot_digits(int nc, int64_t ng, const uint8_t * grp, size_t gb
             for (int64_t s = 0; s < nsub; s++) {
                 for (int64_t g = gb; g < ge; g++) {
                     const uint8_t * sb = grp + g*gbytes + s*SB_BYTES;
-                    lines_ahead<SB_BYTES, NPARTS == U5 || NPARTS == Q5 || NPARTS == Q8> ahead;
+                    lines_ahead<SB_BYTES, NPARTS == U5 || NPARTS == U7 || NPARTS == Q5 || NPARTS == Q8> ahead;
                     if (kb == 0 && ask) {
                         ahead = { order, sb, g - gb, s };
                     }
@@ -6952,15 +7005,13 @@ static bool row_fits(ggml_type type, int64_t K) {
     return K % SUB == 0 || ((type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q8_0) && K % 32 == 0 && 4*((K + SUB - 1)/SUB*SUB) <= 5*K);
 }
 
-// the bytes of 128 weights of a row whose repack makes it longer: a U27_1 in U27_2's groups (instead of 80), a U81_1 as bytes on Arm
+// the bytes of 128 weights of a row whose repack makes it longer: a U27_1 in U27_2's groups (instead of 80), a U81_1 with whole codes
 // (instead of 108), a P5_4 and a T3_7 as P5_2 and T3_3 (instead of 41.6 and 29.6), a Q5_0 and a Q8_0 whose rows are filled up. 0: the
 // other types
 static size_t grown_bytes(ggml_type type) {
-#if defined(GGML_FORK_REPACK_NEON)
     if (type == GGML_TYPE_U81_1) {
-        return (scale_bytes(SC_F16) + Q8_PART_BYTES)/ROWS;
+        return (scale_bytes(SC_F16) + part_bytes(U81_FORM))/ROWS;
     }
-#endif
     return type == GGML_TYPE_U27_1 ? sizeof(block_u27_2) : type == GGML_TYPE_P5_4 ? sizeof(block_p5_2) : type == GGML_TYPE_T3_7 ? sizeof(block_t3_3) :
            type == GGML_TYPE_Q5_0 ? 4*sizeof(block_q5_0) : type == GGML_TYPE_Q8_0 ? 4*sizeof(block_q8_0) : 0;
 }
@@ -7099,10 +7150,8 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
     static const tensor_traits<2, SC_F16>   u9_1(GGML_TYPE_U9_1);
     static const tensor_traits<3, SC_F16>   u27_1(GGML_TYPE_U27_1);
     static const tensor_traits<4, SC_F16>   u81_1(GGML_TYPE_U81_1);
-#if defined(GGML_FORK_REPACK_NEON)
-    // the same as bytes: its four digits a weight cost more to take apart than a fifth more bytes to read
-    static const tensor_traits<Q8, SC_F16>  u81_1_q8(GGML_TYPE_U81_1);
-#endif
+    // the same with whole codes: its four digits a weight cost more to take apart than the longer rows to read
+    static const tensor_traits<U81_FORM, SC_F16> u81_1_codes(GGML_TYPE_U81_1);
     static const tensor_traits<U5, SC_F16>  u27_2(GGML_TYPE_U27_2);
     static const tensor_traits<1, SC_GRID>  t3_4(GGML_TYPE_T3_4);
     static const tensor_traits<2, SC_GRID>  u9_2(GGML_TYPE_U9_2);
@@ -7161,11 +7210,9 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
             }
             return &u27_1;
         case GGML_TYPE_U81_1:
-#if defined(GGML_FORK_REPACK_NEON)
             if (grown) {
-                return &u81_1_q8;
+                return &u81_1_codes;
             }
-#endif
             return &u81_1;
         case GGML_TYPE_U27_2: return &u27_2;
         case GGML_TYPE_T3_4:  return &t3_4;
