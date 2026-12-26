@@ -546,8 +546,8 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
 #endif
 
 // the compiler must have v in a register here: it neither loads it again at each use nor reorders a chain of additions
-// that passes through it
-#if defined(__GNUC__)
+// that passes through it. (clang does not define __GNUC__ in a build for Windows with Microsoft's headers)
+#if defined(__GNUC__) || defined(__clang__)
 #define FORK_IN_REG(v) __asm__("" : "+v"(v))
 #else
 #define FORK_IN_REG(v) (void) 0
