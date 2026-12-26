@@ -419,6 +419,10 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
             {
                 n_fuse = ggml_metal_op_top_k_mask(ctx, idx);
             } break;
+        case GGML_OP_FP8_ROUND:
+            {
+                n_fuse = ggml_metal_op_fp8_round(ctx, idx);
+            } break;
         case GGML_OP_DSV4_HC_COMB:
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
@@ -1640,6 +1644,40 @@ int ggml_metal_op_top_k_mask(ggml_metal_op_t ctx, int idx) {
 
         ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], op->ne[2], op->ne[3], nth, 1, 1);
     }
+
+    return 1;
+}
+
+int ggml_metal_op_fp8_round(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const int32_t group      = ggml_get_op_params_i32(op, 0);
+    const float   amax_floor = ggml_get_op_params_f32(op, 1);
+
+    ggml_metal_kargs_fp8_round args = {
+        /*.ne02       =*/ (int32_t) op->src[0]->ne[2],
+        /*.group      =*/ group,
+        /*.amax_floor =*/ amax_floor,
+        /*.nb01       =*/ op->src[0]->nb[1],
+        /*.nb02       =*/ op->src[0]->nb[2],
+        /*.nb03       =*/ op->src[0]->nb[3],
+        /*.nb1        =*/ op->nb[1],
+        /*.nb2        =*/ op->nb[2],
+        /*.nb3        =*/ op->nb[3],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_fp8_round(lib, op);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op),         2);
+
+    // one simdgroup a group of values
+    ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[0]/group, op->ne[1], op->ne[2]*op->ne[3], 32, 1, 1);
 
     return 1;
 }
