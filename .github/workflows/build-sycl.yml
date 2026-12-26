@@ -14,6 +14,9 @@ on:
       windows:
         description: 'JSON list of branches to build with SYCL on Windows, as windows-latest-sycl does but without ccache; empty: the check'
         default: ''
+      flags:
+        description: 'JSON list of branches: ggml-cpu on Windows with pairs of compilers, the instruction sets switched on by hand'
+        default: ''
 
 permissions:
   contents: read
@@ -60,8 +63,43 @@ jobs:
       - name: What was built
         run: ls -la build/bin | head -60; ls build/bin | grep -i 'ggml-sycl'
 
+  # Microsoft's compiler, Intel's and clang, also two in one build as SYCL has it
+  flags:
+    if: inputs.flags != ''
+    runs-on: windows-2022
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        tree: ${{ fromJSON(inputs.flags || '["-"]') }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: kit
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ matrix.tree }}
+          path: src
+          persist-credentials: false
+      - name: oneAPI
+        shell: bash
+        run: |
+          git -C src log -1 --format='%H %s'
+          src/scripts/install-oneapi.bat https://registrationcenter-download.intel.com/akdlm/IRC_NAS/b177a006-5cd9-4cb2-807f-8199cc73d53c/intel-deep-learning-essentials-2026.2.0.638_offline.exe intel.oneapi.win.cpp-dpcpp-common
+      - name: Builds
+        shell: cmd
+        run: |
+          call "C:\Program Files (x86)\Intel\oneAPI\setvars.bat" intel64 --force
+          python -B kit\toy\win_flags.py src
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: flags-${{ matrix.tree }}
+          path: b_*.txt
+
   check:
-    if: inputs.windows == ''
+    if: inputs.windows == '' && inputs.flags == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     strategy:
