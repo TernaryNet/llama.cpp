@@ -21,7 +21,11 @@ $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
 cmd /c "`"$vs\VC\Auxiliary\Build\vcvarsall.bat`" x64 > nul && set" | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { Set-Item "env:$($matches[1])" $matches[2] } }
 $exe = @{}
 foreach ($t in 'next', 'drop') {
-    cmake -S $t -B "b_$t" -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=$PWD/$t/cmake/x64-windows-llvm.cmake" -DGGML_NATIVE=ON -DGGML_OPENMP_FETCH=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF > "$t.cfg.txt" 2>&1
+    # (the runtime of OpenMP comes over the network, which fails now and then)
+    foreach ($try in 1..4) {
+        cmake -S $t -B "b_$t" -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=$PWD/$t/cmake/x64-windows-llvm.cmake" -DGGML_NATIVE=ON -DGGML_OPENMP_FETCH=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_SERVER=OFF > "$t.cfg.txt" 2>&1
+        if ($LASTEXITCODE -eq 0) { break }; Start-Sleep 30
+    }
     if ($LASTEXITCODE -ne 0) { Write-Output "!! $t`: configure fails"; Get-Content "$t.cfg.txt" -Tail 30; exit 1 }
     cmake --build "b_$t" -j $n --target llama-bench > "$t.build.txt" 2>&1
     if ($LASTEXITCODE -ne 0) { Write-Output "!! $t`: build fails"; Select-String -Path "$t.build.txt" -Pattern 'error' | Select-Object -First 20 | ForEach-Object { $_.Line }; exit 1 }

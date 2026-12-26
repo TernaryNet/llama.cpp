@@ -54,6 +54,8 @@ jobs:
             sed -i 's/__builtin_popcountll(r & \([im]\))/std::bitset<64>(r \& \1).count()/; s/^#include <array>/#include <array>\n#include <bitset>/' tests/test-backend-ops.cpp
             git commit -q -am "without __builtin_popcountll" || true; grep -c __builtin_popcount tests/test-backend-ops.cpp || true
           fi
+          # single commits of other branches
+          for c in ${{ matrix.set.picks }}; do git fetch -q origin $c && git cherry-pick FETCH_HEAD > /dev/null || exit 1; done
           git log --oneline -8 --first-parent
       - name: Ninja, and the clang that the releases are built with
         if: ${{ startsWith(matrix.build, 'clang') }}
