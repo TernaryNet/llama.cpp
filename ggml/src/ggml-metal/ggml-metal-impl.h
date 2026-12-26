@@ -102,43 +102,8 @@
 #define N_R0_TQ2_0 4
 #define N_SG_TQ2_0 2
 
-// fork types T3_1 / P5_1 / U9_1 (kernel_mul_mv_{t3_1,p5_1,u9_1}_f32, mul_mv.metal). A simdgroup's lanes form
-// 32/N_NQ row groups of N_NQ lanes; each group takes N_RG rows (rows per simdgroup N_R0 = N_RG*32/N_NQ). N_NQ = 4 keeps
-// every lane busy at any K (e928b11b9's mapping is N_NQ = 32, N_RG = its N_R0). INK_MV_LUT: byte -> digit tables in
-// threadgroup memory (0: e928b11b9's float-floor decode); INK_MV_LUT_HALF: half (1) or float (0) table entries.
-// Measured on an M2 Pro (Inkling decode, the MUL_MAT_ID nodes' GPU time per token, GGML_METAL_PROFILE=3): previous
-// kernels 16.0 ms; these defaults 8.7 ms; INK_MV_LUT 0 10.3; INK_MV_LUT_HALF 0 11.2; N_RG 1 (T3_1, P5_1) 10.9; N_RG 4
-// 9.0; N_SG 4 8.6; N_NQ 8 9.5.
-#define INK_MV_LUT      1
-#define INK_MV_LUT_HALF 1
-#define INK_MV_SMEM_T3  (INK_MV_LUT ? (INK_MV_LUT_HALF ? 2560 : 5120) : 0)
-#define INK_MV_SMEM_P5  (INK_MV_LUT ? (INK_MV_LUT_HALF ? 2176 : 4352) : 0)
-
-#define N_NQ_t3_1 4
-#define N_RG_t3_1 2
-#define N_SG_T3_1 2
-#define N_R0_T3_1 (N_RG_t3_1*32/N_NQ_t3_1)
-
-#define N_NQ_p5_1 4
-#define N_RG_p5_1 2
-#define N_SG_P5_1 2
-#define N_R0_P5_1 (N_RG_p5_1*32/N_NQ_p5_1)
-
-#define N_NQ_u9_1 4
-#define N_RG_u9_1 1
-#define N_SG_U9_1 2
-#define N_R0_U9_1 (N_RG_u9_1*32/N_NQ_u9_1)
-
-// GGML_METAL_INK_MV=0: the previous T3_1 / P5_1 / U9_1 mat-vec kernels (kernel_mul_mv0_*) and their settings. Batch-1
-// times on an M2 Pro at 2304 x 1152 and 1152 x 2304: N_R0 = 4 was fastest for T3_1 / P5_1 and 2 for U9_1 (of 1, 2, 4, 8)
-#define N_R0_T3_1_V0 4
-#define N_SG_T3_1_V0 2
-
-#define N_R0_P5_1_V0 4
-#define N_SG_P5_1_V0 2
-
-#define N_R0_U9_1_V0 2
-#define N_SG_U9_1_V0 2
+// T3_1, P5_1 and U9_1: the rows a simdgroup takes depend on the length of a row, see ggml_metal_fork_mv_shape
+#define N_SG_FORK 2
 
 // function constants offsets
 #define FC_FLASH_ATTN_EXT_PAD          100

@@ -266,7 +266,6 @@ previous behaviour.
 | `GGML_METAL_Q5_0_WB=0` | No whole-block Q5_0 mat-vec |
 | `GGML_METAL_DEPTH_MIX_1P=0` | Two-pass depth mix |
 | `GGML_METAL_BIN_SPLIT` | Row split for binary ops |
-| `GGML_METAL_MV_ID_DEDUPE=1` | Share the decode of an expert used by several tokens (off by default) |
 | `GGML_METAL_CB_SEQ` | Commit command buffers in chunks of this many nodes (off by default) |
 
 ## License
