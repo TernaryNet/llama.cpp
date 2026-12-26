@@ -4633,3 +4633,33 @@ void ggml_vec_dot_p5_1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
 }
 
+void ggml_vec_dot_t3_3_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__AVX2__)
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    assert(n % QK_T3_3 == 0);
+    const block_t3_3 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK_T3_3;
+    fork_acc acc = fork_acc_zero();
+    for (int i = 0; i < nb; i++) {
+        for (int j = 0; j < 2; j++) {
+            fork_acc accb = fork_acc_zero();
+            for (int c = 2*j; c < 2*j + 2; c++) {
+                const block_q8_0 * GGML_RESTRICT yc = &y[4*i + c];
+                // the code -1..1; the trit bytes are T3_1's (the two bytes before qh are d[1]), chunk c takes d[c / 2]
+                const fork_v32 q = fork_v32_addk(FORK_PART3(block_t3_3, &x[i], qs, qh, c), -1);
+                accb = fork_v32_dot_acc(q, yc, accb);
+            }
+            acc = fork_acc_fmadd(accb, GGML_CPU_FP16_TO_FP32(x[i].d[j]), acc);
+        }
+    }
+    *s = fork_acc_sum(acc);
+#else
+    ggml_vec_dot_t3_3_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
