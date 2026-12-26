@@ -623,7 +623,8 @@ static void ggml_vk_init_iq_grids(vk_device & device) {
 // measurement only: the switches of this branch, each read once
 //   GGML_VK_FORK_OFF=<name>,<name>...  rules left out: short, skip (no work for a skipped slot), subgroup (a row stays in one, NVIDIA),
 //                                      wide, zeros, idtiles, split, gate, signs, rows, stacks, slots, order, transform, glu, mix, product,
-//                                      inside, norm (needs GGML_VK_FORK_DIRECT=1), scale, sums, pairs, conv, values
+//                                      inside, norm (needs GGML_VK_FORK_DIRECT=1), scale, sums, pairs, conv, values,
+//                                      khr (KHR matrices also on a device with decode vectors)
 //   GGML_VK_FORK_DECODE=<n>            the form of the unpacking (fork_types.glsl)
 //   GGML_VK_FORK_LOAD_B=1              a step of a tile loads the matrices of B once
 //   GGML_VK_FORK_HALF=<n>              how the tiles get halves from the codes (mul_mm_funcs.glsl)
@@ -1954,11 +1955,12 @@ static bool ggml_vk_is_fork_type(ggml_type type) {
     }
 }
 
-// fork: without decode vectors the coopmat2 shader decodes A one weight at a time, and a weight of this fork's types takes several
-// reads. Their products use the KHR matrices of the same device instead, where an invocation unpacks 32 weights at once.
+// fork: the coopmat2 shader decodes A one weight at a time, or four with decode vectors, and a weight of this fork's types takes
+// several reads. Their products use the KHR matrices of the same device instead, where an invocation unpacks 32 weights at once.
 static bool ggml_vk_fork_type_uses_cm1(const vk_device & device, ggml_type type) {
 #if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
-    return device->coopmat2 && !device->coopmat2_decode_vector && device->coopmat_support && ggml_vk_is_fork_type(type);
+    static const bool off = ggml_vk_fork_off("khr");
+    return device->coopmat2 && !(off && device->coopmat2_decode_vector) && device->coopmat_support && ggml_vk_is_fork_type(type);
 #else
     GGML_UNUSED(device);
     GGML_UNUSED(type);
