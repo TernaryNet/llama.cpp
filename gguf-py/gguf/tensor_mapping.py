@@ -7,6 +7,9 @@ from .constants import MODEL_ARCH, MODEL_TENSOR, MODEL_TENSORS, TENSOR_NAMES
 
 class TensorNameMap:
     mappings_cfg: dict[MODEL_TENSOR, tuple[str, ...]] = {
+        MODEL_TENSOR.LOOP_GATE_0: ("loop_region_gate_1_0",),
+        MODEL_TENSOR.LOOP_GATE_1: ("loop_region_gate_1_1",),
+
         # Token embeddings
         MODEL_TENSOR.TOKEN_EMBD: (
             "gpt_neox.embed_in",                         # gptneox
