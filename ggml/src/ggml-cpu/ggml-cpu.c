@@ -12,6 +12,7 @@
 #include "binary-ops.h"
 #include "vec.h"
 #include "ops.h"
+#include "mul-mat-short.h"
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
@@ -1345,6 +1346,11 @@ void ggml_compute_forward_mul_mat(
     const int32_t hint = ggml_get_op_params_i32(dst, 1);
     if (hint == GGML_HINT_SRC0_IS_HADAMARD && !params->use_ref) {
         ggml_compute_forward_fwht(params, dst);
+        return;
+    }
+
+    // fork: many short rows of F32
+    if (!params->use_ref && ggml_compute_forward_mul_mat_short(params, dst)) {
         return;
     }
 
@@ -3015,6 +3021,8 @@ struct ggml_cplan ggml_graph_plan(
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
+                        // fork: many short rows of F32
+                        cur = MAX(cur, ggml_compute_forward_mul_mat_short_work_size(node, n_tasks));
                     } break;
                 case GGML_OP_MUL_MAT_ID:
                     {
@@ -3054,12 +3062,7 @@ struct ggml_cplan ggml_graph_plan(
                     } break;
                 case GGML_OP_DEPTH_MIX:
                     {
-                        // the normalized states and their transpose, the scores, a softmax row per thread
-                        const int64_t d = node->ne[0];
-                        const int64_t Q = node->ne[1];
-                        const int64_t T = node->ne[2];
-                        const int64_t k = ggml_get_op_params_i32(node, 2);
-                        cur = sizeof(float)*(2*d*k*T + k*Q*T + (k + CACHE_LINE_SIZE_F32)*n_tasks) + 3*CACHE_LINE_SIZE;
+                        cur = ggml_compute_forward_depth_mix_work_size(node, n_tasks);
                     } break;
                 case GGML_OP_SOFT_MAX:
                 case GGML_OP_ROPE:
