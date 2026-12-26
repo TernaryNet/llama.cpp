@@ -18,6 +18,8 @@ Rows: mapped    the file is mapped, as without an option; the weights are not pa
       locked    -lm none: the weights lie in the card's page-locked memory; the row that the others are compared with
       ahead N   the same with GGML_SCHED_AHEAD_MIB=N
       ... early, ... twice   the two rows with LLAMA_MOE_MAPS=early or twice
+A second table says for each size of the parts how many of the weights in RAM are sent ahead, in how many pieces the graph is computed,
+and how large the card's compute buffer is: small parts copy only the experts that they use, so their stacks are not sent ahead.
 Then llama-results compares the logits of a text: NMSE 0 means the same bits. Everything goes to upload_ahead.jsonl too.
 Python's standard library only."""
 
@@ -33,6 +35,8 @@ import time
 SENT = re.compile(r"(\d+) of (\d+) weights in host memory are sent to (\S+) ahead, they use up to ([0-9.]+) MiB there instead of ([0-9.]+) MiB")
 NMSE = re.compile(r"NMSE=(\S+)")
 SPLITS = re.compile(r"\bsplits = (\d+)")
+PART = re.compile(r"\bn_ubatch\s+= (\d+)")
+BUFFER = re.compile(r"(\S+) compute buffer size =\s+([0-9.]+) MiB")
 USED = re.compile(r"parts of (\d+) tokens used ([0-9.]+) % of the experts")
 
 
@@ -74,8 +78,27 @@ def sent(switches, err):
     if not found:
         reasons = [line for line in err.splitlines() if "ahead" in line]
         return "THE SWITCH DID NOTHING: " + " | ".join(reasons[-2:])
-    n, of, where, used, before = found[0]
+    # one line for each context: the one with the most weights
+    n, of, where, used, before = max(found, key=lambda f: int(f[0]))
     return f"{n} of {of} weights to {where}, {used} instead of {before} MiB"
+
+
+def by_part(err):
+    """What the log says about each size of the parts, for which llama-bench makes contexts of their own."""
+    found = {}
+    part = None
+    for line in err.splitlines():
+        if m := PART.search(line):
+            part = found.setdefault(int(m[1]), {"early": 0, "weights": 0, "pieces": 0, "buffers": {}})
+        if part is None:
+            continue
+        if (m := SENT.search(line)) and int(m[1]) > part["early"]:
+            part["early"], part["weights"] = int(m[1]), int(m[2])
+        if m := SPLITS.search(line):
+            part["pieces"] = max(part["pieces"], int(m[1]))
+        if m := BUFFER.search(line):
+            part["buffers"][m[1]] = max(part["buffers"].get(m[1], 0.0), float(m[2]))
+    return found
 
 
 def middle(values):
@@ -109,6 +132,7 @@ def speeds(folder, model, rows, prompt, answer, ubatches, rounds, more, text):
     samples = {name: {u: [] for u in ubatches} for name, *_ in rows}
     answers = {name: [] for name, *_ in rows}
     notes = {name: set() for name, *_ in rows}
+    parts = {name: {} for name, *_ in rows}
     used = {}
     if text:
         # at least 2 bytes a token
@@ -124,8 +148,9 @@ def speeds(folder, model, rows, prompt, answer, ubatches, rounds, more, text):
                 (answers[name] if line["n_gen"] else samples[name][line["n_ubatch"]]).extend(line["samples_ts"])
             if code != 0:
                 complain(name, code, err)
-            notes[name].update((f"{splits(err)} pieces", sent(switches, err)))
-            write({"row": name, "round": r, "text": text, "used": USED.findall(err), "exit": code, "seconds": round(seconds, 1), "sent": sent(switches, err), "splits": splits(err), "bench": got})
+            notes[name].add(sent(switches, err))
+            parts[name].update(by_part(err))
+            write({"row": name, "round": r, "text": text, "used": USED.findall(err), "exit": code, "seconds": round(seconds, 1), "sent": sent(switches, err), "splits": splits(err), "parts": by_part(err), "bench": got})
             print(f"  round {r + 1}, {name}: {seconds:.0f} s", flush=True)
     base = {u: middle(samples["locked"][u]) for u in ubatches}
     what = "a prompt of {} tokens of a text" if text else "a prompt of {} random tokens"
@@ -140,6 +165,14 @@ def speeds(folder, model, rows, prompt, answer, ubatches, rounds, more, text):
         said += sorted(n for n in notes[name] if n)
         print(f"{name:16s} " + " ".join(f"{c:>26s}" for c in cells) + "  " + "  ".join(said), flush=True)
     print(f"{'experts in use':16s} " + " ".join(f"{(f'{used[u]:.1f} %' if u in used else '-'):>26s}" for u in ubatches), flush=True)
+    print("\nweights sent ahead, pieces of the graph, compute buffer of the card in MiB")
+    for name, *_ in rows:
+        cells = []
+        for u in ubatches:
+            part = parts[name].get(u)
+            card = max([size for device, size in part["buffers"].items() if "CPU" not in device and "Host" not in device], default=0.0) if part else 0.0
+            cells.append(f"{part['early']}/{part['weights']}, {part['pieces']}, {card:.0f}" if part else "-")
+        print(f"{name:16s} " + " ".join(f"{c:>26s}" for c in cells), flush=True)
 
 
 def logits(folder, model, rows, more):

@@ -29,7 +29,7 @@ If the card has not enough memory for it, the log says so and the program goes o
 
 | file | |
 |---|---|
-| `compare.py` | a long prompt with the file mapped, with page-locked weights, with these weights sent ahead, and with everything on the card, in parts of several sizes; then the logits of a text, bit for bit |
+| `compare.py` | a long prompt with the file mapped, with page-locked weights, with these weights sent ahead, and with everything on the card, in parts of several sizes; for each size how many weights are sent ahead, in how many pieces the graph is computed, and the size of the card's compute buffer; then the logits of a text, bit for bit |
 | `../../tests/test-sched-ahead.cpp` | toy models on a device made of threads that does everything as late as it may (`tests/late-device.h`): the same bits as without the change, also after aborted graphs, for a graph that is computed again, and without enough memory |
 
 ```bash
