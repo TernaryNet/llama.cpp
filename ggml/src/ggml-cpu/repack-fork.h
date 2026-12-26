@@ -9,6 +9,13 @@
 // one of these types that the layout fits (ne[0] % 128 == 0, ne[1] % 16 == 0), or nullptr.
 const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_tensor * cur);
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
+#if defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX)
+#define GGML_EXPERTS_TIER // the experiment of experts-tier.h can be switched on here
+#endif
+
 // an experiment (experts-tier.h): the open file and the place in it of a tensor whose experts are not loaded, and the bytes of the
 // rows that are packed together; false for all others
 bool ggml_repack_fork_experts_place(const struct ggml_tensor * t, int * fd, uint64_t * offs, size_t * group);

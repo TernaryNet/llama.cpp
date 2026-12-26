@@ -1,14 +1,14 @@
 # Experts on the drive: an experiment
 
 For models whose experts do not fit in RAM. Not a feature, not for use, and not to be merged: branches on top of two releases
-that try out what a real version should do. Linux only.
+that try out what a real version should do. Linux, and what the processor computes also on macOS.
 
 | model | branch | release |
 |---|---|---|
 | T-DeepSeek-V4.1-Flash | `experts-tier-trial` | `t-ds4.1-v1.1-e527761` |
 | T-NemoChonk-Flash-422B-A24B-Preview | `experts-tier-trial-nemochonk` | `t-nemochonk-v1.0-ce0c72e` |
 
-A mapped model file that is larger than the RAM is read through Linux's file cache, page by page, and the pages that the next
+A mapped model file that is larger than the RAM is read through the system's file cache, page by page, and the pages that the next
 token needs are often the ones that just had to leave. Here the experts that the processor computes are not loaded at all. When a
 product needs one that is not there, threads that do nothing else read it around the file cache, the computing threads pack it, and
 it stays in a fixed amount of memory until others were used more recently.
@@ -55,6 +55,7 @@ For each part the server's log says how long it took, how much was read, how muc
 | file | |
 |---|---|
 | `compare.py` | the switches against each other on one PC with the model: speeds of answers and of a long prompt, GB read, and whether the texts are the same. It uses `scripts/speed-tests/drive.py` of the branch `speed-tests` |
+| `drive_mac.py` | takes the place of `drive.py` for `compare.py` on a Mac |
 | `arrive.cpp` | how long it takes until one, three or nine missing parts of an expert are there, by the size of the reads and by who waits for them; needs a large file on the drive and no model |
 | `guess.cpp` | how many of the missing experts of the next layer its router names one layer earlier, from the input of the present layer's router; gives a table, no speeds |
 | `../../tests/test-experts-tier.cpp` | the products of toy layers with experts from a file against the same with all experts in memory, bit for bit |
@@ -82,4 +83,14 @@ g++ -O2 -std=c++17 -pthread trial/scripts/experts-tier/arrive.cpp -o arrive && .
 python3 trial/scripts/experts-tier/compare.py tests/scripts/speed-tests/drive.py WORK deepseek \
   "./build/bin/llama-server -m T-DeepSeek-V4.1-Flash-1214-00001-of-00005.gguf ... --no-host -b 4096 -ub 4096" \
   64:52000 --answers 1 --sets mapped,direct,pack,device,guess,ram
+```
+
+On a Mac the model has to be on a drive that is faster than a network volume, and Metal stays off, since the experts that it computes
+are not kept by the experiment. A Mac with 24 GB:
+
+```bash
+cmake -S trial -B trial/build -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=OFF
+cmake --build trial/build -j --target llama-server test-experts-tier && trial/build/bin/test-experts-tier
+SPEED_TESTS=tests/scripts/speed-tests python3 trial/scripts/experts-tier/compare.py trial/scripts/experts-tier/drive_mac.py WORK deepseek \
+  "./build/bin/llama-server -m T-DeepSeek-V4.1-Flash-1214-00001-of-00005.gguf ... --no-host" 0:12000 --sets mapped,pack
 ```

@@ -2,9 +2,9 @@
 
 // An experiment, not a feature: packed experts of a model file that is larger than the RAM, computed on the processor.
 // With GGML_EXPERTS_TIER_MIB=N the packed expert tensors are not loaded. When a product needs an expert that is not there, it
-// is read from the model file around Linux's file cache (O_DIRECT, several reads at a time), packed, and kept in N MiB of
+// is read from the model file around the system's file cache (O_DIRECT, F_NOCACHE on macOS; several reads at a time), packed, and kept in N MiB of
 // large memory pages; the experts that were not used for the longest time give their room away. The experts that are there are
-// computed while threads of their own read the missing ones. Linux only. Included by repack-fork.cpp.
+// computed while threads of their own read the missing ones. Linux and macOS. Included by repack-fork.cpp.
 //
 // Switches, for comparisons with one build:
 //   GGML_EXPERTS_TIER_ORDER=1   one order of last use for the experts of all tensors, which share blocks of memory (default)
@@ -54,6 +54,9 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <libproc.h>
+#endif
 #if defined(__x86_64__)
 #include <immintrin.h>
 #endif
@@ -66,7 +69,11 @@ using pack_fn = std::function<void(const uint8_t * src, uint8_t * dst, int64_t n
 
 static constexpr int     WAVE        = 32;   // experts that are read and packed in one go where a product waits for its reads
 static constexpr int     STAGES      = 48;   // experts that are read or packed at the same time otherwise
+#if defined(__APPLE__)
+static constexpr size_t  BLOCK       = 16384; // reads around the file cache start and end at multiples of this, a page
+#else
 static constexpr size_t  BLOCK       = 4096; // direct reads start and end at multiples of this
+#endif
 static constexpr int64_t GROUP_ROWS  = 16;   // rows that are packed together
 static constexpr int64_t PACK_GROUPS = 8;    // groups that one thread packs at a time, at most
 static constexpr int     MAX_PIECES  = 64;   // of one expert: a bit for each
@@ -237,6 +244,15 @@ inline int64_t env(const char * name, int64_t def) {
 
 // where in which file is this mapped address?
 inline bool file_of(const void * data, std::string & path, uint64_t & offs) {
+#if defined(__APPLE__)
+    struct proc_regionwithpathinfo info = {};
+    if (proc_pidinfo(getpid(), PROC_PIDREGIONPATHINFO, (uintptr_t) data, &info, sizeof(info)) < (int) sizeof(info) || info.prp_vip.vip_path[0] == 0) {
+        return false;
+    }
+    path = info.prp_vip.vip_path;
+    offs = info.prp_prinfo.pri_offset + ((uintptr_t) data - info.prp_prinfo.pri_address);
+    return true;
+#else
     FILE * f = fopen("/proc/self/maps", "r");
     if (!f) {
         return false;
@@ -256,6 +272,25 @@ inline bool file_of(const void * data, std::string & path, uint64_t & offs) {
     }
     fclose(f);
     return found;
+#endif
+}
+
+// a file whose reads go around the file cache
+inline int open_direct(const char * path) {
+#if defined(__APPLE__)
+    const int fd = open(path, O_RDONLY);
+    if (fd >= 0 && fcntl(fd, F_NOCACHE, 1) != 0) {
+        GGML_LOG_WARN("%s: reads from %s go through the file cache\n", __func__, path);
+    }
+    return fd;
+#else
+    const int fd = open(path, O_RDONLY | O_DIRECT);
+    if (fd >= 0) {
+        return fd;
+    }
+    GGML_LOG_WARN("%s: no direct reads from %s\n", __func__, path);
+    return open(path, O_RDONLY);
+#endif
 }
 
 // the tensor is about to be packed from `data`: true if its experts are read later instead
@@ -271,11 +306,7 @@ inline bool add(const ggml_tensor * t, const void * data, pack_fn pack, pack_fn 
         return false;
     }
     if (!T.files.count(path)) {
-        int fd = open(path.c_str(), O_RDONLY | O_DIRECT);
-        if (fd < 0) {
-            GGML_LOG_WARN("%s: no direct reads from %s\n", __func__, path.c_str());
-            fd = open(path.c_str(), O_RDONLY);
-        }
+        const int fd = open_direct(path.c_str());
         if (fd < 0) {
             return false;
         }
@@ -341,7 +372,9 @@ inline uint8_t * map_large(size_t size) {
     uint8_t * m = (uint8_t *) mmap(nullptr, size + large, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     GGML_ASSERT(m != MAP_FAILED);
     m = (uint8_t *) GGML_PAD((uintptr_t) m, large);
+#if defined(MADV_HUGEPAGE)
     madvise(m, size, MADV_HUGEPAGE);
+#endif
     return m;
 }
 

@@ -35,7 +35,7 @@
 #include "traits.h"
 #include "repack.h"
 #include "repack-fork.h"
-#if defined(__linux__)
+#if defined(GGML_EXPERTS_TIER)
 #include "experts-tier.h"
 #endif
 
@@ -951,7 +951,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
 
     int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
         GGML_LOG_DEBUG("%s: repack tensor %s with %s_16rows\n", __func__, t->name, ggml_type_name(t->type));
-#if defined(__linux__)
+#if defined(GGML_EXPERTS_TIER)
         const ggml_tensor like = *t;
         if (ggml::cpu::experts_tier::add(t, data, [this, like](const uint8_t * src, uint8_t * dst, int64_t nrows) {
                     if (ggml::cpu::experts_tier::get().fast_pack) {
@@ -1077,7 +1077,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
         }
         ggml_barrier(params->threadpool);
 
-#if defined(__linux__)
+#if defined(GGML_EXPERTS_TIER)
         const auto * tier = ggml::cpu::experts_tier::find(src0);
         if (tier) {
             ggml::cpu::experts_tier::prepare(params, op, tier, counts);
@@ -1103,7 +1103,7 @@ class tensor_traits : public ggml::cpu::repack::tensor_traits_base {
                 group_dot_n<NPARTS, FP16_SCALE>((int) cnt, group_at(g), nsub, acols.data(), outs.data());
             }
         };
-#if defined(__linux__)
+#if defined(GGML_EXPERTS_TIER)
         if (tier) {
             auto compute_groups = [&](int64_t e, int64_t from, int64_t to) {
                 compute(e, from, to, [&](int64_t g) { return ggml::cpu::experts_tier::where(tier, e, g); });
@@ -1160,7 +1160,7 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
 }
 
 bool ggml_repack_fork_experts_place(const struct ggml_tensor * t, int * fd, uint64_t * offs, size_t * group) {
-#if defined(__linux__)
+#if defined(GGML_EXPERTS_TIER)
     if (const ggml::cpu::experts_tier::tensor_info * info = ggml::cpu::experts_tier::find(t)) {
         *fd    = info->fd;
         *offs  = info->offs;
@@ -1176,7 +1176,7 @@ bool ggml_repack_fork_experts_place(const struct ggml_tensor * t, int * fd, uint
 }
 
 bool ggml_repack_fork_experts_read(const struct ggml_tensor * t, size_t offs, size_t size, void * dst) {
-#if defined(__linux__)
+#if defined(GGML_EXPERTS_TIER)
     const ggml::cpu::experts_tier::tensor_info * info = ggml::cpu::experts_tier::find(t);
     return info != nullptr && ggml::cpu::experts_tier::copy_out(*info, offs, size, (uint8_t *) dst);
 #else

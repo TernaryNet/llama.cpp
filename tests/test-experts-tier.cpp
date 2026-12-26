@@ -1,5 +1,5 @@
 // The test of an experiment (ggml-cpu/experts-tier.h): the products of a layer's experts with all experts in memory against experts
-// that are read from a file when they are needed, bit for bit. Linux only; elsewhere there is nothing to test.
+// that are read from a file when they are needed, bit for bit. Linux and macOS; elsewhere there is nothing to test.
 //
 // The layers are those of a model whose projections have two stacks of experts each: up and gate K -> R, their product, down R -> K.
 // A map gives an expert's place in each of the two stacks, -1 in the one that does not hold it, and the results are added.
@@ -28,12 +28,17 @@
 #include <utility>
 #include <vector>
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 
 #include <fcntl.h>
 #include <sys/mman.h>
-#include <sys/sysinfo.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <libproc.h>
+#include <sys/sysctl.h>
+#else
+#include <sys/sysinfo.h>
+#endif
 
 static ggml_backend_buffer_type_t repack_buft(ggml_backend_dev_t dev) {
     auto fn = (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_dev_get_extra_bufts");
@@ -104,6 +109,13 @@ struct other_reader {
 // what this program has read from files so far
 static unsigned long long bytes_read() {
     unsigned long long n = 0;
+#if defined(__APPLE__)
+    // from the drive: the file is taken out of the file cache first
+    struct rusage_info_v2 use = {};
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V2, (rusage_info_t *) &use) == 0) {
+        n = use.ri_diskio_bytesread;
+    }
+#else
     FILE * f = fopen("/proc/self/io", "r");
     if (f) {
         if (fscanf(f, "rchar: %llu", &n) != 1) {
@@ -111,7 +123,22 @@ static unsigned long long bytes_read() {
         }
         fclose(f);
     }
+#endif
     return n;
+}
+
+// the memory of this machine, with its swap space where that has a size
+static size_t memory_size() {
+#if defined(__APPLE__)
+    uint64_t n = 0;
+    size_t size = sizeof(n);
+    GGML_ASSERT(sysctlbyname("hw.memsize", &n, &size, nullptr, 0) == 0);
+    return n;
+#else
+    struct sysinfo info;
+    GGML_ASSERT(sysinfo(&info) == 0);
+    return (size_t) (info.totalram + info.totalswap)*info.mem_unit;
+#endif
 }
 
 static int run(const char * path, int mib, int graphs, int threads) {
@@ -189,9 +216,7 @@ static int run(const char * path, int mib, int graphs, int threads) {
         if (v == 1) {
             setenv("GGML_EXPERTS_TIER_MIB", std::to_string(mib).c_str(), 1);
             // a model larger than the memory: the buffer for its packed weights must still be granted
-            struct sysinfo info;
-            sysinfo(&info);
-            const size_t larger = (size_t) (info.totalram + info.totalswap)*info.mem_unit + ((size_t) 1 << 30);
+            const size_t larger = memory_size() + ((size_t) 1 << 30);
             ggml_backend_buffer_t b = ggml_backend_buft_alloc_buffer(buft, larger);
             if (!b) {
                 printf("FAIL: no buffer of %.1f GB\n", larger/1e9);
@@ -210,6 +235,10 @@ static int run(const char * path, int mib, int graphs, int threads) {
             }
         }
     }
+#if defined(__APPLE__)
+    // out of the file cache, which would answer reads that go around it only for what it does not hold
+    GGML_ASSERT(msync(const_cast<uint8_t *>(file), end, MS_SYNC | MS_INVALIDATE) == 0);
+#endif
 
     printf("%.0f MB of experts, %d MiB of memory for them, %d threads\n", end/1e6, mib, threads);
     fflush(stdout);
@@ -426,7 +455,7 @@ int main(int argc, char ** argv) {
 #else
 
 int main(void) {
-    printf("Linux only: nothing to test\n");
+    printf("Linux and macOS only: nothing to test\n");
     return 0;
 }
 
