@@ -190,7 +190,8 @@ bool ggml_cuda_should_use_mmf(enum ggml_type type, int cc, int warp_size, const 
 
     switch (type) {
         case GGML_TYPE_F32:
-            return ampere_mma_available(cc) || amd_mfma_available(cc);
+            // the F32 MMA is TF32
+            return !ggml_backend_cuda_context::no_tf32() && (ampere_mma_available(cc) || amd_mfma_available(cc));
         case GGML_TYPE_F16:
             return volta_mma_available(cc) || turing_mma_available(cc) || amd_wmma_available(cc) || amd_mfma_available(cc);
         case GGML_TYPE_BF16:
