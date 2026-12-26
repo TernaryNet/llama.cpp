@@ -1,0 +1,34 @@
+--- a/ggml/src/ggml-cpu/repack-fork.cpp
++++ b/ggml/src/ggml-cpu/repack-fork.cpp
+@@ -2280,13 +2280,18 @@
+ // first) takes the SME path while the others take groups in the NEON digit form. The split is fixed for a given thread
+ // count (sme_share), so outputs are bitwise reproducible for a given thread count; another thread count changes which
+ // groups take the SME path, and so their float order.
+-static constexpr int SME_MIN = 32;
++// for timings: the constants from the environment
++static double sme_env(const char * name, double value) {
++    const char * s = getenv(name);
++    return s != nullptr ? atof(s) : value;
++}
++static const int SME_MIN = (int) sme_env("FORK_SME_MIN", 32);
+ 
+ // one thread on the SME unit does about the work of SME_SPEED threads in the NEON digit form (M4, [2048 -> 2048] x 512
+ // columns: 4.4 against ~20 ms a thread); with nth threads it takes this share of nt tasks
+-static constexpr int SME_SPEED = 5;
++static const double SME_SPEED = sme_env("FORK_SME_SPEED", 5);
+ static int64_t sme_share(int64_t nt, int nth) {
+-    return nth <= 1 ? nt : nt*SME_SPEED/(SME_SPEED + nth - 1);
++    return nth <= 1 ? nt : (int64_t) (nt*SME_SPEED/(SME_SPEED + nth - 1));
+ }
+ 
+ // the SME code takes a 512-bit streaming vector (16 floats: the 16-row tiles, the 16-column blocks); the architecture
+@@ -2297,7 +2302,8 @@
+     return svcntsw();
+ }
+ static bool sme_ok() {
+-    static const bool ok = sme_vector_words() == 16;
++    // FORK_SME=0: without the SME unit
++    static const bool ok = sme_env("FORK_SME", 1) != 0 && sme_vector_words() == 16;
+     return ok;
+ }
+ 
