@@ -1303,6 +1303,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
             } break;
         case GGML_TYPE_T3_1:
         case GGML_TYPE_T3_7:
+        case GGML_TYPE_P5_4:
             {
                 nsg = N_SG_U27_1;
                 ggml_metal_part_mv_shape(ne00, ne01, nr0, split);
@@ -1661,6 +1662,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
             } break;
         case GGML_TYPE_T3_1:
         case GGML_TYPE_T3_7:
+        case GGML_TYPE_P5_4:
             {
                 nsg = N_SG_U27_1;
                 ggml_metal_part_mv_shape(ne00, (int64_t) ne01*op->src[2]->ne[0]*op->src[2]->ne[1], nr0, split);
