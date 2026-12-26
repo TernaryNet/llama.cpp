@@ -443,6 +443,8 @@ static void run_products() {
         { GGML_TYPE_U27_1, 2048, 12288,   0, 0, { 512, 64, 8, 1 } },
         { GGML_TYPE_U27_1, 4096,  2048,   0, 0, { 512, 1 } },
         { GGML_TYPE_U27_1, 8192,   260,   0, 0, { 512, 1 } },
+        { GGML_TYPE_U27_1, 10240,  640,   0, 0, { 512, 8, 1 } },
+        { GGML_TYPE_U27_1, 10240,  644,   0, 0, { 512, 8, 1 } },
         { GGML_TYPE_U27_1,  256,  8192,   0, 0, { 512, 1 } },
         { GGML_TYPE_U81_1, 2048, 40960,   0, 0, { 1 } },
         { GGML_TYPE_U81_1, 2048,  4096,   0, 0, { 512 } },
@@ -563,6 +565,10 @@ static void run_products() {
         { GGML_TYPE_U9_1,  2048, 327680,  0, 0, { 2, 1 }, "mem" },
         { GGML_TYPE_Q8_0,  2048, 131072,  0, 0, { 8, 4, 2, 1 }, "mem" },
         { GGML_TYPE_Q5_0,  2048, 196608,  0, 0, { 8, 4, 2, 1 }, "mem" },
+        { GGML_TYPE_Q4_K,  2048, 262144,  0, 0, { 4, 1 }, "mem" },
+        { GGML_TYPE_Q4_0,  2048, 262144,  0, 0, { 4, 1 }, "mem" },
+        { GGML_TYPE_Q5_K,  2048, 212992,  0, 0, { 4, 1 }, "mem" },
+        { GGML_TYPE_Q6_K,  2048, 180224,  0, 0, { 4, 1 }, "mem" },
         // a prompt's tokens over so many experts that most have one column, from memory
         { GGML_TYPE_T3_2,  2048,   512, 8192, 8, { 512 } },
         // the same with experts of two groups of rows: the part of a larger expert that one thread of 16 has
