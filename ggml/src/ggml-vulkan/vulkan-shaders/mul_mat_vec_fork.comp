@@ -47,7 +47,7 @@ void compute_outputs(const uint first_row, const uint num_rows) {
                 const uint ib_v4 = (j * p.batch_stride_b + b_offset + col) / 4;
                 FLOAT_TYPE sum = FLOAT_TYPE(0);
                 [[unroll]] for (uint i = 0; i < 8; ++i) {
-                    sum += dot(vec4(data_b_v4[ib_v4 + i]), v[i]);
+                    sum += dot(load_b_vec4(ib_v4 + i), v[i]);
                 }
                 temp[j][n] += d * sum;
             }

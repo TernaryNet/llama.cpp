@@ -1,4 +1,4 @@
-#include "common.cuh"
+#include "common-context.cuh"
 
 // fused op chains of the qwen4exp hyper-connection mixer (build_hc_mix / build_hc_combine)
 
