@@ -41,6 +41,7 @@ static const fork_type fork_types[] = {
     { GGML_TYPE_U27_2, { 80 }   },
     { GGML_TYPE_T3_4,  {}, 4e-6f },
     { GGML_TYPE_U9_2,  {}, 4e-6f },
+    { GGML_TYPE_P5_2,  { 38, 40 } },
     { GGML_TYPE_T3_7,  { 0, 2, 4, 6, 8, 10, 12, 14, 16, 18 } },
 };
 

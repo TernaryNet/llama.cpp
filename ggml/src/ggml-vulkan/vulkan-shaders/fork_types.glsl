@@ -26,7 +26,8 @@
     X(U9_1,  u9_1,  65u, 2) \
     X(T3_4,  t3_4,  72u, 2) \
     X(U9_2,  u9_2,  73u, 2) \
-    X(T3_7,  t3_7,  80u, 4)
+    X(T3_7,  t3_7,  80u, 4) \
+    X(P5_2,  p5_2,  74u, 2)
 
 // A byte b holds digits of base B: digit n is ((b B^n) % 256) B / 256. Four such bytes are decoded at once, the lanes 0..3 of
 // an int (four weights). x: (b B^n) % 256 of the lanes 0, 2 (x.x) and 1, 3 (x.y), 16 bits a lane.
@@ -297,6 +298,20 @@ void p5_1_chunk(const uint a, const uint b, const uint h, out int32_t q[8]) {
     q[7] = fork_signed(fork_digits((z * 5u) & 0x00FF00FFu, 5u), 2u);
 }
 #define P5_1_UNPACK(BLK, C, Q) p5_1_chunk(BLK.w[2u * (C)], BLK.w[2u * (C) + 1u], p5_1_h(BLK.w[8], BLK.w[9], C), Q);
+
+// P5_2, five levels: P5_1's words and field H, and two scales, for the weights 0 .. 63 and 64 .. 127
+#define QUANT_K_P5_2 128
+struct block_p5_2
+{
+    uint16_t w[21]; // qs[38]; half d[2]
+};
+#define P5_2_A(BLK, C) FORK_U32(BLK, 4u * (C))
+#define P5_2_B(BLK, C) FORK_U32(BLK, 4u * (C) + 2u)
+#define P5_2_H(BLK, C) (FORK_U32(BLK, 16u + ((3u * (C)) >> 2u)) >> ((12u * (C)) & 15u))
+#define P5_2_CODES(BLK, J) \
+    fork_signed(p5_1_digits(P5_2_A(BLK, (J) >> 3u), P5_2_B(BLK, (J) >> 3u), P5_2_H(BLK, (J) >> 3u), (J) & 7u), 2u)
+#define P5_2_SCALE(BLK, J) unpackHalf2x16(uint(BLK.w[19u + ((J) >> 4u)])).x
+#define P5_2_UNPACK(BLK, C, Q) p5_1_chunk(P5_2_A(BLK, C), P5_2_B(BLK, C), P5_2_H(BLK, C), Q);
 
 // ---- the type of source 0 in a shader for one type: vulkan-shaders-gen defines FORK_TYPE as X, FORK_BLOCK as block_X
 #if defined(FORK_TYPE)
