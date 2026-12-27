@@ -24,7 +24,8 @@
     X(U81_1, u81_1, 68u, 4) \
     X(T3_1,  t3_1,  63u, 4) \
     X(U9_1,  u9_1,  65u, 2) \
-    X(T3_4,  t3_4,  72u, 2)
+    X(T3_4,  t3_4,  72u, 2) \
+    X(U9_2,  u9_2,  73u, 2)
 
 // A byte b holds digits of base B: digit n is ((b B^n) % 256) B / 256. Four such bytes are decoded at once, the lanes 0..3 of
 // an int (four weights). x: (b B^n) % 256 of the lanes 0, 2 (x.x) and 1, 3 (x.y), 16 bits a lane.
@@ -198,6 +199,28 @@ struct block_t3_4
     uint sum[8] = FORK_ZERO_CHUNK; \
     t3_add_chunk(sum, T3_4_LO(BLK, (C) >> 2u, (C) & 3u), T3_4_HI(BLK, (C) >> 2u, (C) & 3u), T3_4_QH(BLK, (C) >> 2u), (C) & 3u); \
     fork_signed_chunk(sum, 1u, Q); }
+
+// U9_2, nine levels: two sub-blocks S of 128 weights, each with the parts P of a U9_1 block and the scale D[k[S]]
+#define QUANT_K_U9_2 256
+struct block_u9_2
+{
+    uint16_t w[53]; // k[2]; for each S: qha[2]; qsa[24]; qsb[24]; qhb[2]
+};
+#define U9_2_LO(BLK, S, P, C) FORK_U32(BLK, 26u * (S) + 12u * (P) + 2u + 2u * (C))
+#define U9_2_HI(BLK, S, P, C) uint(BLK.w[26u * (S) + 12u * (P) + 10u + (C)])
+#define U9_2_QH(BLK, S, P) uint(BLK.w[26u * (S) + ((P) == 0u ? 1u : 26u)])
+#define U9_2_TRITS(BLK, P, J) \
+    t3_trits(U9_2_LO(BLK, (J) >> 5u, P, ((J) >> 3u) & 3u), U9_2_HI(BLK, (J) >> 5u, P, ((J) >> 3u) & 3u), \
+             U9_2_QH(BLK, (J) >> 5u, P), ((J) >> 3u) & 3u, (J) & 7u)
+#define U9_2_CODES(BLK, J) fork_signed(3u * U9_2_TRITS(BLK, 0u, J) + U9_2_TRITS(BLK, 1u, J), 4u)
+#define U9_2_SCALE(BLK, J) t3_2_scale((uint(BLK.w[0]) >> (8u * ((J) >> 5u))) & 0xFFu)
+#define U9_2_UNPACK(BLK, C, Q) { \
+    uint sum[8] = FORK_ZERO_CHUNK; \
+    [[unroll]] for (uint part = 0; part < 2; ++part) { \
+        t3_add_chunk(sum, U9_2_LO(BLK, (C) >> 2u, part, (C) & 3u), U9_2_HI(BLK, (C) >> 2u, part, (C) & 3u), \
+                     U9_2_QH(BLK, (C) >> 2u, part), (C) & 3u); \
+    } \
+    fork_signed_chunk(sum, 4u, Q); }
 
 // ---- base 5: P5_1, five levels. Chunk c has the words a = w[2c], b = w[2c + 1] and the bits 12c .. 12c + 11 of the field H =
 // w[8], w[9]. The upper seven bits of a's bytes hold the ints 0, 1, 2 of the chunk, those of b's bytes the ints 3, 4, 5; the

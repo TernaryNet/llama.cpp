@@ -87,6 +87,7 @@ const std::vector<std::string> fork_type_names = {
     "t3_1",
     "u9_1",
     "t3_4",
+    "u9_2",
 };
 
 enum MatMulIdType {
