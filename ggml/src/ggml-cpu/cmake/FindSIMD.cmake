@@ -76,6 +76,23 @@ set(AVX512_VNNI_CODE "
     }
 ")
 
+# (AMD's processors alone: Intel's do half the products of the F32 kernel in the same time with it)
+set(AVX512_BF16_CODE "
+    #include <immintrin.h>
+    #include <intrin.h>
+    int main(int argc, char ** argv)
+    {
+        int id[4];
+        __m512 s;
+        __m512bh one = _mm512_set1_epi16(0x3F80);
+        (void) argv;
+        __cpuid(id, 0);
+        if (id[1] != 0x68747541 || id[3] != 0x69746E65 || id[2] != 0x444D4163) return 1; /* AuthenticAMD */
+        s = _mm512_dpbf16_ps(_mm512_set1_ps((float) argc), one, one);
+        return _mm512_cmp_ps_mask(s, _mm512_set1_ps((float) argc + 2.0f), _CMP_EQ_OQ) == 0xFFFF ? 0 : 1;
+    }
+")
+
 set(AVX_VNNI_CODE "
     #include <immintrin.h>
     int main(int argc, char ** argv)
@@ -138,8 +155,10 @@ endif()
 if (${AVX512_FOUND})
     check_sse("AVX512_VBMI" "/arch:AVX512")
     check_sse("AVX512_VNNI" "/arch:AVX512")
+    check_sse("AVX512_BF16" "/arch:AVX512")
     set(GGML_AVX512_VBMI ${AVX512_VBMI_FOUND})
     set(GGML_AVX512_VNNI ${AVX512_VNNI_FOUND})
+    set(GGML_AVX512_BF16 ${AVX512_BF16_FOUND})
 endif()
 if (${AVX2_FOUND})
     check_sse("AVX_VNNI" "/arch:AVX2")

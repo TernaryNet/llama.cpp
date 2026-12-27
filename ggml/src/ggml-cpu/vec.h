@@ -73,6 +73,8 @@ void ggml_vec_dot_f16(int n, float * GGML_RESTRICT s, size_t bs, ggml_fp16_t * G
 void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_fp16_t * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc);
 
 void ggml_vec_silu_f32(const int n, float * y, const float * x);
+void ggml_vec_tanh_f32(const int n, float * y, const float * x);
+void ggml_vec_sigmoid_f32(const int n, float * y, const float * x);
 ggml_float ggml_vec_cvar_f32(const int n, float * y, const float * x, const float mean); //it will also center y ( y = y - mean )
 ggml_float ggml_vec_soft_max_f32(const int n, float * y, const float * x, float max);
 ggml_float ggml_vec_log_soft_max_f32(const int n, float * y, const float * x, float max);
@@ -941,7 +943,6 @@ inline static void ggml_vec_step_f16 (const int n, ggml_fp16_t * y, const ggml_f
         y[i] = GGML_CPU_FP32_TO_FP16((GGML_CPU_FP16_TO_FP32(x[i]) > 0.f) ? 1.f : 0.f);
     }
 }
-inline static void ggml_vec_tanh_f32 (const int n, float * y, const float * x) { for (int i = 0; i < n; ++i) y[i] = tanhf(x[i]);  }
 inline static void ggml_vec_tanh_f16 (const int n, ggml_fp16_t * y, const ggml_fp16_t * x) {
     for (int i = 0; i < n; ++i) {
         y[i] = GGML_CPU_FP32_TO_FP16(tanhf(GGML_CPU_FP16_TO_FP32(x[i])));
@@ -962,7 +963,6 @@ inline static void ggml_vec_relu_f16 (const int n, ggml_fp16_t * y, const ggml_f
     }
 }
 inline static void ggml_vec_leaky_relu_f32 (const int n, float * y, const float * x, const float ns) { for (int i = 0; i < n; ++i) y[i] = ((x[i] > 0.f) ? x[i] : 0.f) + ns * ((x[i] < 0.0f) ? x[i] : 0.f); }
-inline static void ggml_vec_sigmoid_f32 (const int n, float * y, const float * x) { for (int i = 0; i < n; ++i) y[i] = 1.f / (1.f + expf(-x[i])); }
 inline static void ggml_vec_sigmoid_f16 (const int n, ggml_fp16_t * y, const ggml_fp16_t * x) {
     for (int i = 0; i < n; ++i) {
         y[i] = GGML_CPU_FP32_TO_FP16(1.f / (1.f + expf(-GGML_CPU_FP16_TO_FP32(x[i]))));
@@ -1138,30 +1138,32 @@ https://github.com/openvinotoolkit/openvino/blob/master/src/plugins/intel_cpu/sr
 
 #if defined(__ARM_FEATURE_SVE) && defined(__aarch64__)
 
+// fork: constants are svdup_n_f32(c), here and in ggml_vec_soft_max_f32. clang makes a merging move of svdup_n_f32_x(pg, c): it
+// waits for the last value of its register, and so every turn of a loop waits for the one before it
 inline static svfloat32_t ggml_v_expf(svbool_t pg, svfloat32_t x) {
-    const svfloat32_t r = svdup_n_f32_x(pg, 0x1.8p23f);
+    const svfloat32_t r = svdup_n_f32(0x1.8p23f);
     const svfloat32_t z = svmla_n_f32_x(pg, r, x, 0x1.715476p+0f);
     const svfloat32_t n = svsub_f32_x(pg, z, r);
     const svfloat32_t b = svmls_n_f32_x(pg, svmls_n_f32_x(pg, x, n, 0x1.62e4p-1f), n, 0x1.7f7d1cp-20f);
     const svuint32_t e = svlsl_n_u32_x(pg, svreinterpret_u32_f32(z), 23);
-    const svfloat32_t k = svreinterpret_f32_u32(svadd_u32_x(pg, e, svreinterpret_u32_f32(svdup_n_f32_x(pg, 1))));
+    const svfloat32_t k = svreinterpret_f32_u32(svadd_u32_x(pg, e, svreinterpret_u32_f32(svdup_n_f32(1))));
     const svbool_t c = svacgt_n_f32(pg, n, 126);
     const svfloat32_t u = svmul_f32_x(pg, b, b);
     const svfloat32_t j = svmla_f32_x(pg,
         svmul_n_f32_x(pg, b, 0x1.ffffecp-1f),
-        svmla_f32_x(pg, svmla_f32_x(pg, svdup_n_f32_x(pg, 0x1.fffdb6p-2f), svdup_n_f32_x(pg, 0x1.555e66p-3f), b),
-                        svmla_f32_x(pg, svdup_n_f32_x(pg, 0x1.573e2ep-5f), svdup_n_f32_x(pg, 0x1.0e4020p-7f), b), u), u);
+        svmla_f32_x(pg, svmla_f32_x(pg, svdup_n_f32(0x1.fffdb6p-2f), svdup_n_f32(0x1.555e66p-3f), b),
+                        svmla_f32_x(pg, svdup_n_f32(0x1.573e2ep-5f), svdup_n_f32(0x1.0e4020p-7f), b), u), u);
     const svuint32_t d = svdup_n_u32_z(svcmple_n_f32(pg, n, 0.0), 0x82000000);
     const svfloat32_t s1 = svreinterpret_f32_u32(svadd_n_u32_x(pg, d, 0x7f000000));
     const svfloat32_t s2 = svreinterpret_f32_u32(svsub_u32_x(pg, e, d));
-    return svsel_f32(svacgt_f32(pg, n, svdup_n_f32_x(pg, 192)), svmul_f32_x(pg, s1, s1),
+    return svsel_f32(svacgt_f32(pg, n, svdup_n_f32(192)), svmul_f32_x(pg, s1, s1),
                      svsel_f32(c, svmul_f32_x(pg, svmla_f32_x(pg, s2, s2, j), s1), svmla_f32_x(pg, k, k, j)));
 }
 
 // computes silu x/(1+exp(-x)) in single precision vector
 inline static svfloat32_t ggml_v_silu(svbool_t pg, svfloat32_t x) {
-    const svfloat32_t one = svdup_n_f32_x(pg, 1.0f);
-    const svfloat32_t zero = svdup_n_f32_x(pg, 0.0f);
+    const svfloat32_t one = svdup_n_f32(1.0f);
+    const svfloat32_t zero = svdup_n_f32(0.0f);
     const svfloat32_t neg_x = svsub_f32_x(pg, zero, x);
     const svfloat32_t exp_neg_x = ggml_v_expf(pg, neg_x);
     const svfloat32_t one_plus_exp_neg_x = svadd_f32_x(pg, one, exp_neg_x);
@@ -1170,9 +1172,37 @@ inline static svfloat32_t ggml_v_silu(svbool_t pg, svfloat32_t x) {
 
 // gelu_quick(x) = x / (1 + exp(-1.702 x)); x stays the numerator so it cannot overflow
 inline static svfloat32_t ggml_v_gelu_quick(svbool_t pg, svfloat32_t x) {
-    const svfloat32_t one = svdup_n_f32_x(pg, 1.0f);
+    const svfloat32_t one = svdup_n_f32(1.0f);
     const svfloat32_t exp_cx = ggml_v_expf(pg, svmul_n_f32_x(pg, x, GELU_QUICK_COEF));
     return svdiv_f32_x(pg, x, svadd_f32_x(pg, one, exp_cx));
+}
+
+// fork: 1/(1 + exp(-x))
+inline static svfloat32_t ggml_v_sigmoid(svbool_t pg, svfloat32_t x) {
+    const svfloat32_t e = ggml_v_expf(pg, svsubr_n_f32_x(pg, x, 0.0f));
+    return svdivr_n_f32_x(pg, svadd_n_f32_x(pg, e, 1.0f), 1.0f);
+}
+
+// fork: tanh(x) = q/(q + 2) with q = exp(2|x|) - 1, and x's sign; exp(b) - 1 on [-ln(2)/2, ln(2)/2] adapted from arm limited
+// optimized routine; the maximum error is 2.57 ulps (every float compared)
+inline static svfloat32_t ggml_v_tanhf(svbool_t pg, svfloat32_t x) {
+    // 1 from here on
+    const svfloat32_t a = svmin_n_f32_x(pg, svabs_f32_x(pg, x), 9.1f);
+    const svfloat32_t d = svadd_f32_x(pg, a, a);
+    const svfloat32_t r = svdup_n_f32(0x1.8p23f);
+    const svfloat32_t z = svmla_n_f32_x(pg, r, d, 0x1.715476p+0f);
+    const svfloat32_t n = svsub_f32_x(pg, z, r);
+    const svfloat32_t b = svmls_n_f32_x(pg, svmls_n_f32_x(pg, d, n, 0x1.62e4p-1f), n, 0x1.7f7d1cp-20f);
+    const svfloat32_t k = svreinterpret_f32_u32(svadd_u32_x(pg, svlsl_n_u32_x(pg, svreinterpret_u32_f32(z), 23),
+                                                            svreinterpret_u32_f32(svdup_n_f32(1.0f))));
+    svfloat32_t p = svmla_n_f32_x(pg, svdup_n_f32(0x1.12287cp-7f), b, 0x1.6b55a2p-10f);
+    p = svmad_n_f32_x(pg, p, b, 0x1.555736p-5f);
+    p = svmad_n_f32_x(pg, p, b, 0x1.5554aep-3f);
+    p = svmad_n_f32_x(pg, p, b, 0x1.fffffep-2f);
+    p = svmad_f32_x(pg, p, svmul_f32_x(pg, b, b), b);
+    const svfloat32_t q = svmad_f32_x(pg, p, k, svsub_n_f32_x(pg, k, 1.0f));
+    const svfloat32_t t = svdiv_f32_x(pg, q, svadd_n_f32_x(pg, q, 2.0f));
+    return svreinterpret_f32_u32(svorr_u32_x(pg, svreinterpret_u32_f32(t), svand_n_u32_x(pg, svreinterpret_u32_f32(x), 0x80000000u)));
 }
 
 #elif defined(__ARM_NEON) && defined(__aarch64__)
@@ -1219,6 +1249,34 @@ inline static float32x4_t ggml_v_gelu_quick(float32x4_t x) {
     const float32x4_t one = vdupq_n_f32(1.0f);
     const float32x4_t exp_cx = ggml_v_expf(vmulq_n_f32(x, GELU_QUICK_COEF));
     return vdivq_f32(x, vaddq_f32(one, exp_cx));
+}
+
+// fork: 1/(1 + exp(-x))
+inline static float32x4_t ggml_v_sigmoid(float32x4_t x) {
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    const float32x4_t e   = ggml_v_expf(vsubq_f32(vdupq_n_f32(0.0f), x));
+    return vdivq_f32(one, vaddq_f32(one, e));
+}
+
+// fork: tanh(x) = q/(q + 2) with q = exp(2|x|) - 1, and x's sign; exp(b) - 1 on [-ln(2)/2, ln(2)/2] adapted from arm limited
+// optimized routine; the maximum error is 2.57 ulps (every float compared)
+inline static float32x4_t ggml_v_tanhf(float32x4_t x) {
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    // 1 from here on
+    const float32x4_t a = vminq_f32(vabsq_f32(x), vdupq_n_f32(9.1f));
+    const float32x4_t d = vaddq_f32(a, a);
+    const float32x4_t r = vdupq_n_f32(0x1.8p23f);
+    const float32x4_t z = vfmaq_f32(r, d, vdupq_n_f32(0x1.715476p+0f));
+    const float32x4_t n = vsubq_f32(z, r);
+    const float32x4_t b = vfmsq_f32(vfmsq_f32(d, n, vdupq_n_f32(0x1.62e4p-1f)), n, vdupq_n_f32(0x1.7f7d1cp-20f));
+    const float32x4_t k = vreinterpretq_f32_u32(vaddq_u32(vshlq_n_u32(vreinterpretq_u32_f32(z), 23), vreinterpretq_u32_f32(one)));
+    float32x4_t p = vfmaq_f32(vdupq_n_f32(0x1.12287cp-7f), b, vdupq_n_f32(0x1.6b55a2p-10f));
+    p = vfmaq_f32(vdupq_n_f32(0x1.555736p-5f), p, b);
+    p = vfmaq_f32(vdupq_n_f32(0x1.5554aep-3f), p, b);
+    p = vfmaq_f32(vdupq_n_f32(0x1.fffffep-2f), p, b);
+    p = vfmaq_f32(b, p, vmulq_f32(b, b));
+    const float32x4_t q = vfmaq_f32(vsubq_f32(k, one), p, k);
+    return vbslq_f32(vdupq_n_u32(0x80000000u), x, vdivq_f32(q, vaddq_f32(q, vdupq_n_f32(2.0f))));
 }
 
 #elif defined(__AVX512F__) && defined(__AVX512DQ__)
@@ -1269,6 +1327,35 @@ inline static __m512 ggml_v_gelu_quick(__m512 x) {
     const __m512 one = _mm512_set1_ps(1);
     const __m512 exp_cx = ggml_v_expf(_mm512_mul_ps(x, _mm512_set1_ps(GELU_QUICK_COEF)));
     return _mm512_div_ps(x, _mm512_add_ps(one, exp_cx));
+}
+
+// fork: 1/(1 + exp(-x))
+inline static __m512 ggml_v_sigmoid(__m512 x) {
+    const __m512 one = _mm512_set1_ps(1);
+    const __m512 e   = ggml_v_expf(_mm512_sub_ps(_mm512_setzero_ps(), x));
+    return _mm512_div_ps(one, _mm512_add_ps(one, e));
+}
+
+// fork: tanh(x) = q/(q + 2) with q = exp(2|x|) - 1, and x's sign; exp(b) - 1 on [-ln(2)/2, ln(2)/2] adapted from arm limited
+// optimized routine; the maximum error is 2.57 ulps (every float compared)
+inline static __m512 ggml_v_tanhf(__m512 x) {
+    const __m512 one  = _mm512_set1_ps(1);
+    const __m512 sign = _mm512_set1_ps(-0.0f);
+    // 1 from here on (a NaN is the second operand's)
+    const __m512 a = _mm512_min_ps(_mm512_set1_ps(9.1f), _mm512_andnot_ps(sign, x));
+    const __m512 d = _mm512_add_ps(a, a);
+    const __m512 r = _mm512_set1_ps(0x1.8p23f);
+    const __m512 z = _mm512_fmadd_ps(d, _mm512_set1_ps(0x1.715476p+0f), r);
+    const __m512 n = _mm512_sub_ps(z, r);
+    const __m512 b = _mm512_fnmadd_ps(n, _mm512_set1_ps(0x1.7f7d1cp-20f), _mm512_fnmadd_ps(n, _mm512_set1_ps(0x1.62e4p-1f), d));
+    const __m512 k = _mm512_castsi512_ps(_mm512_add_epi32(_mm512_slli_epi32(_mm512_castps_si512(z), 23), _mm512_castps_si512(one)));
+    __m512 p = _mm512_fmadd_ps(_mm512_set1_ps(0x1.6b55a2p-10f), b, _mm512_set1_ps(0x1.12287cp-7f));
+    p = _mm512_fmadd_ps(p, b, _mm512_set1_ps(0x1.555736p-5f));
+    p = _mm512_fmadd_ps(p, b, _mm512_set1_ps(0x1.5554aep-3f));
+    p = _mm512_fmadd_ps(p, b, _mm512_set1_ps(0x1.fffffep-2f));
+    p = _mm512_fmadd_ps(p, _mm512_mul_ps(b, b), b);
+    const __m512 q = _mm512_fmadd_ps(p, k, _mm512_sub_ps(k, one));
+    return _mm512_or_ps(_mm512_div_ps(q, _mm512_add_ps(q, _mm512_set1_ps(2.0f))), _mm512_and_ps(sign, x));
 }
 
 #elif defined(__AVX2__) && defined(__FMA__)
@@ -1333,6 +1420,35 @@ inline static __m256 ggml_v_gelu_quick(__m256 x) {
     return _mm256_div_ps(x, _mm256_add_ps(one, exp_cx));
 }
 
+// fork: 1/(1 + exp(-x))
+inline static __m256 ggml_v_sigmoid(__m256 x) {
+    const __m256 one = _mm256_set1_ps(1);
+    const __m256 e   = ggml_v_expf(_mm256_sub_ps(_mm256_setzero_ps(), x));
+    return _mm256_div_ps(one, _mm256_add_ps(one, e));
+}
+
+// fork: tanh(x) = q/(q + 2) with q = exp(2|x|) - 1, and x's sign; exp(b) - 1 on [-ln(2)/2, ln(2)/2] adapted from arm limited
+// optimized routine; the maximum error is 2.57 ulps (every float compared)
+inline static __m256 ggml_v_tanhf(__m256 x) {
+    const __m256 one  = _mm256_set1_ps(1);
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    // 1 from here on (a NaN is the second operand's)
+    const __m256 a = _mm256_min_ps(_mm256_set1_ps(9.1f), _mm256_andnot_ps(sign, x));
+    const __m256 d = _mm256_add_ps(a, a);
+    const __m256 r = _mm256_set1_ps(0x1.8p23f);
+    const __m256 z = _mm256_fmadd_ps(d, _mm256_set1_ps(0x1.715476p+0f), r);
+    const __m256 n = _mm256_sub_ps(z, r);
+    const __m256 b = _mm256_fnmadd_ps(n, _mm256_set1_ps(0x1.7f7d1cp-20f), _mm256_fnmadd_ps(n, _mm256_set1_ps(0x1.62e4p-1f), d));
+    const __m256 k = _mm256_castsi256_ps(_mm256_add_epi32(_mm256_slli_epi32(_mm256_castps_si256(z), 23), _mm256_castps_si256(one)));
+    __m256 p = _mm256_fmadd_ps(_mm256_set1_ps(0x1.6b55a2p-10f), b, _mm256_set1_ps(0x1.12287cp-7f));
+    p = _mm256_fmadd_ps(p, b, _mm256_set1_ps(0x1.555736p-5f));
+    p = _mm256_fmadd_ps(p, b, _mm256_set1_ps(0x1.5554aep-3f));
+    p = _mm256_fmadd_ps(p, b, _mm256_set1_ps(0x1.fffffep-2f));
+    p = _mm256_fmadd_ps(p, _mm256_mul_ps(b, b), b);
+    const __m256 q = _mm256_fmadd_ps(p, k, _mm256_sub_ps(k, one));
+    return _mm256_or_ps(_mm256_div_ps(q, _mm256_add_ps(q, _mm256_set1_ps(2.0f))), _mm256_and_ps(sign, x));
+}
+
 #elif defined(__SSE2__) // __AVX2__ / __ARM_NEON
 
 #if defined(__FMA__)
@@ -1392,6 +1508,13 @@ inline static __m128 ggml_v_gelu_quick(__m128 x) {
     const __m128 one = _mm_set1_ps(1);
     const __m128 exp_cx = ggml_v_expf(_mm_mul_ps(x, _mm_set1_ps(GELU_QUICK_COEF)));
     return _mm_div_ps(x, _mm_add_ps(one, exp_cx));
+}
+
+// fork: 1/(1 + exp(-x))
+inline static __m128 ggml_v_sigmoid(__m128 x) {
+    const __m128 one = _mm_set1_ps(1);
+    const __m128 e   = ggml_v_expf(_mm_sub_ps(_mm_setzero_ps(), x));
+    return _mm_div_ps(one, _mm_add_ps(one, e));
 }
 
 #elif defined(__VXE__) || defined(__VXE2__)
@@ -1733,7 +1856,35 @@ inline static void ggml_vec_sum_bf16_ggf(const int n, float * s, const ggml_bf16
 inline static void ggml_vec_max_f32(const int n, float * s, const float * x) {
 #ifndef GGML_USE_ACCELERATE
     float max = -INFINITY;
-    for (int i = 0; i < n; ++i) {
+    int i = 0;
+    // fork: several maxima side by side. In the last loop each comparison waits for the one before it
+#if defined(__ARM_NEON) && defined(__aarch64__)
+    if (n >= 16) {
+        float32x4_t m0 = vld1q_f32(x), m1 = vld1q_f32(x + 4), m2 = vld1q_f32(x + 8), m3 = vld1q_f32(x + 12);
+        for (i = 16; i + 15 < n; i += 16) {
+            m0 = vmaxnmq_f32(m0, vld1q_f32(x + i));
+            m1 = vmaxnmq_f32(m1, vld1q_f32(x + i + 4));
+            m2 = vmaxnmq_f32(m2, vld1q_f32(x + i + 8));
+            m3 = vmaxnmq_f32(m3, vld1q_f32(x + i + 12));
+        }
+        max = vmaxnmvq_f32(vmaxnmq_f32(vmaxnmq_f32(m0, m1), vmaxnmq_f32(m2, m3)));
+    }
+#else
+    if (n >= 32) {
+        // (the compiler turns the inner loop into vectors)
+        float m[32];
+        memcpy(m, x, sizeof(m));
+        for (i = 32; i + 31 < n; i += 32) {
+            for (int k = 0; k < 32; ++k) {
+                m[k] = MAX(m[k], x[i + k]);
+            }
+        }
+        for (int k = 0; k < 32; ++k) {
+            max = MAX(max, m[k]);
+        }
+    }
+#endif
+    for (; i < n; ++i) {
         max = MAX(max, x[i]);
     }
     *s = max;

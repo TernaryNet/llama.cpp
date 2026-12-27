@@ -174,7 +174,12 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
 
     if (cpu_ctx->work_size < cplan.work_size) {
         delete[] cpu_ctx->work_data;
-        cpu_ctx->work_data = new uint8_t[cplan.work_size];
+        cpu_ctx->work_data = new (std::nothrow) uint8_t[cplan.work_size];
+        if (cpu_ctx->work_data == NULL) {
+            // fork: what the nodes need one by one
+            cplan = ggml_graph_plan_ext(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool, false);
+            cpu_ctx->work_data = new (std::nothrow) uint8_t[cplan.work_size];
+        }
         if (cpu_ctx->work_data == NULL) {
             cpu_ctx->work_size = 0;
             return GGML_STATUS_ALLOC_FAILED;

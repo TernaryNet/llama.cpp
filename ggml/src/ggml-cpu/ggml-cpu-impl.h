@@ -3,6 +3,7 @@
 // GGML CPU internal header
 
 #include "ggml.h"
+#include "ggml-cpu.h" // fork: struct ggml_cplan
 #include "ggml-impl.h"
 
 #include <stdlib.h> // load `stdlib.h` before other headers to work around MinGW bug: https://sourceforge.net/p/mingw-w64/bugs/192/
@@ -27,8 +28,14 @@ struct ggml_compute_params {
 
     // use reference implementation
     bool use_ref;
+
+    // fork: a MUL_MAT_ID leaves the rows of the slots it skips as they are, instead of zeroing them
+    bool keep_skipped;
 };
 
+// fork: ggml_graph_plan; without fused, the work buffer is not made larger for the steps that take several nodes
+// (ggml_cpu_extra_fused_size), which are then computed one by one
+struct ggml_cplan ggml_graph_plan_ext(const struct ggml_cgraph * cgraph, int n_threads, struct ggml_threadpool * threadpool, bool fused);
 
 #if defined(_MSC_VER) && !defined(__clang__)
 
@@ -53,7 +60,8 @@ struct ggml_compute_params {
 #endif
 
 // __SSE3__ and __SSSE3__ are not defined in MSVC, but SSE3/SSSE3 are present when AVX/AVX2/AVX512 are available
-#if defined(_MSC_VER) && (defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__))
+// fork: nor in a build for SSE4.2, where CMake defines GGML_SSE42
+#if defined(_MSC_VER) && (defined(__AVX__) || defined(__AVX2__) || defined(__AVX512F__) || defined(GGML_SSE42))
 #ifndef __SSE3__
 #define __SSE3__
 #endif
