@@ -22,7 +22,8 @@
     X(U27_1, u27_1, 66u, 4) \
     X(T3_2,  t3_2,  67u, 4) \
     X(U81_1, u81_1, 68u, 4) \
-    X(T3_1,  t3_1,  63u, 4)
+    X(T3_1,  t3_1,  63u, 4) \
+    X(U9_1,  u9_1,  65u, 2)
 
 // A byte b holds digits of base B: digit n is ((b B^n) % 256) B / 256. Four such bytes are decoded at once, the lanes 0..3 of
 // an int (four weights). x: (b B^n) % 256 of the lanes 0, 2 (x.x) and 1, 3 (x.y), 16 bits a lane.
@@ -158,6 +159,26 @@ struct block_t3_1
     uint sum[8] = FORK_ZERO_CHUNK; \
     t3_add_chunk(sum, BLK.w[1u + (C)], T3_1_HI(BLK, C), BLK.w[0] >> 16u, C); \
     fork_signed_chunk(sum, 1u, Q); }
+
+// U9_1, nine levels: code = 3a + b - 4, the trits a, b of two parts P
+#define QUANT_K_U9_1 128
+struct block_u9_1
+{
+    uint16_t w[27]; // half d; qha[2]; qsa[24]; qsb[24]; qhb[2]
+};
+#define U9_1_LO(BLK, P, C) FORK_U32(BLK, 12u * (P) + 2u + 2u * (C))
+#define U9_1_HI(BLK, P, C) uint(BLK.w[12u * (P) + 10u + (C)])
+#define U9_1_QH(BLK, P) uint(BLK.w[(P) == 0u ? 1u : 26u])
+#define U9_1_TRITS(BLK, P, J) \
+    t3_trits(U9_1_LO(BLK, P, (J) >> 3u), U9_1_HI(BLK, P, (J) >> 3u), U9_1_QH(BLK, P), (J) >> 3u, (J) & 7u)
+#define U9_1_CODES(BLK, J) fork_signed(3u * U9_1_TRITS(BLK, 0u, J) + U9_1_TRITS(BLK, 1u, J), 4u)
+#define U9_1_SCALE(BLK, J) unpackHalf2x16(uint(BLK.w[0])).x
+#define U9_1_UNPACK(BLK, C, Q) { \
+    uint sum[8] = FORK_ZERO_CHUNK; \
+    [[unroll]] for (uint part = 0; part < 2; ++part) { \
+        t3_add_chunk(sum, U9_1_LO(BLK, part, C), U9_1_HI(BLK, part, C), U9_1_QH(BLK, part), C); \
+    } \
+    fork_signed_chunk(sum, 4u, Q); }
 
 // ---- base 5: P5_1, five levels. Chunk c has the words a = w[2c], b = w[2c + 1] and the bits 12c .. 12c + 11 of the field H =
 // w[8], w[9]. The upper seven bits of a's bytes hold the ints 0, 1, 2 of the chunk, those of b's bytes the ints 3, 4, 5; the
