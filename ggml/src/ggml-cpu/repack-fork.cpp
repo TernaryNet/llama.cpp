@@ -21,7 +21,7 @@
 // P5_2 is P5_1 with two scales, of weights 0..63 and 64..127 (64 scale bytes, as T3_3's). P5_4 and T3_7 are repacked as
 // P5_2 and T3_3 (see t3_7_sub).
 // On Arm a P5_1, P5_2 or P5_4 of whole groups is stored as numbers of two digits instead, 5 bits each (V5 below), and a type of
-// one base-3 part as numbers of three digits (V3).
+// one base-3 part as numbers of three digits (V3), one of two parts as numbers of two (V9).
 // A U81_1 of whole groups is stored with whole codes instead, after its 32 scale bytes: as bytes on Arm (Q8 below), with 7 bits
 // on x86 (U7).
 // A group is 16 times the bytes of a row and every row keeps its scale and codes, so the tensor keeps its size and
@@ -199,8 +199,17 @@ static constexpr int V3            = 10;
 static constexpr int V3_CHUNK      = 112;
 static constexpr int V3_PART_BYTES = 4*V3_CHUNK;
 
+// V9 is a type of two base-3 parts on Arm: every 8 weights of a row's chunk that lie 4 apart, as four numbers N = 9 d + e of their codes
+// d, e (plus 4), 0 .. 80, of 7 bits. For each chunk c (V9_CHUNK bytes), with j = 4r + i for weights 32c + 4n + i of row r:
+//   3 x 64 bytes  byte j of the m-th: bits 0 .. 6 Nm (n = 2m, 2m + 1), bit 7 bit 4 + m of N3 (n = 6, 7)
+//   32 bytes      the lower four bits of N3 as nibbles: byte j holds that of j, and of j + 32 in its high half
+// A row's 128 weights take 56 bytes and the scale, two parts 52.
+static constexpr int V9            = 11;
+static constexpr int V9_CHUNK      = 224;
+static constexpr int V9_PART_BYTES = 4*V9_CHUNK;
+
 static constexpr size_t part_bytes(int nparts) {
-    return nparts == V3 ? V3_PART_BYTES : nparts == V5 ? V5_PART_BYTES : nparts == U7 ? U7_PART_BYTES : nparts == P5 ? P5_PART_BYTES : nparts == U5 || nparts == Q5 ? U5_PART_BYTES : nparts == Q8 ? Q8_PART_BYTES : nparts*PART_BYTES;
+    return nparts == V9 ? V9_PART_BYTES : nparts == V3 ? V3_PART_BYTES : nparts == V5 ? V5_PART_BYTES : nparts == U7 ? U7_PART_BYTES : nparts == P5 ? P5_PART_BYTES : nparts == U5 || nparts == Q5 ? U5_PART_BYTES : nparts == Q8 ? Q8_PART_BYTES : nparts*PART_BYTES;
 }
 
 // bytes after a sub-block's parts that keep the plain stride: U81_1's two pad bytes a row (108 bytes a block)
@@ -210,7 +219,7 @@ static constexpr size_t pad_bytes(int nparts) {
 
 // code = digit sum - offset: T3 -1..1, U9 -4..4, U27 -13..13, U81 -40..40, P5 -2..2
 static constexpr int code_offset(int nparts) {
-    return nparts == P5 || nparts == V5 ? 2 : nparts == 1 || nparts == V3 ? 1 : nparts == 2 ? 4 : nparts == 3 || nparts == U5 ? 13 : nparts == Q5 ? 16 : nparts == Q8 ? Q8_OFFSET : 40;
+    return nparts == P5 || nparts == V5 ? 2 : nparts == 1 || nparts == V3 ? 1 : nparts == 2 || nparts == V9 ? 4 : nparts == 3 || nparts == U5 ? 13 : nparts == Q5 ? 16 : nparts == Q8 ? Q8_OFFSET : 40;
 }
 
 // the multiplier of base-3 part p of an NPARTS-part code: 3^(NPARTS - 1 - p) (part a is the most significant)
@@ -260,7 +269,7 @@ static_assert(32*40*128 < (1 << 22), "a chunk's sum of codes fits under the bias
 // p5_4_numbers
 template <int NPARTS, bool NUMBERS = false>
 static void act_row(const float * x, act_chunk * a, int64_t K) {
-    constexpr bool natural = NPARTS == P5 || NPARTS == V5 || NPARTS == V3 || NPARTS == U5 || NPARTS == U7 || NPARTS == Q5 || NPARTS == Q8;
+    constexpr bool natural = NPARTS == P5 || NPARTS == V5 || NPARTS == V3 || NPARTS == V9 || NPARTS == U5 || NPARTS == U7 || NPARTS == Q5 || NPARTS == Q8;
 #if defined(GGML_FORK_REPACK_512) || defined(GGML_FORK_REPACK_AVX2)
     const __m256i order = _mm256_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
                                            0, 1, 2, 3, 4, 8, 5, 9, 6, 10, 7, 11, 12, 13, 14, 15);
@@ -671,20 +680,44 @@ static void repack_u5_sub(ggml_type type, const uint8_t * row0, size_t rsz, int6
 }
 
 #if defined(GGML_FORK_REPACK_NEON)
-// sub-block s of 16 rows of a type of one base-3 part into the V3 sub-block at sb
-static void repack_v3_sub(const type_desc & td, const uint8_t * row0, size_t rsz, int64_t s, uint8_t * sb) {
+// where sub-block s of 16 rows of a base-3 type is, and its scales into the sub-block at sb; returns their bytes
+static size_t repack_scales(const type_desc & td, const uint8_t * row0, size_t rsz, int64_t s, uint8_t * sb, sub_room room[ROWS], sub_src rows[ROWS]) {
     const size_t sc = scale_bytes(td.scale)/ROWS;  // a row's, in two bytes a scale, or the one byte of SC_GRID
-    sub_room room[ROWS];
-    sub_src  rows[ROWS];
     for (int r = 0; r < ROWS; r++) {
         get_sub_of(td.type, row0 + r*rsz, s, room[r], rows[r]);
         for (size_t i = 0; i < sc; i++) {
             sb[(i/2*ROWS + r)*(sc < 2 ? 1 : 2) + i % 2] = rows[r].scale[i];
         }
     }
-    memset(sb + sc*ROWS, 0, V3_PART_BYTES);
-    for (int c = 0; c < 4; c++) {
-        uint8_t * cd = sb + sc*ROWS + V3_CHUNK*c;
+    return sc*ROWS;
+}
+
+// sub-block s of 16 rows of a type of two base-3 parts into the V9 sub-block at sb
+static void repack_v9_sub(const type_desc & td, const uint8_t * row0, size_t rsz, int64_t s, uint8_t * sb) {
+    sub_room room[ROWS];
+    sub_src  rows[ROWS];
+    uint8_t * cd = sb + repack_scales(td, row0, rsz, s, sb, room, rows);
+    memset(cd, 0, V9_PART_BYTES);
+    for (int c = 0; c < 4; c++, cd += V9_CHUNK) {
+        u5_codes d;
+        base3_codes<2>(rows, c, d);
+        for (int j = 0; j < 4*ROWS; j++) {
+            const int n3 = 9*d[6][j] + d[7][j];
+            for (int m = 0; m < 3; m++) {
+                cd[64*m + j] = (uint8_t) ((9*d[2*m][j] + d[2*m + 1][j]) | (n3 >> (4 + m) & 1) << 7);
+            }
+            cd[192 + j % 32] = (uint8_t) (cd[192 + j % 32] | (n3 & 15) << (j < 32 ? 0 : 4));
+        }
+    }
+}
+
+// sub-block s of 16 rows of a type of one base-3 part into the V3 sub-block at sb
+static void repack_v3_sub(const type_desc & td, const uint8_t * row0, size_t rsz, int64_t s, uint8_t * sb) {
+    sub_room room[ROWS];
+    sub_src  rows[ROWS];
+    uint8_t * cd = sb + repack_scales(td, row0, rsz, s, sb, room, rows);
+    memset(cd, 0, V3_PART_BYTES);
+    for (int c = 0; c < 4; c++, cd += V3_CHUNK) {
         u5_codes d;
         base3_codes<1>(rows, c, d);
         for (int j = 0; j < 4*ROWS; j++) {
@@ -867,6 +900,10 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
                 }
                 if (td.nparts == V3) {
                     repack_v3_sub(td, tmp.data(), rsz, s, sb);
+                    continue;
+                }
+                if (td.nparts == V9) {
+                    repack_v9_sub(td, tmp.data(), rsz, s, sb);
                     continue;
                 }
 #endif
@@ -1910,7 +1947,7 @@ template <int NPARTS, size_t SB_BYTES, bool COLUMN = false, bool PLAIN = false>
 struct ask_lines {
     static constexpr bool PLAIN_ROWS = PLAIN;
     static constexpr bool ON = PLAIN ? FORK_NEON_ASK_ROWS != 0 :
-        AHEAD > 0 && (NPARTS == U5 || NPARTS == Q5 || NPARTS == V5 || NPARTS == V3 || NPARTS == 1);
+        AHEAD > 0 && (NPARTS == U5 || NPARTS == Q5 || NPARTS == V5 || NPARTS == V3 || NPARTS == V9 || NPARTS == 1);
     static constexpr int  N  = (SB_BYTES + 63)/64, K = N/4;
     const uint8_t * p;  // where the sub-block is that comes so much later; not known: the one at hand
     const bool one;     // one group after the other
@@ -1957,10 +1994,10 @@ struct ask_nothing {
 // then stays one multiply. Knowing a 3 or a 5, the compiler writes a shift and an add: two operations for one, in
 // kernels that the count of their vector operations bounds on Neoverse N2 and V3 (2 a cycle; a shift by a constant
 // measured one a cycle on the N2).
-enum mul_row { MUL_3, MUL_5, MUL_9, MUL_25, MUL_27 };
+enum mul_row { MUL_3, MUL_5, MUL_9, MUL_25, MUL_27, MUL_57 };
 #define FORK_ROW_16(v) { v, v, v, v, v, v, v, v, v, v, v, v, v, v, v, v }
-alignas(16) static const uint8_t k_mul_u8[5][16] = {
-    FORK_ROW_16(3), FORK_ROW_16(5), FORK_ROW_16(9), FORK_ROW_16(25), FORK_ROW_16(27),
+alignas(16) static const uint8_t k_mul_u8[6][16] = {
+    FORK_ROW_16(3), FORK_ROW_16(5), FORK_ROW_16(9), FORK_ROW_16(25), FORK_ROW_16(27), FORK_ROW_16(57),
 };
 alignas(16) static const int32_t k_five_s32[4] = { 5, 5, 5, 5 };
 template <mul_row M>
@@ -1996,13 +2033,13 @@ static inline uint8x16_t mul_high(uint8x16_t x, uint8x16_t m) {
 // 21.1 and Apple clang likewise), and the one-column 5-bit chunk had 164 (GCC 15.2) and 137 (clang) operations for
 // the 110 of GCC 13.3: one token of U27_1 is 1.39 to 1.44 times faster with GCC 15.2 on Neoverse N2 with the loads,
 // 1.09 to 1.11 times with clang 21.1, 1.19 to 1.29 times with Apple clang on M1.
-alignas(16) static const uint8_t k_byte_mask[12][16] = {
+alignas(16) static const uint8_t k_byte_mask[13][16] = {
     FORK_ROW_16(0x01), FORK_ROW_16(0x02), FORK_ROW_16(0x04), FORK_ROW_16(0x08), FORK_ROW_16(0x10), FORK_ROW_16(0x20),
     FORK_ROW_16(0x40), FORK_ROW_16(0x80), FORK_ROW_16(0x0F), FORK_ROW_16(0xFF), FORK_ROW_16(0xFE),
-    FORK_ROW_16(0x1F),
+    FORK_ROW_16(0x1F), FORK_ROW_16(0x7F),
 };
 #undef FORK_ROW_16
-static constexpr int MASK_LOW = 8, MASK_ONES = 9, MASK_FE = 10, MASK_LOW5 = 11;
+static constexpr int MASK_LOW = 8, MASK_ONES = 9, MASK_FE = 10, MASK_LOW5 = 11, MASK_LOW7 = 12;
 static inline uint8x16_t byte_mask(int b) {
     return vld1q_u8(own_load(k_byte_mask[b]));
 }
@@ -2922,6 +2959,38 @@ FORK_TILE_FN void decode_sub_v3_neon(const uint8_t * sb, CODES & W, const ASK & 
     }
 }
 
+// The four numbers of row quad K of the V9 chunk at cd, seven or eight operations, and their codes: d = 57 N >> 9, e = N - 9 d.
+template <int K>
+static inline void v9_numbers(const uint8_t * cd, uint8x16_t low7, uint8x16_t n[4]) {
+    const uint8x16_t p = vld1q_u8(cd + 16*K), q = vld1q_u8(cd + 64 + 16*K), r = vld1q_u8(cd + 128 + 16*K), h = vld1q_u8(cd + 192 + 16*(K & 1));
+    n[0] = vandq_u8(p, low7);
+    n[1] = vandq_u8(q, low7);
+    n[2] = vandq_u8(r, low7);
+    n[3] = vsriq_n_u8(vshrq_n_u8(vsriq_n_u8(r, vsriq_n_u8(q, p, 1), 1), 1), K < 2 ? vshlq_n_u8(h, 4) : h, 4);
+}
+template <int SCALE, typename CODES, typename ASK>
+FORK_TILE_FN void decode_sub_v9_neon(const uint8_t * sb, CODES & W, const ASK & ask) {
+    const uint8x16_t low7 = byte_mask(MASK_LOW7), nine = mul_u8<MUL_9>(), m57 = mul_u8<MUL_57>();
+    for (int c = 0; c < 4; c++) {
+        ask(c);
+        chunk_begin(W, c);
+        const uint8_t * cd = sb + scale_bytes(SCALE) + V9_CHUNK*c;
+        unrolled<4>([&](auto quad) FORK_INLINE {
+            constexpr int k = decltype(quad)::value;
+            quads_begin<k, 1>(W, c);
+            uint8x16_t n[4];
+            v9_numbers<k>(cd, low7, n);
+            unrolled<4>([&](auto pair) FORK_INLINE {
+                constexpr int i = decltype(pair)::value;
+                const uint8x16_t d = vshrq_n_u8(mul_high(n[i], m57), 1);
+                put_levels<i>(W, c, k, d, vmlsq_u8(n[i], d, nine));
+            });
+            quads_end<k, 1>(W, c);
+        });
+        chunk_end(W, c);
+    }
+}
+
 // U5: row quad k of code vector q of chunk c = the low (k < 2) or high nibbles of bytes 16 (k % 2) .. of its nibble array, with
 // bit 4 from bit q of bit-4 bytes 16k .. 16k+15: a test of that bit gives all ones or zero, and a bit select takes
 // its bit 4 and the nibble's other bits (three operations with the nibble's)
@@ -3200,6 +3269,8 @@ FORK_TILE_FN void decode_sub(const uint8_t * sb, CODES & W, const ASK & ask) {
         decode_sub_v5_neon<SCALE>(sb, W, ask);
     } else if constexpr (NPARTS == V3) {
         decode_sub_v3_neon<SCALE>(sb, W, ask);
+    } else if constexpr (NPARTS == V9) {
+        decode_sub_v9_neon<SCALE>(sb, W, ask);
     } else if constexpr (NPARTS == U5 || NPARTS == Q5) {
         decode_sub_u5s_neon<SCALE>(sb, W, ask);
     } else {
@@ -3519,6 +3590,8 @@ static void panel_sme(const uint8_t * grp, int64_t nsub, float * P) {
             decode_sub_v5_neon<SCALE>(sb, W, ask_nothing<>());
         } else if constexpr (NPARTS == V3) {
             decode_sub_v3_neon<SCALE>(sb, W, ask_nothing<>());
+        } else if constexpr (NPARTS == V9) {
+            decode_sub_v9_neon<SCALE>(sb, W, ask_nothing<>());
         } else if constexpr (NPARTS == U5) {
             decode_sub_u5_neon<SCALE>(sb, W);
         } else if constexpr (NPARTS == Q8) {
@@ -5547,16 +5620,47 @@ static void pack_v5(const uint8_t * row0, size_t rsz, int64_t nsub, uint8_t * gr
         }
     }
 }
+// levels 5 and 6 of a row, weights 20 .. 27, in order (quad_codes has them as 20, 24, 21, 25 and 22, 26, 23, 27)
+static const uint8_t k_order[2][16] = {
+    { 0, 2, 16, 18, 4, 6, 20, 22, 8, 10, 24, 26, 12, 14, 28, 30 }, { 1, 3, 17, 19, 5, 7, 21, 23, 9, 11, 25, 27, 13, 15, 29, 31 },
+};
+// nsub sub-blocks of 16 rows of a type of two base-3 parts into a V9 group, by way of a copy of the rows and its codes: what
+// repack_v9_sub writes
+template <ggml_type TYPE, int SCALE>
+static void pack_v9(const uint8_t * row0, size_t rsz, int64_t nsub, uint8_t * grp) {
+    using plain = plain_rows<TYPE>;
+    constexpr size_t SC = scale_bytes(SCALE), COPY = SC + 2*PART_BYTES;
+    const uint8x16_t o5 = vld1q_u8(k_order[0]), o6 = vld1q_u8(k_order[1]), m9 = mul_u8<MUL_9>();
+    alignas(64) uint8_t copy[plain::SUBS*COPY + 1];
+    for (int64_t s = 0; s < nsub; s++, grp += SC + V9_PART_BYTES) {
+        const int64_t i = s % plain::SUBS;
+        if (i == 0) {
+            plain::pack(row0 + s/plain::SUBS*plain::BYTES, rsz, copy);
+        }
+        quad_codes W;
+        decode_sub_neon<2, SCALE>(copy + i*COPY, W, ask_nothing<true>());
+        memcpy(grp, copy + i*COPY, SC);
+        for (int c = 0; c < 4; c++) {
+            uint8_t * cd = grp + SC + V9_CHUNK*c;
+            uint8x16_t n3[4];
+            for (int k = 0; k < 4; k++) {
+                const uint8x16x2_t l56 = { { W[c][2][k][1], W[c][3][k][0] } };
+                n3[k] = vmlaq_u8(W[c][3][k][1], vqtbl2q_u8(l56, o6), m9);
+                vst1q_u8(cd + 16*k,       vsliq_n_u8(vmlaq_u8(W[c][0][k][1],       W[c][0][k][0], m9), vshrq_n_u8(n3[k], 4), 7));
+                vst1q_u8(cd + 64 + 16*k,  vsliq_n_u8(vmlaq_u8(W[c][1][k][1],       W[c][1][k][0], m9), vshrq_n_u8(n3[k], 5), 7));
+                vst1q_u8(cd + 128 + 16*k, vsliq_n_u8(vmlaq_u8(vqtbl2q_u8(l56, o5), W[c][2][k][0], m9), vshrq_n_u8(n3[k], 6), 7));
+            }
+            vst1q_u8(cd + 192, vsliq_n_u8(n3[0], n3[2], 4));
+            vst1q_u8(cd + 208, vsliq_n_u8(n3[1], n3[3], 4));
+        }
+    }
+}
 // nsub sub-blocks of 16 rows of a type of one base-3 part into a V3 group, by way of a copy of the rows and its codes: what
 // repack_v3_sub writes
 template <ggml_type TYPE, int SCALE>
 static void pack_v3(const uint8_t * row0, size_t rsz, int64_t nsub, uint8_t * grp) {
     using plain = plain_rows<TYPE>;
     constexpr size_t SC = scale_bytes(SCALE), COPY = SC + PART_BYTES;
-    // levels 5 and 6 of a row, weights 20 .. 27, in order (quad_codes has them as 20, 24, 21, 25 and 22, 26, 23, 27)
-    static const uint8_t k_order[2][16] = {
-        { 0, 2, 16, 18, 4, 6, 20, 22, 8, 10, 24, 26, 12, 14, 28, 30 }, { 1, 3, 17, 19, 5, 7, 21, 23, 9, 11, 25, 27, 13, 15, 29, 31 },
-    };
     const uint8x16_t o5 = vld1q_u8(k_order[0]), o6 = vld1q_u8(k_order[1]), m3 = mul_u8<MUL_3>(), m9 = mul_u8<MUL_9>();
     alignas(64) uint8_t copy[plain::SUBS*COPY + 1];
     for (int64_t s = 0; s < nsub; s++, grp += SC + V3_PART_BYTES) {
@@ -5634,6 +5738,14 @@ static bool pack_group(const type_desc & td, const uint8_t * row0, size_t rsz, i
             pack_v5<GGML_TYPE_P5_4>(row0, rsz, nsub, grp);
         }
         return td.type != GGML_TYPE_P5_2;
+    }
+    if (td.nparts == V9) {
+        if (td.type == GGML_TYPE_U9_1) {
+            pack_v9<GGML_TYPE_U9_1, SC_F16>(row0, rsz, nsub, grp);
+        } else {
+            pack_v9<GGML_TYPE_U9_2, SC_GRID>(row0, rsz, nsub, grp);
+        }
+        return true;
     }
     if (td.nparts == V3) {
         switch (td.type) {
@@ -7419,8 +7531,9 @@ static int one_part_scale(ggml_type type) {
 
 // the bytes of 128 weights of a row whose repack makes it longer: a U27_1 in U27_2's groups (instead of 80), a U81_1 with whole codes
 // (instead of 108), a P5_4 and a T3_7 as P5_2 and T3_3 (instead of 41.6 and 29.6), on Arm the five-level types in pairs (42 instead of
-// 40 for P5_1, 44 for P5_2 and P5_4) and the types of one base-3 part in numbers of three digits (2 more: 30 for T3_1, 29 for T3_2 and
-// T3_4, 32 for T3_3 and T3_7), a Q5_0 and a Q8_0 whose rows are filled up. 0: the other types
+// 40 for P5_1, 44 for P5_2 and P5_4), the types of one base-3 part in numbers of three digits (2 more: 30 for T3_1, 29 for T3_2 and
+// T3_4, 32 for T3_3 and T3_7) and those of two in numbers of two (4 more: 58 for U9_1, 57 for U9_2), a Q5_0 and a Q8_0 whose rows are
+// filled up. 0: the other types
 static size_t grown_bytes(ggml_type type) {
     if (type == GGML_TYPE_U81_1) {
         return (scale_bytes(SC_F16) + part_bytes(U81_FORM))/ROWS;
@@ -7428,6 +7541,9 @@ static size_t grown_bytes(ggml_type type) {
 #if defined(GGML_FORK_REPACK_NEON)
     if (type == GGML_TYPE_P5_1 || type == GGML_TYPE_P5_2 || type == GGML_TYPE_P5_4) {
         return (scale_bytes(type == GGML_TYPE_P5_1 ? SC_F16 : SC_F16X2) + V5_PART_BYTES)/ROWS;
+    }
+    if (type == GGML_TYPE_U9_1 || type == GGML_TYPE_U9_2) {
+        return (scale_bytes(type == GGML_TYPE_U9_1 ? SC_F16 : SC_GRID) + V9_PART_BYTES)/ROWS;
     }
     if (one_part_scale(type) >= 0) {
         return (scale_bytes(one_part_scale(type)) + V3_PART_BYTES)/ROWS;
@@ -7593,6 +7709,9 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
     static const tensor_traits<V3, SC_F16X2> t3_3_v3(GGML_TYPE_T3_3);
     static const tensor_traits<V3, SC_GRID>  t3_4_v3(GGML_TYPE_T3_4);
     static const tensor_traits<V3, SC_F16X2> t3_7_v3(GGML_TYPE_T3_7);
+    // two parts as numbers of two digits of nine: two thirds as well
+    static const tensor_traits<V9, SC_F16>   u9_1_v9(GGML_TYPE_U9_1);
+    static const tensor_traits<V9, SC_GRID>  u9_2_v9(GGML_TYPE_U9_2);
 #endif
     static const tensor_traits<Q5, SC_F16X4> q5_0(GGML_TYPE_Q5_0);
 #if defined(FORK_REPACK_Q8_0)
@@ -7643,6 +7762,8 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
             case GGML_TYPE_T3_3: return &t3_3_v3;
             case GGML_TYPE_T3_4: return &t3_4_v3;
             case GGML_TYPE_T3_7: return &t3_7_v3;
+            case GGML_TYPE_U9_1: return &u9_1_v9;
+            case GGML_TYPE_U9_2: return &u9_2_v9;
             default:             break;
         }
     }
