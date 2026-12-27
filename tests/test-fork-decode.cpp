@@ -39,6 +39,7 @@ static const fork_type fork_types[] = {
     { GGML_TYPE_U81_1, { 0 }    },
     { GGML_TYPE_T3_3,  { 0, 2 } },
     { GGML_TYPE_U27_2, { 80 }   },
+    { GGML_TYPE_T3_4,  {}, 4e-6f },
 };
 
 static const int64_t N_ROWS        = 512;

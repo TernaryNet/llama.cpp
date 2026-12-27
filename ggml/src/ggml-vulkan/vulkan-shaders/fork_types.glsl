@@ -23,7 +23,8 @@
     X(T3_2,  t3_2,  67u, 4) \
     X(U81_1, u81_1, 68u, 4) \
     X(T3_1,  t3_1,  63u, 4) \
-    X(U9_1,  u9_1,  65u, 2)
+    X(U9_1,  u9_1,  65u, 2) \
+    X(T3_4,  t3_4,  72u, 2)
 
 // A byte b holds digits of base B: digit n is ((b B^n) % 256) B / 256. Four such bytes are decoded at once, the lanes 0..3 of
 // an int (four weights). x: (b B^n) % 256 of the lanes 0, 2 (x.x) and 1, 3 (x.y), 16 bits a lane.
@@ -179,6 +180,24 @@ struct block_u9_1
         t3_add_chunk(sum, U9_1_LO(BLK, part, C), U9_1_HI(BLK, part, C), U9_1_QH(BLK, part), C); \
     } \
     fork_signed_chunk(sum, 4u, Q); }
+
+// T3_4, three levels: two sub-blocks S of 128 weights, each with a part and the scale D[k[S]], as T3_2
+#define QUANT_K_T3_4 256
+struct block_t3_4
+{
+    uint16_t w[27]; // k[2]; qh[2][2]; qs[2][24]
+};
+#define T3_4_LO(BLK, S, C) FORK_U32(BLK, 12u * (S) + 3u + 2u * (C))
+#define T3_4_HI(BLK, S, C) uint(BLK.w[12u * (S) + 11u + (C)])
+#define T3_4_QH(BLK, S) uint(BLK.w[1u + (S)])
+#define T3_4_CODES(BLK, J) \
+    fork_signed(t3_trits(T3_4_LO(BLK, (J) >> 5u, ((J) >> 3u) & 3u), T3_4_HI(BLK, (J) >> 5u, ((J) >> 3u) & 3u), \
+                         T3_4_QH(BLK, (J) >> 5u), ((J) >> 3u) & 3u, (J) & 7u), 1u)
+#define T3_4_SCALE(BLK, J) t3_2_scale((uint(BLK.w[0]) >> (8u * ((J) >> 5u))) & 0xFFu)
+#define T3_4_UNPACK(BLK, C, Q) { \
+    uint sum[8] = FORK_ZERO_CHUNK; \
+    t3_add_chunk(sum, T3_4_LO(BLK, (C) >> 2u, (C) & 3u), T3_4_HI(BLK, (C) >> 2u, (C) & 3u), T3_4_QH(BLK, (C) >> 2u), (C) & 3u); \
+    fork_signed_chunk(sum, 1u, Q); }
 
 // ---- base 5: P5_1, five levels. Chunk c has the words a = w[2c], b = w[2c + 1] and the bits 12c .. 12c + 11 of the field H =
 // w[8], w[9]. The upper seven bits of a's bytes hold the ints 0, 1, 2 of the chunk, those of b's bytes the ints 3, 4, 5; the
