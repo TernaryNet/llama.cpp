@@ -563,7 +563,8 @@ static void add_short_conv_snapshot_cases(std::vector<fuse_case> & cases) {
                     ggml_tensor * past = ggml_view_3d(ctx, hist, n_cols, C, n_seqs, hist->nb[1], hist->nb[2], 1024*hist->nb[1]);
                     ggml_tensor * out  = ggml_short_conv(ctx, past, x, w, nullptr, nullptr, 1.0f/sqrtf(n_conv + 1));
 
-                    ggml_tensor * xc   = view || !fused ? ggml_cont(ctx, x) : x;
+                    // a copy of strided rows, as the model makes it: the one row of one token is taken as it is, whatever its stride
+                    ggml_tensor * xc   = !fused || !ggml_is_contiguous(x) ? ggml_cont(ctx, x) : x;
                     ggml_tensor * join = ggml_concat(ctx, fused ? past : ggml_cont(ctx, past),
                             ggml_transpose(ctx, ggml_reshape_3d(ctx, xc, C, n_t, n_seqs)), 0);
                     ggml_tensor * windows = ggml_view_4d(ctx, join, n_cols, Kw, C, n_seqs, sizeof(float), join->nb[1], join->nb[2],

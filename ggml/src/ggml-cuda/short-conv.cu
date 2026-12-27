@@ -332,9 +332,11 @@ bool ggml_cuda_short_conv_snapshots_match(const ggml_tensor * dst, const ggml_te
     const int64_t n_seqs = past->ne[2];
     const int64_t nst    = x->ne[1] / n_seqs;
 
-    // xc holds x's values contiguously: x itself, or its contiguous copy
+    // xc holds x's values contiguously: x itself, or its contiguous copy. The one row of one token can be a view of a row of a
+    // stacked product, whose row stride says nothing
+    const bool one_row = x->ne[1] == 1;
     if (xc->type != GGML_TYPE_F32 || xc->ne[0] != C || xc->ne[1] != x->ne[1] || xc->ne[2] != 1 || xc->ne[3] != 1 ||
-            xc->nb[0] != sizeof(float) || xc->nb[1] != (size_t) C*sizeof(float) || xc->data == nullptr) {
+            xc->nb[0] != sizeof(float) || (!one_row && xc->nb[1] != (size_t) C*sizeof(float)) || xc->data == nullptr) {
         return false;
     }
     if (xc != x && (xc->op != GGML_OP_CONT || xc->src[0] != x || (xc->flags & GGML_TENSOR_FLAG_OUTPUT))) {
@@ -344,7 +346,7 @@ bool ggml_cuda_short_conv_snapshots_match(const ggml_tensor * dst, const ggml_te
     const ggml_tensor * xt = concat->src[1];
     if (concat->src[0] != past || xt == nullptr || xt->type != GGML_TYPE_F32 || xt->data == nullptr || xt->data != xc->data ||
             xt->ne[0] != nst || xt->ne[1] != C || xt->ne[2] != n_seqs || xt->ne[3] != 1 ||
-            xt->nb[0] != xc->nb[1] || xt->nb[1] != sizeof(float) || xt->nb[2] != (size_t) nst*xc->nb[1]) {
+            xt->nb[1] != sizeof(float) || (!one_row && (xt->nb[0] != xc->nb[1] || xt->nb[2] != (size_t) nst*xc->nb[1]))) {
         return false;
     }
     if (concat->ne[0] != n_conv - 1 + nst || concat->ne[1] != C || concat->ne[2] != n_seqs || concat->ne[3] != 1 ||
