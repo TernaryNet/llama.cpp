@@ -412,6 +412,42 @@ private:
 
     sched_params sched_params_cur;
 
+    // A graph can only be reused while the scheduler still holds its allocation, and one scheduler holds one graph. A context
+    // that alternates between kinds of graph rebuilds and reallocates one at every change: a draft context at every draft step
+    // (the injection of the target features, embd input, then the draft block, token input), and a target context after every
+    // prompt (the one-token step) and at every size of a verify batch. The graph of Inkling 2 has thousands of nodes, so for it
+    // and for its draft (sched_kinds) each kind gets its own scheduler and graph results: sched, gf_res_prev and
+    // gf_res_prev_active belong to kind sched_kind, sched_slots[k] holds those of kind k while another kind is active.
+    // Kinds: 0 everything else (the reserved scheduler); 1 the embd input of a draft context; 1 + n a decoder token batch of
+    // n = 1..8 tokens whose recurrent state continues, 9 + n the same batch when it zero-initialises recurrent state (the first
+    // step of a sequence is another graph than the steps after it); 17 + n the embd input of a draft context of n = 1..8 rows
+    // (kind 1: more rows). LLAMA_SCHED_SLOTS=0: one scheduler
+    struct sched_slot {
+        ggml_backend_sched_ptr              sched;
+        std::array<llm_graph_result_ptr, 2> gf_res_prev;
+        llm_graph_result *                  gf_res_prev_active = nullptr;
+    };
+
+    static constexpr int SCHED_KIND_SMALL_MAX = 8;
+
+    bool                                               sched_kinds = false;
+    int                                                sched_kind  = 0;
+    std::array<sched_slot, 2 + 3*SCHED_KIND_SMALL_MAX> sched_slots;
+
+    // the kind of the graph of `ubatch`
+    int sched_kind_of(const llama_ubatch & ubatch, llm_graph_type gtype, const llama_memory_context_i * mctx) const;
+
+    // make the scheduler and graph results of graph kind `kind` active, created on first use; true if it was created
+    bool sched_select(int kind);
+
+    // reserve the active scheduler with the graph of `ubatch` with every token an output: a scheduler of a graph kind
+    // is created at its first ubatch and is not reserved by sched_reserve, so without this its first allocation is sized
+    // by that ubatch, and a later ubatch of the same graph with more outputs (the same nodes, larger) reallocates
+    void sched_reserve_kind(const llama_ubatch & ubatch, llm_graph_type gtype, const llama_memory_context_i * mctx);
+
+    // make kind 0 active and free the other schedulers, before the scheduler is reserved or reset
+    void sched_slots_free();
+
     bool sched_need_reserve = true;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
@@ -462,6 +498,14 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // With sched_kinds: the graph result whose graph the backend samplers were last built into, or nullptr. A backend sampler
+    // may keep the input tensors of the graph it was last applied to (the uniform draws of the dist sampler, the token ids of
+    // the penalties) and set those at every step, and every graph build applies all samplers anew. So a graph with such a
+    // sampler can be reused only while it is this one: reused after another graph was built, it would read inputs that are no
+    // longer set (the same draw at every step). A sampler without inputs, the top-k of a draft context, has no such rule. With
+    // one scheduler the last built graph is the only one that can be reused
+    llm_graph_result * gf_res_samplers = nullptr;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
