@@ -118,9 +118,6 @@
 #define N_R0_P5_1 4
 #define N_SG_P5_1 2
 
-#define N_R0_U9_1 4
-#define N_SG_U9_1 2
-
 #define N_R0_T3_1 4
 #define N_SG_T3_1 2
 
