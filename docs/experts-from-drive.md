@@ -30,7 +30,27 @@ answers from the newer kernels for weights that are not packed, without any of t
   containers. Use both, do not write them again.
 - Upstream's `--lazy-mode`: rows of one large table, read through the mapping. It does not cover experts: no packing, no order of last
   use, and the reads are page faults.
-- A draft of steps 1 and 2 below exists outside this repository. Ask for it before writing them anew.
+- Branch `experts-drive-draft`: this page and a draft of steps 1 and 2 below, on `all-models` before the merge with upstream. Start
+  there. What is tested and what is not stands under "State of the draft".
+
+## State of the draft
+
+| Part | Files | State |
+|---|---|---|
+| The memory of the experts | `ggml/src/ggml-cpu/expert-memory.*`, `repack-fork.cpp`, `ggml-cpu.h` | `test-cpu-experts` passes on x86 with AVX-512, AVX2 and SSE4.2 and on emulated Arm; no report from the thread and address sanitizers |
+| The loader | `src/llama-experts.*`, `llama-model-loader.*`, `llama-model.cpp`, option `--experts-ram` | compiles with GCC on Linux; its reads from several threads and its decision about the memory were checked by themselves. No model has been loaded with it yet: this is the first thing to do |
+
+Known gaps of the loader: `llama-bench` has no option for it yet, so there the default (-1) decides; the reserve for the context, the
+compute buffers and other programs is a guess (2 GiB, or a sixteenth of the free memory if that is more); with a graphics card a long prompt is
+computed by the processor when the experts stay in the file; nobody has compiled it on Windows or macOS.
+
+After the merge with upstream the draft gets its new base. These parts of upstream should replace ours or work with it:
+
+- the reader around the page cache and the function for the free memory in `llama-moe-cache.cpp`: `src/llama-experts.cpp` does the same and
+  should go, or both should use one place;
+- its cache on the card takes experts from CPU buffers that are not host memory (`llama_moe_cache::required`), which is what
+  `CPU_EXPERTS` is: the way in for step 4;
+- the warm-up of that cache and `--moe-cache-fit`: the same questions for the memory of the processor's experts.
 
 ## How it works
 
