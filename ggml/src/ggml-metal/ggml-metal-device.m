@@ -1945,6 +1945,69 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 (op->src[4] == NULL || op->src[4]->type == GGML_TYPE_I32);
         case GGML_OP_FP8_ROUND:
             return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(op->src[0]);
+        case GGML_OP_REL_BIAS_MASK:
+            // table f32, bins i32, mask f16 / f32 -> f16 / f32, dst contiguous along its first dimension; the sinks
+            // (src[3]) f32 with any strides or none; bins up to n_bins (the implicit zero bin)
+            return (op->src[3] == NULL || op->src[3]->type == GGML_TYPE_F32) &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_I32 &&
+                   (op->src[2]->type == GGML_TYPE_F16 || op->src[2]->type == GGML_TYPE_F32) &&
+                   (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
+                   op->nb[0] == ggml_type_size(op->type);
+        case GGML_OP_SITU:
+            // gate_up f32 with contiguous elements (any row strides), signs f32 contiguous or none
+            return op->src[0]->type == GGML_TYPE_F32 && op->src[0]->nb[0] == sizeof(float) &&
+                   (op->src[1] == NULL || (op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[1]))) &&
+                   op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
+        case GGML_OP_GATED_UPDATE:
+            // c, m, f, g f32 with contiguous elements (any row strides)
+            for (int i = 0; i < 4; ++i) {
+                if (op->src[i]->type != GGML_TYPE_F32 || op->src[i]->nb[0] != sizeof(float)) {
+                    return false;
+                }
+            }
+            return op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
+        case GGML_OP_RMS_NORM_CAT:
+            // a and b f32 with contiguous elements
+            return has_simdgroup_reduction &&
+                   op->src[0]->type == GGML_TYPE_F32 && op->src[0]->nb[0] == sizeof(float) &&
+                   op->src[1]->type == GGML_TYPE_F32 && op->src[1]->nb[0] == sizeof(float) &&
+                   op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
+        case GGML_OP_CLIP_ROWS:
+            // a f32 with nb[0] == 4 (any row strides); scale and post f32 with nb[0] == 4 or none, each broadcast with
+            // ne[0] 1 or the row length
+            return has_simdgroup_reduction &&
+                   op->src[0]->type == GGML_TYPE_F32 && op->src[0]->nb[0] == sizeof(float) &&
+                   (op->src[1] == NULL || (op->src[1]->type == GGML_TYPE_F32 && op->src[1]->nb[0] == sizeof(float) &&
+                                           (op->src[1]->ne[0] == 1 || op->src[1]->ne[0] == op->src[0]->ne[0]))) &&
+                   (op->src[2] == NULL || (op->src[2]->type == GGML_TYPE_F32 && op->src[2]->nb[0] == sizeof(float) &&
+                                           (op->src[2]->ne[0] == 1 || op->src[2]->ne[0] == op->src[0]->ne[0]))) &&
+                   op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
+        case GGML_OP_SHORT_CONV:
+            // n_conv = 4 only; past and x f32 with nb[0] == 4 (any other strides), w f32 contiguous, taps and residual
+            // f32 with nb[0] == 4 or none
+            return op->src[2]->ne[0] == 4 && op->src[2]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[2]) &&
+                   op->src[0]->type == GGML_TYPE_F32 && op->src[0]->nb[0] == sizeof(float) &&
+                   op->src[1]->type == GGML_TYPE_F32 && op->src[1]->nb[0] == sizeof(float) &&
+                   (op->src[3] == NULL || (op->src[3]->type == GGML_TYPE_F32 && op->src[3]->nb[0] == sizeof(float))) &&
+                   (op->src[4] == NULL || (op->src[4]->type == GGML_TYPE_F32 && op->src[4]->nb[0] == sizeof(float))) &&
+                   op->type == GGML_TYPE_F32 && ggml_is_contiguous(op);
+        case GGML_OP_DEPTH_MIX:
+            {
+                // query and result f32 contiguous, 1 to 9 states f32 with nb[0] == 4 (any row stride)
+                const int k = ggml_get_op_params_i32(op, 2);
+                if (!has_simdgroup_reduction || k < 1 || k > GGML_METAL_DEPTH_MIX_MAX_K ||
+                    op->src[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(op->src[0]) ||
+                    op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op)) {
+                    return false;
+                }
+                for (int j = 0; j < k; ++j) {
+                    if (op->src[1 + j]->type != GGML_TYPE_F32 || op->src[1 + j]->nb[0] != sizeof(float)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
         case GGML_OP_SSM_SCAN:
             return has_simdgroup_reduction;
         case GGML_OP_SSM_CONV:

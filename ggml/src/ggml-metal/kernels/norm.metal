@@ -368,3 +368,103 @@ kernel void kernel_group_norm_f32(
         }
     }
 }
+
+// GGML_OP_RMS_NORM_CAT: the rms norms of a row of a and of b, joined: one threadgroup per (row, source), tgpig.y = 0
+// for a, 1 for b. Bit for bit with the chain (RMS_NORM, RMS_NORM, CONCAT) as Metal runs it: the body is
+// kernel_rms_norm_fuse_impl<T, 1>'s (the same partition of the row over the threads, the same simd_sum tree, the
+// same expressions), the encoder picks T and the thread count by ggml_metal_op_norm's rules. When the two sources
+// would take different thread counts the larger one is used: the extra threads and simdgroups add exact zeros at
+// fixed positions of the same trees, so the sums do not change.
+// ref: ggml_compute_forward_rms_norm_cat (ggml-cpu/ops.cpp), rms_norm_cat_f32 (ggml-cuda/rms-norm-cat.cu)
+template <typename T>
+static inline void rms_norm_cat_body(
+        constant ggml_metal_kargs_rms_norm_cat & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup float * shmem_f32,
+        uint3   tgpig,
+        ushort3 tpitg,
+        ushort  sgitg,
+        ushort  tiisg,
+        ushort3   ntg) {
+    if (sgitg == 0) {
+        shmem_f32[tiisg] = 0.0f;
+    }
+
+    const int i01 = tgpig.x;
+    const int h   = tgpig.y;
+
+    const int ne00   = args.ne00[h];
+    const int ne00_t = args.ne00_t[h];
+
+    device const T * x = (device const T *) ((h == 0 ? src0 : src1) + i01*args.nb01[h]);
+
+    float sumf = 0.0f;
+
+    // parallel sum
+    for (int i00 = tpitg.x; i00 < ne00_t; i00 += ntg.x) {
+        sumf += dot(x[i00], x[i00]);
+    }
+    sumf = simd_sum(sumf);
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiisg == 0) {
+        shmem_f32[sgitg] = sumf;
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    sumf = shmem_f32[tiisg];
+    sumf = simd_sum(sumf);
+
+    const float mean  = sumf/ne00;
+    const float scale = 1.0f/sqrt(mean + args.eps);
+
+    device T * y = (device T *) (dst + i01*args.nb1 + args.offs[h]);
+    for (int i00 = tpitg.x; i00 < ne00_t; i00 += ntg.x) {
+        y[i00] = (x[i00]*scale);
+    }
+}
+
+template <typename T>
+kernel void kernel_rms_norm_cat_impl(
+        constant ggml_metal_kargs_rms_norm_cat & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    rms_norm_cat_body<T>(args, src0, src1, dst, shmem_f32, tgpig, tpitg, sgitg, tiisg, ntg);
+}
+
+// one source with a row length that is a multiple of 4 and one without: each threadgroup takes the vector type that
+// ggml_metal_op_norm takes for its source alone (float4 when ne00_t != ne00), so each half stays bit for bit with
+// its RMS_NORM; the branch is uniform over the threadgroup (tgpig.y)
+kernel void kernel_rms_norm_cat_f32_mixed(
+        constant ggml_metal_kargs_rms_norm_cat & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup float * shmem_f32 [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort3 tpitg[[thread_position_in_threadgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort3   ntg[[threads_per_threadgroup]]) {
+    if (args.ne00_t[tgpig.y] != args.ne00[tgpig.y]) {
+        rms_norm_cat_body<float4>(args, src0, src1, dst, shmem_f32, tgpig, tpitg, sgitg, tiisg, ntg);
+    } else {
+        rms_norm_cat_body<float>(args, src0, src1, dst, shmem_f32, tgpig, tpitg, sgitg, tiisg, ntg);
+    }
+}
+
+typedef decltype(kernel_rms_norm_cat_impl<float4>) kernel_rms_norm_cat_t;
+
+template [[host_name("kernel_rms_norm_cat_f32")]]   kernel kernel_rms_norm_cat_t kernel_rms_norm_cat_impl<float>;
+template [[host_name("kernel_rms_norm_cat_f32_4")]] kernel kernel_rms_norm_cat_t kernel_rms_norm_cat_impl<float4>;
