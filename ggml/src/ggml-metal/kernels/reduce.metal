@@ -263,7 +263,7 @@ template [[host_name("kernel_cumsum_add_f32")]] kernel kernel_cumsum_add_t kerne
 // sqrt(s), one*n + eps, threshold / d, clamp(f, 0, 1), y*f, (y*f)*post. Contraction is off in this function (the
 // square must be rounded before it is summed), and the clip factor passes through an XOR with a runtime zero so fast
 // math cannot reassociate y*f*post
-// ref: ggml_compute_forward_clip_rows (ggml-cpu/ops.cpp), clip_rows_f32 (ggml-cuda/clip-rows.cu)
+// ref: ggml_compute_forward_clip_rows (ggml-cpu/ops.cpp)
 // element (or four) i of a row of a, the scale or the post factor; ne is that tensor's ne[0]: 1 (a broadcast scalar)
 // or the row length
 template <typename T>

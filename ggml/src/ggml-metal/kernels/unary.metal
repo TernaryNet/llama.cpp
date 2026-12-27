@@ -492,7 +492,7 @@ template [[host_name("kernel_geglu_quick_bf16")]] kernel kernel_geglu_quick_t ke
 //   SCALE, TANH, SCALE   the same on the up (lb > 0 only)
 //   MUL, MUL (signs)     act*up, then times the sign
 // contraction is off in this function: no product may be fused into an add of another node
-// ref: ggml_compute_forward_situ (ggml-cpu/ops.cpp), situ_f32 (ggml-cuda/situ.cu)
+// ref: ggml_compute_forward_situ (ggml-cpu/ops.cpp)
 kernel void kernel_situ_f32(
         constant ggml_metal_kargs_situ & args,
         device const char * src0,

@@ -15,7 +15,6 @@
 #include "ggml-cuda/batch-copy.cuh"
 #include "ggml-cuda/binbcast.cuh"
 #include "ggml-cuda/clamp.cuh"
-#include "ggml-cuda/clip-rows.cuh"
 #include "ggml-cuda/col2im-1d.cuh"
 #include "ggml-cuda/concat.cuh"
 #include "ggml-cuda/conv-transpose-1d.cuh"
@@ -47,13 +46,11 @@
 #include "ggml-cuda/pad.cuh"
 #include "ggml-cuda/pool2d.cuh"
 #include "ggml-cuda/pool1d.cuh"
-#include "ggml-cuda/rel-bias-mask.cuh"
 #include "ggml-cuda/rms-norm-cat.cuh"
 #include "ggml-cuda/rope.cuh"
 #include "ggml-cuda/roll.cuh"
 #include "ggml-cuda/scale.cuh"
 #include "ggml-cuda/short-conv.cuh"
-#include "ggml-cuda/situ.cuh"
 #include "ggml-cuda/sleep.cuh"
 #include "ggml-cuda/softmax.cuh"
 #include "ggml-cuda/ssm-conv.cuh"
@@ -2390,20 +2387,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_FP8_ROUND:
             ggml_cuda_op_fp8_round(ctx, dst);
             break;
-        case GGML_OP_REL_BIAS_MASK:
-            ggml_cuda_op_rel_bias_mask(ctx, dst);
-            break;
-        case GGML_OP_CLIP_ROWS:
-            ggml_cuda_op_clip_rows(ctx, dst);
-            break;
         case GGML_OP_SHORT_CONV:
             ggml_cuda_op_short_conv(ctx, dst);
             break;
         case GGML_OP_DEPTH_MIX:
             ggml_cuda_op_depth_mix(ctx, dst);
-            break;
-        case GGML_OP_SITU:
-            ggml_cuda_op_situ(ctx, dst);
             break;
         case GGML_OP_RMS_NORM_CAT:
             ggml_cuda_op_rms_norm_cat(ctx, dst);
@@ -4450,23 +4438,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
         case GGML_OP_FP8_ROUND:
             return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(op->src[0]);
-        case GGML_OP_REL_BIAS_MASK:
-            // the optional sinks (src[3]) are f32
-            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_I32 &&
-                (op->src[2]->type == GGML_TYPE_F16 || op->src[2]->type == GGML_TYPE_F32) &&
-                (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
-                (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32);
-        case GGML_OP_CLIP_ROWS:
-            return ggml_cuda_clip_rows_supported(op);
+        // REL_BIAS_MASK, CLIP_ROWS and SITU of Inkling 2 have no kernel here: their chains of nodes are fused (inkling2.cu), into as
+        // many kernels, and flash attention takes the relative bias itself, with no mask per head
         case GGML_OP_SHORT_CONV:
             return ggml_cuda_short_conv_supported(op);
         case GGML_OP_DEPTH_MIX:
             return ggml_cuda_depth_mix_supported(op);
-        case GGML_OP_SITU:
-            // gate_up f32 with contiguous rows (any row strides); the optional signs f32, contiguous
-            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
-                op->src[0]->nb[0] == sizeof(float) &&
-                (op->src[1] == nullptr || (op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[1])));
         case GGML_OP_RMS_NORM_CAT:
             // two f32 row sets, contiguous rows, any row stride (a multiple of 4 bytes); one row length fits an int
             return op->type == GGML_TYPE_F32 && op->ne[0] <= INT_MAX && op->ne[1] <= INT_MAX &&

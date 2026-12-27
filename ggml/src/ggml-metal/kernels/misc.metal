@@ -1075,7 +1075,7 @@ kernel void kernel_fp8_round_f32(
 // in f32 and rounded once to the type of dst (the cast of an f32 add, as ggml_cast(ggml_add(...)) does it). The sink
 // subtraction and the add are two statements on separate values: no product, nothing to contract, the same two
 // roundings as the chain (ggml_sub of the sinks from the padded table, then this kernel without sinks)
-// ref: ggml_compute_forward_rel_bias_mask (ggml-cpu/ops.cpp), rel_bias_mask_kernel (ggml-cuda/rel-bias-mask.cu)
+// ref: ggml_compute_forward_rel_bias_mask (ggml-cpu/ops.cpp)
 // HZ (the _hz kernels, for a small grid as at decode; GGML_METAL_REL_BIAS_HEADS_Z=0: without): one head per thread, the
 // heads on grid z, instead of every head in a loop of one thread: the same expression per element, bit for bit
 template<typename TM, typename TD, bool HZ>
