@@ -1657,6 +1657,7 @@ struct llama_model_dflash : public llama_model_base {
         BACKBONE_DSV4,
         BACKBONE_DSV41,
         BACKBONE_MISTRAL_LARGE4,
+        BACKBONE_INKLING2, // the mixes of the target taps in the metadata, rnn Markov head that samples in-graph
     };
 
     variant_type  variant  = VARIANT_DFLASH;
@@ -1665,6 +1666,7 @@ struct llama_model_dflash : public llama_model_base {
     void load_hparams_lilicorr(llama_model_loader & ml);
     void load_hparams_dsv4(llama_model_loader & ml);
     void load_hparams_mistral_large4(llama_model_loader & ml);
+    void load_hparams_inkling2(llama_model_loader & ml);
     void load_tensors_dflash2();
     void load_tensors_dflash2_conv();
     void load_tensors_dspark(int64_t n_vocab_draft);
@@ -1672,6 +1674,7 @@ struct llama_model_dflash : public llama_model_base {
     void load_tensors_layers_base();
     void load_tensors_layers_dsv4();
     void load_tensors_layers_mistral_large4();
+    void load_tensors_inkling2();
 
     template <bool is_enc>
     struct graph : public llm_graph_context {
@@ -1732,9 +1735,26 @@ struct llama_model_dflash : public llama_model_base {
         graph_mistral_large4(const llm_graph_params & params);
     };
 
+    // Inkling2 DSpark (the checkpoint's mtp.safetensors), dual-mode by batch type:
+    //   * embd batch  -> per layer, K/V of the mixed target taps into the cache; f_rnn of each token as h_nextn
+    //   * token batch -> [anchor, mask...] blocks through the dense layers, then the recurrent Markov head
+    struct graph_inkling2 : public graph_base {
+        graph_inkling2(const llm_graph_params & params);
+
+        // RMS norm of the taps of the target features mixed with row `row` of the context mix
+        ggml_tensor * build_ctx_mix(ggml_tensor * feats, int row, ggml_tensor * norm, int il);
+        void build_inject_ctx();
+        // n_chain: the mask slots the chain covers (1 .. block_size - 1); cut: base holds only those slots;
+        // greedy: every slot's token is the argmax of its logits (no noise, 1/temp = 1)
+        ggml_tensor * build_markov(ggml_tensor * base, ggml_tensor * hidden, ggml_tensor * state, ggml_tensor * tokens,
+                int64_t n_chain, bool cut, bool greedy);
+    };
+
     // graph helpers shared by the backbones
     static ggml_tensor * build_inject_inp(llm_graph_context & g, const llama_model & model);
+    static ggml_tensor * build_inp_target_features(llm_graph_context & g, llm_graph_input_embd & inp, int64_t n_embd_inp);
     static ggml_tensor * get_tok_embd(const llm_graph_context & g, const llama_model & model);
+    static ggml_tensor * get_tok_norm(const llm_graph_context & g, const llama_model & model);
     static ggml_tensor * get_lm_head(const llm_graph_context & g, const llama_model & model);
 
     // DFlash2 local conv, run by the base layers of DFlash2 and LiliCorr drafts
