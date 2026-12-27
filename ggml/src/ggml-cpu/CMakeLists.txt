@@ -33,6 +33,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/repack.h
         ggml-cpu/repack-fork.cpp
         ggml-cpu/repack-fork.h
+        ggml-cpu/expert-memory.cpp
+        ggml-cpu/expert-memory.h
         ggml-cpu/hbm.cpp
         ggml-cpu/hbm.h
         ggml-cpu/quants.c

@@ -67,6 +67,9 @@ std::vector<ggml_backend_buffer_type_t> & ggml_backend_cpu_get_extra_buffer_type
         }
 #endif
 
+        // fork
+        bufts.push_back(ggml_backend_cpu_experts_buffer_type());
+
         return bufts;
     }();
 
@@ -75,7 +78,13 @@ std::vector<ggml_backend_buffer_type_t> & ggml_backend_cpu_get_extra_buffer_type
 
 static ggml_backend_buffer_type_t * ggml_backend_cpu_device_get_extra_buffers_type(ggml_backend_dev_t device) {
     static std::vector<ggml_backend_buffer_type_t> extra_bufts = [] {
-        std::vector<ggml_backend_buffer_type_t> bufts = ggml_backend_cpu_get_extra_buffer_types();
+        std::vector<ggml_backend_buffer_type_t> bufts;
+        for (auto * buft : ggml_backend_cpu_get_extra_buffer_types()) {
+            // fork: no tensor is loaded into this one
+            if (buft != ggml_backend_cpu_experts_buffer_type()) {
+                bufts.push_back(buft);
+            }
+        }
         bufts.push_back(nullptr);
         return bufts;
     }();
@@ -788,6 +797,23 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_backend_cpu_set_threadpool") == 0) {
         return (void *)ggml_backend_cpu_set_threadpool;
+    }
+
+    // fork
+    if (strcmp(name, "ggml_backend_cpu_experts_buffer_type") == 0) {
+        return (void *)ggml_backend_cpu_experts_buffer_type;
+    }
+    if (strcmp(name, "ggml_backend_cpu_experts_set_source") == 0) {
+        return (void *)ggml_backend_cpu_experts_set_source;
+    }
+    if (strcmp(name, "ggml_backend_cpu_experts_start") == 0) {
+        return (void *)ggml_backend_cpu_experts_start;
+    }
+    if (strcmp(name, "ggml_backend_cpu_experts_get_stats") == 0) {
+        return (void *)ggml_backend_cpu_experts_get_stats;
+    }
+    if (strcmp(name, "ggml_backend_cpu_experts_try_get") == 0) {
+        return (void *)ggml_backend_cpu_experts_try_get;
     }
 
     return NULL;

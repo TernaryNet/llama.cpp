@@ -3,6 +3,8 @@
 #include "traits.h"
 #include "ggml.h"
 
+#include <memory>
+
 // GGML internal header
 
 // fork: CPU_REPACK for T3_1, T3_2, T3_3, T3_4, T3_7, U9_1, U9_2, U27_1, U81_1, U27_2, P5_1, P5_2 and P5_4, for Q5_0 and, on x86
@@ -21,3 +23,10 @@ size_t ggml_repack_fork_alloc_size(const struct ggml_tensor * t);
 // groups, matrix i of b against matrix i / (b's matrices / the weight's) of it), which the forward path here takes
 // matrix by matrix. The stack's traits are still ggml_repack_fork_get_traits'.
 bool ggml_repack_fork_mul_mat_stack(const struct ggml_tensor * op);
+
+namespace ggml::cpu::experts { struct stack; }
+
+// fork: whether the kernels take the experts of this weight one by one (CPU_EXPERTS, expert-memory.h), and an object of the traits for it,
+// with what the memory has to know of it
+bool ggml_repack_fork_takes_experts(const struct ggml_tensor * w);
+std::unique_ptr<ggml::cpu::tensor_traits> ggml_repack_fork_new_experts(const struct ggml_tensor * w, ggml::cpu::experts::stack ** st);

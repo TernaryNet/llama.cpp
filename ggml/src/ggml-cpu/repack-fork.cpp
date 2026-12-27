@@ -58,6 +58,7 @@
 #include "traits.h"
 #include "repack.h"
 #include "repack-fork.h"
+#include "expert-memory.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -65,6 +66,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <thread>
 #include <type_traits>
@@ -845,14 +847,84 @@ static void repack_u81_sub(const uint8_t * row0, size_t rsz, int64_t s, uint8_t 
 // none. The bytes are those of the code below
 static bool pack_group(const type_desc & td, const uint8_t * row0, size_t rsz, int64_t nsub, uint8_t * grp);
 
+// the same, whether there is vector code or not
+static void repack_group(const type_desc & td, const uint8_t * row0, size_t rsz, int64_t nsub, uint8_t * grp) {
+    if (pack_group(td, row0, rsz, nsub, grp)) {
+        return;
+    }
+    const uint16_t * lut = qh_lut();
+    const size_t sc_bytes = scale_bytes(td.scale);
+    const size_t sb_bytes = sc_bytes + part_bytes(td.nparts) + pad_bytes(td.nparts);
+    for (int64_t s = 0; s < nsub; s++) {
+        uint8_t * sb = grp + s*sb_bytes;
+        memset(sb + sc_bytes + part_bytes(td.nparts), 0, pad_bytes(td.nparts));
+        if (td.nparts == P5) {
+            repack_p5_sub(td.type, row0, rsz, s, sb);
+            continue;
+        }
+#if defined(GGML_FORK_REPACK_NEON)
+        if (td.nparts == V5) {
+            repack_v5_sub(td.type, row0, rsz, s, sb);
+            continue;
+        }
+        if (td.nparts == V3) {
+            repack_v3_sub(td, row0, rsz, s, sb);
+            continue;
+        }
+        if (td.nparts == V9) {
+            repack_v9_sub(td, row0, rsz, s, sb);
+            continue;
+        }
+#endif
+        if (td.nparts == U5) {
+            repack_u5_sub(td.type, row0, rsz, s, sb);
+            continue;
+        }
+        if (td.nparts == U81_FORM) {
+            repack_u81_sub(row0, rsz, s, sb);
+            continue;
+        }
+        for (int r = 0; r < ROWS; r++) {
+            sub_room room;
+            sub_src ss;
+            get_sub_of(td.type, row0 + r*rsz, s, room, ss);
+            switch (td.scale) {
+                case SC_GRID:
+                    sb[r] = ss.scale[0];
+                    break;
+                case SC_F16:
+                    memcpy(sb + 2*r, ss.scale, 2);
+                    break;
+                default:
+                    memcpy(sb + 2*r,          ss.scale,     2);
+                    memcpy(sb + 2*ROWS + 2*r, ss.scale + 2, 2);
+                    break;
+            }
+            for (int p = 0; p < td.nparts; p++) {
+                uint8_t * pd = sb + sc_bytes + p*PART_BYTES;
+                const uint8_t * qs = ss.qs[p];
+                const uint16_t qh = lut[ss.qh[p][0] | (ss.qh[p][1] << 8)];
+                pd[2*r]     = (uint8_t) (qh & 0xFF);
+                pd[2*r + 1] = (uint8_t) (qh >> 8);
+                for (int c = 0; c < 4; c++) {
+                    uint8_t * quad = pd + 32 + 96*c;
+                    uint8_t * pair = quad + 64;
+                    memcpy(quad + 4*r, qs + 4*c, 4);
+                    pair[2*r]     = qs[16 + 2*c];
+                    pair[2*r + 1] = qs[17 + 2*c];
+                }
+            }
+        }
+    }
+}
+
 static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * data, size_t data_size) {
     GGML_ASSERT(data_size == ggml_nbytes(t));
     const int64_t K     = t->ne[0];
     const int64_t nrows = ggml_nrows(t);
     const int64_t nsub  = (K + SUB - 1)/SUB;
     const size_t  rsz   = ggml_row_size(t->type, K);
-    const size_t  sc_bytes = scale_bytes(td.scale);
-    const size_t  sb_bytes = sc_bytes + part_bytes(td.nparts) + pad_bytes(td.nparts);
+    const size_t  sb_bytes = scale_bytes(td.scale) + part_bytes(td.nparts) + pad_bytes(td.nparts);
     // the repacked row: the source row, or more when the layout grows (is_grown: ggml_repack_fork_alloc_size gave the
     // tensor the room)
     const size_t  rsz_dst = (size_t) nsub*sb_bytes/ROWS;
@@ -864,7 +936,6 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
     GGML_ASSERT(t->buffer == nullptr ||
                 ggml_backend_buffer_get_alloc_size(t->buffer, t) >= (size_t) ((nrows + ROWS - 1)/ROWS*ROWS)*rsz_dst);
 
-    const uint16_t * lut = qh_lut();
     const uint8_t * src = (const uint8_t *) data;
     uint8_t * dst = (uint8_t *) t->data;
     const int64_t ngroup = (nrows + ROWS - 1)/ROWS;
@@ -882,71 +953,7 @@ static int repack_tensor(const type_desc & td, ggml_tensor * t, const void * dat
             const int64_t rows_g = std::min<int64_t>(ROWS, nrows - g*ROWS);
             memcpy(tmp.data(), src + g*ROWS*rsz, rows_g*rsz);
             memset(tmp.data() + rows_g*rsz, 0, (ROWS - rows_g)*rsz);
-            uint8_t * gd = dst + g*ROWS*rsz_dst;
-            if (pack_group(td, tmp.data(), rsz, nsub, gd)) {
-                continue;
-            }
-            for (int64_t s = 0; s < nsub; s++) {
-                uint8_t * sb = gd + s*sb_bytes;
-                memset(sb + sc_bytes + part_bytes(td.nparts), 0, pad_bytes(td.nparts));
-                if (td.nparts == P5) {
-                    repack_p5_sub(t->type, tmp.data(), rsz, s, sb);
-                    continue;
-                }
-#if defined(GGML_FORK_REPACK_NEON)
-                if (td.nparts == V5) {
-                    repack_v5_sub(t->type, tmp.data(), rsz, s, sb);
-                    continue;
-                }
-                if (td.nparts == V3) {
-                    repack_v3_sub(td, tmp.data(), rsz, s, sb);
-                    continue;
-                }
-                if (td.nparts == V9) {
-                    repack_v9_sub(td, tmp.data(), rsz, s, sb);
-                    continue;
-                }
-#endif
-                if (td.nparts == U5) {
-                    repack_u5_sub(t->type, tmp.data(), rsz, s, sb);
-                    continue;
-                }
-                if (td.nparts == U81_FORM) {
-                    repack_u81_sub(tmp.data(), rsz, s, sb);
-                    continue;
-                }
-                for (int r = 0; r < ROWS; r++) {
-                    sub_room room;
-                    sub_src ss;
-                    get_sub_of(t->type, tmp.data() + r*rsz, s, room, ss);
-                    switch (td.scale) {
-                        case SC_GRID:
-                            sb[r] = ss.scale[0];
-                            break;
-                        case SC_F16:
-                            memcpy(sb + 2*r, ss.scale, 2);
-                            break;
-                        default:
-                            memcpy(sb + 2*r,          ss.scale,     2);
-                            memcpy(sb + 2*ROWS + 2*r, ss.scale + 2, 2);
-                            break;
-                    }
-                    for (int p = 0; p < td.nparts; p++) {
-                        uint8_t * pd = sb + sc_bytes + p*PART_BYTES;
-                        const uint8_t * qs = ss.qs[p];
-                        const uint16_t qh = lut[ss.qh[p][0] | (ss.qh[p][1] << 8)];
-                        pd[2*r]     = (uint8_t) (qh & 0xFF);
-                        pd[2*r + 1] = (uint8_t) (qh >> 8);
-                        for (int c = 0; c < 4; c++) {
-                            uint8_t * quad = pd + 32 + 96*c;
-                            uint8_t * pair = quad + 64;
-                            memcpy(quad + 4*r, qs + 4*c, 4);
-                            pair[2*r]     = qs[16 + 2*c];
-                            pair[2*r + 1] = qs[17 + 2*c];
-                        }
-                    }
-                }
-            }
+            repack_group(td, tmp.data(), rsz, nsub, dst + g*ROWS*rsz_dst);
         }
     };
     std::vector<std::thread> threads;
@@ -5783,6 +5790,143 @@ static bool pack_group(const type_desc & td, const uint8_t * row0, size_t rsz, i
            pack(std::integral_constant<ggml_type, GGML_TYPE_P5_4>(), P5);
 }
 
+// The other way round. 4 arrays with n bytes of each of 16 rows (4: words, 2: pairs): each row's 4n bytes to a row of dst
+#if defined(GGML_FORK_REPACK_NEON)
+FORK_TILE_FN void words_to_rows(const uint8_t * a, const uint8_t * b, const uint8_t * c, const uint8_t * d, uint8_t * dst, size_t rsz) {
+    for (int r = 0; r < ROWS; r += 4) {
+        const uint32x4_t v0 = vreinterpretq_u32_u8(vld1q_u8(a + 4*r)), v1 = vreinterpretq_u32_u8(vld1q_u8(b + 4*r));
+        const uint32x4_t v2 = vreinterpretq_u32_u8(vld1q_u8(c + 4*r)), v3 = vreinterpretq_u32_u8(vld1q_u8(d + 4*r));
+        const uint64x2_t l0 = vreinterpretq_u64_u32(vzip1q_u32(v0, v1)), h0 = vreinterpretq_u64_u32(vzip2q_u32(v0, v1));
+        const uint64x2_t l1 = vreinterpretq_u64_u32(vzip1q_u32(v2, v3)), h1 = vreinterpretq_u64_u32(vzip2q_u32(v2, v3));
+        vst1q_u8(dst + r*rsz,       vreinterpretq_u8_u64(vzip1q_u64(l0, l1)));
+        vst1q_u8(dst + (r + 1)*rsz, vreinterpretq_u8_u64(vzip2q_u64(l0, l1)));
+        vst1q_u8(dst + (r + 2)*rsz, vreinterpretq_u8_u64(vzip1q_u64(h0, h1)));
+        vst1q_u8(dst + (r + 3)*rsz, vreinterpretq_u8_u64(vzip2q_u64(h0, h1)));
+    }
+}
+FORK_TILE_FN void pairs_to_rows(const uint8_t * a, const uint8_t * b, const uint8_t * c, const uint8_t * d, uint8_t * dst, size_t rsz) {
+    for (int r = 0; r < ROWS; r += 8) {
+        const uint16x8_t v0 = vreinterpretq_u16_u8(vld1q_u8(a + 2*r)), v1 = vreinterpretq_u16_u8(vld1q_u8(b + 2*r));
+        const uint16x8_t v2 = vreinterpretq_u16_u8(vld1q_u8(c + 2*r)), v3 = vreinterpretq_u16_u8(vld1q_u8(d + 2*r));
+        const uint32x4_t l0 = vreinterpretq_u32_u16(vzip1q_u16(v0, v1)), h0 = vreinterpretq_u32_u16(vzip2q_u16(v0, v1));
+        const uint32x4_t l1 = vreinterpretq_u32_u16(vzip1q_u16(v2, v3)), h1 = vreinterpretq_u32_u16(vzip2q_u16(v2, v3));
+        const uint8x16_t x[4] = { vreinterpretq_u8_u32(vzip1q_u32(l0, l1)), vreinterpretq_u8_u32(vzip2q_u32(l0, l1)),
+                                  vreinterpretq_u8_u32(vzip1q_u32(h0, h1)), vreinterpretq_u8_u32(vzip2q_u32(h0, h1)) };
+        for (int i = 0; i < 4; i++) {
+            vst1_u8(dst + (r + 2*i)*rsz,     vget_low_u8(x[i]));
+            vst1_u8(dst + (r + 2*i + 1)*rsz, vget_high_u8(x[i]));
+        }
+    }
+}
+#else
+static FORK_INLINE void words_to_rows(const uint8_t * a, const uint8_t * b, const uint8_t * c, const uint8_t * d, uint8_t * dst, size_t rsz) {
+    for (int r = 0; r < ROWS; r += 4) {
+        const __m128i v0 = _mm_loadu_si128((const __m128i *) (a + 4*r)), v1 = _mm_loadu_si128((const __m128i *) (b + 4*r));
+        const __m128i v2 = _mm_loadu_si128((const __m128i *) (c + 4*r)), v3 = _mm_loadu_si128((const __m128i *) (d + 4*r));
+        const __m128i l0 = _mm_unpacklo_epi32(v0, v1), h0 = _mm_unpackhi_epi32(v0, v1);
+        const __m128i l1 = _mm_unpacklo_epi32(v2, v3), h1 = _mm_unpackhi_epi32(v2, v3);
+        _mm_storeu_si128((__m128i *) (dst + r*rsz),       _mm_unpacklo_epi64(l0, l1));
+        _mm_storeu_si128((__m128i *) (dst + (r + 1)*rsz), _mm_unpackhi_epi64(l0, l1));
+        _mm_storeu_si128((__m128i *) (dst + (r + 2)*rsz), _mm_unpacklo_epi64(h0, h1));
+        _mm_storeu_si128((__m128i *) (dst + (r + 3)*rsz), _mm_unpackhi_epi64(h0, h1));
+    }
+}
+static FORK_INLINE void pairs_to_rows(const uint8_t * a, const uint8_t * b, const uint8_t * c, const uint8_t * d, uint8_t * dst, size_t rsz) {
+    for (int r = 0; r < ROWS; r += 8) {
+        const __m128i v0 = _mm_loadu_si128((const __m128i *) (a + 2*r)), v1 = _mm_loadu_si128((const __m128i *) (b + 2*r));
+        const __m128i v2 = _mm_loadu_si128((const __m128i *) (c + 2*r)), v3 = _mm_loadu_si128((const __m128i *) (d + 2*r));
+        const __m128i l0 = _mm_unpacklo_epi16(v0, v1), h0 = _mm_unpackhi_epi16(v0, v1);
+        const __m128i l1 = _mm_unpacklo_epi16(v2, v3), h1 = _mm_unpackhi_epi16(v2, v3);
+        const __m128i x[4] = { _mm_unpacklo_epi32(l0, l1), _mm_unpackhi_epi32(l0, l1), _mm_unpacklo_epi32(h0, h1), _mm_unpackhi_epi32(h0, h1) };
+        for (int i = 0; i < 4; i++) {
+            _mm_storel_epi64((__m128i *) (dst + (r + 2*i)*rsz),     x[i]);
+            _mm_storel_epi64((__m128i *) (dst + (r + 2*i + 1)*rsz), _mm_unpackhi_epi64(x[i], x[i]));
+        }
+    }
+}
+#endif
+
+// the chunk-major pair (first | second << 8) -> (qh[0] | qh[1] << 8)
+static const uint16_t * qh_lut_back() {
+    static const std::vector<uint16_t> lut = [] {
+        std::vector<uint16_t> l(65536);
+        for (int v = 0; v < 65536; v++) {
+            int t[8]; // chunk c has the digits 2c and 2c + 1
+            for (int c = 0; c < 4; c++) {
+                t[2*c]     = trit_digit(v & 0xFF, c);
+                t[2*c + 1] = trit_digit(v >> 8, c);
+            }
+            l[v] = (uint16_t) (trit_enc4(t) | (trit_enc4(t + 4) << 8));
+        }
+        return l;
+    }();
+    return lut.data();
+}
+
+// not for the weights whose digits are codes in a group: that would be slower than to read them from a drive. Nor for the types whose
+// blocks are written in another type's form first
+static bool can_unpack(const type_desc & td) {
+    return td.nparts <= 4 && td.type != GGML_TYPE_P5_4 && td.type != GGML_TYPE_T3_7;
+}
+
+// The 16 rows of a group as they were before repack_group, rsz bytes apart. A byte with 4 digits may be another one with the same digits
+static void unpack_group(const type_desc & td, const uint8_t * grp, int64_t nsub, uint8_t * row0, size_t rsz) {
+    const uint16_t * lut = qh_lut_back();
+    const size_t sc_bytes = scale_bytes(td.scale);
+    const size_t sb_bytes = sc_bytes + part_bytes(td.nparts) + pad_bytes(td.nparts);
+    for (int64_t s = 0; s < nsub; s++) {
+        const uint8_t * sb = grp + s*sb_bytes, * pd = sb + sc_bytes;
+        sub_src ss;
+        get_sub(td.type, row0, s, ss);
+        // the same place in the rows of dst
+        auto at = [&](const uint8_t * p) { return row0 + (p - row0); };
+        uint8_t * scale = at(ss.scale);
+        for (int r = 0; r < ROWS; r++) {
+            if (td.scale == SC_GRID) {
+                scale[r*rsz] = sb[r];
+            } else {
+                memcpy(scale + r*rsz, sb + 2*r, 2);
+            }
+            if (td.scale == SC_F16X2) {
+                memcpy(scale + r*rsz + 2, sb + 2*ROWS + 2*r, 2);
+            }
+        }
+        if (td.nparts == P5) {
+            uint8_t * qs = at(ss.qs[0]);
+            for (int c = 0; c < 4; c += 2) {
+                const uint8_t * cd = pd + c*P5_CHUNK;
+                words_to_rows(cd, cd + 64, cd + P5_CHUNK, cd + P5_CHUNK + 64, qs + 8*c, rsz);
+            }
+            // bit j of 4 as bit 3j
+            static const uint16_t apart[16] = { 0, 01, 010, 011, 0100, 0101, 0110, 0111, 01000, 01001, 01010, 01011, 01100, 01101, 01110, 01111 };
+            for (int r = 0; r < ROWS; r++) {
+                const int l = p5_lane(r); // its four pairs are in one half of a byte
+                uint64_t h = 0;
+                for (int c = 0; c < 4; c++) {
+                    const uint8_t * m = pd + c*P5_CHUNK + 128 + l/8;
+                    for (int k = 0; k < 3; k++) {
+                        h |= (uint64_t) apart[(m[8*k] >> (l % 8)) & 15] << (12*c + k);
+                    }
+                }
+                memcpy(qs + r*rsz + 32, &h, 6);
+            }
+        }
+        for (int p = 0; p < td.nparts; p++, pd += PART_BYTES) {
+            uint8_t * qh = at(ss.qh[p]), * qs = at(ss.qs[p]);
+            words_to_rows(pd + 32, pd + 32 + 96, pd + 32 + 2*96, pd + 32 + 3*96, qs, rsz);
+            pairs_to_rows(pd + 96, pd + 96 + 96, pd + 96 + 2*96, pd + 96 + 3*96, qs + 16, rsz);
+            for (int r = 0; r < ROWS; r++) {
+                const uint16_t v = lut[pd[2*r] | (pd[2*r + 1] << 8)];
+                qh[r*rsz]     = (uint8_t) (v & 0xFF);
+                qh[r*rsz + 1] = (uint8_t) (v >> 8);
+            }
+        }
+        for (int r = 0; td.type == GGML_TYPE_U81_1 && r < ROWS; r++) {
+            memset(row0 + r*rsz + s*sizeof(block_u81_1) + offsetof(block_u81_1, pad), 0, sizeof(block_u81_1::pad));
+        }
+    }
+}
+
 // ----------------------------------------------------------------------------------------------------------------------
 
 // one group against nc columns: out[j] are its 16 rows of column j
@@ -5950,6 +6094,8 @@ class expert_traits : public ggml::cpu::repack::tensor_traits_base {
     virtual const uint8_t * group_at(const ggml_tensor * w, int64_t e, int64_t g) const = 0;
     // whether the products of a layer that begin with one of these weights are computed in one step
     virtual bool in_one_step() const;
+    // for experts that come from a drive when they are needed (expert-memory.h)
+    virtual const experts::stack * stack() const { return nullptr; }
 
     size_t fused_size(int n_threads, const struct ggml_cgraph * cgraph, int node_n) override;
     int    fused_compute(ggml_compute_params * params, const struct ggml_cgraph * cgraph, int node_n, ggml_cpu_forward_t forward) override;
@@ -6692,10 +6838,13 @@ class tensor_traits : public expert_traits {
 // The activation is what the graph has there, computed by the functions of its nodes, some rows at a time. The output has
 // the bits that the nodes give one by one.
 class expert_block {
+  public:
+    static constexpr int     UNIT      = 4*COL_BLOCK; // slots of a unit, at most
+
+  private:
     static constexpr int     MAX_INNER = 24;          // outputs of up and gate, and nodes of their activation
     static constexpr int     MAX_OTHER = 16;          // nodes between them that read none of them
     static constexpr int     MAX_USED  = 32;          // experts of a token
-    static constexpr int     UNIT      = 4*COL_BLOCK; // slots of a unit, at most
     static constexpr int     READ_COST = 8;           // to read and decode a group costs as much as so many columns of it
     static constexpr int64_t ROUND     = 8*1024*1024; // bytes of the outputs of a round
 
@@ -6725,6 +6874,12 @@ class expert_block {
     struct unit {
         int32_t first, cnt;
         int64_t cost;
+        // where experts come from a drive: whether one of these was not there when the step began, and the runs that begin before it
+        int32_t late, run;
+    };
+    // late units u0 .. u1 - 1, with the same experts
+    struct run {
+        int32_t u0, u1;
     };
 
     product             front[2];
@@ -6743,6 +6898,7 @@ class expert_block {
     int                 n_nodes;            // nodes after the first, 0: this is no such block
     int                 n_before;           // those before down's product
     int64_t             F, D, U, T, ns;     // floats of a row of up's and of down's output, slots a token, tokens, slots
+    experts::memory   * mem = nullptr;      // of experts that come from a drive
 
     static bool overlap(const ggml_tensor * a, const ggml_tensor * b) {
         const char * pa = (const char *) a->data;
@@ -6764,7 +6920,8 @@ class expert_block {
         const ggml_tensor * w     = op->src[0];
         const ggml_tensor * scale = op->src[3];
         const ggml::cpu::tensor_traits * kern = ggml_repack_fork_get_traits(w);
-        return kern != nullptr && w->extra == (const void *) kern && w->ne[1] % ROWS == 0 &&
+        const bool drive = w->buffer != nullptr && w->buffer->buft == ggml_backend_cpu_experts_buffer_type();
+        return kern != nullptr && (w->extra == (const void *) kern || (drive && w->extra != nullptr)) && w->ne[1] % ROWS == 0 &&
                (scale == nullptr || scale->nb[0] == sizeof(float));
     }
 
@@ -6981,9 +7138,18 @@ class expert_block {
                 return 0;
             }
         }
+        for (const product * p : { &front[0], &front[n_front - 1], &down }) {
+            for (int s = 0; s < p->n; s++) {
+                const experts::stack * st = p->kern(s)->stack();
+                if (st != nullptr && mem != nullptr && st->mem != mem) {
+                    return 0;
+                }
+                mem = st != nullptr ? st->mem : mem;
+            }
+        }
 #if defined(GGML_FORK_REPACK_SME)
         // the products take the SME path
-        if (T >= SME_MIN && sme_ok()) {
+        if (T >= SME_MIN && mem == nullptr && sme_ok()) {
             return 0;
         }
 #endif
@@ -7001,6 +7167,7 @@ class expert_block {
         int32_t             * ids[3][2];  // the experts by slot, -1: skipped; up, gate, down
         int32_t             * order[2];   // the slots by expert: up and gate, down
         unit                * units[2];   // one more than there are: the cost of all
+        run                 * runs[2];
         int32_t             * first[2];   // for the sorting
         int64_t             * n_units;    // [2]
         int64_t             * n_both;     // slots with an expert in both of down's stacks
@@ -7047,6 +7214,7 @@ class expert_block {
             const product & p = i == 0 ? front[0] : down;
             m.order[i] = (int32_t *) take(ns*sizeof(int32_t));
             m.units[i] = (unit *)    take((ns + 1)*sizeof(unit));
+            m.runs[i]  = (run *)     take(mem != nullptr ? ns*sizeof(run) : 0);
             m.first[i] = (int32_t *) take((p.op[0]->src[0]->ne[2] + p.op[p.n - 1]->src[0]->ne[2] + 2)*sizeof(int32_t));
         }
         m.n_units  = (int64_t *) take(3*sizeof(int64_t));
@@ -7058,8 +7226,10 @@ class expert_block {
         m.own      = (float *) take(nth*m.own_size*sizeof(float));
         // a round has a unit at least, and the groups that the kernels take at a time
         const int64_t row = n_front*F*sizeof(float), col = ns*ROWS*sizeof(float), ng = D/ROWS;
+        // and whole pieces of experts that come from a drive
+        const int64_t block = std::max<int64_t>(GROUP_BLOCK, piece(ng));
         m.slots    = std::min<int64_t>(ns, std::max<int64_t>(UNIT, ROUND/row));
-        m.groups   = std::min<int64_t>(ng, std::max<int64_t>(GROUP_BLOCK, ROUND/col/GROUP_BLOCK*GROUP_BLOCK));
+        m.groups   = std::min<int64_t>(ng, std::max<int64_t>(block, ROUND/col/block*block));
         m.out_size = std::max(m.slots*row, m.groups*col);
         // the other nodes use it as their work buffer
         for (int i = 0; i < n_other; i++) {
@@ -7068,6 +7238,53 @@ class expert_block {
         m.out      = (float *) take(m.out_size);
         m.size     = at - (uintptr_t) base;
         return m;
+    }
+
+    // the parts for a product alone
+    memory place_one(void * base) const {
+        memory m = {};
+        uintptr_t at = GGML_PAD((uintptr_t) base, 64);
+        auto take = [&](size_t n) {
+            const uintptr_t p = at;
+            at += GGML_PAD(n, 64);
+            return (void *) p;
+        };
+        const ggml_tensor * x = down.op[0]->src[1];
+        m.n_x        = 1;
+        m.x[0]       = x;
+        m.x_kern[0]  = down.kern(0);
+        m.x_act[0]   = (act_chunk *) take(ggml_nrows(x)*act_stride(x->ne[0])*sizeof(act_chunk));
+        m.ids[2][0]  = (int32_t *)   take(ns*sizeof(int32_t));
+        m.order[1]   = (int32_t *)   take(ns*sizeof(int32_t));
+        m.units[1]   = (unit *)      take((ns + 1)*sizeof(unit));
+        m.runs[1]    = (run *)       take(ns*sizeof(run));
+        m.first[1]   = (int32_t *)   take((down.op[0]->src[0]->ne[2] + 2)*sizeof(int32_t));
+        m.n_units    = (int64_t *)   take(3*sizeof(int64_t));
+        m.groups     = D/ROWS;
+        m.size       = at - (uintptr_t) base;
+        return m;
+    }
+
+    // groups of an expert that come together, or 1 where all experts are in memory
+    int64_t piece(int64_t groups) const { return mem != nullptr ? experts::memory::piece_groups(groups) : 1; }
+
+    // the first group of down's round r of n
+    int64_t round_at(int64_t r, int64_t n) const {
+        const int64_t ng = D/ROWS, each = piece(ng);
+        return std::min(ng, (ng + each - 1)/each*r/n*each);
+    }
+    int64_t rounds_of(const memory & m) const {
+        const int64_t ng = D/ROWS, each = piece(ng);
+        return m.groups >= ng ? 1 : ((ng + each - 1)/each*each + m.groups - 1)/m.groups;
+    }
+
+    // up and gate in rounds: the unit behind the one that begins with unit u0 of n
+    static int64_t round_end(const memory & m, const unit * u, int64_t u0, int64_t n) {
+        int64_t u1 = u0 + 1;
+        while (u1 < n && u[u1 + 1].first - u[u0].first <= m.slots) {
+            u1++;
+        }
+        return u1;
     }
 
     // this thread's part of the conversion of input k of up and gate
@@ -7123,10 +7340,10 @@ class expert_block {
         int64_t n = 0, cost = 0;
         for (int64_t i = 0, j; i < ns; i = j) {
             for (j = i + 1; j < ns && j < i + UNIT && same(order[i], order[j]); j++) {}
-            units[n++] = { (int32_t) i, (int32_t) (j - i), cost };
+            units[n++] = { (int32_t) i, (int32_t) (j - i), cost, 0, 0 };
             cost += j - i + READ_COST;
         }
-        units[n] = { (int32_t) ns, 0, cost };
+        units[n] = { (int32_t) ns, 0, cost, 0, 0 };
         return n;
     }
 
@@ -7174,11 +7391,94 @@ class expert_block {
         const unit            * units;
         const act_chunk       * act[2][2];
         bool                    by_slot;    // the outputs' rows are in the order of the slots, else of the units
+        const run             * runs;       // of late units
+        bool                    alone;      // a product whose scale the caller applies,
+        bool                    keep;       // and that leaves the rows of skipped slots as they are
     };
 
+    int32_t expert(const side & a, int64_t k, int q, int s) const { return a.ids[q][s][a.order[a.units[k].first]]; }
+
+    // the experts of unit k that come from a drive
+    template <typename F> void each_expert(const side & a, int64_t k, F && f) const {
+        for (int q = 0; q < a.np; q++) {
+            for (int s = 0; s < a.p[q].n; s++) {
+                const experts::stack * st = a.p[q].kern(s)->stack();
+                const int32_t x = expert(a, k, q, s);
+                if (st != nullptr && x >= 0) {
+                    f(*st, x);
+                }
+            }
+        }
+    }
+
+    bool same_experts(const side & a, int64_t k, int64_t l) const {
+        bool same = true;
+        for (int q = 0; q < a.np; q++) {
+            for (int s = 0; s < a.p[q].n; s++) {
+                same = same && expert(a, k, q, s) == expert(a, l, q, s);
+            }
+        }
+        return same;
+    }
+
+    // The first thread, for experts that come from a drive: asks for all of the step, in the order in which the threads need them. The
+    // units of those that are not there are no part of the line that the threads share (products). up: null for a product alone.
+    // dn: null if down's product is not computed here
+    void request(const memory & m, const side * up, const side * dn) const {
+        std::vector<experts::memory::use> & uses = mem->uses;
+        uses.clear();
+        if (up != nullptr) {
+            for (int64_t k = 0; k < m.n_units[0]; k++) {
+                if (k == 0 || !same_experts(*up, k - 1, k)) {
+                    each_expert(*up, k, [&](const experts::stack & st, int32_t x) { uses.push_back({ &st, x, 0, (int32_t) st.groups }); });
+                }
+            }
+        }
+        const int64_t n_round = rounds_of(m);
+        for (int64_t r = 0; dn != nullptr && r < n_round; r++) {
+            const int32_t g0 = (int32_t) round_at(r, n_round), g1 = (int32_t) round_at(r + 1, n_round);
+            for (int64_t k = 0; k < m.n_units[1]; k++) {
+                if (k == 0 || !same_experts(*dn, k - 1, k)) {
+                    each_expert(*dn, k, [&](const experts::stack & st, int32_t x) { uses.push_back({ &st, x, g0, g1 }); });
+                }
+            }
+        }
+        mem->begin(T > 16);
+
+        for (int i = 0; i < 2; i++) {
+            const side * a = i == 0 ? up : dn;
+            if (a == nullptr) {
+                continue;
+            }
+            unit * u = m.units[i];
+            int64_t cost  = 0;
+            int32_t n_run = 0;
+            for (int64_t u0 = 0, u1; u0 < m.n_units[i]; u0 = u1) {
+                u1 = i == 0 ? round_end(m, u, u0, m.n_units[0]) : m.n_units[1];
+                for (int64_t k = u0; k < u1; k++) {
+                    bool late = false;
+                    each_expert(*a, k, [&](const experts::stack & st, int32_t x) { late = late || !mem->there(st, x); });
+                    u[k].late = late;
+                    u[k].cost = cost;
+                    u[k].run  = n_run;
+                    if (!late) {
+                        cost += u[k].cnt + READ_COST;
+                    } else if (k > u0 && u[k - 1].late && same_experts(*a, k - 1, k)) {
+                        m.runs[i][n_run - 1].u1 = (int32_t) k + 1;
+                    } else {
+                        m.runs[i][n_run++] = { (int32_t) k, (int32_t) k + 1 };
+                    }
+                }
+            }
+            u[m.n_units[i]].cost = cost;
+            u[m.n_units[i]].run  = n_run;
+        }
+    }
+
     // Groups g0 .. g1 - 1 of the products for units u0 .. u1 - 1, one product's outputs after the other's in out. All threads
-    // together: the cells (unit, product, group) are one line, of which each has an equal share by their costs
-    void products(const side & a, shares & work, int nth, int64_t u0, int64_t u1, int64_t g0, int64_t g1, float * out, float * own) const {
+    // together: the cells (unit, product, group) are one line, of which each has an equal share by their costs. Where experts come
+    // from a drive, the threads take parts of the line while they wait for the others, which are computed piece by piece as they come
+    void products(const side & a, shares * work, int nth, int64_t u0, int64_t u1, int64_t g0, int64_t g1, float * out, float * own) const {
         const unit  * u = a.units;
         const int64_t G = g1 - g0, R = G*ROWS, cells = a.np*G, first = u[u0].first, n_rows = a.by_slot ? ns : u[u1].first - first;
         const int64_t total = (u[u1].cost - u[u0].cost)*cells;
@@ -7188,7 +7488,6 @@ class expert_block {
             const int64_t each = u[k].cnt + READ_COST;
             return std::min(cells, std::max<int64_t>(0, (c - start(k) + each/2)/each));
         };
-        auto expert = [&](int64_t k, int q, int s) { return a.ids[q][s][a.order[u[k].first]]; };
         // the weights of cell r of unit k; of the next unit's first cell if unit k ends there
         auto weights_at = [&](int64_t k, int64_t r) -> const uint8_t * {
             if (r == cells) {
@@ -7196,22 +7495,64 @@ class expert_block {
                 r = 0;
             }
             const int q = (int) (r/G);
-            for (int s = 0; k < u1 && s < a.p[q].n; s++) {
-                if (expert(k, q, s) >= 0) {
-                    return a.p[q].kern(s)->group_at(a.p[q].op[s]->src[0], expert(k, q, s), g0 + r % G);
+            for (int s = 0; k < u1 && !u[k].late && s < a.p[q].n; s++) {
+                if (expert(a, k, q, s) >= 0) {
+                    return a.p[q].kern(s)->group_at(a.p[q].op[s]->src[0], expert(a, k, q, s), g0 + r % G);
                 }
             }
             return nullptr;
         };
         const act_chunk * act[UNIT];
         float           * to[UNIT], * tmp[UNIT];
-        // The pieces of a share: some tens of microseconds each (2^24 multiply-adds, with the reading of the weights), 16 at least
-        // and 64 at most. A thread goes from one to the next as if the share were not cut: it has asked for the weights there
-        const int64_t mul_adds = total/nth*ROWS*a.p[0].op[0]->src[0]->ne[0];
-        const int     pieces   = (int) std::min<int64_t>(64, std::max<int64_t>(16, mul_adds >> 24));
-        for (shares::piece pc; (pc = work.next(pieces)).t >= 0; ) {
-            const int64_t s0 = total*pc.t/nth, s1 = total*(pc.t + 1)/nth;
-            const int64_t c0 = s0 + (s1 - s0)*pc.i/pc.n, c1 = s0 + (s1 - s0)*(pc.i + 1)/pc.n;
+        // groups b .. e - 1 of product q for unit k. then: the weights that the thread reads next
+        auto compute = [&](int64_t k, int q, int64_t b, int64_t e, const uint8_t * then) {
+            const product & p  = a.p[q];
+            const int32_t * sl = a.order + u[k].first;
+            const int       n  = u[k].cnt;
+            for (int j = 0; j < n; j++) {
+                to[j] = out + (q*n_rows + (a.by_slot ? sl[j] : u[k].first - first + j))*R + b*ROWS;
+            }
+            int stacks = 0;
+            for (int s = 0; s < p.n; s++) {
+                const int32_t x = expert(a, k, q, s);
+                if (x < 0) {
+                    continue;
+                }
+                const ggml_tensor * op = p.op[s];
+                const int64_t stride = act_stride(op->src[1]->ne[0]), ne11 = op->src[1]->ne[1];
+                for (int j = 0; j < n; j++) {
+                    act[j] = a.act[q][s] + (sl[j]/U*ne11 + sl[j] % U % ne11)*stride;
+                }
+                if (stacks++ == 0) {
+                    p.kern(s)->dot(op->src[0], x, g0 + b, g0 + e, n, act, to, then);
+                    if (!a.alone) {
+                        scale_rows(op, p.n > 1, x, (g0 + b)*ROWS, (e - b)*ROWS, n, to);
+                    }
+                    continue;
+                }
+                // an expert in both stacks: the sum of the two
+                for (int64_t g = b; g < e; g++) {
+                    for (int j = 0; j < n; j++) {
+                        tmp[j] = own + j*ROWS;
+                    }
+                    p.kern(s)->dot(op->src[0], x, g0 + g, g0 + g + 1, n, act, tmp, nullptr);
+                    scale_rows(op, false, x, (g0 + g)*ROWS, ROWS, n, tmp);
+                    for (int j = 0; j < n; j++) {
+                        for (int i = 0; i < ROWS; i++) {
+                            to[j][(g - b)*ROWS + i] += tmp[j][i];
+                        }
+                    }
+                }
+            }
+            if (stacks == 0 && !a.keep) {
+                // slots that are skipped
+                for (int j = 0; j < n; j++) {
+                    memset(to[j], 0, (e - b)*ROWS*sizeof(float));
+                }
+            }
+        };
+        // the cells from c0 to c1. on: the thread goes on behind them
+        auto line = [&](int64_t c0, int64_t c1, bool on) {
             // the first unit that ends after c0
             int64_t k = u0;
             for (int64_t hi = u1; k < hi; ) {
@@ -7223,57 +7564,53 @@ class expert_block {
                 }
             }
             for (; k < u1 && start(k) < c1; k++) {
-                const int64_t   r0 = cut(c0, k), r1 = cut(c1, k);
-                const int32_t * sl = a.order + u[k].first;
-                const int       n  = u[k].cnt;
+                if (u[k].late) {
+                    continue;
+                }
+                const int64_t r0 = cut(c0, k), r1 = cut(c1, k);
                 for (int q = (int) (r0/G); q < a.np && q*G < r1; q++) {
                     const int64_t b = std::max<int64_t>(0, r0 - q*G), e = std::min(G, r1 - q*G);
-                    const product & p = a.p[q];
-                    for (int j = 0; j < n; j++) {
-                        to[j] = out + (q*n_rows + (a.by_slot ? sl[j] : u[k].first - first + j))*R + b*ROWS;
-                    }
                     // what it reads next: in this piece, or in the next one of its own share
                     const int64_t   after = q*G + e;
-                    const bool      more  = after < r1 || (after == cells && k + 1 < u1 && start(k + 1) < c1) || work.goes_on(pc);
-                    const uint8_t * then  = more ? weights_at(k, after) : nullptr;
-                    int stacks = 0;
-                    for (int s = 0; s < p.n; s++) {
-                        const int32_t x = expert(k, q, s);
-                        if (x < 0) {
-                            continue;
-                        }
-                        const ggml_tensor * op = p.op[s];
-                        const int64_t stride = act_stride(op->src[1]->ne[0]), ne11 = op->src[1]->ne[1];
-                        for (int j = 0; j < n; j++) {
-                            act[j] = a.act[q][s] + (sl[j]/U*ne11 + sl[j] % U % ne11)*stride;
-                        }
-                        if (stacks++ == 0) {
-                            p.kern(s)->dot(op->src[0], x, g0 + b, g0 + e, n, act, to, then);
-                            scale_rows(op, p.n > 1, x, (g0 + b)*ROWS, (e - b)*ROWS, n, to);
-                            continue;
-                        }
-                        // an expert in both stacks: the sum of the two
-                        for (int64_t g = b; g < e; g++) {
-                            for (int j = 0; j < n; j++) {
-                                tmp[j] = own + j*ROWS;
-                            }
-                            p.kern(s)->dot(op->src[0], x, g0 + g, g0 + g + 1, n, act, tmp, nullptr);
-                            scale_rows(op, false, x, (g0 + g)*ROWS, ROWS, n, tmp);
-                            for (int j = 0; j < n; j++) {
-                                for (int i = 0; i < ROWS; i++) {
-                                    to[j][(g - b)*ROWS + i] += tmp[j][i];
-                                }
-                            }
-                        }
-                    }
-                    if (stacks == 0) {
-                        // slots that are skipped
-                        for (int j = 0; j < n; j++) {
-                            memset(to[j], 0, (e - b)*ROWS*sizeof(float));
-                        }
-                    }
+                    const bool      more  = after < r1 || (after == cells && k + 1 < u1 && start(k + 1) < c1) || on;
+                    compute(k, q, b, e, more ? weights_at(k, after) : nullptr);
                 }
             }
+        };
+
+        if (mem != nullptr) {
+            // the late runs, product by product, in the pieces in which their experts come
+            const int64_t each = piece(a.p[0].out->ne[0]/ROWS), np = (G + each - 1)/each, of_run = a.np*np;
+            const run * runs = a.runs + u[u0].run;
+            auto arrived = [&](int64_t i) {
+                const int q = (int) (i/np % a.np);
+                for (int s = 0; s < a.p[q].n; s++) {
+                    const experts::stack * st = a.p[q].kern(s)->stack();
+                    const int32_t x = expert(a, runs[i/of_run].u0, q, s);
+                    if (st != nullptr && x >= 0 && !mem->arrived(*st, x, g0 + i % np*each)) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+            auto late = [&](int64_t i) {
+                const int64_t b = i % np*each;
+                for (int64_t k = runs[i/of_run].u0; k < runs[i/of_run].u1; k++) {
+                    compute(k, (int) (i/np % a.np), b, std::min(G, b + each), nullptr);
+                }
+            };
+            mem->as_it_comes((u[u1].run - u[u0].run)*of_run, total, 2*(1 + READ_COST), nth, arrived, late,
+                             [&](int64_t c0, int64_t c1) { line(c0, c1, false); });
+            return;
+        }
+
+        // The pieces of a share: some tens of microseconds each (2^24 multiply-adds, with the reading of the weights), 16 at least
+        // and 64 at most. A thread goes from one to the next as if the share were not cut: it has asked for the weights there
+        const int64_t mul_adds = total/nth*ROWS*a.p[0].op[0]->src[0]->ne[0];
+        const int     pieces   = (int) std::min<int64_t>(64, std::max<int64_t>(16, mul_adds >> 24));
+        for (shares::piece pc; (pc = work->next(pieces)).t >= 0; ) {
+            const int64_t s0 = total*pc.t/nth, s1 = total*(pc.t + 1)/nth;
+            line(s0 + (s1 - s0)*pc.i/pc.n, s0 + (s1 - s0)*(pc.i + 1)/pc.n, work->goes_on(pc));
         }
     }
 
@@ -7281,6 +7618,37 @@ class expert_block {
     expert_block(const ggml_cgraph * cgraph, int node_n) { n_nodes = match(cgraph, node_n); }
 
     size_t work_size(int nth) const { return n_nodes > 0 ? place(nth, nullptr).size + 64 : 0; }
+
+    // a product alone, whose experts come from a drive
+    explicit expert_block(const ggml_tensor * op) : n_nodes(0) {
+        down = { { op, nullptr }, 1, op };
+        mem  = down.kern(0)->stack()->mem;
+        D    = op->ne[0];
+        U    = op->ne[1];
+        T    = op->ne[2];
+        ns   = U*T;
+    }
+
+    size_t one_size() const { return place_one(nullptr).size + 64; }
+
+    void compute_one(ggml_compute_params * params) const {
+        const ggml_tensor * op = down.op[0];
+        const int ith = params->ith, nth = params->nth;
+        const memory m = place_one(params->wdata);
+        GGML_ASSERT(m.size <= params->wsize && op->nb[1] == D*sizeof(float) && op->nb[2] == U*op->nb[1]);
+
+        convert(m, 0, ith, nth);
+        const side a = { &down, 1, m.ids + 2, m.order[1], m.units[1], { { m.x_act[0] } }, true, m.runs[1], true, params->keep_skipped };
+        if (ith == 0) {
+            mem->enter();
+            take_ids(down, m.ids[2]);
+            m.n_units[1] = sort(&down, 1, m.ids + 2, m.first[1], m.order[1], m.units[1]);
+            request(m, nullptr, &a);
+        }
+        ggml_barrier(params->threadpool);
+        products(a, nullptr, nth, 0, m.n_units[1], 0, D/ROWS, (float *) op->data, nullptr);
+        mem->leave(nth);
+    }
 
     // the number of nodes after the first that are done
     int compute(ggml_compute_params * params, ggml_cpu_forward_t forward) const {
@@ -7356,8 +7724,32 @@ class expert_block {
             }
             *m.n_both = both;
         }
+        side up = { front, n_front, m.ids, m.order[0], m.units[0], {}, false, m.runs[0], false, false };
+        for (int p = 0; p < n_front; p++) {
+            for (int s = 0; s < front[p].n; s++) {
+                up.act[p][s] = m.x_act[m.x_of[p][s]];
+            }
+        }
+        const side dn = { &down, 1, m.ids + 2, m.order[1], m.units[1], { { m.act, m.act } }, true, m.runs[1], false, false };
+        if (mem != nullptr) {
+            if (second != 0) {
+                sync();
+            }
+            if (ith == 0) {
+                mem->enter();
+                // the sum of two experts for a slot is not computed here
+                request(m, &up, *m.n_both > 0 ? nullptr : &dn);
+            }
+        }
         // a thread's part of a layer is long: every share is open
         shares work(params, m.work, true);
+        auto next_product = [&]() {
+            work.renew();
+            if (mem != nullptr && ith == 0) {
+                mem->renew();
+            }
+            ggml_barrier(params->threadpool);
+        };
         sync();
 
         float * own = m.own + ith*m.own_size;
@@ -7368,12 +7760,6 @@ class expert_block {
 
         // up, gate and the activation
         {
-            side a = { front, n_front, m.ids, m.order[0], m.units[0], {}, false };
-            for (int p = 0; p < n_front; p++) {
-                for (int s = 0; s < front[p].n; s++) {
-                    a.act[p][s] = m.x_act[m.x_of[p][s]];
-                }
-            }
             // the inner nodes for some rows
             ggml_tensor rows[MAX_INNER];
             for (int k = 0; k < n_inner; k++) {
@@ -7386,10 +7772,10 @@ class expert_block {
             }
             const int64_t n_units = m.n_units[0];
             for (int64_t u0 = 0, u1; u0 < n_units; u0 = u1) {
-                const int64_t i0 = a.units[u0].first;
-                for (u1 = u0 + 1; u1 < n_units && a.units[u1 + 1].first - i0 <= m.slots; u1++) {}
-                const int64_t n = a.units[u1].first - i0;
-                products(a, work, nth, u0, u1, 0, F/ROWS, m.out, own);
+                const int64_t i0 = up.units[u0].first;
+                u1 = round_end(m, up.units, u0, n_units);
+                const int64_t n = up.units[u1].first - i0;
+                products(up, &work, nth, u0, u1, 0, F/ROWS, m.out, own);
                 ggml_barrier(params->threadpool);
                 for (int64_t i = n*ith/nth, i1 = n*(ith + 1)/nth, l; i < i1; i += l) {
                     l = std::min(m.rows, i1 - i);
@@ -7405,7 +7791,7 @@ class expert_block {
                         }
                     }
                     for (int64_t j = 0; j < l; j++) {
-                        const int64_t slot = a.order[i0 + i + j];
+                        const int64_t slot = up.order[i0 + i + j];
                         const float * y    = (const float *) rows[x_down].data + j*F;
                         if (*m.n_both > 0) {
                             memcpy((float *) inner[x_down].t->data + slot*F, y, F*sizeof(float));
@@ -7419,22 +7805,23 @@ class expert_block {
                     }
                 }
                 if (u1 < n_units || *m.n_both == 0) {
-                    work.renew();
-                    ggml_barrier(params->threadpool);
+                    next_product();
                 }
             }
             if (*m.n_both > 0) {
                 // the sum of two experts for a slot: the nodes from down's product on, one by one
+                if (mem != nullptr) {
+                    mem->leave(nth);
+                }
                 return n_before;
             }
         }
 
         // down and the weighted sums
-        const side a = { &down, 1, m.ids + 2, m.order[1], m.units[1], { { m.act, m.act } }, true };
-        const int64_t ng = D/ROWS, n_round = (ng + m.groups - 1)/m.groups;
+        const int64_t n_round = rounds_of(m);
         for (int64_t r = 0; r < n_round; r++) {
-            const int64_t g0 = ng*r/n_round, g1 = ng*(r + 1)/n_round, R = (g1 - g0)*ROWS;
-            products(a, work, nth, 0, m.n_units[1], g0, g1, m.out, own);
+            const int64_t g0 = round_at(r, n_round), g1 = round_at(r + 1, n_round), R = (g1 - g0)*ROWS;
+            products(dn, &work, nth, 0, m.n_units[1], g0, g1, m.out, own);
             ggml_barrier(params->threadpool);
             // the tokens' rows in pieces that are not divided
             const int64_t P = 64, np = (R + P - 1)/P;
@@ -7445,9 +7832,11 @@ class expert_block {
                                         (const char *) (m.out + t*U*R + p0*P), R*sizeof(float), (const char *) (m.w + t*U), sizeof(float));
             }
             if (r + 1 < n_round) {
-                work.renew();
-                ggml_barrier(params->threadpool);
+                next_product();
             }
+        }
+        if (mem != nullptr) {
+            mem->leave(nth);
         }
         return n_nodes;
     }
@@ -7467,6 +7856,54 @@ bool expert_traits::in_one_step() const {
 #endif
 }
 
+// Products with experts that come from a drive when they are needed: an object for each stack
+template <int NPARTS, int SCALE>
+class drive_traits : public tensor_traits<NPARTS, SCALE> {
+    using base = tensor_traits<NPARTS, SCALE>;
+    static constexpr int MOST = expert_block::UNIT; // columns of a unit
+
+  public:
+    experts::stack st;
+
+    explicit drive_traits(ggml_type type) : base(type) {}
+
+    const experts::stack * stack() const override { return &st; }
+    // the reads of all products are known before the first one
+    bool in_one_step() const override { return true; }
+
+    const uint8_t * group_at(const ggml_tensor * w, int64_t e, int64_t g) const override {
+        GGML_UNUSED(w);
+        return st.mem->place(st, e, g);
+    }
+    void dot(const ggml_tensor * w, int64_t e, int64_t g0, int64_t g1, int n, const act_chunk * const * act, float * const * out, const uint8_t * then) const override {
+        float * o[MOST];
+        GGML_ASSERT(n <= MOST);
+        for (int64_t g = g0, end; g < g1; g = end) {
+            const uint8_t * at = st.mem->get(st, e, g, end);
+            end = std::min(end, g1);
+            for (int j = 0; j < n; j++) {
+                o[j] = out[j] + (g - g0)*ROWS;
+            }
+            groups_dot_digits<NPARTS, SCALE>(n, end - g, at, st.mem_group, (w->ne[0] + SUB - 1)/SUB, act, o, end < g1 ? st.mem->place(st, e, end) : then);
+        }
+    }
+
+    bool work_size(int n_threads, const struct ggml_tensor * op, size_t & size) override {
+        GGML_UNUSED(n_threads);
+        size = expert_block(op).one_size();
+        return true;
+    }
+    bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+        expert_block(op).compute_one(params);
+        return true;
+    }
+    int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
+        GGML_ABORT("the experts of %s are packed when they are read", t->name);
+        GGML_UNUSED(data);
+        GGML_UNUSED(data_size);
+    }
+};
+
 size_t expert_traits::fused_size(int n_threads, const struct ggml_cgraph * cgraph, int node_n) {
     return in_one_step() ? expert_block(cgraph, node_n).work_size(n_threads) : 0;
 }
@@ -7484,26 +7921,41 @@ int expert_traits::fused_compute(ggml_compute_params * params, const struct ggml
 #define FORK_REPACK_Q8_0
 #endif
 
-// the types this repack takes
+// the parts of a group that has grown: three, nine and five levels as numbers of digits on Arm
+#if defined(GGML_FORK_REPACK_NEON)
+static constexpr int T3_FORM = V3, U9_FORM = V9, P5_FORM = V5;
+#else
+static constexpr int T3_FORM = 1, U9_FORM = 2, P5_FORM = P5;
+#endif
+
+// the types this repack takes, with the parts of a chunk and the scales of their groups: X(type, parts, scale). A type that can grow
+// (grown_bytes) is here with the form that it has then
+#define FORK_REPACK_TYPES_X(X)              \
+    X(GGML_TYPE_T3_1,  T3_FORM,  SC_F16)    \
+    X(GGML_TYPE_T3_2,  T3_FORM,  SC_GRID)   \
+    X(GGML_TYPE_T3_3,  T3_FORM,  SC_F16X2)  \
+    X(GGML_TYPE_T3_4,  T3_FORM,  SC_GRID)   \
+    X(GGML_TYPE_T3_7,  T3_FORM,  SC_F16X2)  \
+    X(GGML_TYPE_U9_1,  U9_FORM,  SC_F16)    \
+    X(GGML_TYPE_U9_2,  U9_FORM,  SC_GRID)   \
+    X(GGML_TYPE_U27_1, U5,       SC_F16)    \
+    X(GGML_TYPE_U27_2, U5,       SC_F16)    \
+    X(GGML_TYPE_U81_1, U81_FORM, SC_F16)    \
+    X(GGML_TYPE_P5_1,  P5_FORM,  SC_F16)    \
+    X(GGML_TYPE_P5_2,  P5_FORM,  SC_F16X2)  \
+    X(GGML_TYPE_P5_4,  P5_FORM,  SC_F16X2)  \
+    X(GGML_TYPE_Q5_0,  Q5,       SC_F16X4)
+#if defined(FORK_REPACK_Q8_0)
+#define FORK_REPACK_TYPES(X) FORK_REPACK_TYPES_X(X) X(GGML_TYPE_Q8_0, Q8, SC_F16X4)
+#else
+#define FORK_REPACK_TYPES(X) FORK_REPACK_TYPES_X(X)
+#endif
+
 static bool fork_repack_type(ggml_type type) {
     switch (type) {
-        case GGML_TYPE_T3_1:
-        case GGML_TYPE_T3_2:
-        case GGML_TYPE_T3_3:
-        case GGML_TYPE_T3_4:
-        case GGML_TYPE_T3_7:
-        case GGML_TYPE_U9_2:
-        case GGML_TYPE_U9_1:
-        case GGML_TYPE_U27_1:
-        case GGML_TYPE_U81_1:
-        case GGML_TYPE_U27_2:
-        case GGML_TYPE_P5_1:
-        case GGML_TYPE_P5_2:
-        case GGML_TYPE_P5_4:
-        case GGML_TYPE_Q5_0:
-#if defined(FORK_REPACK_Q8_0)
-        case GGML_TYPE_Q8_0:
-#endif
+#define FORK_TYPE(type, nparts, scale) case type:
+        FORK_REPACK_TYPES(FORK_TYPE)
+#undef FORK_TYPE
             return true;
         default:
             return false;
@@ -7662,6 +8114,43 @@ bool ggml_compute_forward_mul_mat_plain_rows(const struct ggml_compute_params * 
     return t->compute_forward(&p, op);
 }
 
+bool ggml_repack_fork_takes_experts(const struct ggml_tensor * w) {
+    using namespace ggml::cpu::repack_fork;
+    // whole groups of rows, one expert behind the other
+    return fork_repack_type(w->type) && w->view_src == nullptr && row_fits(w->type, w->ne[0]) && w->ne[1] % ROWS == 0 && w->ne[3] == 1 && ggml_is_contiguous(w);
+}
+
+std::unique_ptr<ggml::cpu::tensor_traits> ggml_repack_fork_new_experts(const struct ggml_tensor * w, ggml::cpu::experts::stack ** st) {
+    using namespace ggml::cpu::repack_fork;
+    if (!ggml_repack_fork_takes_experts(w)) {
+        return nullptr;
+    }
+    auto make = [&](auto nparts, auto scale) -> std::unique_ptr<ggml::cpu::tensor_traits> {
+        constexpr int NPARTS = decltype(nparts)::value, SCALE = decltype(scale)::value;
+        auto t = std::make_unique<drive_traits<NPARTS, SCALE>>(w->type);
+        const type_desc td   = { w->type, NPARTS, SCALE };
+        const int64_t   nsub = (w->ne[0] + SUB - 1)/SUB;
+        const size_t    rsz  = w->nb[1];
+        t->st.name       = w->name;
+        t->st.n_expert   = w->ne[2];
+        t->st.groups     = w->ne[1]/ROWS;
+        t->st.file_group = ROWS*rsz;
+        t->st.mem_group  = nsub*(scale_bytes(SCALE) + part_bytes(NPARTS) + pad_bytes(NPARTS));
+        t->st.pack       = [=](const uint8_t * src, uint8_t * dst) { repack_group(td, src, rsz, nsub, dst); };
+        if (can_unpack(td)) {
+            t->st.unpack = [=](const uint8_t * src, uint8_t * dst) { unpack_group(td, src, nsub, dst, rsz); };
+        }
+        *st = &t->st;
+        return t;
+    };
+#define FORK_EXPERTS(type, nparts, scale) case type: return make(std::integral_constant<int, nparts>(), std::integral_constant<int, scale>());
+    switch (w->type) {
+        FORK_REPACK_TYPES(FORK_EXPERTS)
+        default: return nullptr;
+    }
+#undef FORK_EXPERTS
+}
+
 size_t ggml_repack_fork_alloc_size(const struct ggml_tensor * t) {
     using namespace ggml::cpu::repack_fork;
     // a 2-D weight of these types: its rows padded to a multiple of 16 (the last group's zero rows), and a type that grows,
@@ -7685,42 +8174,7 @@ bool ggml_repack_fork_mul_mat_stack(const struct ggml_tensor * op) {
 
 const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_tensor * cur) {
     using namespace ggml::cpu::repack_fork;
-    static const tensor_traits<1, SC_F16>   t3_1(GGML_TYPE_T3_1);
-    static const tensor_traits<1, SC_GRID>  t3_2(GGML_TYPE_T3_2);
-    static const tensor_traits<1, SC_F16X2> t3_3(GGML_TYPE_T3_3);
-    static const tensor_traits<2, SC_F16>   u9_1(GGML_TYPE_U9_1);
-    static const tensor_traits<3, SC_F16>   u27_1(GGML_TYPE_U27_1);
-    static const tensor_traits<4, SC_F16>   u81_1(GGML_TYPE_U81_1);
-    // the same with whole codes: its four digits a weight cost more to take apart than the longer rows to read
-    static const tensor_traits<U81_FORM, SC_F16> u81_1_codes(GGML_TYPE_U81_1);
-    static const tensor_traits<U5, SC_F16>  u27_2(GGML_TYPE_U27_2);
-    static const tensor_traits<1, SC_GRID>  t3_4(GGML_TYPE_T3_4);
-    static const tensor_traits<2, SC_GRID>  u9_2(GGML_TYPE_U9_2);
-    static const tensor_traits<1, SC_F16X2> t3_7(GGML_TYPE_T3_7);
-    // a U27_1 in two dimensions or a stack of whole groups, in U27_2's groups: about 3 times faster to decode
-    static const tensor_traits<U5, SC_F16>  u27_1_u5(GGML_TYPE_U27_1);
-    static const tensor_traits<P5, SC_F16>   p5_1(GGML_TYPE_P5_1);
-    static const tensor_traits<P5, SC_F16X2> p5_2(GGML_TYPE_P5_2);
-    static const tensor_traits<P5, SC_F16X2> p5_4(GGML_TYPE_P5_4);
-#if defined(GGML_FORK_REPACK_NEON)
-    // P5 as pairs of 5-bit numbers: half the operations of its fractions
-    static const tensor_traits<V5, SC_F16>   p5_1_v5(GGML_TYPE_P5_1);
-    static const tensor_traits<V5, SC_F16X2> p5_2_v5(GGML_TYPE_P5_2);
-    static const tensor_traits<V5, SC_F16X2> p5_4_v5(GGML_TYPE_P5_4);
-    // one base-3 part as numbers of three digits: two thirds of the operations of its bytes
-    static const tensor_traits<V3, SC_F16>   t3_1_v3(GGML_TYPE_T3_1);
-    static const tensor_traits<V3, SC_GRID>  t3_2_v3(GGML_TYPE_T3_2);
-    static const tensor_traits<V3, SC_F16X2> t3_3_v3(GGML_TYPE_T3_3);
-    static const tensor_traits<V3, SC_GRID>  t3_4_v3(GGML_TYPE_T3_4);
-    static const tensor_traits<V3, SC_F16X2> t3_7_v3(GGML_TYPE_T3_7);
-    // two parts as numbers of two digits of nine: two thirds as well
-    static const tensor_traits<V9, SC_F16>   u9_1_v9(GGML_TYPE_U9_1);
-    static const tensor_traits<V9, SC_GRID>  u9_2_v9(GGML_TYPE_U9_2);
-#endif
-    static const tensor_traits<Q5, SC_F16X4> q5_0(GGML_TYPE_Q5_0);
-#if defined(FORK_REPACK_Q8_0)
-    static const tensor_traits<Q8, SC_F16X4> q8_0(GGML_TYPE_Q8_0);
-#endif
+
     if (!row_fits(cur->type, cur->ne[0])) {
         return nullptr;
     }
@@ -7755,51 +8209,44 @@ const ggml::cpu::tensor_traits * ggml_repack_fork_get_traits(const struct ggml_t
     if (cur->ne[0] % SUB != 0 && !grown) {
         return nullptr;
     }
+    // the weights that can grow and have not
+    if (!grown) {
+        static const tensor_traits<3, SC_F16> u27_1(GGML_TYPE_U27_1);
+        static const tensor_traits<4, SC_F16> u81_1(GGML_TYPE_U81_1);
 #if defined(GGML_FORK_REPACK_NEON)
-    if (grown) {
+        static const tensor_traits<1, SC_F16>    t3_1(GGML_TYPE_T3_1);
+        static const tensor_traits<1, SC_GRID>   t3_2(GGML_TYPE_T3_2);
+        static const tensor_traits<1, SC_F16X2>  t3_3(GGML_TYPE_T3_3);
+        static const tensor_traits<1, SC_GRID>   t3_4(GGML_TYPE_T3_4);
+        static const tensor_traits<2, SC_F16>    u9_1(GGML_TYPE_U9_1);
+        static const tensor_traits<2, SC_GRID>   u9_2(GGML_TYPE_U9_2);
+        static const tensor_traits<P5, SC_F16>   p5_1(GGML_TYPE_P5_1);
+        static const tensor_traits<P5, SC_F16X2> p5_2(GGML_TYPE_P5_2);
+#endif
         switch (cur->type) {
-            case GGML_TYPE_P5_1: return &p5_1_v5;
-            case GGML_TYPE_P5_2: return &p5_2_v5;
-            case GGML_TYPE_P5_4: return &p5_4_v5;
-            case GGML_TYPE_T3_1: return &t3_1_v3;
-            case GGML_TYPE_T3_2: return &t3_2_v3;
-            case GGML_TYPE_T3_3: return &t3_3_v3;
-            case GGML_TYPE_T3_4: return &t3_4_v3;
-            case GGML_TYPE_T3_7: return &t3_7_v3;
-            case GGML_TYPE_U9_1: return &u9_1_v9;
-            case GGML_TYPE_U9_2: return &u9_2_v9;
-            default:             break;
+#if defined(GGML_FORK_REPACK_NEON)
+            case GGML_TYPE_T3_1:  return &t3_1;
+            case GGML_TYPE_T3_2:  return &t3_2;
+            case GGML_TYPE_T3_3:  return &t3_3;
+            case GGML_TYPE_T3_4:  return &t3_4;
+            case GGML_TYPE_U9_1:  return &u9_1;
+            case GGML_TYPE_U9_2:  return &u9_2;
+            case GGML_TYPE_P5_1:  return &p5_1;
+            case GGML_TYPE_P5_2:  return &p5_2;
+#endif
+            case GGML_TYPE_U27_1: return &u27_1;
+            case GGML_TYPE_U81_1: return &u81_1;
+            case GGML_TYPE_P5_4:
+            case GGML_TYPE_T3_7:  return nullptr;
+            default:              break;
         }
     }
-#endif
+#define FORK_TRAITS(type, nparts, scale) case type: { static const tensor_traits<nparts, scale> traits(type); return &traits; }
     switch (cur->type) {
-        case GGML_TYPE_T3_1:  return &t3_1;
-        case GGML_TYPE_T3_2:  return &t3_2;
-        case GGML_TYPE_T3_3:  return &t3_3;
-        case GGML_TYPE_U9_1:  return &u9_1;
-        case GGML_TYPE_U27_1:
-            if (grown) {
-                return &u27_1_u5;
-            }
-            return &u27_1;
-        case GGML_TYPE_U81_1:
-            if (grown) {
-                return &u81_1_codes;
-            }
-            return &u81_1;
-        case GGML_TYPE_U27_2: return &u27_2;
-        case GGML_TYPE_T3_4:  return &t3_4;
-        case GGML_TYPE_U9_2:  return &u9_2;
-        case GGML_TYPE_P5_1:  return &p5_1;
-        case GGML_TYPE_P5_2:  return &p5_2;
-        case GGML_TYPE_P5_4:  return grown ? &p5_4 : nullptr;
-        case GGML_TYPE_T3_7:  return grown ? &t3_7 : nullptr;
-        case GGML_TYPE_Q5_0:  return &q5_0;
-#if defined(FORK_REPACK_Q8_0)
-        case GGML_TYPE_Q8_0:  return &q8_0;
-#endif
-        default:              return nullptr;
+        FORK_REPACK_TYPES(FORK_TRAITS)
+        default: return nullptr;
     }
+#undef FORK_TRAITS
 }
 
 #else
@@ -7810,6 +8257,17 @@ size_t ggml_mul_mat_plain_rows_size(int /* n_threads */, const struct ggml_tenso
 
 bool ggml_compute_forward_mul_mat_plain_rows(const struct ggml_compute_params * /* params */, struct ggml_tensor * /* op */) {
     return false;
+}
+
+bool ggml_repack_fork_takes_experts(const struct ggml_tensor * w) {
+    GGML_UNUSED(w);
+    return false;
+}
+
+std::unique_ptr<ggml::cpu::tensor_traits> ggml_repack_fork_new_experts(const struct ggml_tensor * w, ggml::cpu::experts::stack ** st) {
+    GGML_UNUSED(w);
+    GGML_UNUSED(st);
+    return nullptr;
 }
 
 size_t ggml_repack_fork_alloc_size(const struct ggml_tensor * t) {

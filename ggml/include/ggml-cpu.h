@@ -140,6 +140,49 @@ extern "C" {
 
     GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cpu_reg(void);
 
+    //
+    // fork: experts of a model that is larger than the RAM
+    //
+    // Stacks of experts in this buffer type are not loaded. The experts that a MUL_MAT_ID uses are read from the model file when they are
+    // needed, and are kept in memory of a given size. The outputs are the ones of CPU_REPACK.
+    //   1. allocate a buffer of the type for all such stacks. The backend supports the type for the stacks that its kernels take
+    //   2. ggml_backend_cpu_experts_set_source for each of them
+    //   3. ggml_backend_cpu_experts_start, once
+
+    GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_cpu_experts_buffer_type(void);
+
+    // Reads the bytes offs .. offs + size - 1 of a file to dst. The three are multiples of the alignment that was given at the start; the file
+    // may end before offs + size. Several threads call it at the same time. false: an error
+    typedef bool (*ggml_cpu_experts_read_t)(void * file, uint64_t offs, size_t size, void * dst);
+
+    // offs: where the tensor's data begins in the file. The memory has room for all experts of a layer at least
+    GGML_BACKEND_API void ggml_backend_cpu_experts_set_source(struct ggml_tensor * tensor, ggml_cpu_experts_read_t read, void * file, uint64_t offs, int layer);
+
+    struct ggml_cpu_experts_params {
+        size_t size;       // bytes of memory for all experts of the buffer
+        size_t alignment;  // of the reads, a power of 2
+        int    n_readers;  // threads that read
+        int    n_threads;  // threads that take the memory at the start
+        int    n_buffers;  // for reads that are not packed yet, a part of the memory. 0: as many as pay
+    };
+
+    // false: the size is too small, or there is no such memory. It can be called again with another size then
+    GGML_BACKEND_API bool ggml_backend_cpu_experts_start(ggml_backend_buffer_t buffer, const struct ggml_cpu_experts_params * params);
+
+    struct ggml_cpu_experts_stats {
+        uint64_t n_used;     // experts of products
+        uint64_t n_read;     // of these, the ones that were read
+        uint64_t n_bytes;    // of the reads
+        int64_t  t_wait_us;  // that threads had nothing to do but to wait for them, the sum over the threads
+    };
+
+    GGML_BACKEND_API void ggml_backend_cpu_experts_get_stats(ggml_backend_buffer_t buffer, struct ggml_cpu_experts_stats * stats);
+
+    // The bytes offset .. offset + size - 1 of a stack as the file has them, for a device that computes with them, if all their experts are
+    // in memory now. A byte of base-3 digits may be another one of the same digits. data == NULL: only the question. false: an expert is not
+    // there, or the kernels cannot undo the packing of this type. Any thread, at any time after the start: an expert stays while it is copied
+    GGML_BACKEND_API bool ggml_backend_cpu_experts_try_get(const struct ggml_tensor * tensor, void * data, size_t offset, size_t size);
+
     GGML_BACKEND_API void ggml_cpu_fp32_to_fp32(const float *,       float *, int64_t);
     GGML_BACKEND_API void ggml_cpu_fp32_to_i32 (const float *,     int32_t *, int64_t);
     GGML_BACKEND_API void ggml_cpu_fp32_to_fp16(const float *, ggml_fp16_t *, int64_t);
