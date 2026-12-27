@@ -341,6 +341,10 @@ extern "C" {
 
         enum llama_lazy_mode lazy_mode; // on-demand reading of tensors marked by the arch
 
+        // fork: MiB of RAM for the experts that the processor computes. The others stay in the model file and are read when they are needed
+        // -1: only if the model does not fit into the free RAM, 0: never
+        int32_t experts_ram_mib;
+
         // the GPU that is used for the entire model when split_mode is LLAMA_SPLIT_MODE_NONE
         int32_t main_gpu;
 

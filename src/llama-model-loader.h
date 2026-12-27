@@ -128,6 +128,18 @@ struct llama_model_loader {
         std::set<std::string>                  tensors;
     } lazy;
 
+    // fork: experts that the processor computes and that may stay in the file, see llama-experts.h
+    struct {
+        // set by the caller before the create_tensor() calls: MiB of RAM for them, -1: decided when all tensors are known, 0: never
+        int32_t ram_mib = 0;
+
+        // bytes of RAM for them, 0: they are loaded as ever. Set when all tensors are created
+        size_t size = 0;
+
+        // where they are in the files: a mapping does not read them ahead
+        std::map<uint32_t, llama_mmap::ranges> ranges;
+    } experts;
+
     llama_files files;
     llama_ftype ftype;
     llama_fver  fver;
@@ -162,12 +174,16 @@ struct llama_model_loader {
     struct ctx_key {
         ggml_backend_buffer_type_t buft;
         bool lazy;
+        bool experts; // that may stay in the file
     };
 
     struct ctx_key_comparator {
         bool operator()(const ctx_key & lhs, const ctx_key & rhs) const {
             if (lhs.lazy != rhs.lazy) {
                 return lhs.lazy < rhs.lazy;
+            }
+            if (lhs.experts != rhs.experts) {
+                return lhs.experts < rhs.experts;
             }
             return strcmp(ggml_backend_buft_name(lhs.buft), ggml_backend_buft_name(rhs.buft)) < 0;
         }

@@ -2707,6 +2707,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_LAZY_MODE"));
     add_opt(common_arg(
+        {"--experts-ram"}, "N",
+        "MiB of RAM for the experts of a mixture-of-experts model that the processor computes. The other experts stay in the model file\n"
+        "and are read when they are needed (default: -1)\n"
+        "- -1: only if the model does not fit into the free RAM, with what is free\n"
+        "- 0: never, all experts are loaded or mapped",
+        [](common_params & params, int value) {
+            if (value < -1) { throw std::invalid_argument("invalid value"); }
+            params.experts_ram_mib = value;
+        }
+    ).set_env("LLAMA_ARG_EXPERTS_RAM"));
+    add_opt(common_arg(
         {"--numa"}, "TYPE",
         "attempt optimizations that help on some NUMA systems\n"
         "- distribute: spread execution evenly over all nodes\n"

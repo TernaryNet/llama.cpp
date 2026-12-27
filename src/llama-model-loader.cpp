@@ -1,6 +1,7 @@
 #include "llama-model-loader.h"
 
 #include "ggml-alloc.h"
+#include "ggml-cpu.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "llama-hparams.h"
@@ -1236,8 +1237,11 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     // set below, before buft_for_tensor() runs
     bool is_lazy = false;
 
+    // set by buft_for_tensor(): a stack of experts that may stay in the file
+    bool is_experts = false;
+
     auto ctx_for_buft = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
-        const ctx_key key { buft, is_lazy };
+        const ctx_key key { buft, is_lazy, is_experts };
 
         auto it = ctx_map.find(key);
         if (it == ctx_map.end()) {
@@ -1464,6 +1468,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
             matmul_weight_bufts[tn.str()] = buft;
         }
 
+        // whether they stay in the file is decided when all tensors are known
+        if (experts.ram_mib != 0 && op == GGML_OP_MUL_MAT_ID && !files.empty() && !no_alloc && !file_bufs && !scale_meta) {
+            auto * cpu_dev  = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            auto * cpu_reg  = cpu_dev ? ggml_backend_dev_backend_reg(cpu_dev) : nullptr;
+            auto * get_buft = cpu_reg ? (decltype(ggml_backend_cpu_experts_buffer_type) *) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_experts_buffer_type") : nullptr;
+            auto * dev      = ggml_backend_buft_get_device(buft);
+            const bool on_cpu = dev == nullptr || dev == cpu_dev || buft == ggml_backend_dev_host_buffer_type(dev);
+            is_experts = get_buft != nullptr && on_cpu && weight_buft_supported(hparams, t_meta, scale_meta, op, get_buft(), cpu_dev);
+        }
+
         return buft;
     };
 
@@ -1629,8 +1643,13 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
 
             const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
 
-            std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
-                    lazy.for_file(idx));
+            llama_mmap::ranges not_ahead = lazy.for_file(idx);
+            if (experts.size > 0 && experts.ranges.count(idx) > 0) {
+                const auto & ranges = experts.ranges.at(idx);
+                not_ahead.insert(not_ahead.end(), ranges.begin(), ranges.end());
+            }
+
+            std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa, not_ahead);
             mmaps_used.emplace_back(mapping->size(), 0);
             if (mlock_mmaps) {
                 std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());

@@ -5,6 +5,7 @@
 #include "llama-hparams.h"
 #include "llama-impl.h"
 #include "llama-mmap.h"
+#include "llama-experts.h"
 #include "llama-cparams.h"
 #include "llama-model-loader.h"
 
@@ -24,6 +25,7 @@
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-cpu.h"
 
 #include <algorithm>
 #include <cassert>
@@ -39,6 +41,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 static llama_model * llama_model_mapping(llm_arch arch, const llama_model_params & params) {
@@ -1450,6 +1453,90 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
     return buft_list;
 }
 
+// fork: experts that stay in the model file, see llama-experts.h
+
+// With all tensors known: do they fit into the RAM? Sets ml.experts
+static void plan_experts(llama_model_loader & ml) {
+    size_t experts = 0, others = 0;
+    for (const auto & [key, ctx] : ml.ctx_map) {
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(key.buft);
+        const bool in_ram = dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU || key.buft == ggml_backend_dev_host_buffer_type(dev);
+        if (!in_ram || key.lazy) {
+            continue;
+        }
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx.get()); t != nullptr; t = ggml_get_next_tensor(ctx.get(), t)) {
+            (key.experts ? experts : others) += ggml_backend_buft_get_alloc_size(key.buft, t);
+            if (key.experts) {
+                const auto & w = ml.require_weight(ggml_get_name(t));
+                ml.experts.ranges[w.idx].emplace_back(w.offs, w.offs + ggml_nbytes(t));
+            }
+        }
+    }
+    const size_t available = llama_experts_available_memory();
+    ml.experts.size = llama_experts_memory_size(ml.experts.ram_mib, experts, others, available);
+    if (experts > 0) {
+        LLAMA_LOG_INFO("%s: experts for the processor: %.2f GiB, the rest of the model in RAM: %.2f GiB, free RAM: %.2f GiB: %s\n", __func__,
+                experts/1073741824.0, others/1073741824.0, available/1073741824.0,
+                ml.experts.size > 0 ? "the experts stay in the file" : "all experts in RAM");
+    }
+}
+
+// A buffer for the experts in ctx whose contents come from the file when they are needed. nullptr: the memory for them is too small
+static ggml_backend_buffer_t start_experts(llama_model_loader & ml, ggml_context * ctx, std::vector<std::unique_ptr<llama_experts_file>> & files) {
+    auto * reg = ggml_backend_dev_backend_reg(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+    auto * get_buft   = (decltype(ggml_backend_cpu_experts_buffer_type) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_experts_buffer_type");
+    auto * set_source = (decltype(ggml_backend_cpu_experts_set_source)  *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_experts_set_source");
+    auto * start      = (decltype(ggml_backend_cpu_experts_start)       *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_experts_start");
+    GGML_ASSERT(get_buft != nullptr && set_source != nullptr && start != nullptr);
+
+    ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx, get_buft()));
+    if (!buf) {
+        throw std::runtime_error("unable to make a buffer for the experts");
+    }
+
+    ggml_cpu_experts_params params = {};
+    params.size      = ml.experts.size;
+    params.alignment = 1;
+    params.n_readers = 12; // on a fast drive 8 are 8 % slower, 16 are as fast
+    params.n_threads = std::max(1, std::min(8, (int) std::thread::hardware_concurrency()));
+
+    bool   direct = true;
+    size_t bytes  = 0;
+    int    n      = 0;
+    files.resize(ml.files.size());
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+        const auto & w = ml.require_weight(ggml_get_name(t));
+        auto & file = files.at(w.idx);
+        if (!file) {
+            file = std::make_unique<llama_experts_file>(ml.files.at(w.idx)->path());
+        }
+        params.alignment = std::max(params.alignment, file->alignment());
+        direct = direct && file->direct();
+
+        int il = 0;
+        if (sscanf(ggml_get_name(t), "blk.%d.", &il) != 1) {
+            throw std::runtime_error(format("experts without a layer: %s", ggml_get_name(t)));
+        }
+        set_source(t, llama_experts_file::read_piece, file.get(), w.offs, il);
+        bytes += ggml_nbytes(t);
+        n++;
+    }
+
+    if (!start(buf.get(), &params)) {
+        LLAMA_LOG_WARN("%s: %.0f MiB of RAM are too few for the experts of one layer: they are not read when needed, but loaded or mapped as a whole\n",
+                __func__, params.size/1048576.0);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            t->buffer = nullptr;
+            t->data   = nullptr;
+            t->extra  = nullptr;
+        }
+        return nullptr;
+    }
+    LLAMA_LOG_INFO("%s: %d stacks of experts, %.2f GiB, stay in the file, %.2f GiB of RAM for those used last%s\n", __func__,
+            n, bytes/1073741824.0, params.size/1073741824.0, direct ? "" : " (read through the page cache)");
+    return buf.release();
+}
+
 struct llama_model::impl {
     impl() = default;
     ~impl() = default;
@@ -1468,6 +1555,9 @@ struct llama_model::impl {
     // objects representing data potentially being locked in memory
     llama_mlocks mlock_bufs;
     llama_mlocks mlock_mmaps;
+
+    // files that experts are read from: the buffers go first
+    std::vector<std::unique_ptr<llama_experts_file>> expert_files;
 
     // contexts where the model tensors metadata is stored as well as the corresponding buffers:
     std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> ctxs_bufs;
@@ -2017,6 +2107,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_prec_policy(ml);
 
+    plan_experts(ml);
+
     ml.init_mappings(true, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());
 
@@ -2064,7 +2156,14 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             buffer_from_file = (buffer_from_file_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(dev), "ggml_backend_metal_buffer_from_file");
         }
 
-        if (ml.file_bufs && !ml.no_alloc && ctx_key.lazy) {
+        ggml_backend_buffer_t experts_buf = nullptr;
+        if (ctx_key.experts && ml.experts.size > 0) {
+            experts_buf = start_experts(ml, ctx, pimpl->expert_files);
+        }
+
+        if (experts_buf != nullptr) {
+            bufs.emplace_back(experts_buf);
+        } else if (ml.file_bufs && !ml.no_alloc && ctx_key.lazy) {
             // no buffer: the rows of a lazy tensor are read from the file (see file_rows)
         } else if (buffer_from_file) {
             for (uint32_t idx = 0; idx < ml.files.size(); idx++) {
@@ -3955,6 +4054,7 @@ llama_model_params llama_model_default_params() {
         /*.split_mode                  =*/ LLAMA_SPLIT_MODE_LAYER,
         /*.load_mode                   =*/ LLAMA_LOAD_MODE_AUTO,
         /*.lazy_mode                   =*/ LLAMA_LAZY_MODE_AUTO,
+        /*.experts_ram_mib             =*/ -1,
         /*.main_gpu                    =*/ 0,
         /*.tensor_split                =*/ nullptr,
         /*.progress_callback           =*/ nullptr,
