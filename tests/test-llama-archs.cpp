@@ -7,6 +7,7 @@
 #include "llama.h"
 #include "llama-cpp.h"
 #include "../src/llama-ext.h"
+#include "../ggml/src/ggml-backend-impl.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -948,6 +949,73 @@ static std::vector<float> get_logits(
     return ret;
 }
 
+// The CPU as a GPU device whose buffer type refuses its first allocation. The first thing that the loader allocates on a device
+// are the weights that a model stacks (llama_model_base::stack_weights)
+struct refusing_device {
+    ggml_backend_device      dev;
+    ggml_backend_buffer_type buft;
+    int                      n_alloc = 0;
+
+    static ggml_backend_dev_t cpu() { return ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU); }
+
+    refusing_device() : dev(*cpu()), buft(*ggml_backend_dev_buffer_type(cpu())) {
+        dev.context                    = this;
+        dev.iface.get_name             = [](ggml_backend_dev_t) { return "refusing"; };
+        dev.iface.get_description      = [](ggml_backend_dev_t) { return "the CPU, the first allocation refused"; };
+        dev.iface.get_type             = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; };
+        dev.iface.get_props            = [](ggml_backend_dev_t, ggml_backend_dev_props * props) {
+            ggml_backend_dev_get_props(cpu(), props);
+            props->type                      = GGML_BACKEND_DEVICE_TYPE_GPU;
+            props->caps.buffer_from_host_ptr = false;
+        };
+        dev.iface.init_backend         = [](ggml_backend_dev_t dev, const char * params) {
+            ggml_backend_t backend = ggml_backend_dev_init(cpu(), params);
+            backend->device = dev;
+            return backend;
+        };
+        dev.iface.get_buffer_type      = [](ggml_backend_dev_t dev) { return &((refusing_device *) dev->context)->buft; };
+        dev.iface.buffer_from_host_ptr = nullptr;
+
+        buft.device                    = &dev;
+        buft.context                   = this;
+        // the loader keeps its contexts by the name of the buffer type
+        buft.iface.get_name            = [](ggml_backend_buffer_type_t) { return "refusing"; };
+        buft.iface.alloc_buffer        = [](ggml_backend_buffer_type_t buft, size_t size) -> ggml_backend_buffer_t {
+            if (((refusing_device *) buft->context)->n_alloc++ == 0) {
+                return nullptr;
+            }
+            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(cpu()), size);
+            if (buf) {
+                buf->buft = buft;
+            }
+            return buf;
+        };
+    }
+};
+
+// Without room for the stacked weights their parts are loaded apart, and the outputs are the same
+static double check_stacked_weights_refused(gguf_context * gguf_ctx, const size_t seed, const float stdev,
+        const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
+    refusing_device rd;
+    llama_model_ptr model = get_model(gguf_ctx, nullptr, seed, stdev, { &rd.dev });
+    GGML_ASSERT(rd.n_alloc > 1 && "no weights on the device");
+
+    // what the loader freed is used again, so that a pointer into it is not read as it was
+    std::vector<std::vector<uint8_t>> used;
+    for (size_t size = 1024; size <= 1024*1024; size *= 2) {
+        for (int i = 0; i < 16; ++i) {
+            used.emplace_back(size, 0xFF);
+        }
+    }
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx    = 0;
+    ctx_params.n_ubatch = 64;
+    llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+    GGML_ASSERT(lctx);
+    return nmse(logits_ref, get_logits(model.get(), lctx.get(), tokens));
+}
+
 // entries [n/4, n/2) are embd rows, decoded either as token/embd/token chunks or as one mixed batch
 // returns the llama_process() error code
 static int32_t get_logits_mixed(
@@ -1511,6 +1579,14 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                     test_ok = false;
                                     status_mixed = "\033[1;31mFAIL\033[0m";
                                 }
+                            }
+                        }
+
+                        if ((arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                            const double nmse_refused = check_stacked_weights_refused(gguf_ctx.get(), seed, stdev, tokens, logits_cpu);
+                            if (!(nmse_refused <= 1e-4)) {
+                                status_nmse = "\033[1;31mFAIL\033[0m (stacks)";
+                                test_ok = false;
                             }
                         }
 

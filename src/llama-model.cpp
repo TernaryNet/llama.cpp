@@ -2112,6 +2112,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
                     part->view_offs = 0;
                 }
             }
+            // the model still points at the stacked weights, and the graph asks them for their data
+            pimpl->ctxs_bufs.emplace_back(std::move(ctx_ptr), std::vector<ggml_backend_buffer_ptr>());
             continue;
         }
         // the zero rows (and the device's row padding)
