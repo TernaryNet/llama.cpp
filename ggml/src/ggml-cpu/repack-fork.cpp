@@ -7069,8 +7069,12 @@ static constexpr bool few_tokens(ggml_type type, int64_t n) {
 }
 
 // the kernels that take 16 plain rows of this MUL_MAT's or MUL_MAT_ID's weight at a time; null: none, the plain kernels do. Any
-// distance between the rows will do
+// distance between the rows will do. Only for a node of the graph, whose work memory is planned for the copies: the convolutions call
+// MUL_MAT from inside, with their own values in that memory (their dst has no op)
 static ggml::cpu::tensor_traits * plain_product(const struct ggml_tensor * op) {
+    if (op->op != GGML_OP_MUL_MAT && op->op != GGML_OP_MUL_MAT_ID) {
+        return nullptr;
+    }
     const ggml_tensor * w = op->src[0];
     const ggml_tensor * x = op->src[1];
     // (a device that takes a part of the rows' weights may get none of them: its sums are zeros)
