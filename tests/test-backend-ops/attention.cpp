@@ -1103,7 +1103,7 @@ struct test_top_k_mask : public test_case {
 };
 
 // attention with the relative bias of Inkling 2 in the mask: GGML_OP_REL_BIAS_MASK makes a mask per head, which the attention
-// reads. A few queries (a verify batch) have a kernel choice of their own on CUDA
+// reads, on devices whose flash attention has no indexed bias
 struct test_flash_attn_ext_rel_bias_mask : public test_case {
     const int64_t hs;
     const int64_t nh; // K/V heads
