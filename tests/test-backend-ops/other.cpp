@@ -4131,6 +4131,219 @@ struct test_fp8_round : public test_case {
     }
 };
 
+// GGML_OP_CLIP_ROWS: Inkling's row clip of Q [128, 24], K [128, 8], R [16, 24] per token, the optional per-head scale
+// and the per-token post factor (tau), a strided input, about half of the rows above the threshold
+struct test_clip_rows : public test_case {
+    const int64_t m, rows, n_tokens;
+    const bool    scale, post, nc;
+
+    std::string vars() override {
+        return VARS_TO_STR6(m, rows, n_tokens, scale, post, nc);
+    }
+
+    test_clip_rows(int64_t m = 128, int64_t rows = 24, int64_t n_tokens = 1, bool scale = true, bool post = false, bool nc = false)
+        : m(m), rows(rows), n_tokens(n_tokens), scale(scale), post(post), nc(nc) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, m + (nc ? 5 : 0), rows, n_tokens);
+        ggml_set_name(a, "a");
+        if (nc) {
+            a = ggml_view_3d(ctx, a, m, rows, n_tokens, a->nb[1], a->nb[2], 2*sizeof(float));
+            ggml_set_name(a, "a_view");
+        }
+        ggml_tensor * s = scale ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, rows) : nullptr;
+        if (s) {
+            ggml_set_name(s, "scale");
+        }
+        ggml_tensor * p = post ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 1, n_tokens) : nullptr;
+        if (p) {
+            ggml_set_name(p, "post");
+        }
+        // threshold near the typical norm of a row of uniform [-1, 1] values: about half of the rows are clipped
+        ggml_tensor * out = ggml_clip_rows(ctx, a, s, p, sqrtf(m/3.0f), 1e-6f);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != nullptr) {
+                continue;
+            }
+            if (strcmp(t->name, "scale") == 0) {
+                init_tensor_uniform(t, 0.5f, 1.5f);
+            } else if (strcmp(t->name, "post") == 0) {
+                init_tensor_uniform(t, 1.0f, 2.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// GGML_OP_DEPTH_MIX
+struct test_depth_mix_op : public test_case {
+    const int64_t d, k, Q, T;
+    const bool    view;
+
+    std::string vars() override {
+        return VARS_TO_STR5(d, k, Q, T, view);
+    }
+
+    // the CPU sums the dot products in its matmul's order, other backends in theirs
+    double max_nmse_err() override {
+        return 5e-7;
+    }
+
+    test_depth_mix_op(int64_t d = 2304, int64_t k = 3, int64_t Q = 1, int64_t T = 1, bool view = false)
+        : d(d), k(k), Q(Q), T(T), view(view) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        std::vector<ggml_tensor *> states;
+        for (int64_t j = 0; j < k; ++j) {
+            ggml_tensor * s = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d + (view ? 8 : 0), T);
+            ggml_set_name(s, ("state" + std::to_string(j)).c_str());
+            if (view) {
+                s = ggml_view_2d(ctx, s, d, T, s->nb[1], 4*sizeof(float));
+                ggml_set_name(s, ("state_view" + std::to_string(j)).c_str());
+            }
+            states.push_back(s);
+        }
+        ggml_tensor * query = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, Q);
+        ggml_set_name(query, "query");
+
+        ggml_tensor * out = ggml_depth_mix(ctx, states.data(), (int) k, query, 1e-6f, 1.0f/sqrtf(d));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != nullptr) {
+                continue;
+            }
+            if (strcmp(t->name, "query") == 0) {
+                // scores of a few units: a softmax far from flat
+                init_tensor_uniform(t, -4.0f, 4.0f);
+            } else {
+                // states of different sizes, the rms norm takes it out
+                const float s = 0.5f + (float) atoi(t->name + 5);
+                init_tensor_uniform(t, -s, s);
+            }
+        }
+    }
+};
+
+// GGML_OP_SITU
+struct test_situ_op : public test_case {
+    const int64_t n_ff, n_used, T;
+    const float   lb;
+    const bool    signs, view;
+
+    std::string vars() override {
+        return VARS_TO_STR6(n_ff, n_used, T, lb, signs, view);
+    }
+
+    test_situ_op(int64_t n_ff = 1152, int64_t n_used = 8, int64_t T = 1, float lb = 25.0f, bool signs = true, bool view = false)
+        : n_ff(n_ff), n_used(n_used), T(T), lb(lb), signs(signs), view(view) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * gu = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2*n_ff + (view ? 16 : 0), n_used, T);
+        ggml_set_name(gu, "gate_up");
+        if (view) {
+            gu = ggml_view_3d(ctx, gu, 2*n_ff, n_used, T, gu->nb[1], gu->nb[2], 8*sizeof(float));
+            ggml_set_name(gu, "gate_up_view");
+        }
+        ggml_tensor * s = signs ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_ff) : nullptr;
+        if (s) {
+            ggml_set_name(s, "signs");
+        }
+        ggml_tensor * out = ggml_situ(ctx, gu, 4.0f, lb, s);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != nullptr) {
+                continue;
+            }
+            if (strcmp(t->name, "signs") == 0) {
+                std::vector<float> v(ggml_nelements(t));
+                for (size_t i = 0; i < v.size(); ++i) {
+                    v[i] = (i*2654435761u >> 7) % 2 ? 1.0f : -1.0f;
+                }
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            } else {
+                // past both tanh knees (4 and 25) and well inside them
+                init_tensor_uniform(t, -40.0f, 40.0f);
+            }
+        }
+    }
+};
+
+// GGML_OP_RMS_NORM_CAT
+struct test_rms_norm_cat : public test_case {
+    const int64_t d, T;
+    const bool    view;
+
+    std::string vars() override {
+        return VARS_TO_STR3(d, T, view);
+    }
+
+    test_rms_norm_cat(int64_t d = 2304, int64_t T = 1, bool view = false) : d(d), T(T), view(view) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        // view: rows of a [d, 3, T] and a [d, 4, T] tensor, as the loop control reads the mix and the messages
+        ggml_tensor * a = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, view ? 3 : 1, T);
+        ggml_tensor * b = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, view ? 4 : 1, T);
+        ggml_set_name(a, "a");
+        ggml_set_name(b, "b");
+        a = ggml_view_2d(ctx, a, d, T, a->nb[2], (view ? 2 : 0)*a->nb[1]);
+        b = ggml_view_2d(ctx, b, d, T, b->nb[2], (view ? 3 : 0)*b->nb[1]);
+        ggml_tensor * out = ggml_rms_norm_cat(ctx, a, b, 1e-6f);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
+// GGML_OP_GATED_UPDATE
+struct test_gated_update : public test_case {
+    const int64_t d, T;
+    const bool    view;
+
+    std::string vars() override {
+        return VARS_TO_STR3(d, T, view);
+    }
+
+    test_gated_update(int64_t d = 2304, int64_t T = 1, bool view = false) : d(d), T(T), view(view) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * c = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, view ? 3 : 1, T);
+        ggml_tensor * m = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, d, view ? 4 : 1, T);
+        ggml_tensor * f = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, T);
+        ggml_tensor * g = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d, T);
+        ggml_set_name(c, "c");
+        ggml_set_name(m, "m");
+        ggml_set_name(f, "f");
+        ggml_set_name(g, "g");
+        c = ggml_view_2d(ctx, c, d, T, c->nb[2], (view ? 1 : 0)*c->nb[1]);
+        m = ggml_view_2d(ctx, m, d, T, m->nb[2], (view ? 2 : 0)*m->nb[1]);
+        ggml_tensor * out = ggml_gated_update(ctx, c, m, f, g);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != nullptr) {
+                continue;
+            }
+            init_tensor_uniform(t, -3.0f, 3.0f);
+        }
+    }
+};
+
 void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, true, GGML_TYPE_F32, false, true));   // the sigmoid in place: no fusion
     test_cases.emplace_back(new test_dsv4_hc_post(2560, 21, false, true, true, GGML_TYPE_F32, false, true));
@@ -5289,6 +5502,43 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_falcon(1));
     test_cases.emplace_back(new test_falcon(2));
 #endif
+
+    // clip_rows: Inkling's Q, K and R rows at T = 1 and 512, scale and post (tau) present and absent, a strided input
+    for (int64_t T : {1, 512}) {
+        test_cases.emplace_back(new test_clip_rows(128, 24, T, true,  false));
+        test_cases.emplace_back(new test_clip_rows(128, 24, T, true,  true));
+        test_cases.emplace_back(new test_clip_rows(128,  8, T, false, false));
+        test_cases.emplace_back(new test_clip_rows( 16, 24, T, true,  false));
+        test_cases.emplace_back(new test_clip_rows( 16, 24, T, true,  true));
+        test_cases.emplace_back(new test_clip_rows(128,  8, T, false, false, true));
+    }
+    // depth_mix: 1 to 5 states (9 is the most an op takes), 1, 3 or 4 queries, a strided state view
+    for (int64_t d : {64, 2304}) {
+        for (int64_t k : {1, 2, 5, 9}) {
+            for (int64_t Q : {1, 3, 4}) {
+                for (int64_t T : {1, 3, 512}) {
+                    test_cases.emplace_back(new test_depth_mix_op(d, k, Q, T));
+                }
+            }
+        }
+    }
+    test_cases.emplace_back(new test_depth_mix_op(2304, 3, 4, 7, true));
+    // situ: 1152 x 8 experts, the up's tanh on (lb 25) and off (lb 0), the down rotation's signs on and off
+    for (int64_t T : {1, 512}) {
+        for (float lb : {25.0f, 0.0f}) {
+            for (bool signs : {true, false}) {
+                test_cases.emplace_back(new test_situ_op(1152, 8, T, lb, signs));
+            }
+        }
+    }
+    test_cases.emplace_back(new test_situ_op(1152, 8, 7, 25.0f, true, true));
+    // the loop control: the rms norms joined, the gated update, at T = 1 and 512, contiguous and strided views
+    for (int64_t T : {1, 512}) {
+        for (bool view : {false, true}) {
+            test_cases.emplace_back(new test_rms_norm_cat(2304, T, view));
+            test_cases.emplace_back(new test_gated_update(2304, T, view));
+        }
+    }
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)

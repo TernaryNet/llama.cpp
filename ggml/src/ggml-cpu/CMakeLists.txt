@@ -51,6 +51,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/common.h
         ggml-cpu/mul-mat-float.h
         ggml-cpu/mul-mat-float.cpp
+        ggml-cpu/mul-mat-short.h
+        ggml-cpu/mul-mat-short.cpp
         ggml-cpu/binary-ops.h
         ggml-cpu/binary-ops.cpp
         ggml-cpu/unary-ops.h

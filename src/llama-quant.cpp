@@ -340,7 +340,9 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
         quantize &= name.find("_conv.weight")         == std::string::npos;
         quantize &= name.find("_clip.weight")         == std::string::npos;
         quantize &= name.find("_res_query.weight")    == std::string::npos;
-        quantize &= name.find("attn_rel_bias.weight") == std::string::npos;
+        quantize &= name.find("attn_rel_bias")        == std::string::npos;
+        quantize &= name.find("_norm_stack.weight")   == std::string::npos;
+        quantize &= name.find("ffn_rot_")             == std::string::npos;
         quantize &= name.find(".loop_")               == std::string::npos;
     }
 

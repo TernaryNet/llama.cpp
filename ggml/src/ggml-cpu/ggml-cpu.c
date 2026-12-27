@@ -16,6 +16,7 @@
 #include "common.h"
 #include "tiled/tiled.h"
 #include "mul-mat-float.h" // fork: MUL_MAT with float weights
+#include "mul-mat-short.h" // fork: MUL_MAT with GGML_HINT_SRC0_SHORT_ROWS
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -1536,6 +1537,12 @@ void ggml_compute_forward_mul_mat(
         return;
     }
 
+    // fork: many short rows of F32, where the graph asks for it
+    if (hint == GGML_HINT_SRC0_SHORT_ROWS && !params->use_ref && ggml_compute_forward_mul_mat_short(params, dst)) {
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
+
     // fork: rows of a few elements (a depthwise convolution)
     if (!params->use_ref && ggml_compute_forward_mul_mat_few(params, dst)) {
         ggml_compute_forward_mul_mat_scale(params, dst);
@@ -2522,6 +2529,34 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_fp8_round(params, tensor);
             } break;
+        case GGML_OP_REL_BIAS_MASK:
+            {
+                ggml_compute_forward_rel_bias_mask(params, tensor);
+            } break;
+        case GGML_OP_CLIP_ROWS:
+            {
+                ggml_compute_forward_clip_rows(params, tensor);
+            } break;
+        case GGML_OP_SHORT_CONV:
+            {
+                ggml_compute_forward_short_conv(params, tensor);
+            } break;
+        case GGML_OP_DEPTH_MIX:
+            {
+                ggml_compute_forward_depth_mix(params, tensor);
+            } break;
+        case GGML_OP_SITU:
+            {
+                ggml_compute_forward_situ(params, tensor);
+            } break;
+        case GGML_OP_RMS_NORM_CAT:
+            {
+                ggml_compute_forward_rms_norm_cat(params, tensor);
+            } break;
+        case GGML_OP_GATED_UPDATE:
+            {
+                ggml_compute_forward_gated_update(params, tensor);
+            } break;
         case GGML_OP_MAP_CUSTOM1:
             {
                 ggml_compute_forward_map_custom1(params, tensor);
@@ -2707,6 +2742,13 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_TOP_K_MASK:
         case GGML_OP_CONCAT_GATHER0:
         case GGML_OP_FP8_ROUND:
+        case GGML_OP_REL_BIAS_MASK:
+        case GGML_OP_CLIP_ROWS:
+        case GGML_OP_SHORT_CONV:
+        case GGML_OP_DEPTH_MIX:
+        case GGML_OP_SITU:
+        case GGML_OP_RMS_NORM_CAT:
+        case GGML_OP_GATED_UPDATE:
             {
                 n_tasks = n_threads;
             } break;
@@ -3316,6 +3358,8 @@ struct ggml_cplan ggml_graph_plan_ext(
                         cur += ggml_tiled_wdata_size(n_tasks, node);
                         // fork: 16 rows at a time
                         cur = MAX(cur, ggml_mul_mat_plain_rows_size(n_tasks, node));
+                        // fork: many short rows of F32
+                        cur = MAX(cur, ggml_compute_forward_mul_mat_short_work_size(node, n_tasks));
                     } break;
                 case GGML_OP_MUL_MAT_ID:
                     {
@@ -3475,6 +3519,10 @@ struct ggml_cplan ggml_graph_plan_ext(
                         const int64_t ne01 = node->src[0]->ne[1];
                         const int64_t ne10 = node->src[1]->ne[0];
                         cur += GGML_LIGHTNING_INDEXER_WORK_SIZE(ne10, ne01, n_tasks);
+                    } break;
+                case GGML_OP_DEPTH_MIX:
+                    {
+                        cur = ggml_compute_forward_depth_mix_work_size(node, n_tasks);
                     } break;
                 default:
                     break;

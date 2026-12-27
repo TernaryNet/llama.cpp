@@ -1524,6 +1524,19 @@ void llm_graph_input_mem_hybrid_iswa_rel::set_input(const llama_ubatch * ubatch)
     }
 
     inp_rs->set_input_rep(mctx->get_recr(), ubatch);
+    inp_rs->set_input_slot_order();
+}
+
+void llm_graph_input_rs::set_input_slot_order() {
+    if (!s_slot_rev || !s_slot_rev->buffer) {
+        return;
+    }
+    const int64_t K = s_slot_rev->ne[0];
+    std::vector<int32_t> order(K);
+    for (int64_t i = 0; i < K; ++i) {
+        order[i] = (int32_t) (K - 1 - i);
+    }
+    ggml_backend_tensor_set(s_slot_rev, order.data(), 0, K*sizeof(int32_t));
 }
 
 bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & params) {
@@ -1962,6 +1975,21 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
         s = llama_get_model(cparams.ctx_other)->w_scales.get_input(w);
     }
     return s;
+}
+
+ggml_tensor * llm_graph_context::build_rot(ggml_tensor * x, ggml_tensor * signs, ggml_tensor * had, bool fwht) const {
+    const int64_t b = had->ne[0];
+    GGML_ASSERT(had->ne[1] == b && x->ne[0] % b == 0);
+    // y = D x: a new contiguous tensor, or x itself, which must then be contiguous for the reshape
+    GGML_ASSERT(signs ? signs->ne[0] == x->ne[0] : ggml_is_contiguous(x));
+    ggml_tensor * y = signs ? ggml_mul(ctx0, x, signs) : x;
+    y = ggml_reshape_2d(ctx0, y, b, ggml_nelements(y) / b);
+    // mul_mat(had, y)[m, n] = sum_k had[k][m] y[k, n] = (H y)[m] (H symmetric)
+    y = ggml_mul_mat(ctx0, had, y);
+    if (fwht) {
+        ggml_mul_mat_set_hint(y, GGML_HINT_SRC0_IS_HADAMARD);
+    }
+    return ggml_reshape_4d(ctx0, y, x->ne[0], x->ne[1], x->ne[2], x->ne[3]);
 }
 
 ggml_tensor * llm_graph_context::build_lora_mm(
@@ -2723,6 +2751,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         }
     }
 
+    // the router has read the activation as it is, rotated experts read the rotated one
+    if (moe_rot_in.had) {
+        cur = build_rot(cur, moe_rot_in.signs, moe_rot_in.had, moe_rot_in.fwht);
+        cb(cur, "ffn_moe_in_rot", il);
+    }
+
     // compute the expert input before the slot lookup, so that the scheduler prefetches it for the CPU part (the router can read a different tensor)
     ggml_build_forward_expand(gf, cur);
 
@@ -2744,6 +2778,11 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
         ggml_tensor * up = nullptr;
 
+        // the signs of the down rotation, until an op has flipped them
+        ggml_tensor * rot_signs = moe_rot_down.signs;
+        // the merged gate_up output
+        ggml_tensor * gate_up_all = nullptr;
+
         if (gate_up_exps) {
             // merged gate_up path: one mul_mat_id, then split into gate and up views
             ggml_tensor * gate_up = build_lora_mm_id(gate_up_exps, cur, ids, mm_ids, cached, il); // [n_ff*2, n_expert_used, n_tokens]
@@ -2753,6 +2792,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, ids);
                 cb(gate_up, "ffn_moe_gate_up_biased", il);
             }
+            gate_up_all = gate_up;
 
             const int64_t n_ff = gate_up->ne[0] / 2;
             cur = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], 0);
@@ -2822,6 +2862,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     const float beta = hparams.situ_beta;
                     const float lb   = hparams.situ_linear_beta;
 
+                    // one op from the merged gate_up output, with the signs of the down rotation (Inkling 2)
+                    if (cparams.fused_situ && gate_up_all) {
+                        cur = ggml_situ(ctx0, gate_up_all, beta, lb, rot_signs);
+                        rot_signs = nullptr;
+                        res->add_fused_node({LLM_FUSED_OP_SITU, cur, il});
+                        cb(cur, "ffn_moe_situ", il);
+                        break;
+                    }
+
                     ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
                     act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
                     if (lb > 0.0f) {
@@ -2886,6 +2935,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         if (use_amax) {
             amax_src1 = build_amax_src1_f16(cur);
             cur = amax_src1.res;
+        }
+
+        if (moe_rot_down.had) {
+            GGML_ASSERT(!use_amax);
+            cur = build_rot(cur, rot_signs, moe_rot_down.had, moe_rot_down.fwht);
+            cb(cur, "ffn_moe_down_rot", il);
         }
 
         ggml_tensor * experts = build_lora_mm_id(down_exps, cur, ids, mm_ids, cached, il); // [n_embd, n_expert_used, n_tokens]
@@ -4687,14 +4742,30 @@ void llm_graph_context::build_conv_state_store(
     const int64_t K  = (int64_t) cparams.n_rs_seq + 1;
     const int64_t Kw = std::min(n, K);
 
-    // each conv layer builds its own slot order {K-1, ..., 0}, on the device of the layer, and takes its tail
-    // {Kw-1, ..., 0}; the size K never depends on the ubatch, so the reserved graph covers them all
-    ggml_tensor * s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
-    s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
-    s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
-    cb(s_slot_rev, "s_slot_rev", -1);
+    ggml_tensor * slot_order;
+    if (hparams.n_relative > 0 && cparams.fused_short_conv) {
+        // Inkling 2, 4 conv states a layer: the slot order as one input of K integers and one view of its tail, which every conv
+        // reads (a view per layer would be a scheduler copy per layer). Built in each layer it is an arange, a scale and a cast
+        // for each state, and those would stand between the conv and the store that a back end joins with it
+        if (!inp->s_slot_rev) {
+            inp->s_slot_rev = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, K);
+            ggml_set_input(inp->s_slot_rev);
+            cb(inp->s_slot_rev, "s_slot_rev", -1);
+            inp->s_slot_order = ggml_view_1d(ctx0, inp->s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
+            cb(inp->s_slot_order, "s_slot_order", -1);
+        }
+        slot_order = inp->s_slot_order;
+        GGML_ASSERT(slot_order->ne[0] == Kw);
+    } else {
+        // each conv layer builds its own slot order {K-1, ..., 0}, on the device of the layer, and takes its tail
+        // {Kw-1, ..., 0}; the size K never depends on the ubatch, so the reserved graph covers them all
+        ggml_tensor * s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
+        s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
+        s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
+        cb(s_slot_rev, "s_slot_rev", -1);
 
-    ggml_tensor * slot_order = ggml_view_1d(ctx0, s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
+        slot_order = ggml_view_1d(ctx0, s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
+    }
 
     // window w starts at column n - (Kw - 1) + w (ascending time) and is rollback slot Kw - 1 - w,
     // consecutive windows start one element apart, so they overlap
@@ -4863,6 +4934,7 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * k_cur,
         ggml_tensor * v_cur,
         ggml_tensor * bias,
+        ggml_tensor * bias_sinks,
         ggml_tensor * sinks,
             float     kq_scale,
             int       il) const {
@@ -4874,6 +4946,21 @@ ggml_tensor * llm_graph_context::build_attn(
 
     GGML_ASSERT(attn_mask.rows == nullptr);
     ggml_tensor * bias_idxs = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
+
+    // one op puts the bias of each cell's distance into the mask, a mask per head. Every attention kernel takes that, for a
+    // prompt batch also the ones that have no indexed bias
+    if (cparams.fused_rel_bias_mask) {
+        ggml_tensor * kq_mask = ggml_rel_bias_mask_ext(ctx0, bias, bias_idxs, attn_mask.raw, bias_sinks,
+                cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32);
+        res->add_fused_node({LLM_FUSED_OP_REL_BIAS_MASK, kq_mask, il});
+        if (bias_sinks) {
+            res->add_fused_node({LLM_FUSED_OP_REL_BIAS_SINK, kq_mask, il});
+        }
+        cb(kq_mask, "kq_mask_rel_pos", il);
+
+        return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, kq_mask, nullptr, sinks, nullptr, kq_scale, il);
+    }
+    GGML_ASSERT(bias_sinks == nullptr && "the sinks input needs the fused relative-bias mask");
 
     return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, attn_mask.raw, nullptr,
             sinks, nullptr, kq_scale, il, bias, bias_idxs);

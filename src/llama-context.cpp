@@ -7,6 +7,8 @@
 #include "llama-batch.h"
 #include "llama-io.h"
 #include "llama-memory.h"
+#include "llama-memory-hybrid-iswa.h"
+#include "llama-memory-recurrent.h"
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
@@ -173,6 +175,60 @@ static const llm_fused_op_probe llm_fused_op_out_prod_probe = {
     /*.name             =*/ "outer product",
     /*.n_tokens_per_seq =*/ 1,
 };
+
+static const llm_fused_op_probe llm_fused_op_rel_bias_sink_probe = {
+    /*.op               =*/ LLM_FUSED_OP_REL_BIAS_SINK,
+    /*.name             =*/ "attention sinks inside the relative-bias mask",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_rel_bias_mask_probe = {
+    /*.op               =*/ LLM_FUSED_OP_REL_BIAS_MASK,
+    /*.name             =*/ "fused relative-bias mask",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_clip_rows_probe = {
+    /*.op               =*/ LLM_FUSED_OP_CLIP_ROWS,
+    /*.name             =*/ "fused row clip",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_short_conv_probe = {
+    /*.op               =*/ LLM_FUSED_OP_SHORT_CONV,
+    /*.name             =*/ "fused short convolution",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_depth_mix_probe = {
+    /*.op               =*/ LLM_FUSED_OP_DEPTH_MIX,
+    /*.name             =*/ "fused depth mix",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_situ_probe = {
+    /*.op               =*/ LLM_FUSED_OP_SITU,
+    /*.name             =*/ "fused SITU activation",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_rms_norm_cat_probe = {
+    /*.op               =*/ LLM_FUSED_OP_RMS_NORM_CAT,
+    /*.name             =*/ "fused rms norm + concat",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_gated_update_probe = {
+    /*.op               =*/ LLM_FUSED_OP_GATED_UPDATE,
+    /*.name             =*/ "fused gated update",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+// an environment switch: set and not 0
+static bool llama_env_flag(const char * name) {
+    const char * v = getenv(name);
+    return v && atoi(v) != 0;
+}
 
 llama_context::llama_context(
         const llama_model & model,
@@ -373,6 +429,27 @@ llama_context::llama_context(
     // only the Inkling 2 depth mix uses it, skip the probe for the other models
     cparams.fused_out_prod = true;
     cparams.auto_fop       = model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP;
+
+    // Inkling 2: every one of its ops is probed, a back end without the kernel gets the chain of nodes, which the CUDA back end
+    // fuses in its own way. LLAMA_<OP>_DISABLE=1: the chain everywhere
+    {
+        const bool inkling = hparams.n_relative > 0;
+
+        cparams.fused_rel_bias_mask = inkling && !llama_env_flag("LLAMA_REL_BIAS_MASK_DISABLE");
+        cparams.fused_rel_bias_sink = cparams.fused_rel_bias_mask && !llama_env_flag("LLAMA_REL_BIAS_SINK_DISABLE");
+        cparams.fused_clip_rows     = inkling && !llama_env_flag("LLAMA_CLIP_ROWS_DISABLE");
+        cparams.fused_short_conv    = inkling && !llama_env_flag("LLAMA_SHORT_CONV_DISABLE");
+        cparams.fused_depth_mix     = inkling && !llama_env_flag("LLAMA_DEPTH_MIX_DISABLE");
+        cparams.fused_situ          = inkling && !llama_env_flag("LLAMA_SITU_DISABLE");
+        // the loop control (inkling2_loop only: the probe finds no such node elsewhere and keeps the flag)
+        cparams.fused_rms_norm_cat  = inkling && !llama_env_flag("LLAMA_RMS_NORM_CAT_DISABLE");
+        cparams.fused_gated_update  = inkling && !llama_env_flag("LLAMA_GATED_UPDATE_DISABLE");
+        cparams.auto_finkling       = inkling;
+
+        // the model and its draft
+        const char * LLAMA_SCHED_SLOTS = getenv("LLAMA_SCHED_SLOTS");
+        sched_kinds = (inkling || hparams.n_dflash_ctx_mix > 0) && (!LLAMA_SCHED_SLOTS || atoi(LLAMA_SCHED_SLOTS) != 0);
+    }
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
@@ -710,6 +787,8 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+    sched_slots_free();
+
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
 
@@ -842,6 +921,23 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     if (cparams.auto_fcdw) {
         resolve(llm_fused_op_conv_2d_dw_probe, cparams.fused_conv_2d_dw);
         cparams.auto_fcdw = false;
+    }
+
+    // after flash attention: the type of the mask follows it. Before OUT_PROD: it is in the graph only where the depth mix has no
+    // op of its own
+    if (cparams.auto_finkling) {
+        LLAMA_LOG_INFO("%s: resolving fused Inkling 2 op support:\n", func);
+        // the sinks variant first: a back end whose kernel has no sinks input loses the sinks alone, then the plain mask is probed
+        resolve(llm_fused_op_rel_bias_sink_probe, cparams.fused_rel_bias_sink);
+        resolve(llm_fused_op_clip_rows_probe,     cparams.fused_clip_rows);
+        resolve(llm_fused_op_short_conv_probe,    cparams.fused_short_conv);
+        resolve(llm_fused_op_depth_mix_probe,     cparams.fused_depth_mix);
+        resolve(llm_fused_op_situ_probe,          cparams.fused_situ);
+        resolve(llm_fused_op_rms_norm_cat_probe,  cparams.fused_rms_norm_cat);
+        resolve(llm_fused_op_gated_update_probe,  cparams.fused_gated_update);
+        resolve(llm_fused_op_rel_bias_mask_probe, cparams.fused_rel_bias_mask);
+        cparams.fused_rel_bias_sink = cparams.fused_rel_bias_sink && cparams.fused_rel_bias_mask;
+        cparams.auto_finkling = false;
     }
 
     if (cparams.auto_fop) {
@@ -1028,6 +1124,131 @@ void llama_context::sched_sync_family() {
     }
 }
 
+// whether a backend sampler has inputs in the graph that it sets at every step, see gf_res_samplers
+static bool sampler_has_inputs(llama_sampler * smpl) {
+    if (!smpl->iface->backend_set_input) {
+        return false;
+    }
+    if (!llama_sampler_chain_get(smpl, -1)) {
+        return true;
+    }
+    for (int32_t i = 0; i < llama_sampler_chain_n(smpl); ++i) {
+        if (sampler_has_inputs(llama_sampler_chain_get(smpl, i))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int llama_context::sched_kind_of(const llama_ubatch & ubatch, llm_graph_type gtype, const llama_memory_context_i * mctx) const {
+    const bool small = ubatch.n_tokens >= 1 && ubatch.n_tokens <= SCHED_KIND_SMALL_MAX;
+
+    if (ubatch.embd || ubatch.embd_row) {
+        if (cparams.ctx_other == nullptr) {
+            return 0;
+        }
+        // the rows a draft context is given after a verify step: one graph per row count, so that drafts of different lengths
+        // do not rebuild it at every change
+        return small ? 1 + 2*SCHED_KIND_SMALL_MAX + (int) ubatch.n_tokens : 1;
+    }
+    if (!small || gtype == LLM_GRAPH_TYPE_ENCODER) {
+        return 0;
+    }
+
+    // a ubatch that zero-initialises recurrent state builds another graph
+    const auto * hybrid = dynamic_cast<const llama_memory_hybrid_iswa_context *>(mctx);
+    const bool   zeroes = hybrid && hybrid->get_recr()->get_rs_z() >= 0;
+
+    return 1 + (int) ubatch.n_tokens + (zeroes ? SCHED_KIND_SMALL_MAX : 0);
+}
+
+// the meta backend recycles the tensors in the compute buffer with every graph that it allocates, see sched_shared_parent
+bool llama_context::sched_kinds_share() const {
+    return model.split_mode() != LLAMA_SPLIT_MODE_TENSOR;
+}
+
+bool llama_context::sched_select(int kind) {
+    if (kind == sched_kind) {
+        return false;
+    }
+
+    for (const int k : { sched_kind, kind }) {
+        auto & slot = sched_slots[k];
+        std::swap(slot.sched,              sched);
+        std::swap(slot.gf_res_prev,        gf_res_prev);
+        std::swap(slot.gf_res_prev_active, gf_res_prev_active);
+    }
+    sched_kind = kind;
+
+    if (sched) {
+        return false;
+    }
+
+    LLAMA_LOG_DEBUG("%s: new scheduler for graph kind %d\n", __func__, kind);
+
+    const auto & params = sched_params_cur;
+
+    // kind 0 has the reserved scheduler. The others allocate in its compute buffers: their graphs are small, and the graphs of
+    // one context run one after the other on the same backends
+    sched.reset(sched_kinds_share()
+        ? ggml_backend_sched_new_child(sched_slots[0].sched.get(),
+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload)
+        : ggml_backend_sched_new(
+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+
+    ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+
+    for (auto & res : gf_res_prev) {
+        res = std::make_unique<llm_graph_result>(graph_max_nodes());
+    }
+    gf_res_prev_active = nullptr;
+
+    return true;
+}
+
+void llama_context::sched_reserve_kind(const llama_ubatch & ubatch, llm_graph_type gtype, const llama_memory_context_i * mctx) {
+    const auto save_n_outputs = n_outputs;
+    n_outputs = ubatch.n_tokens;
+
+    auto * res = gf_res_reserve.get();
+    res->reset();
+    // the reserve graph takes the samplers (see gf_res_samplers)
+    gf_res_samplers = nullptr;
+
+    ggml_cgraph * gf = nullptr;
+    try {
+        gf = model.build_graph(graph_params(res, ubatch, mctx, gtype));
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: failed to build graph: %s\n", __func__, err.what());
+    }
+
+    n_outputs = save_n_outputs;
+
+    if (gf == nullptr || !ggml_backend_sched_reserve(sched.get(), gf)) {
+        LLAMA_LOG_WARN("%s: could not reserve the scheduler of graph kind %d\n", __func__, sched_kind);
+    }
+}
+
+void llama_context::sched_slots_free() {
+    if (!sched_kinds) {
+        return;
+    }
+
+    sched_select(0);
+
+    // the results are freed below
+    gf_res_samplers = nullptr;
+
+    for (auto & slot : sched_slots) {
+        slot.gf_res_prev_active = nullptr;
+        for (auto & res : slot.gf_res_prev) {
+            res.reset();
+        }
+        slot.sched.reset();
+    }
+}
+
 void llama_context::sched_reserve() {
     // the contexts that share the compute buffers must be done with them, before this context uses or grows them
     sched_sync_family();
@@ -1041,6 +1262,8 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
     synchronize();
+
+    sched_slots_free();
 
     const int64_t t_start_us = ggml_time_us();
 
@@ -1351,6 +1574,14 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
+        for (auto & slot : sched_slots) {
+            for (auto & res : slot.gf_res_prev) {
+                if (res) {
+                    res->reset();
+                }
+            }
+            slot.gf_res_prev_active = nullptr;
+        }
 
         // the memory update graphs use the compute buffer without the MoE cache banks
         if (moe_cache) {
@@ -2188,6 +2419,14 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    // the scheduler and graph results of this kind of graph, see sched_slots
+    if (sched_kinds && !graph_reuse_disable && !sched_params_cur.parallel) {
+        const int kind = sched_kind_of(ubatch, gtype, mctx);
+        if (sched_select(kind) && kind != 0) {
+            sched_reserve_kind(ubatch, gtype, mctx);
+        }
+    }
+
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();
 
@@ -2195,8 +2434,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
 
+    // see gf_res_samplers
+    const bool samplers_bound = !sched_kinds || gf_res_samplers == res ||
+        std::none_of(gparams.samplers.begin(), gparams.samplers.end(), [](const auto & it) { return sampler_has_inputs(it.second); });
+
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
+    if (!graph_reuse_disable && gf_res_prev_active == res && samplers_bound && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
@@ -2208,6 +2451,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
         //const auto t_start_us = ggml_time_us();
+
+        // the build applies the samplers to this graph
+        if (!gparams.samplers.empty()) {
+            gf_res_samplers = nullptr;
+        }
 
         try {
             gf = model.build_graph(gparams);
@@ -2235,6 +2483,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         gf_res_prev_active = res;
+        if (!gparams.samplers.empty()) {
+            gf_res_samplers = res;
+        }
     }
 
     // set the input data for the input tensors
@@ -3436,6 +3687,8 @@ ggml_cgraph * llama_context::graph_reserve(
         n_tokens = ((n_tokens + (n_seqs - 1)) / n_seqs) * n_seqs; // round to next multiple of n_seqs
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
+
+    sched_slots_free();
 
     ggml_backend_sched_reset(sched.get());
 
@@ -4678,6 +4931,11 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
             ggml_backend_t             backend = backend_ptr.get();
             ggml_backend_buffer_type_t buft    = ggml_backend_sched_get_buffer_type(sched.get(), backend);
             ret[buft].compute += ggml_backend_sched_get_buffer_size(sched.get(), backend);
+            for (const auto & slot : sched_slots) {
+                if (slot.sched && !sched_kinds_share()) {
+                    ret[buft].compute += ggml_backend_sched_get_buffer_size(slot.sched.get(), backend);
+                }
+            }
         }
     }
     return ret;
@@ -4841,6 +5099,7 @@ void llama_context::opt_epoch_iter(
 
             // the optimizer graph is allocated outside sched, so the next decode must rebuild
             gf_res_prev_active = nullptr;
+            gf_res_samplers    = nullptr;
             res->reset();
 
             auto * gf = model.build_graph(gparams);

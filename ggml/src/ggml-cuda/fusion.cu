@@ -17,6 +17,7 @@
 #include "norm.cuh"
 #include "qwen4-hc.cuh"
 #include "rope.cuh"
+#include "short-conv.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
 #include "ssm-conv.cuh"
@@ -25,6 +26,7 @@
 #include "unary.cuh"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 #include <initializer_list>
@@ -3616,6 +3618,62 @@ static int ggml_cuda_try_fuse_rms_mul_silu(ggml_backend_cuda_context * cuda_ctx,
     ggml_cuda_op_rms_norm_mul_silu(*cuda_ctx, rms, mul, z, dst, q8, ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU);
     return u + 1 - i;
 }
+// fork: SHORT_CONV and the nodes that store its new state in the cache, which the kernel of the op writes itself (short-conv.cuh):
+//   without rollback snapshots:  the CPY of the state part of the result into the cells
+//   with them:                   [CONT of a strided x ->] CONCAT(past, x^T) -> SET_ROWS of its last windows into the slots
+// The cache gets the same values. GGML_CUDA_SHORT_CONV_STATE_FUSE_DISABLE=1 and GGML_CUDA_SHORT_CONV_SNAP_FUSE_DISABLE=1 keep
+// the nodes
+static int ggml_cuda_try_fuse_short_conv_store(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * node = cgraph->nodes[i];
+    if (node->op != GGML_OP_SHORT_CONV || !ggml_cuda_short_conv_supported(node)) {
+        return 0;
+    }
+
+    static const auto env_is_set = [](const char * name) {
+        const char * env = getenv(name);
+        return env != nullptr && atoi(env) != 0;
+    };
+    static const bool fuse_state     = !env_is_set("GGML_CUDA_SHORT_CONV_STATE_FUSE_DISABLE");
+    static const bool fuse_snapshots = !env_is_set("GGML_CUDA_SHORT_CONV_SNAP_FUSE_DISABLE");
+
+    // the next node with a kernel, n_nodes if there is none. A node that is not computed must not be stored either
+    const auto next_kernel = [&](int j) {
+        do {
+            ++j;
+        } while (j < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[j]));
+        return j < cgraph->n_nodes && (cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 ? cgraph->n_nodes : j;
+    };
+
+    int j = next_kernel(i);
+    if (j >= cgraph->n_nodes) {
+        return 0;
+    }
+    if (fuse_state && ggml_cuda_short_conv_state_store_matches(node, cgraph->nodes[j])) {
+        ggml_cuda_op_short_conv(*cuda_ctx, node, cgraph->nodes[j]);
+        return j - i;
+    }
+
+    if (!fuse_snapshots) {
+        return 0;
+    }
+    const ggml_tensor * xc = node->src[1];
+    if (cgraph->nodes[j]->op == GGML_OP_CONT && cgraph->nodes[j]->src[0] == node->src[1] && ggml_node_get_use_count(cgraph, j) == 1) {
+        xc = cgraph->nodes[j];
+        j  = next_kernel(j);
+        if (j >= cgraph->n_nodes) {
+            return 0;
+        }
+    }
+    const int k = next_kernel(j);
+    // the join is read by the view of its windows alone
+    if (k < cgraph->n_nodes && ggml_node_get_use_count(cgraph, j) == 1 &&
+            ggml_cuda_short_conv_snapshots_match(node, xc, cgraph->nodes[j], cgraph->nodes[k])) {
+        ggml_cuda_op_short_conv_snapshots(*cuda_ctx, node, cgraph->nodes[k]);
+        return k - i;
+    }
+    return 0;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (cuda_ctx->deferred_reduction.tail_idx >= 0 && i >= cuda_ctx->deferred_reduction.tail_idx) {
@@ -3642,6 +3700,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return n;
     }
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+    if (int n = ggml_cuda_try_fuse_short_conv_store(cuda_ctx, cgraph, i)) {
         return n;
     }
     if (int n = ggml_cuda_try_fuse_qwen4_hc(cuda_ctx, cgraph, i)) {

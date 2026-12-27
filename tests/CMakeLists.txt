@@ -195,6 +195,10 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     llama_build_and_test(test-chat.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     target_include_directories(test-chat PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-chat PRIVATE server-context)
+
+    llama_build_and_test(test-inkling-tool-call-grammar.cpp  LABEL behavior  WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+    target_include_directories(test-inkling-tool-call-grammar PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
+    target_link_libraries(test-inkling-tool-call-grammar PRIVATE server-context)
     llama_build_and_test(test-server-component.cpp  LABEL behavior)
     target_include_directories(test-server-component PRIVATE ${PROJECT_SOURCE_DIR}/tools/server)
     target_link_libraries(test-server-component PRIVATE server-context)
@@ -420,6 +424,13 @@ llama_build(test-backend-allreduce.cpp LINK ggml)
 # MoE cache internal ops and compute buffer borrowing
 llama_build_and_test(test-moe-cache-ops.cpp)
 
+# Inkling's fused ops against the chains of nodes that they replace, bit for bit, on one backend (-b)
+llama_build(test-inkling-fuse.cpp LINK ggml Threads::Threads)
+# the Walsh-Hadamard transform of a backend against the CPU's and against float64
+llama_build(test-fwht-backends.cpp LINK ggml)
+# the logits of a fixed token sequence, to compare builds and switches bit by bit
+llama_build(inkling-logits-dump.cpp LINK llama)
+
 llama_build_and_test(test-sleep.cpp LINK ggml)
 llama_build_and_test(test-backend-sched.cpp LINK ggml)
 
@@ -446,6 +457,7 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_build_and_test(test-barrier.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-quantize-fns.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-fork-vec-dot.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-inkling-cpu-ops.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-lightning-indexer.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-fork-repack.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-fork-decode.cpp  LABEL "main behavior"  LINK ggml)

@@ -332,6 +332,9 @@ static std::vector<int> parse_int_range(const std::string & s, bool allow_negati
     return result;
 }
 
+// --override-kv KEY=TYPE:VALUE, for the model of every test; not empty: the last entry has an empty key
+static std::vector<llama_model_kv_override> g_kv_overrides;
+
 struct cmd_params {
     std::vector<std::string>         model;
     std::vector<std::string>         hf_repo;
@@ -486,6 +489,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -ts, --tensor-split <ts0/ts1/..>                  (default: 0)\n");
     printf("  -ot --override-tensor <tensor name pattern>=<buffer type>;...\n");
     printf("                                                    (default: disabled)\n");
+    printf("  --override-kv KEY=TYPE:VALUE                      model metadata override for every test (repeatable)\n");
     printf("  -nopo, --no-op-offload <0|1>                      (default: 0)\n");
     printf("  --no-host <0|1>                                   (default: %s)\n", join(cmd_params_defaults.no_host, ",").c_str());
     printf("  --repack <0|1>                                    (default: %s)\n", join(cmd_params_defaults.repack, ",").c_str());
@@ -912,6 +916,11 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                     }
                     params.tensor_split.push_back(tensor_split);
                 }
+            } else if (arg == "--override-kv") {
+                if (++i >= argc || !string_parse_kv_override(argv[i], g_kv_overrides)) {
+                    invalid_param = true;
+                    break;
+                }
             } else if (arg == "-ot" || arg == "--override-tensor") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1187,6 +1196,11 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
         params.fit_params_min_ctx = cmd_params_defaults.fit_params_min_ctx;
     }
 
+    if (!g_kv_overrides.empty()) {
+        g_kv_overrides.emplace_back();
+        g_kv_overrides.back().key[0] = 0;
+    }
+
     return params;
 }
 
@@ -1235,6 +1249,9 @@ struct cmd_params_instance {
         mparams.tensor_split  = tensor_split.data();
         mparams.no_host       = no_host;
         mparams.use_extra_bufts = repack;
+        if (!g_kv_overrides.empty()) {
+            mparams.kv_overrides = g_kv_overrides.data();
+        }
 
         if (n_cpu_moe <= 0) {
             if (tensor_buft_overrides.empty()) {

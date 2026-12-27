@@ -591,6 +591,107 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_fp8_round(ggml_m
     return res;
 }
 
+// a kernel without function constants, compiled on first use
+static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_by_name(ggml_metal_library_t lib, const char * name) {
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rel_bias_mask(ggml_metal_library_t lib, const ggml_tensor * op, bool hz) {
+    GGML_ASSERT(op->op == GGML_OP_REL_BIAS_MASK);
+    GGML_ASSERT(op->src[2]->type == GGML_TYPE_F16 || op->src[2]->type == GGML_TYPE_F32);
+    GGML_ASSERT(op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
+
+    char name[256];
+
+    // kernel_rel_bias_mask_<type of the mask>_<type of dst>
+    snprintf(name, 256, "kernel_rel_bias_mask_%s_%s%s", ggml_type_name(op->src[2]->type), ggml_type_name(op->type), hz ? "_hz" : "");
+
+    return ggml_metal_library_get_pipeline_by_name(lib, name);
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_situ(ggml_metal_library_t lib, const ggml_tensor * op) {
+    GGML_ASSERT(op->op == GGML_OP_SITU);
+
+    return ggml_metal_library_get_pipeline_by_name(lib, "kernel_situ_f32");
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_update(ggml_metal_library_t lib, const ggml_tensor * op) {
+    GGML_ASSERT(op->op == GGML_OP_GATED_UPDATE);
+
+    return ggml_metal_library_get_pipeline_by_name(lib, "kernel_gated_update_f32");
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_rms_norm_cat(ggml_metal_library_t lib, const ggml_tensor * op) {
+    GGML_ASSERT(op->op == GGML_OP_RMS_NORM_CAT);
+
+    // the vector type of ggml_metal_library_get_pipeline_norm: float4 when the row length is a multiple of 4; one
+    // source of each kind: the _mixed kernel, which picks it per source
+    const bool c4a = op->src[0]->ne[0] % 4 == 0;
+    const bool c4b = op->src[1]->ne[0] % 4 == 0;
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline_by_name(lib,
+            c4a != c4b ? "kernel_rms_norm_cat_f32_mixed" : c4a ? "kernel_rms_norm_cat_f32_4" : "kernel_rms_norm_cat_f32");
+
+    res.smem = 32*sizeof(float);
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix_1p(ggml_metal_library_t lib, int k, int q) {
+    GGML_ASSERT(k >= 1 && k <= 5 && q >= 1 && q <= 4);
+
+    char name[64];
+    snprintf(name, sizeof(name), "kernel_depth_mix_1p_%d_%d", k, q);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline_by_name(lib, name);
+
+    res.smem = (k + k*q)*32*sizeof(float);
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_depth_mix(ggml_metal_library_t lib, const ggml_tensor * op, bool c4) {
+    GGML_ASSERT(op->op == GGML_OP_DEPTH_MIX);
+
+    // GGML_METAL_DEPTH_MIX_QB=4: the kernels that take four queries per pass (QB in misc.metal; the same output)
+    static const bool qb4 = [] {
+        const char * e = getenv("GGML_METAL_DEPTH_MIX_QB");
+        return e != nullptr && atoi(e) == 4;
+    }();
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline_by_name(lib,
+            c4 ? (qb4 ? "kernel_depth_mix_f32_4" : "kernel_depth_mix_f32_4_q1") : (qb4 ? "kernel_depth_mix_f32" : "kernel_depth_mix_f32_q1"));
+
+    res.smem = (GGML_METAL_DEPTH_MIX_MAX_K*32 + GGML_METAL_DEPTH_MIX_MAX_K*4*32)*sizeof(float);
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_clip_rows(ggml_metal_library_t lib, const ggml_tensor * op) {
+    GGML_ASSERT(op->op == GGML_OP_CLIP_ROWS);
+
+    // the vector type of ggml_metal_library_get_pipeline_sum_rows for the chain's squares (contiguous, the row length)
+    const bool is_c4 = op->src[0]->ne[0] % 4 == 0;
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline_by_name(lib,
+            is_c4 ? "kernel_clip_rows_f32_4" : "kernel_clip_rows_f32");
+
+    res.smem = 32*sizeof(float)*(is_c4 ? 4 : 1);
+    res.c4   = is_c4;
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_short_conv(ggml_metal_library_t lib, const ggml_tensor * op) {
+    GGML_ASSERT(op->op == GGML_OP_SHORT_CONV);
+
+    return ggml_metal_library_get_pipeline_by_name(lib, "kernel_short_conv_f32");
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_metal_library_t lib, const ggml_tensor * op) {
     char name[256];
     const char * base = nullptr;

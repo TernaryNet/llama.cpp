@@ -1424,6 +1424,140 @@ typedef struct {
     uint64_t nb3;
 } ggml_metal_kargs_fp8_round;
 
+// GGML_OP_REL_BIAS_MASK: table [n_bins, n_head, n_tokens] f32, idx [n_kv, n_tokens] i32,
+// mask [n_kv, n_tq, 1, n_stream] f16 / f32, sinks [n_head, n_tokens] f32 or none,
+// dst [n_kv, n_tq, n_head, n_stream] f16 / f32
+typedef struct {
+    int32_t  n_kv;
+    int32_t  n_tq;
+    int32_t  n_head;
+    int32_t  n_bins;    // table->ne[0]: a bin b == n_bins is the implicit zero bin
+    uint64_t nbt0;
+    uint64_t nbt1;
+    uint64_t nbt2;
+    uint64_t nbi0;
+    uint64_t nbi1;
+    uint64_t nbm0;
+    uint64_t nbm1;
+    uint64_t nbm3;
+    uint64_t nb0;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    uint64_t nbs0;      // sinks
+    uint64_t nbs1;
+    int32_t  has_sinks;
+    int32_t  pad1;
+} ggml_metal_kargs_rel_bias_mask;
+
+// GGML_OP_SITU: gate_up [2*n_ff, ne1, ne2] f32 (row-strided), signs [n_ff] f32 or none, dst [n_ff, ne1, ne2] f32
+typedef struct {
+    int32_t  n_ff;
+    int32_t  ne1;
+    int32_t  has_signs;
+    int32_t  pad0;
+    uint64_t nb1;
+    uint64_t nb2;
+    float    beta;
+    float    inv_beta;
+    float    lb;
+    float    inv_lb;
+    float    bias;      // a runtime 0: the bias of the chain's ggml_scale (kernel_unary computes scale*x + bias)
+} ggml_metal_kargs_situ;
+
+// GGML_OP_GATED_UPDATE: c, m, f, g [d, n_rows] f32 (row-strided), dst [d, n_rows] f32
+typedef struct {
+    int32_t  n;
+    int32_t  pad0;
+    uint64_t nbc1;
+    uint64_t nbm1;
+    uint64_t nbf1;
+    uint64_t nbg1;
+} ggml_metal_kargs_gated_update;
+
+// GGML_OP_RMS_NORM_CAT: a [da, n_rows], b [db, n_rows] f32 (row-strided), dst [da + db, n_rows] f32
+typedef struct {
+    int32_t  ne00[2];   // da, db
+    int32_t  ne00_t[2]; // in units of the kernel's vector type
+    uint64_t nb01[2];   // the row strides of a and b
+    uint64_t offs[2];   // byte offset of each half in a dst row
+    uint64_t nb1;
+    float    eps;
+} ggml_metal_kargs_rms_norm_cat;
+
+// GGML_OP_DEPTH_MIX: query [d, Q] f32, states k x [d, T] f32 (row-strided), dst [d, Q, T] f32
+#define GGML_METAL_DEPTH_MIX_MAX_K 9
+typedef struct {
+    int32_t  d;
+    int32_t  d_t;       // in units of the kernel's vector type
+    int32_t  Q;
+    int32_t  k;
+    float    eps;
+    float    scale;
+    uint64_t nbq1;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nbs1[GGML_METAL_DEPTH_MIX_MAX_K];
+} ggml_metal_kargs_depth_mix;
+
+// GGML_OP_CLIP_ROWS: a [m, n1, n2, n3] f32 (row-strided), scale and post f32 broadcast like ggml_mul's src1,
+// dst [m, n1, n2, n3] f32 contiguous
+typedef struct {
+    int32_t  ne00;      // m, in units of the kernel's vector type
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  has_scale;
+    int32_t  nes0;      // scale, in elements (ne0 is 1 or m)
+    int32_t  nes1;
+    int32_t  nes2;
+    int32_t  nes3;
+    int32_t  has_post;
+    uint64_t nbs1;
+    uint64_t nbs2;
+    uint64_t nbs3;
+    int32_t  nep0;      // post
+    int32_t  nep1;
+    int32_t  nep2;
+    int32_t  nep3;
+    uint64_t nbp1;
+    uint64_t nbp2;
+    uint64_t nbp3;
+    uint64_t nb1;
+    uint64_t nb2;
+    uint64_t nb3;
+    float    threshold;
+    float    eps;
+    float    one;       // runtime 1, 0, 1: the scale_bias(1, eps) and clamp(0, 1) arguments of the chain
+    float    cmin;
+    float    cmax;
+} ggml_metal_kargs_clip_rows;
+
+// GGML_OP_SHORT_CONV: past [n_conv-1, C, n_seqs], x [C, n_tokens], w [n_conv, C], taps [n_conv*H, n_tokens],
+// residual [C, n_tokens] f32; dst [C, n_tokens + (n_conv-1)*n_seqs] f32 contiguous
+typedef struct {
+    int32_t  C;
+    int32_t  n_t;
+    int32_t  n_seqs;
+    int32_t  ch_per_head;  // C/H (taps only)
+    uint64_t nbp1;         // past
+    uint64_t nbp2;
+    uint64_t nbx1;         // x
+    uint64_t nbw1;         // w
+    uint64_t nbt1;         // taps
+    uint64_t nbr1;         // residual
+    int32_t  has_taps;
+    int32_t  has_res;
+    float    scale;
+    float    bias;         // a runtime 0: the bias of the chain's ggml_scale
+    uint64_t nbs1;         // the fused state store: the cache's row stride (one row per sequence)
+    int32_t  has_state;    // 1: the new state is also written into the cache (the state store's CPY skipped)
+    int32_t  pad0;
+} ggml_metal_kargs_short_conv;
+
 typedef struct {
     int32_t  n_tokens;
     int32_t  n_iter;

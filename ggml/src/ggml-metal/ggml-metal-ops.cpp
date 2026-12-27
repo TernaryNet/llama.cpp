@@ -11,6 +11,7 @@
 #include "ggml-metal-tuning.h"
 
 #include <cassert>
+#include <cstdlib>
 #include <algorithm>
 #include <limits>
 #include <cmath>
@@ -422,6 +423,34 @@ static int ggml_metal_op_encode_impl(ggml_metal_op_t ctx, int idx) {
         case GGML_OP_FP8_ROUND:
             {
                 n_fuse = ggml_metal_op_fp8_round(ctx, idx);
+            } break;
+        case GGML_OP_REL_BIAS_MASK:
+            {
+                n_fuse = ggml_metal_op_rel_bias_mask(ctx, idx);
+            } break;
+        case GGML_OP_CLIP_ROWS:
+            {
+                n_fuse = ggml_metal_op_clip_rows(ctx, idx);
+            } break;
+        case GGML_OP_SHORT_CONV:
+            {
+                n_fuse = ggml_metal_op_short_conv(ctx, idx);
+            } break;
+        case GGML_OP_DEPTH_MIX:
+            {
+                n_fuse = ggml_metal_op_depth_mix(ctx, idx);
+            } break;
+        case GGML_OP_SITU:
+            {
+                n_fuse = ggml_metal_op_situ(ctx, idx);
+            } break;
+        case GGML_OP_RMS_NORM_CAT:
+            {
+                n_fuse = ggml_metal_op_rms_norm_cat(ctx, idx);
+            } break;
+        case GGML_OP_GATED_UPDATE:
+            {
+                n_fuse = ggml_metal_op_gated_update(ctx, idx);
             } break;
         case GGML_OP_DSV4_HC_COMB:
         case GGML_OP_DSV4_HC_PRE:
@@ -1681,6 +1710,523 @@ int ggml_metal_op_fp8_round(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[0]/group, op->ne[1], op->ne[2]*op->ne[3], 32, 1, 1);
 
     return 1;
+}
+
+int ggml_metal_op_rel_bias_mask(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * table = op->src[0];
+    const ggml_tensor * bins  = op->src[1];
+    const ggml_tensor * mask  = op->src[2];
+    const ggml_tensor * sinks = op->src[3]; // optional
+
+    GGML_ASSERT(table->type == GGML_TYPE_F32);
+    GGML_ASSERT(!sinks || sinks->type == GGML_TYPE_F32);
+    GGML_ASSERT(bins->type == GGML_TYPE_I32);
+    GGML_ASSERT(op->nb[0] == ggml_type_size(op->type));
+
+    const int64_t n_kv     = op->ne[0];
+    const int64_t n_tq     = op->ne[1];
+    const int64_t n_head   = op->ne[2];
+    const int64_t n_tokens = n_tq*op->ne[3];
+
+    GGML_ASSERT(n_kv <= INT32_MAX && n_tokens <= INT32_MAX && n_head <= INT32_MAX && table->ne[0] <= INT32_MAX);
+
+    if (n_kv == 0 || n_tokens == 0 || n_head == 0) {
+        return 1;
+    }
+
+    ggml_metal_kargs_rel_bias_mask args = {
+        /*.n_kv   =*/ (int32_t) n_kv,
+        /*.n_tq   =*/ (int32_t) n_tq,
+        /*.n_head =*/ (int32_t) n_head,
+        /*.n_bins =*/ (int32_t) table->ne[0],
+        /*.nbt0   =*/ table->nb[0],
+        /*.nbt1   =*/ table->nb[1],
+        /*.nbt2   =*/ table->nb[2],
+        /*.nbi0   =*/ bins->nb[0],
+        /*.nbi1   =*/ bins->nb[1],
+        /*.nbm0   =*/ mask->nb[0],
+        /*.nbm1   =*/ mask->nb[1],
+        /*.nbm3   =*/ mask->nb[3],
+        /*.nb0    =*/ op->nb[0],
+        /*.nb1    =*/ op->nb[1],
+        /*.nb2    =*/ op->nb[2],
+        /*.nb3    =*/ op->nb[3],
+        /*.nbs0   =*/ sinks ? sinks->nb[0] : 0,
+        /*.nbs1   =*/ sinks ? sinks->nb[1] : 0,
+        /*.has_sinks =*/ sinks ? 1 : 0,
+        /*.pad1   =*/ 0,
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_rel_bias_mask(lib, op, false);
+
+    // one thread per key, one row of threadgroups per token (of all streams)
+    int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+    nth = (int) std::min<int64_t>(nth, n_kv);
+
+    const int64_t nw0 = (n_kv + nth - 1)/nth;
+
+    // a small grid (decode: a few threadgroups for all heads): one head per thread, the heads on grid z (the same
+    // values). GGML_METAL_REL_BIAS_HEADS_Z=0: every head in the loop of one thread
+    static const bool heads_z = [] {
+        const char * e = getenv("GGML_METAL_REL_BIAS_HEADS_Z");
+        return e == nullptr || atoi(e) != 0;
+    }();
+    int64_t nz = 1;
+    if (heads_z && nw0*n_tokens < 64 && args.n_head > 1) {
+        pipeline = ggml_metal_library_get_pipeline_rel_bias_mask(lib, op, true);
+        nz = args.n_head;
+    }
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(table), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(bins),  2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(mask),  3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),    4);
+    // without sinks the table is bound in their place (never read)
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(sinks ? sinks : table), 5);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (int) nw0, (int) n_tokens, (int) nz, nth, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_situ(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * gate_up = op->src[0];
+    const ggml_tensor * signs   = op->src[1];
+
+    GGML_ASSERT(gate_up->type == GGML_TYPE_F32 && gate_up->nb[0] == sizeof(float));
+    GGML_ASSERT(op->type == GGML_TYPE_F32 && ggml_is_contiguous(op));
+
+    const int64_t n_ff = op->ne[0];
+
+    GGML_ASSERT(n_ff <= INT32_MAX && op->ne[1] <= INT32_MAX && op->ne[3] == 1);
+
+    ggml_metal_kargs_situ args = {
+        /*.n_ff      =*/ (int32_t) n_ff,
+        /*.ne1       =*/ (int32_t) op->ne[1],
+        /*.has_signs =*/ signs ? 1 : 0,
+        /*.pad0      =*/ 0,
+        /*.nb1       =*/ gate_up->nb[1],
+        /*.nb2       =*/ gate_up->nb[2],
+        /*.beta      =*/ ggml_get_op_params_f32(op, 0),
+        /*.inv_beta  =*/ ggml_get_op_params_f32(op, 1),
+        /*.lb        =*/ ggml_get_op_params_f32(op, 2),
+        /*.inv_lb    =*/ ggml_get_op_params_f32(op, 3),
+        /*.bias      =*/ 0.0f,
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_situ(lib, op);
+
+    int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+    nth = (int) std::min<int64_t>(nth, n_ff);
+
+    const int64_t nw0 = (n_ff + nth - 1)/nth;
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(gate_up), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(signs ? signs : gate_up), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 3);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (int) nw0, (int) op->ne[1], (int) op->ne[2], nth, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_gated_update(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    for (int i = 0; i < 4; ++i) {
+        GGML_ASSERT(op->src[i]->type == GGML_TYPE_F32 && op->src[i]->nb[0] == sizeof(float));
+    }
+    GGML_ASSERT(op->type == GGML_TYPE_F32 && ggml_is_contiguous(op));
+
+    const int64_t n      = op->ne[0];
+    const int64_t n_rows = op->ne[1];
+
+    GGML_ASSERT(n <= INT32_MAX && n_rows <= INT32_MAX);
+
+    ggml_metal_kargs_gated_update args = {
+        /*.n    =*/ (int32_t) n,
+        /*.pad0 =*/ 0,
+        /*.nbc1 =*/ op->src[0]->nb[1],
+        /*.nbm1 =*/ op->src[1]->nb[1],
+        /*.nbf1 =*/ op->src[2]->nb[1],
+        /*.nbg1 =*/ op->src[3]->nb[1],
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_gated_update(lib, op);
+
+    int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+    nth = (int) std::min<int64_t>(nth, n);
+
+    const int64_t nw0 = (n + nth - 1)/nth;
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[2]), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[3]), 4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         5);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (int) nw0, (int) n_rows, 1, nth, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_rms_norm_cat(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * a = op->src[0];
+    const ggml_tensor * b = op->src[1];
+
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && a->nb[0] == sizeof(float));
+    GGML_ASSERT(b->type == GGML_TYPE_F32 && b->nb[0] == sizeof(float));
+    GGML_ASSERT(op->type == GGML_TYPE_F32 && ggml_is_contiguous(op));
+
+    const int64_t n_rows = op->ne[1];
+
+    if (n_rows == 0) {
+        return 1;
+    }
+
+    // each source in the vector type ggml_metal_op_norm gives it (the _mixed kernel when the two differ)
+    const bool c4a = a->ne[0] % 4 == 0;
+    const bool c4b = b->ne[0] % 4 == 0;
+
+    ggml_metal_kargs_rms_norm_cat args = {
+        /*.ne00   =*/ { (int32_t) a->ne[0], (int32_t) b->ne[0] },
+        /*.ne00_t =*/ { (int32_t) (c4a ? a->ne[0]/4 : a->ne[0]), (int32_t) (c4b ? b->ne[0]/4 : b->ne[0]) },
+        /*.nb01   =*/ { a->nb[1], b->nb[1] },
+        /*.offs   =*/ { 0, (uint64_t) a->ne[0]*sizeof(float) },
+        /*.nb1    =*/ op->nb[1],
+        /*.eps    =*/ ggml_get_op_params_f32(op, 0),
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_rms_norm_cat(lib, op);
+
+    // the thread count of ggml_metal_op_norm for each source; the larger one for both (see the kernel)
+    int nth = 0;
+    for (int h = 0; h < 2; ++h) {
+        int n = 32; // SIMD width
+
+        while (n < args.ne00_t[h] && n < ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
+            n *= 2;
+        }
+
+        n = std::min(n, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+        n = std::min(n, (args.ne00_t[h] + 31)/32*32);
+
+        nth = std::max(nth, n);
+    }
+
+    const size_t smem = pipeline.smem;
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(a),  1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(b),  2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 3);
+
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (int) n_rows, 2, 1, nth, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_depth_mix(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * query = op->src[0];
+
+    const int k = ggml_get_op_params_i32(op, 2);
+
+    GGML_ASSERT(k >= 1 && k <= GGML_METAL_DEPTH_MIX_MAX_K);
+    GGML_ASSERT(query->type == GGML_TYPE_F32 && ggml_is_contiguous(query));
+    GGML_ASSERT(op->type == GGML_TYPE_F32 && ggml_is_contiguous(op));
+
+    const int64_t d = op->ne[0];
+    const int64_t Q = op->ne[1];
+    const int64_t T = op->ne[2];
+
+    GGML_ASSERT(d <= INT32_MAX && Q <= INT32_MAX && T <= INT32_MAX);
+
+    if (T == 0 || Q == 0) {
+        return 1;
+    }
+
+    // float4 loads when every row starts on a 16-byte boundary
+    auto aligned16 = [](const ggml_tensor * t) {
+        return ((uintptr_t) t->data) % 16 == 0 && t->nb[1] % 16 == 0;
+    };
+
+    bool c4 = d % 4 == 0 && aligned16(query) && aligned16(op);
+    for (int j = 0; j < k; ++j) {
+        c4 = c4 && aligned16(op->src[1 + j]);
+    }
+
+    ggml_metal_kargs_depth_mix args = {
+        /*.d     =*/ (int32_t) d,
+        /*.d_t   =*/ (int32_t) (c4 ? d/4 : d),
+        /*.Q     =*/ (int32_t) Q,
+        /*.k     =*/ k,
+        /*.eps   =*/ ggml_get_op_params_f32(op, 0),
+        /*.scale =*/ ggml_get_op_params_f32(op, 1),
+        /*.nbq1  =*/ query->nb[1],
+        /*.nb1   =*/ op->nb[1],
+        /*.nb2   =*/ op->nb[2],
+        /*.nbs1  =*/ { 0 },
+    };
+
+    for (int j = 0; j < k; ++j) {
+        GGML_ASSERT(op->src[1 + j]->type == GGML_TYPE_F32 && op->src[1 + j]->nb[0] == sizeof(float));
+        args.nbs1[j] = op->src[1 + j]->nb[1];
+    }
+
+    // GGML_METAL_DEPTH_MIX_1P=0: the kernels with the norm pass and a pass per query as before; otherwise, for k <= 5
+    // states and Q <= 4 queries on float4 rows, kernel_depth_mix_1p (one pass, one barrier)
+    static const bool use_1p = [] {
+        const char * e = getenv("GGML_METAL_DEPTH_MIX_1P");
+        return e == nullptr || atoi(e) != 0;
+    }();
+
+    auto pipeline = use_1p && c4 && k <= 5 && Q <= 4 ? ggml_metal_library_get_pipeline_depth_mix_1p(lib, k, (int) Q)
+                                                     : ggml_metal_library_get_pipeline_depth_mix(lib, op, c4);
+
+    const int nth_max = ggml_metal_pipeline_max_theads_per_threadgroup(pipeline);
+
+    int nth = 32; // SIMD width
+    while (nth < args.d_t && nth < nth_max) {
+        nth *= 2;
+    }
+    nth = std::min(nth, nth_max);
+    nth = std::max(32, std::min(nth, (args.d_t + 31)/32*32));
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(query), 1);
+    for (int j = 0; j < GGML_METAL_DEPTH_MIX_MAX_K; ++j) {
+        // unused state slots are bound to the query (never read)
+        ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(j < k ? op->src[1 + j] : query), 2 + j);
+    }
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 2 + GGML_METAL_DEPTH_MIX_MAX_K);
+
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (int) T, 1, 1, nth, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_clip_rows(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * a     = op->src[0];
+    const ggml_tensor * scale = op->src[1]; // optional
+    const ggml_tensor * post  = op->src[2]; // optional
+
+    GGML_ASSERT(a->type == GGML_TYPE_F32 && a->nb[0] == sizeof(float));
+    GGML_ASSERT(op->type == GGML_TYPE_F32 && ggml_is_contiguous(op));
+
+    GGML_TENSOR_LOCALS( int32_t, ne0, a,  ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb0, a,  nb);
+
+    // absent inputs: a stand-in with one element and no strides (never read)
+    const int32_t one[4] = { 1, 1, 1, 1 };
+
+    ggml_metal_kargs_clip_rows args = {
+        /*.ne00      =*/ ne00,
+        /*.ne01      =*/ ne01,
+        /*.ne02      =*/ ne02,
+        /*.ne03      =*/ ne03,
+        /*.nb01      =*/ nb01,
+        /*.nb02      =*/ nb02,
+        /*.nb03      =*/ nb03,
+        /*.has_scale =*/ scale ? 1 : 0,
+        /*.nes0      =*/ scale ? (int32_t) scale->ne[0] : one[0],
+        /*.nes1      =*/ scale ? (int32_t) scale->ne[1] : one[1],
+        /*.nes2      =*/ scale ? (int32_t) scale->ne[2] : one[2],
+        /*.nes3      =*/ scale ? (int32_t) scale->ne[3] : one[3],
+        /*.has_post  =*/ post ? 1 : 0,
+        /*.nbs1      =*/ scale ? scale->nb[1] : 0,
+        /*.nbs2      =*/ scale ? scale->nb[2] : 0,
+        /*.nbs3      =*/ scale ? scale->nb[3] : 0,
+        /*.nep0      =*/ post ? (int32_t) post->ne[0] : one[0],
+        /*.nep1      =*/ post ? (int32_t) post->ne[1] : one[1],
+        /*.nep2      =*/ post ? (int32_t) post->ne[2] : one[2],
+        /*.nep3      =*/ post ? (int32_t) post->ne[3] : one[3],
+        /*.nbp1      =*/ post ? post->nb[1] : 0,
+        /*.nbp2      =*/ post ? post->nb[2] : 0,
+        /*.nbp3      =*/ post ? post->nb[3] : 0,
+        /*.nb1       =*/ op->nb[1],
+        /*.nb2       =*/ op->nb[2],
+        /*.nb3       =*/ op->nb[3],
+        /*.threshold =*/ ggml_get_op_params_f32(op, 0),
+        /*.eps       =*/ ggml_get_op_params_f32(op, 1),
+        /*.one       =*/ 1.0f,
+        /*.cmin      =*/ 0.0f,
+        /*.cmax      =*/ 1.0f,
+    };
+
+    auto pipeline = ggml_metal_library_get_pipeline_clip_rows(lib, op);
+
+    if (pipeline.c4) {
+        args.ne00 = ne00/4;
+    }
+
+    // the thread count of ggml_metal_op_sum_rows
+    int nth = 32; // SIMD width
+
+    while (nth < args.ne00 && nth < ggml_metal_pipeline_max_theads_per_threadgroup(pipeline)) {
+        nth *= 2;
+    }
+
+    nth = std::min(nth, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+    nth = std::min(nth, (int) args.ne00);
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(a), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(scale ? scale : a), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(post  ? post  : a), 3);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 4);
+
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, nth, 1, 1);
+
+    return 1;
+}
+
+int ggml_metal_op_short_conv(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * past = op->src[0];
+    const ggml_tensor * x    = op->src[1];
+    const ggml_tensor * w    = op->src[2];
+    const ggml_tensor * taps = op->src[3]; // optional
+    const ggml_tensor * res  = op->src[4]; // optional
+
+    GGML_ASSERT(w->ne[0] == 4 && ggml_is_contiguous(w));
+    GGML_ASSERT(past->nb[0] == sizeof(float) && x->nb[0] == sizeof(float));
+    GGML_ASSERT(op->type == GGML_TYPE_F32 && ggml_is_contiguous(op));
+
+    const int64_t C        = w->ne[1];
+    const int64_t n_seqs   = past->ne[2];
+    const int64_t n_tokens = x->ne[1];
+    const int64_t n_t      = n_tokens/n_seqs;
+
+    GGML_ASSERT(C <= INT32_MAX && n_tokens <= INT32_MAX && n_t*n_seqs == n_tokens);
+
+    if (C == 0 || n_tokens == 0) {
+        return 1;
+    }
+
+    // the state store fused: when the next node is the CPY of this op's new-state view into the cache rows, the kernel writes
+    // the state there too and the CPY is skipped (the same values).
+    // GGML_METAL_SHORT_CONV_STATE_FUSE_DISABLE=1: the CPY runs as its own node
+    static const bool state_fuse = [] {
+        const char * e = getenv("GGML_METAL_SHORT_CONV_STATE_FUSE_DISABLE");
+        return !(e && atoi(e) != 0);
+    }();
+    const ggml_tensor * cpy = nullptr;
+    if (state_fuse && ctx->use_fusion() && idx + 1 < ctx->n_nodes()) {
+        const ggml_tensor * c1  = ctx->node(idx + 1);
+        const ggml_tensor * src = c1->src[0];
+        if (c1->op == GGML_OP_CPY && c1->type == GGML_TYPE_F32 && !(c1->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+            (c1->flags & GGML_TENSOR_FLAG_COMPUTE) && src && src->type == GGML_TYPE_F32 && src->view_src == op &&
+            ggml_is_contiguous(src) && src->view_offs == (size_t) ggml_row_size(GGML_TYPE_F32, C*n_tokens) &&
+            ggml_nelements(src) == 3*C*n_seqs &&
+            c1->ne[0] == 3*C && c1->ne[1] == n_seqs && c1->ne[2] == 1 && c1->ne[3] == 1 &&
+            c1->nb[0] == sizeof(float) && c1->nb[1] % sizeof(float) == 0 && c1->data != nullptr) {
+            // The cache rows may overlap the past (a graph may read the state from its cell). The kernel has a thread per token,
+            // the one of the first token writes the state, and those of the next two tokens read the past as well: with one
+            // token a sequence each value is read by the thread that writes it, if the rows are the past itself
+            const char * p0 = (const char *) past->data;
+            const char * c0 = (const char *) c1->data;
+            const bool apart    = p0 + ggml_nbytes(past) <= c0 || c0 + ggml_nbytes(c1) <= p0;
+            const bool in_place = n_t == 1 && p0 == c0 && past->nb[1] == 3*sizeof(float) && (n_seqs == 1 || past->nb[2] == c1->nb[1]);
+            if (apart || in_place) {
+                cpy = c1;
+            }
+        }
+    }
+
+    ggml_metal_kargs_short_conv args = {
+        /*.C           =*/ (int32_t) C,
+        /*.n_t         =*/ (int32_t) n_t,
+        /*.n_seqs      =*/ (int32_t) n_seqs,
+        /*.ch_per_head =*/ taps ? (int32_t) (C/(taps->ne[0]/4)) : 1,
+        /*.nbp1        =*/ past->nb[1],
+        /*.nbp2        =*/ past->nb[2],
+        /*.nbx1        =*/ x->nb[1],
+        /*.nbw1        =*/ w->nb[1],
+        /*.nbt1        =*/ taps ? taps->nb[1] : 0,
+        /*.nbr1        =*/ res  ? res->nb[1]  : 0,
+        /*.has_taps    =*/ taps ? 1 : 0,
+        /*.has_res     =*/ res  ? 1 : 0,
+        /*.scale       =*/ ggml_get_op_params_f32(op, 0),
+        /*.bias        =*/ 0.0f,
+        /*.nbs1        =*/ cpy ? cpy->nb[1] : 0,
+        /*.has_state   =*/ cpy ? 1 : 0,
+        /*.pad0        =*/ 0,
+    };
+
+    // the CPY's write may not overlap what runs concurrently before it (as for the fused binary ops)
+    if (cpy && !ggml_metal_op_concurrency_check(ctx, cpy)) {
+        ggml_metal_op_concurrency_reset(ctx);
+    }
+
+    auto pipeline = ggml_metal_library_get_pipeline_short_conv(lib, op);
+
+    int nth = std::min(256, ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+    nth = (int) std::min<int64_t>(nth, C);
+
+    const int64_t nw0 = (C + nth - 1)/nth;
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(past), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(x),    2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(w),    3);
+    // absent inputs are bound to x (never read)
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(taps ? taps : x), 4);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(res  ? res  : x), 5);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),   6);
+    // absent state store: bound to dst (never written through it)
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(cpy ? cpy : op), 7);
+
+    ggml_metal_encoder_dispatch_threadgroups(enc, (int) nw0, (int) n_t, (int) n_seqs, nth, 1, 1);
+
+    return cpy ? 2 : 1;
 }
 
 static int ggml_metal_op_dsv4_hc_impl(ggml_metal_op_t ctx, int idx, const ggml_tensor * post_gate, float post_scale);

@@ -152,6 +152,14 @@ void ggml_compute_forward_fp8_round(const struct ggml_compute_params * params, s
 void ggml_vec_expert_sum_f32(int64_t n, int64_t n_exp, float * y, const char * x, size_t xb, const char * w, size_t wb);
 void ggml_compute_forward_top_k_mask(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_concat_gather0(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_rel_bias_mask(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_clip_rows(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_short_conv(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_depth_mix(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+size_t ggml_compute_forward_depth_mix_work_size(const struct ggml_tensor * dst, int nth);
+void ggml_compute_forward_situ(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_rms_norm_cat(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_gated_update(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_map_custom1(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_map_custom2(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_map_custom3(const struct ggml_compute_params * params, struct ggml_tensor * dst);

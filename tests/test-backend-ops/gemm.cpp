@@ -413,6 +413,39 @@ struct test_mul_mat_hadamard : public test_mul_mat {
     }
 };
 
+// GGML_HINT_SRC0_SHORT_ROWS: the graph allows a product with rows of a few values to change the order of the sums
+struct test_mul_mat_short_rows : public test_mul_mat {
+    const ggml_type type_dst;
+
+    test_mul_mat_short_rows(int64_t m, int64_t n, int64_t k, std::array<int64_t, 2> bs = {1, 1}, ggml_type type_dst = GGML_TYPE_F32)
+        : test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, m, n, k, bs, {1, 1}), type_dst(type_dst) {}
+
+    std::string vars() override {
+        std::string s = test_mul_mat::vars();
+        if (type_dst != GGML_TYPE_F32) {
+            s += "," + VAR_TO_STR(type_dst);
+        }
+        return s;
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ggml_set_compute_type(ctx, type_dst);
+        ggml_tensor * out = test_mul_mat::build_graph(ctx, ctx_weights);
+        ggml_set_compute_type(ctx, GGML_TYPE_F32);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_MUL_MAT) {
+                ggml_mul_mat_set_hint(t, GGML_HINT_SRC0_SHORT_ROWS);
+            }
+        }
+        return out;
+    }
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_SHORT_ROWS";
+    }
+};
+
 // FP4 W4A8 path (GGML_PREC_Q8 on src1 disallows 4-bit activations), or with prec = GGML_PREC_Q4 the W4A4 path requested by the graph
 struct test_mul_mat_w4a8 : public test_mul_mat {
     const ggml_prec prec;
@@ -2734,6 +2767,27 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,
                                                   256, 16, 16, {1, 1}, {nr2, 1}));
     }
+
+    // rows of 16 and 24 values: the relative bias of Inkling (1024 bins, 24 heads a token) and its taps, 1 token to a batch of
+    // 512, and a row length of nothing in particular
+    for (int64_t n_tokens : {1, 2, 5, 8, 512}) {
+        test_cases.emplace_back(new test_mul_mat_short_rows(1024, 24, 16, {n_tokens, 1}));
+        test_cases.emplace_back(new test_mul_mat_short_rows(1025, 24*n_tokens, 16));
+        test_cases.emplace_back(new test_mul_mat_short_rows(32, n_tokens, 24));
+        test_cases.emplace_back(new test_mul_mat_short_rows(67, n_tokens, 7));
+    }
+    test_cases.emplace_back(new test_mul_mat_short_rows(1024, 3, 33));
+    // the kernels of the hint write F32 only, a BF16 result takes the general path
+    for (int64_t n_tokens : {1, 5}) {
+        test_cases.emplace_back(new test_mul_mat_short_rows(1024, 24, 16, {n_tokens, 1}, GGML_TYPE_BF16));
+        test_cases.emplace_back(new test_mul_mat_short_rows(67, n_tokens, 7, {1, 1}, GGML_TYPE_BF16));
+    }
+    // Inkling's expert rotations: of the input (n = 256, 9 blocks per token) and in front of the down projection (n = 128,
+    // 8 experts x 9 blocks per token), at one token and at a batch of 512
+    test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 256, 9, 256));
+    test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 256, 512*9, 256));
+    test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 128, 72, 128));
+    test_cases.emplace_back(new test_mul_mat_hadamard(GGML_TYPE_F32, GGML_TYPE_F32, 128, 512*72, 128));
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)

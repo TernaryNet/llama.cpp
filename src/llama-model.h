@@ -382,6 +382,11 @@ struct llama_layer {
     struct ggml_tensor * ffn_up_map_hi     = nullptr;
     struct ggml_tensor * ffn_up_exps       = nullptr;
     struct ggml_tensor * ffn_gate_up_exps  = nullptr;
+    // rotated experts (inkling2): x -> H (D x) before the expert matmuls; D = signs, H = block Hadamard
+    struct ggml_tensor * ffn_rot_lat_signs = nullptr;
+    struct ggml_tensor * ffn_rot_lat_had   = nullptr;
+    struct ggml_tensor * ffn_rot_ff_signs  = nullptr;
+    struct ggml_tensor * ffn_rot_ff_had    = nullptr;
     struct ggml_tensor * ffn_gate_inp_b    = nullptr;
     struct ggml_tensor * ffn_gate_exps_b   = nullptr;
     struct ggml_tensor * ffn_down_exps_b   = nullptr;
@@ -1195,6 +1200,14 @@ struct llama_model {
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
 
+    // optional, runs after the tensors are made and before their buffers are allocated: may make loaded weights views
+    // of one stacked weight (llama_model_base::stack_weights), so that one matmul reads them all
+    virtual void pre_alloc_tensors(llama_model_loader &) {}
+
+    // optional, runs once the tensor data is loaded (and the Hadamard tensors are made): may derive weights from the
+    // loaded ones (llama_model_base::new_derived_weight)
+    virtual void post_load_data() {}
+
 protected:
     // attention KV cache of the default memory, with SWA when the model uses it
     llama_memory_i * create_memory_attn(const llama_memory_params & params, const llama_cparams & cparams, const memory_layers & layers) const;
@@ -1265,6 +1278,19 @@ struct llama_model_base : public llama_model {
     void load_tensors_hadamard();
     // after the data is loaded: the tier maps name each expert once, inside its stack
     void validate_tier_maps() const;
+
+    // helper: a 2-d weight made after the data load, in the buffer type of `like` (the plain CPU type for a CPU extra
+    // type), owned by the model; the caller fills it. nullptr if the buffer cannot be allocated
+    ggml_tensor * new_derived_weight(const ggml_tensor * like, ggml_type type, int64_t ne0, int64_t ne1, const char * name);
+
+    // helper, for pre_alloc_tensors: one weight [ne0, sum of the parts' rows + n_zero_rows], the parts become views of
+    // its consecutive rows (in order) and load into it, the n_zero_rows after them are zero. All stacked weights of a
+    // buffer type share one buffer, allocated after pre_alloc_tensors: no memory beyond the parts' own. Only 2-d
+    // weights of one type and row length, in the default buffer type of their device and not read from a mapping or a
+    // file buffer, without a weight scale, precision policy or Hadamard fold; nullptr (and the parts untouched)
+    // otherwise. The weight has data only once load_tensors allocated it (if that fails, the parts are restored and it
+    // has none)
+    ggml_tensor * stack_weights(llama_model_loader & ml, const std::vector<ggml_tensor *> & parts, int64_t n_zero_rows, const char * name);
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);

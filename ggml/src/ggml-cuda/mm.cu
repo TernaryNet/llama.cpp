@@ -564,6 +564,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             return weight_scale != nullptr;
         }
     }
+    // fork: many short rows of F32, where the graph asks for it
+    if (ggml_get_op_params_i32(dst, 1) == GGML_HINT_SRC0_SHORT_ROWS && ggml_cuda_mul_mat_short_rows(ctx, src0, src1, dst)) {
+        return false;
+    }
     return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
 }
 

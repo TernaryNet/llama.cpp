@@ -37,6 +37,69 @@ struct test_ssm_conv : public test_case {
     }
 };
 
+// GGML_OP_SHORT_CONV
+struct test_short_conv_op : public test_case {
+    const int64_t C, n_t, n_seqs, H;
+    const bool    residual, view;
+
+    std::string vars() override {
+        return VARS_TO_STR6(C, n_t, n_seqs, H, residual, view);
+    }
+
+    test_short_conv_op(int64_t C = 1024, int64_t n_t = 1, int64_t n_seqs = 1, int64_t H = 0, bool residual = false, bool view = false)
+        : C(C), n_t(n_t), n_seqs(n_seqs), H(H), residual(residual), view(view) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_conv   = 4;
+        const int64_t n_tokens = n_t*n_seqs;
+
+        // the past is a view of the conv state at a channel offset, as in the model
+        ggml_tensor * hist = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_conv - 1, C + 64, n_seqs);
+        ggml_set_name(hist, "history");
+        ggml_tensor * past = ggml_view_3d(ctx, hist, n_conv - 1, C, n_seqs, hist->nb[1], hist->nb[2], 64*hist->nb[1]);
+        ggml_set_name(past, "past");
+
+        // view: the input and the residual are row-strided views
+        ggml_tensor * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C + (view ? 16 : 0), n_tokens);
+        ggml_set_name(x, "x");
+        if (view) {
+            x = ggml_view_2d(ctx, x, C, n_tokens, x->nb[1], 8*sizeof(float));
+            ggml_set_name(x, "x_view");
+        }
+        ggml_tensor * w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_conv, C);
+        ggml_set_name(w, "w");
+        ggml_tensor * taps = H ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_conv*H, n_tokens) : nullptr;
+        if (taps) {
+            ggml_set_name(taps, "taps");
+        }
+        ggml_tensor * res = nullptr;
+        if (residual) {
+            res = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C + (view ? 16 : 0), n_tokens);
+            ggml_set_name(res, "residual");
+            if (view) {
+                res = ggml_view_2d(ctx, res, C, n_tokens, res->nb[1], 4*sizeof(float));
+                ggml_set_name(res, "residual_view");
+            }
+        }
+        ggml_tensor * out = ggml_short_conv(ctx, past, x, w, taps, res, 1.0f/sqrtf((H ? 2 : 1)*n_conv + 1));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->view_src != nullptr) {
+                continue;
+            }
+            if (strcmp(t->name, "w") == 0) {
+                init_tensor_uniform(t, -0.5f, 0.5f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_SSM_SCAN
 // xbc_graph: x, B and C are views of one tensor with rows [xbc_off | x | B | C | pad], as in the Mamba-2 graph.
 // off: s, dt, A and ids start off elements into their tensors.
@@ -705,6 +768,17 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
             test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, h, s, 37, 1, 1, false, false, false, false, false, false, /*g_min=*/-0.05f));
             test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, h, s, 37, 1, 1, false, true,  false, false, false, false, /*g_min=*/-0.05f));
         }
+    }
+
+    // short_conv: Inkling's K and V (taps on the full-attention layers), attention out and FFN out (+ residual)
+    for (int64_t n_t : {1, 2, 5, 512}) {
+        for (int64_t n_seqs : {1, 2}) {
+            test_cases.emplace_back(new test_short_conv_op(1024, n_t, n_seqs, 0, false));
+            test_cases.emplace_back(new test_short_conv_op(1024, n_t, n_seqs, 8, false));
+            test_cases.emplace_back(new test_short_conv_op(2304, n_t, n_seqs, 0, false));
+            test_cases.emplace_back(new test_short_conv_op(2304, n_t, n_seqs, 0, true));
+        }
+        test_cases.emplace_back(new test_short_conv_op(1024, n_t, 1, 8, true, true));
     }
 }
 #ifdef _MSC_VER

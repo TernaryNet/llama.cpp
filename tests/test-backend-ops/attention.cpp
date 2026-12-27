@@ -1102,6 +1102,218 @@ struct test_top_k_mask : public test_case {
     }
 };
 
+// attention with the relative bias of Inkling 2 in the mask: GGML_OP_REL_BIAS_MASK makes a mask per head, which the attention
+// reads. A few queries (a verify batch) have a kernel choice of their own on CUDA
+struct test_flash_attn_ext_rel_bias_mask : public test_case {
+    const int64_t hs;
+    const int64_t nh; // K/V heads
+    const int64_t gqa;
+    const int64_t kv;
+    const int64_t nb; // queries per stream
+    const int64_t n_stream;
+    const int64_t n_bins;
+
+    std::string vars() override {
+        return VARS_TO_STR7(hs, nh, gqa, kv, nb, n_stream, n_bins);
+    }
+
+    double max_nmse_err() override {
+        return 5e-4;
+    }
+
+    test_flash_attn_ext_rel_bias_mask(int64_t hs = 128, int64_t nh = 8, int64_t gqa = 3, int64_t kv = 768, int64_t nb = 5,
+            int64_t n_stream = 1, int64_t n_bins = 1025)
+        : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_stream(n_stream), n_bins(n_bins) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_stream);
+        ggml_tensor * k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hs, kv, nh, n_stream);
+        ggml_tensor * v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, hs, kv, nh, n_stream);
+        ggml_set_name(q, "q");
+        ggml_set_name(k, "k");
+        ggml_set_name(v, "v");
+
+        ggml_tensor * table = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_bins, nh*gqa, nb*n_stream);
+        ggml_tensor * idx   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kv, nb*n_stream);
+        ggml_tensor * m     = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv, nb, 1, n_stream);
+        ggml_set_name(table, "table");
+        ggml_set_name(idx,   "idx");
+        ggml_set_name(m,     "m");
+
+        ggml_tensor * mask = ggml_rel_bias_mask(ctx, table, idx, m, GGML_TYPE_F16);
+        ggml_set_name(mask, "mask");
+
+        ggml_tensor * out = ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f/sqrtf(hs), 0.0f, 0.0f);
+        ggml_prec_set_acc(out, GGML_PREC_F32);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        // the query j of a stream sits on cell kv/2 + j and sees the cells up to its own
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "idx") == 0) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (int64_t r = 0; r < t->ne[1]; ++r) {
+                    for (int64_t i = 0; i < kv; ++i) {
+                        const int64_t d = kv/2 + (r % nb)*(kv/2 - 1)/nb - i;
+                        data[r*kv + i] = (int32_t) (d < 0 ? n_bins - 1 : std::min(d, n_bins - 1));
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "m") == 0) {
+                std::vector<ggml_fp16_t> data(ggml_nelements(t));
+                for (int64_t r = 0; r < nb*n_stream; ++r) {
+                    for (int64_t i = 0; i < kv; ++i) {
+                        data[r*kv + i] = ggml_fp32_to_fp16(i <= kv/2 + (r % nb)*(kv/2 - 1)/nb ? 0.0f : -INFINITY);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "table") == 0) {
+                init_tensor_uniform(t, -4.0f, 4.0f);
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// GGML_OP_REL_BIAS_MASK
+struct test_rel_bias_mask : public test_case {
+    const int64_t   n_bins;
+    const int64_t   n_head;
+    const int64_t   n_kv;
+    const int64_t   n_tq;      // tokens per stream
+    const int64_t   n_stream;
+    const ggml_type type_mask;
+    const ggml_type type_dst;
+    const bool      real;      // bins of the cell distances clipped to the last bin, a causal 0 / -inf mask (Inkling)
+    const bool      nc;        // the table is a view with padded rows
+    const bool      sinks;     // sink logits subtracted inside the op (src[3], a strided view)
+    const bool      zero_bin;  // an unpadded table: the bins reach n_bins, the implicit zero bin
+
+    std::string vars() override {
+        return VARS_TO_STR11(n_bins, n_head, n_kv, n_tq, n_stream, type_mask, type_dst, real, nc, sinks, zero_bin);
+    }
+
+    // a gather, one f32 add and one rounding: the finite values must match exactly, the harness checks the infs
+    double max_err() override {
+        return 0.0;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double result = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            if (std::isfinite(a[i]) && std::isfinite(b[i])) {
+                result = std::max(result, (double) fabsf(a[i] - b[i]));
+            }
+        }
+        return result;
+    }
+
+    test_rel_bias_mask(int64_t n_bins = 1025, int64_t n_head = 24, int64_t n_kv = 1031, int64_t n_tq = 7, int64_t n_stream = 2,
+            ggml_type type_mask = GGML_TYPE_F16, ggml_type type_dst = GGML_TYPE_F16, bool real = false, bool nc = false,
+            bool sinks = false, bool zero_bin = false)
+        : n_bins(n_bins), n_head(n_head), n_kv(n_kv), n_tq(n_tq), n_stream(n_stream), type_mask(type_mask), type_dst(type_dst),
+          real(real), nc(nc), sinks(sinks), zero_bin(zero_bin) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_tokens = n_tq*n_stream;
+
+        ggml_tensor * table = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_bins + (nc ? 3 : 0), n_head, n_tokens);
+        ggml_set_name(table, "table");
+        if (nc) {
+            table = ggml_view_3d(ctx, table, n_bins, n_head, n_tokens, table->nb[1], table->nb[2], 0);
+            ggml_set_name(table, "table_view");
+        }
+
+        ggml_tensor * idx = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, n_tokens);
+        ggml_set_name(idx, "idx");
+
+        ggml_tensor * mask = ggml_new_tensor_4d(ctx, type_mask, n_kv, n_tq, 1, n_stream);
+        ggml_set_name(mask, "mask");
+
+        ggml_tensor * snk = nullptr;
+        if (sinks) {
+            // a strided view: two spare heads per token
+            snk = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_head + 2, n_tokens);
+            ggml_set_name(snk, "sinks");
+            snk = ggml_view_2d(ctx, snk, n_head, n_tokens, snk->nb[1], sizeof(float));
+            ggml_set_name(snk, "sinks_view");
+        }
+
+        ggml_tensor * out = sinks || zero_bin ? ggml_rel_bias_mask_ext(ctx, table, idx, mask, snk, type_dst)
+                                              : ggml_rel_bias_mask(ctx, table, idx, mask, type_dst);
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x5EB1);
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "table") == 0) {
+                // the bias of a few bins is beyond the f16 range: those cells round to +-inf in an f16 result
+                std::vector<float> data(ggml_nelements(t));
+                std::uniform_real_distribution<float> dis(-8.0f, 8.0f);
+                for (auto & v : data) {
+                    v = gen() % 64 == 0 ? dis(gen)*12500.0f : dis(gen);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (strcmp(t->name, "idx") == 0) {
+                // the token at row r sits on cell n_kv - n_tq + r % n_tq of its stream
+                // with zero_bin the last bin is n_bins itself (past the table), as Inkling's unpadded table has it
+                std::vector<int32_t> data(ggml_nelements(t));
+                const int32_t last = zero_bin ? (int32_t) n_bins : (int32_t) n_bins - 1;
+                std::uniform_int_distribution<int32_t> bin(0, last);
+                for (int64_t r = 0; r < t->ne[1]; ++r) {
+                    const int64_t pos = n_kv - n_tq + r % n_tq;
+                    for (int64_t k = 0; k < n_kv; ++k) {
+                        const int64_t d = pos - k;
+                        data[r*n_kv + k] = real ? (int32_t) (d >= 0 && d < last ? d : last) : bin(gen);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(int32_t));
+            } else if (strcmp(t->name, "sinks") == 0) {
+                // sink logits, a few of them +0 / -0 (the zero bin minus a zero sink)
+                std::vector<float> data(ggml_nelements(t));
+                std::uniform_real_distribution<float> dis(-8.0f, 8.0f);
+                for (auto & v : data) {
+                    const uint32_t r = gen() % 16;
+                    v = r == 0 ? 0.0f : r == 1 ? -0.0f : dis(gen);
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else if (strcmp(t->name, "mask") == 0) {
+                std::vector<float> data(ggml_nelements(t));
+                std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
+                for (int64_t r = 0; r < n_tq*n_stream; ++r) {
+                    const int64_t pos = n_kv - n_tq + r % n_tq;
+                    for (int64_t k = 0; k < n_kv; ++k) {
+                        float & v = data[r*n_kv + k];
+                        if (real) {
+                            v = k > pos || gen() % 16 == 0 ? -INFINITY : 0.0f;
+                        } else {
+                            v = gen() % 4 == 0 ? -INFINITY : dis(gen);
+                        }
+                    }
+                }
+                if (type_mask == GGML_TYPE_F16) {
+                    std::vector<ggml_fp16_t> data_f16(data.size());
+                    ggml_fp32_to_fp16_row(data.data(), data_f16.data(), data.size());
+                    ggml_backend_tensor_set(t, data_f16.data(), 0, data_f16.size()*sizeof(ggml_fp16_t));
+                } else {
+                    ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+                }
+            } else if (t->view_src == nullptr) {
+                // the harness's sentinels: left as they are, they hold whatever an earlier case left in the buffer
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_CUSTOM: the internal op "ggml_internal_top_k_rows" (qwen4exp QSA), the inputs of test_top_k_mask,
 // the result is a list of cells per group of n_group rows or the mask of each row over its group's list
 struct test_top_k_rows : public test_top_k_mask {
@@ -2177,6 +2389,34 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
         test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, type_K, 16));
     }
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 65, 33, 2, 1, GGML_TYPE_F32, 1));
+
+    // rel_bias_mask: Inkling's 24 heads and 1025 bins, key counts that are a multiple of nothing, 1-3 streams,
+    // every mask / result type pair, random and distance-like bins, a strided table, decode rows
+    for (ggml_type type_dst : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        for (ggml_type type_mask : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+            test_cases.emplace_back(new test_rel_bias_mask(1025, 24, 1031, 7, 2, type_mask, type_dst));
+            test_cases.emplace_back(new test_rel_bias_mask(1025, 24, 1031, 7, 2, type_mask, type_dst, true));
+        }
+        test_cases.emplace_back(new test_rel_bias_mask(1025, 24, 2053, 33, 1, type_dst, type_dst, true));
+        test_cases.emplace_back(new test_rel_bias_mask(1025, 24, 1543, 5, 3, type_dst, type_dst, true, true));
+        test_cases.emplace_back(new test_rel_bias_mask(1025, 24, 4099, 1, 2, type_dst, type_dst, true));
+        test_cases.emplace_back(new test_rel_bias_mask(17, 3, 13, 1, 1, type_dst, type_dst));
+        // the sink subtraction inside the op, and the unpadded table with its implicit zero bin (Inkling: 1024 bins)
+        test_cases.emplace_back(new test_rel_bias_mask(1025, 24, 1031, 7, 2, type_dst, type_dst, false, false, true, false));
+        test_cases.emplace_back(new test_rel_bias_mask(1024, 24, 1031, 7, 2, type_dst, type_dst, true, false, true, true));
+        test_cases.emplace_back(new test_rel_bias_mask(1024, 24, 1031, 7, 2, type_dst, type_dst, false, false, true, true));
+        test_cases.emplace_back(new test_rel_bias_mask(1024, 24, 4099, 1, 1, type_dst, type_dst, true, true, true, true));
+        test_cases.emplace_back(new test_rel_bias_mask(1024, 24, 1543, 512, 1, type_dst, type_dst, true, false, true, true));
+        test_cases.emplace_back(new test_rel_bias_mask(1024, 24, 1031, 7, 2, type_dst, type_dst, true, false, false, true));
+    }
+
+    // the attention with that mask: 24 query heads on 8 key heads of 128 values, one query, a verify batch, a prompt batch
+    for (int64_t nb : {1, 2, 5, 8, 9, 512}) {
+        for (int64_t kv : {768, 1031}) {
+            test_cases.emplace_back(new test_flash_attn_ext_rel_bias_mask(128, 8, 3, kv, nb));
+            test_cases.emplace_back(new test_flash_attn_ext_rel_bias_mask(128, 8, 3, kv, nb, 2));
+        }
+    }
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
