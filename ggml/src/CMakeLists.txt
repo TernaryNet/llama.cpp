@@ -258,6 +258,17 @@ if (GGML_OPENMP_FETCH)
     set(GGML_OPENMP_HEADER "${GGML_OPENMP_ROOT}/include/omp.h")
     set(GGML_OPENMP_LICENSE "${GGML_OPENMP_ROOT}/LICENSE.TXT")
     set(GGML_OPENMP_LICENSE_SHA256 "fdad1758a9e1f9d5a81e18879b3406772115edc92c24bfa36b70c654f325e8e4")
+    # fork: the license is in the repository, because its server refuses it at times and a build must not depend on that. Only another
+    # version, or a tree without the file, downloads it below
+    set(GGML_OPENMP_LICENSE_COPY "${CMAKE_CURRENT_SOURCE_DIR}/../../licenses/llvm-openmp-${GGML_OPENMP_LLVM_VERSION}-LICENSE.TXT")
+    if (EXISTS "${GGML_OPENMP_LICENSE_COPY}")
+        file(SHA256 "${GGML_OPENMP_LICENSE_COPY}" GGML_OPENMP_LICENSE_COPY_SHA256)
+        if (GGML_OPENMP_LICENSE_COPY_SHA256 STREQUAL GGML_OPENMP_LICENSE_SHA256)
+            set(GGML_OPENMP_LICENSE "${GGML_OPENMP_LICENSE_COPY}")
+        else()
+            message(WARNING "${GGML_OPENMP_LICENSE_COPY} is not the license of LLVM OpenMP ${GGML_OPENMP_LLVM_VERSION}: another checksum")
+        endif()
+    endif()
 
     if (NOT EXISTS "${GGML_OPENMP_LIBRARY}" OR NOT EXISTS "${GGML_OPENMP_RUNTIME}" OR NOT EXISTS "${GGML_OPENMP_HEADER}")
         find_program(GGML_OPENMP_7Z NAMES 7z 7zz 7za)
