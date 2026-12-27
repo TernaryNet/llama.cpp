@@ -1889,7 +1889,8 @@ static bool ggml_vk_mmq_use_sudot(const vk_device& device) {
     X(GGML_TYPE_T3_1,  t3_1)  \
     X(GGML_TYPE_U9_1,  u9_1)  \
     X(GGML_TYPE_T3_4,  t3_4)  \
-    X(GGML_TYPE_U9_2,  u9_2)
+    X(GGML_TYPE_U9_2,  u9_2)  \
+    X(GGML_TYPE_T3_7,  t3_7)
 // as labels of a switch, as items of a list
 #define FORK_TYPE_CASE(TYPE, name) case TYPE:
 #define FORK_TYPE_ITEM(TYPE, name) TYPE,

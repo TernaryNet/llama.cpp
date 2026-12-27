@@ -25,7 +25,8 @@
     X(T3_1,  t3_1,  63u, 4) \
     X(U9_1,  u9_1,  65u, 2) \
     X(T3_4,  t3_4,  72u, 2) \
-    X(U9_2,  u9_2,  73u, 2)
+    X(U9_2,  u9_2,  73u, 2) \
+    X(T3_7,  t3_7,  80u, 4)
 
 // A byte b holds digits of base B: digit n is ((b B^n) % 256) B / 256. Four such bytes are decoded at once, the lanes 0..3 of
 // an int (four weights). x: (b B^n) % 256 of the lanes 0, 2 (x.x) and 1, 3 (x.y), 16 bits a lane.
@@ -221,6 +222,38 @@ struct block_u9_2
                      U9_2_QH(BLK, (C) >> 2u, part), (C) & 3u); \
     } \
     fork_signed_chunk(sum, 4u, Q); }
+
+// T3_7, three levels: 20 chunks and ten scales, one for 64 weights. The chunks are those of a part, but for the weights 30, 31:
+// in chunk c they are the digits 2c, 2c + 1 of the field qx, five a byte.
+#define QUANT_K_T3_7 640
+struct block_t3_7
+{
+    uint32_t w[37]; // half d[10]; the bytes qs[4c .. 4c + 3] of the chunks c; the bytes qs[16 + 2c], qs[17 + 2c]; qx[8]
+};
+// The trits of the weights 30, 31 in the lanes 2, 3. x0, x1: the words of qx
+uint t3_7_last(const uint x0, const uint x1, const uint c) {
+    uvec2 x;
+    [[unroll]] for (uint i = 0; i < 2; ++i) {
+        const uint n = 2u * c + i;
+        const uint b = (13u * n) >> 6u; // n / 5
+        const uint d = n - 5u * b;
+        const uint pow3 = d < 4u ? (0x1B090301u >> (8u * d)) & 0xFFu : 81u;
+        x[i] = (((b < 4u ? x0 : x1) >> (8u * (b & 3u))) & 0xFFu) * pow3;
+    }
+    return fork_digits((x << 16u) & 0x00FF0000u, 3u);
+}
+#define T3_7_LO(BLK, C) BLK.w[5u + (C)]
+#define T3_7_HI(BLK, C) t3_hi(BLK.w[25u + ((C) >> 1u)], C)
+// with 0 for the byte that the weights 30, 31 of a part have
+#define T3_7_CODES(BLK, J) \
+    fork_signed(t3_trits(T3_7_LO(BLK, (J) >> 3u), T3_7_HI(BLK, (J) >> 3u), 0u, 0u, (J) & 7u) + \
+                (((J) & 7u) == 7u ? t3_7_last(BLK.w[35], BLK.w[36], (J) >> 3u) : 0u), 1u)
+#define T3_7_SCALE(BLK, J) unpackHalf2x16(BLK.w[(J) >> 5u] >> ((J) & 16u)).x
+#define T3_7_UNPACK(BLK, C, Q) { \
+    uint sum[8] = FORK_ZERO_CHUNK; \
+    t3_add_chunk(sum, T3_7_LO(BLK, C), T3_7_HI(BLK, C), 0u, 0u); \
+    sum[7] += t3_7_last(BLK.w[35], BLK.w[36], C); \
+    fork_signed_chunk(sum, 1u, Q); }
 
 // ---- base 5: P5_1, five levels. Chunk c has the words a = w[2c], b = w[2c + 1] and the bits 12c .. 12c + 11 of the field H =
 // w[8], w[9]. The upper seven bits of a's bytes hold the ints 0, 1, 2 of the chunk, those of b's bytes the ints 3, 4, 5; the
