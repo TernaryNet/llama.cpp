@@ -132,20 +132,15 @@ static void atomic_store(atomic_int * ptr, LONG val) {
     InterlockedExchange(ptr, val);
 }
 static void atomic_store_explicit(atomic_int * ptr, LONG val, memory_order mo) {
-    // fork: a store that need not be ordered with later loads
-    if (mo == memory_order_seq_cst) {
-        InterlockedExchange(ptr, val);
-    } else {
-        WriteRelease(ptr, val);
-    }
+    // TODO: add support for explicit memory order
+    InterlockedExchange(ptr, val);
 }
-// fork: a load is a read. As an exchange, each turn of a thread that waits in a loop takes the cache line away from the others
 static LONG atomic_load(atomic_int * ptr) {
-    return ReadAcquire(ptr);
+    return InterlockedCompareExchange(ptr, 0, 0);
 }
 static LONG atomic_load_explicit(atomic_int * ptr, memory_order mo) {
-    (void) mo;
-    return ReadAcquire(ptr);
+    // TODO: add support for explicit memory order
+    return InterlockedCompareExchange(ptr, 0, 0);
 }
 static LONG atomic_fetch_add(atomic_int * ptr, LONG inc) {
     return InterlockedExchangeAdd(ptr, inc);
@@ -644,10 +639,6 @@ static inline void ggml_thread_cpu_relax(void) {
         /* Encoding of the pause instruction */
         __asm__ __volatile__ (".4byte 0x100000F");
     #endif
-}
-#elif defined(_MSC_VER)
-static inline void ggml_thread_cpu_relax(void) {
-    YieldProcessor(); // fork
 }
 #else
 static inline void ggml_thread_cpu_relax(void) {;}

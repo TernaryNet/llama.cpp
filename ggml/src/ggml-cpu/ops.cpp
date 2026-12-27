@@ -7148,7 +7148,7 @@ bool ggml_compute_forward_mul_mat_few(const ggml_compute_params * params, ggml_t
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
 
-    if (src0->type != GGML_TYPE_BF16 || src1->type != GGML_TYPE_F32 || src0->ne[0] > K_MAX || src0->ne[1] != 1 || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
+    if (src0->type != GGML_TYPE_BF16 || src1->type != GGML_TYPE_F32 || src0->ne[0] < 1 || src0->ne[0] > K_MAX || src0->ne[1] != 1 || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
         return false;
     }
 
