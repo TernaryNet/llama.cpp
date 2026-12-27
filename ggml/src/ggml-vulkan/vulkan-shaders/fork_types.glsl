@@ -1,16 +1,27 @@
 #if !defined(FORK_TYPES_COMP)
 #define FORK_TYPES_COMP
 
-// fork: the block types of this fork (layouts: ggml-common.h), read as 32-bit words. Each type X has
+// fork: the block types of this fork (layouts: ggml-common.h), read as 32-bit words, or as smaller words where the size of a
+// block is no multiple of 4 bytes. Each type X has
 //   block_X              the words w[] of a block, QUANT_K_X weights
 //   X_CODES(BLK, J)      the signed codes of the weights 4J .. 4J + 3, a byte each
 //   X_SCALE(BLK, J)      the scale of these weights
 //   X_UNPACK(BLK, C, Q)  a statement: Q[0..7] = the codes of chunk C, the weights 32C .. 32C + 31; fewer operations a weight
 //                        than X_CODES
 // They are macros because BLK is a block in a buffer: a function would copy the block.
+// A new type: its section below, its line in the list, its name in vulkan-shaders-gen.cpp (fork_type_names) and in
+// ggml-vulkan.cpp (FOR_EACH_FORK_TYPE).
 // This file is included without a condition and guards itself: the build records the includes of one variant of a shader only,
 // and would miss a change of a file that this variant does not include.
-#if defined(MULMAT_QUANT) || defined(DATA_A_P5_1) || defined(DATA_A_U27_1) || defined(DATA_A_T3_2) || defined(DATA_A_U81_1)
+#if defined(MULMAT_QUANT) || defined(FORK_TYPE)
+
+// The list: X(TYPE, name, number in ggml.h, alignment of a block in bytes). The shaders for all types (MULMAT_QUANT) are made
+// from it.
+#define FOR_EACH_FORK_TYPE(X) \
+    X(P5_1,  p5_1,  64u, 4) \
+    X(U27_1, u27_1, 66u, 4) \
+    X(T3_2,  t3_2,  67u, 4) \
+    X(U81_1, u81_1, 68u, 4)
 
 // A byte b holds digits of base B: digit n is ((b B^n) % 256) B / 256. Four such bytes are decoded at once, the lanes 0..3 of
 // an int (four weights). x: (b B^n) % 256 of the lanes 0, 2 (x.x) and 1, 3 (x.y), 16 bits a lane.
@@ -49,26 +60,28 @@ uvec2 t3_lanes(const uint lo, const uint hi, const uint h, const uint c, const u
     }
     return x & 0x00FF00FFu;
 }
-// hi from the word 4 + c / 2 of qs; h from the two bytes of qh (the bits above them do not matter)
+// hi from the 32-bit word 4 + c / 2 of qs; h from the two bytes of qh (the bits above them do not matter)
 uint t3_hi(const uint word, const uint c) { return (word >> (16u * (c & 1u))) & 0xFFFFu; }
 uint t3_h(const uint qh, const uint c) { return (qh >> (8u * (c >> 1u))) & 0xFFu; }
-// The trits of int i of chunk c, a byte a lane. lo, hi: the words c and 4 + c / 2 of qs.
+// The trits of int i of chunk c, a byte a lane
 uint t3_trits(const uint lo, const uint hi, const uint qh, const uint c, const uint i) {
-    return fork_digits(t3_lanes(lo, t3_hi(hi, c), t3_h(qh, c), c, i), 3u);
+    return fork_digits(t3_lanes(lo, hi, t3_h(qh, c), c, i), 3u);
 }
 // sum = 3 sum + trit for the 32 weights of chunk c
 void t3_add_chunk(inout uint sum[8], const uint lo, const uint hi, const uint qh, const uint c) {
-    const uint hi_c = t3_hi(hi, c);
-    const uint h    = t3_h(qh, c);
+    const uint h = t3_h(qh, c);
     uvec2 x = fork_lanes(lo);
     [[unroll]] for (uint i = 0; i < 5; ++i) {
         sum[i] = 3u * sum[i] + fork_digits(x, 3u);
         x = (x * 3u) & 0x00FF00FFu;
     }
     [[unroll]] for (uint i = 5; i < 8; ++i) {
-        sum[i] = 3u * sum[i] + fork_digits(t3_lanes(lo, hi_c, h, c, i), 3u);
+        sum[i] = 3u * sum[i] + fork_digits(t3_lanes(lo, hi, h, c, i), 3u);
     }
 }
+
+// The 32-bit word at the 16-bit word I
+#define FORK_U32(BLK, I) (uint(BLK.w[I]) | (uint(BLK.w[(I) + 1u]) << 16u))
 
 // U27_1, 27 levels: code = 9a + 3b + c - 13, the trits a, b, c of three parts P
 #define QUANT_K_U27_1 128
@@ -77,16 +90,17 @@ struct block_u27_1
     uint32_t w[20]; // half d; qha[2]; qsa[24]; qsb[24]; qhb[2]; qhc[2]; qsc[24]
 };
 #define U27_1_QS(BLK, P, I) BLK.w[6u * (P) + (P) / 2u + 1u + (I)]
+#define U27_1_HI(BLK, P, C) t3_hi(U27_1_QS(BLK, P, 4u + ((C) >> 1u)), C)
 #define U27_1_QH(BLK, P) (BLK.w[(P) == 0u ? 0u : 13u] >> ((P) == 1u ? 0u : 16u))
 #define U27_1_TRITS(BLK, P, J) \
-    t3_trits(U27_1_QS(BLK, P, (J) >> 3u), U27_1_QS(BLK, P, 4u + ((J) >> 4u)), U27_1_QH(BLK, P), (J) >> 3u, (J) & 7u)
+    t3_trits(U27_1_QS(BLK, P, (J) >> 3u), U27_1_HI(BLK, P, (J) >> 3u), U27_1_QH(BLK, P), (J) >> 3u, (J) & 7u)
 #define U27_1_SUM(BLK, J) (9u * U27_1_TRITS(BLK, 0u, J) + 3u * U27_1_TRITS(BLK, 1u, J) + U27_1_TRITS(BLK, 2u, J))
 #define U27_1_CODES(BLK, J) fork_signed(U27_1_SUM(BLK, J), 13u)
 #define U27_1_SCALE(BLK, J) unpackHalf2x16(BLK.w[0]).x
 #define U27_1_UNPACK(BLK, C, Q) { \
     uint sum[8] = FORK_ZERO_CHUNK; \
     [[unroll]] for (uint part = 0; part < 3; ++part) { \
-        t3_add_chunk(sum, U27_1_QS(BLK, part, C), U27_1_QS(BLK, part, 4u + ((C) >> 1u)), U27_1_QH(BLK, part), C); \
+        t3_add_chunk(sum, U27_1_QS(BLK, part, C), U27_1_HI(BLK, part, C), U27_1_QH(BLK, part), C); \
     } \
     fork_signed_chunk(sum, 13u, Q); }
 
@@ -96,16 +110,17 @@ struct block_u81_1
 {
     uint32_t w[27]; // w[20] as in U27_1; qse[24]; qhe[2]; pad[2]
 };
+#define U81_1_HI(BLK, C) t3_hi(BLK.w[24u + ((C) >> 1u)], C)
 #define U81_1_CODES(BLK, J) \
     fork_signed(3u * U27_1_SUM(BLK, J) + \
-                t3_trits(BLK.w[20u + ((J) >> 3u)], BLK.w[24u + ((J) >> 4u)], BLK.w[26], (J) >> 3u, (J) & 7u), 40u)
+                t3_trits(BLK.w[20u + ((J) >> 3u)], U81_1_HI(BLK, (J) >> 3u), BLK.w[26], (J) >> 3u, (J) & 7u), 40u)
 #define U81_1_SCALE(BLK, J) unpackHalf2x16(BLK.w[0]).x
 #define U81_1_UNPACK(BLK, C, Q) { \
     uint sum[8] = FORK_ZERO_CHUNK; \
     [[unroll]] for (uint part = 0; part < 3; ++part) { \
-        t3_add_chunk(sum, U27_1_QS(BLK, part, C), U27_1_QS(BLK, part, 4u + ((C) >> 1u)), U27_1_QH(BLK, part), C); \
+        t3_add_chunk(sum, U27_1_QS(BLK, part, C), U27_1_HI(BLK, part, C), U27_1_QH(BLK, part), C); \
     } \
-    t3_add_chunk(sum, BLK.w[20u + (C)], BLK.w[24u + ((C) >> 1u)], BLK.w[26], C); \
+    t3_add_chunk(sum, BLK.w[20u + (C)], U81_1_HI(BLK, C), BLK.w[26], C); \
     fork_signed_chunk(sum, 40u, Q); }
 
 // T3_2, three levels: four sub-blocks S of 128 weights, each with a part and the scale D[k[S]]
@@ -117,15 +132,15 @@ struct block_t3_2
 // D[0] = 0, D[k] = 2^((k - 328) / 32). exp2 is within a few units in the last place of the decoder's table.
 float t3_2_scale(const uint k) { return k == 0u ? 0.0f : exp2(float(k) / 32.0f - 10.25f); }
 #define T3_2_QS(BLK, S, I) BLK.w[3u + 6u * (S) + (I)]
+#define T3_2_HI(BLK, S, C) t3_hi(T3_2_QS(BLK, S, 4u + ((C) >> 1u)), C)
 #define T3_2_QH(BLK, S) (BLK.w[1u + ((S) >> 1u)] >> (16u * ((S) & 1u)))
 #define T3_2_CODES(BLK, J) \
-    fork_signed(t3_trits(T3_2_QS(BLK, (J) >> 5u, ((J) >> 3u) & 3u), T3_2_QS(BLK, (J) >> 5u, 4u + (((J) >> 4u) & 1u)), \
+    fork_signed(t3_trits(T3_2_QS(BLK, (J) >> 5u, ((J) >> 3u) & 3u), T3_2_HI(BLK, (J) >> 5u, ((J) >> 3u) & 3u), \
                          T3_2_QH(BLK, (J) >> 5u), ((J) >> 3u) & 3u, (J) & 7u), 1u)
 #define T3_2_SCALE(BLK, J) t3_2_scale((BLK.w[0] >> (8u * ((J) >> 5u))) & 0xFFu)
 #define T3_2_UNPACK(BLK, C, Q) { \
     uint sum[8] = FORK_ZERO_CHUNK; \
-    t3_add_chunk(sum, T3_2_QS(BLK, (C) >> 2u, (C) & 3u), T3_2_QS(BLK, (C) >> 2u, 4u + (((C) >> 1u) & 1u)), \
-                      T3_2_QH(BLK, (C) >> 2u), (C) & 3u); \
+    t3_add_chunk(sum, T3_2_QS(BLK, (C) >> 2u, (C) & 3u), T3_2_HI(BLK, (C) >> 2u, (C) & 3u), T3_2_QH(BLK, (C) >> 2u), (C) & 3u); \
     fork_signed_chunk(sum, 1u, Q); }
 
 // ---- base 5: P5_1, five levels. Chunk c has the words a = w[2c], b = w[2c + 1] and the bits 12c .. 12c + 11 of the field H =
@@ -171,34 +186,16 @@ void p5_1_chunk(const uint a, const uint b, const uint h, out int32_t q[8]) {
 }
 #define P5_1_UNPACK(BLK, C, Q) p5_1_chunk(BLK.w[2u * (C)], BLK.w[2u * (C) + 1u], p5_1_h(BLK.w[8], BLK.w[9], C), Q);
 
-// ---- the type of source 0 in a shader for one type
-#if defined(DATA_A_P5_1)
-#define QUANT_K QUANT_K_P5_1
-#define A_TYPE block_p5_1
-#define FORK_CODES(BLK, J) P5_1_CODES(BLK, J)
-#define FORK_SCALE(BLK, J) P5_1_SCALE(BLK, J)
-#define FORK_UNPACK(BLK, C, Q) P5_1_UNPACK(BLK, C, Q)
-#elif defined(DATA_A_U27_1)
-#define QUANT_K QUANT_K_U27_1
-#define A_TYPE block_u27_1
-#define FORK_CODES(BLK, J) U27_1_CODES(BLK, J)
-#define FORK_SCALE(BLK, J) U27_1_SCALE(BLK, J)
-#define FORK_UNPACK(BLK, C, Q) U27_1_UNPACK(BLK, C, Q)
-#elif defined(DATA_A_T3_2)
-#define QUANT_K QUANT_K_T3_2
-#define A_TYPE block_t3_2
-#define FORK_CODES(BLK, J) T3_2_CODES(BLK, J)
-#define FORK_SCALE(BLK, J) T3_2_SCALE(BLK, J)
-#define FORK_UNPACK(BLK, C, Q) T3_2_UNPACK(BLK, C, Q)
-#elif defined(DATA_A_U81_1)
-#define QUANT_K QUANT_K_U81_1
-#define A_TYPE block_u81_1
-#define FORK_CODES(BLK, J) U81_1_CODES(BLK, J)
-#define FORK_SCALE(BLK, J) U81_1_SCALE(BLK, J)
-#define FORK_UNPACK(BLK, C, Q) U81_1_UNPACK(BLK, C, Q)
-#endif
-#if defined(FORK_CODES)
+// ---- the type of source 0 in a shader for one type: vulkan-shaders-gen defines FORK_TYPE as X, FORK_BLOCK as block_X
+#if defined(FORK_TYPE)
+#define FORK_JOIN_(A, B) A##B
+#define FORK_JOIN(A, B) FORK_JOIN_(A, B)
+#define QUANT_K FORK_JOIN(QUANT_K_, FORK_TYPE)
 #define QUANT_R 1
+#define A_TYPE FORK_BLOCK
+#define FORK_CODES(BLK, J)     FORK_JOIN(FORK_TYPE, _CODES)(BLK, J)
+#define FORK_SCALE(BLK, J)     FORK_JOIN(FORK_TYPE, _SCALE)(BLK, J)
+#define FORK_UNPACK(BLK, C, Q) FORK_JOIN(FORK_TYPE, _UNPACK)(BLK, C, Q)
 #endif
 
 #endif // the block types

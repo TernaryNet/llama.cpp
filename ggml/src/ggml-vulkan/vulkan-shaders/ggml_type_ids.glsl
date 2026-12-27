@@ -30,9 +30,5 @@
 #define GGML_TYPE_NVFP4   40u
 #define GGML_TYPE_Q1_0    41u
 #define GGML_TYPE_Q2_0    42u
-#define GGML_TYPE_P5_1    64u
-#define GGML_TYPE_U27_1   66u
-#define GGML_TYPE_T3_2    67u
-#define GGML_TYPE_U81_1   68u
 
 #endif // !defined(GGML_TYPE_IDS_COMP)

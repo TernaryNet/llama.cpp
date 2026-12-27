@@ -663,17 +663,14 @@ void load_fork_to_shmem(const uint pos_a, const uint col, const uint k) {
 
     int32_t q[8];
     float d = 0.0f;
-#define LOAD_FORK_TYPE(TYPE, BUF) \
-    if (MmTypeA == GGML_TYPE_##TYPE) { \
+#define FORK_LOAD(TYPE, NAME, ID, ALIGN) \
+    if (MmTypeA == ID) { \
         const uint ib = chunk / (QUANT_K_##TYPE / 32); \
         const uint c  = chunk % (QUANT_K_##TYPE / 32); \
-        TYPE##_UNPACK(BUF.data[ib], c, q) \
-        d = TYPE##_SCALE(BUF.data[ib], 8u * c); \
+        TYPE##_UNPACK(a_##NAME.data[ib], c, q) \
+        d = TYPE##_SCALE(a_##NAME.data[ib], 8u * c); \
     }
-    LOAD_FORK_TYPE(P5_1,  a_p5_1)
-    LOAD_FORK_TYPE(U27_1, a_u27_1)
-    LOAD_FORK_TYPE(T3_2,  a_t3_2)
-    LOAD_FORK_TYPE(U81_1, a_u81_1)
+    FOR_EACH_FORK_TYPE(FORK_LOAD)
 
     [[unroll]] for (uint i = 0; i < 8; ++i) {
         const vec4 v = d * vec4(unpack8(q[i]));
