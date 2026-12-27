@@ -2,7 +2,7 @@
 // backend, bit for bit. For every case the old chain (built exactly as src/models/inkling2.cpp builds it) and the
 // fused op run on the same inputs; the results must be equal in every bit (or, for ops that are not exact by design,
 // within the stated tolerance). Run it on CPU (the reference forwards) and on
-// every backend that implements the ops (e.g. -b CUDA0), at T = 1 and T = 512.
+// every backend that implements the ops (e.g. -b CUDA0, which has some of them), at T = 1 and T = 512.
 //
 // DEPTH_MIX is gated on a float64 reference instead: a case passes when the op is within
 // 2e-6 of max(1, max |ref|) of a float64 mix computed on the host from the same inputs, by the op's formula. The
@@ -74,7 +74,7 @@ static std::vector<float> to_f32(ggml_tensor * t) {
     return out;
 }
 
-static bool run_case(ggml_backend_t backend, const fuse_case & c, bool verbose) {
+static bool run_case(ggml_backend_t backend, const fuse_case & c, bool verbose, int & n_skipped) {
     const bool   is_cpu = ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
     const double tol    = !is_cpu && c.tol_other >= 0.0 ? c.tol_other : c.tol;
 
@@ -86,6 +86,16 @@ static bool run_case(ggml_backend_t backend, const fuse_case & c, bool verbose) 
     ggml_tensor * out_new = c.build(ctx, true);
     ggml_set_output(out_old);
     ggml_set_output(out_new);
+
+    // a device without the op runs the chain in a model. The CPU has them all
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t && !is_cpu; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->op != GGML_OP_NONE && !ggml_backend_supports_op(backend, t)) {
+            printf("  %-60s skipped, no %s on this device\n", c.name.c_str(), ggml_op_name(t->op));
+            ggml_free(ctx);
+            ++n_skipped;
+            return true;
+        }
+    }
 
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
 
@@ -1356,16 +1366,20 @@ int main(int argc, char ** argv) {
     add_short_conv_snapshot_cases(cases);
     add_fwht_quant_cases(cases);
 
-    int n_ok = 0, n_run = 0;
+    int n_ok = 0, n_run = 0, n_skipped = 0;
     printf("test-inkling-fuse on %s\n", backend_name.c_str());
     for (const auto & c : cases) {
         if (!op_filter.empty() && c.op != op_filter) {
             continue;
         }
         ++n_run;
-        n_ok += run_case(backend, c, verbose);
+        n_ok += run_case(backend, c, verbose, n_skipped);
     }
-    printf("%d/%d cases passed\n", n_ok, n_run);
+    printf("%d/%d cases passed", n_ok - n_skipped, n_run - n_skipped);
+    if (n_skipped > 0) {
+        printf(", %d skipped", n_skipped);
+    }
+    printf("\n");
     ggml_backend_free(backend);
     return n_ok == n_run ? 0 : 1;
 }
