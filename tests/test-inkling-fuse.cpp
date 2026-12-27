@@ -306,19 +306,24 @@ static ggml_tensor * clip_chain(ggml_context * ctx, ggml_tensor * cur, ggml_tens
     return cur;
 }
 
-// the tolerance of these cases on the CPU. The op adds a row's squares up in order, in double. The chain does as well, except in a
-// build with Apple's Accelerate library: there SUM_ROWS is vDSP_sve, which adds floats in an order of its own. The op is then
-// some units in the last place from the chain
-static double clip_tol() {
+// whether the CPU backend was built with this feature. Asked this way, since the backend can be a library that is loaded at the start
+static bool cpu_has(const char * name) {
     ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
     ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
     auto * features = reg ? (ggml_backend_get_features_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_features") : nullptr;
     for (ggml_backend_feature * f = features ? features(reg) : nullptr; f && f->name; f++) {
-        if (strcmp(f->name, "ACCELERATE") == 0) {
-            return 4*FLT_EPSILON;
+        if (strcmp(f->name, name) == 0) {
+            return true;
         }
     }
-    return 0.0;
+    return false;
+}
+
+// the tolerance of these cases on the CPU. The op adds a row's squares up in order, in double. The chain does as well, except in a
+// build with Apple's Accelerate library: there SUM_ROWS is vDSP_sve, which adds floats in an order of its own. The op is then
+// some units in the last place from the chain
+static double clip_tol() {
+    return cpu_has("ACCELERATE") ? 4*FLT_EPSILON : 0.0;
 }
 
 static void add_clip_cases(std::vector<fuse_case> & cases) {
@@ -981,7 +986,7 @@ static void add_attn_stacked_cases(std::vector<fuse_case> & cases) {
         c.tol = 1e-6;
         c.tol_other = 0.0;
 #else
-        c.tol = ggml_cpu_has_avx() && !ggml_cpu_has_avx2() ? 1e-6 : 0.0;
+        c.tol = cpu_has("AVX") && !cpu_has("AVX2") ? 1e-6 : 0.0;
         c.tol_other = 0.0;
 #endif
         int64_t n_rows = 0;
