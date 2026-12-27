@@ -470,46 +470,116 @@ static void add_short_conv_cases(std::vector<fuse_case> & cases) {
     }
 }
 
-// SHORT_CONV followed by the state store (build_conv_state_store: a CPY of the op's new state into the cache rows of
-// the sequences), the CUDA fusion that writes the state from the kernel and skips the copy, against the same graph
-// with a computing node between the op and the CPY (the cache made by a SCALE by 1, computed after the op), which the
-// fusion does not match. Output: the cache rows read back after the store, then y. Bit for bit (the same values)
+// The op with the store of its new state into the cache, as build_conv_state_store makes it: the CPY of the state part of the
+// result into the cells, which a back end may let the op write itself. The reference reads the state part of the result. With
+// own_cell the op reads its past from the cell that the store writes, as a graph without rollback snapshots does
 static void add_short_conv_state_cases(std::vector<fuse_case> & cases) {
     const int64_t n_conv = 4, C = 1024, n_cells = 4, row = (n_conv - 1)*(C + 1024);
-    for (int64_t n_t : {1, 7}) {
+    for (bool own_cell : {false, true}) {
+        for (int64_t n_t : {1, 2, 7}) {
+            for (int64_t n_seqs : {1, 2}) {
+                fuse_case c;
+                c.name = std::string("short_conv + state store") + (own_cell ? " over its own past" : "") + ", n_t=" +
+                    std::to_string(n_t) + ", n_seqs=" + std::to_string(n_seqs);
+                c.op = "SHORT_CONV_STATE";
+                c.tol = 0.0;
+                auto st = std::make_shared<std::vector<ggml_tensor *>>();
+                c.build = [=](ggml_context * ctx, bool fused) -> ggml_tensor * {
+                    const int64_t n_tokens = n_t*n_seqs;
+                    if (!fused) {
+                        st->clear();
+                        st->push_back(input(ctx, GGML_TYPE_F32, {n_conv - 1, C + 1024, n_seqs}, "history"));
+                        st->push_back(input(ctx, GGML_TYPE_F32, {C, n_tokens}, "x"));
+                        st->push_back(input(ctx, GGML_TYPE_F32, {n_conv, C}, "w"));
+                        st->push_back(input(ctx, GGML_TYPE_F32, {row, n_cells}, "cache"));
+                    }
+                    ggml_tensor * hist = (*st)[0], * x = (*st)[1], * w = (*st)[2], * cache = (*st)[3];
+                    if (own_cell && fused) {
+                        // the store writes on the past: a copy for each run
+                        cache = ggml_cont(ctx, cache);
+                    }
+                    // cells 1.., this conv's channels at offset 1024
+                    const size_t offs = cache->nb[1] + (n_conv - 1)*1024*sizeof(float);
+                    ggml_tensor * past = own_cell ?
+                        ggml_view_3d(ctx, cache, n_conv - 1, C, n_seqs, (n_conv - 1)*sizeof(float), cache->nb[1], offs) :
+                        ggml_view_3d(ctx, hist,  n_conv - 1, C, n_seqs, hist->nb[1], hist->nb[2], 1024*hist->nb[1]);
+                    ggml_tensor * out = ggml_short_conv(ctx, past, x, w, nullptr, nullptr, 1.0f/sqrtf(n_conv + 1));
+                    ggml_tensor * state = ggml_view_3d(ctx, out, n_conv - 1, C, n_seqs, (n_conv - 1)*sizeof(float),
+                            (n_conv - 1)*C*sizeof(float), n_tokens*out->nb[1]);
+                    ggml_tensor * stored = fused ?
+                        ggml_cpy(ctx, state, ggml_view_2d(ctx, cache, (n_conv - 1)*C, n_seqs, cache->nb[1], offs)) : state;
+                    stored = ggml_cont(ctx, stored);
+                    ggml_tensor * y = ggml_cont(ctx, ggml_view_2d(ctx, out, C, n_tokens, out->nb[1], 0));
+                    // the stored rows first: the graph then runs the op, the CPY next (the model's order), then the rest
+                    return ggml_concat(ctx, ggml_reshape_1d(ctx, stored, ggml_nelements(stored)), ggml_reshape_1d(ctx, y, ggml_nelements(y)), 0);
+                };
+                c.init = [=](ggml_tensor * t, std::mt19937 & gen) {
+                    fill_uniform(t, gen, strcmp(t->name, "w") == 0 ? -0.5f : -1.0f, strcmp(t->name, "w") == 0 ? 0.5f : 1.0f);
+                };
+                cases.push_back(c);
+            }
+        }
+    }
+}
+
+// The op with rollback snapshots of its state: the join of the past and the input, whose last windows go into the slots of the
+// cells (slot k: the state k tokens ago). A back end may let the op write them itself. The reference joins copies, which no back
+// end takes for the op's own past
+static void add_short_conv_snapshot_cases(std::vector<fuse_case> & cases) {
+    const int64_t n_conv = 4, n_cols = n_conv - 1, C = 1024, n_cells = 4, K = 5, row = n_cols*(C + 1024);
+    for (int64_t n_t : {1, 3, 7}) {
         for (int64_t n_seqs : {1, 2}) {
-            fuse_case c;
-            c.name = "short_conv + state store into the cache, n_t=" + std::to_string(n_t) + ", n_seqs=" + std::to_string(n_seqs);
-            c.op = "SHORT_CONV_STATE";
-            c.tol = 0.0;
-            auto st = std::make_shared<std::vector<ggml_tensor *>>();
-            c.build = [=](ggml_context * ctx, bool fused) -> ggml_tensor * {
-                const int64_t n_tokens = n_t*n_seqs;
-                if (!fused) {
-                    st->clear();
-                    st->push_back(input(ctx, GGML_TYPE_F32, {n_conv - 1, C + 1024, n_seqs}, "history"));
-                    st->push_back(input(ctx, GGML_TYPE_F32, {C, n_tokens}, "x"));
-                    st->push_back(input(ctx, GGML_TYPE_F32, {n_conv, C}, "w"));
-                    st->push_back(input(ctx, GGML_TYPE_F32, {row, n_cells}, "cache"));
-                }
-                ggml_tensor * hist = (*st)[0], * x = (*st)[1], * w = (*st)[2], * cache = (*st)[3];
-                ggml_tensor * past = ggml_view_3d(ctx, hist, n_conv - 1, C, n_seqs, hist->nb[1], hist->nb[2], 1024*hist->nb[1]);
-                ggml_tensor * out  = ggml_short_conv(ctx, past, x, w, nullptr, nullptr, 1.0f/sqrtf(n_conv + 1));
-                // the state store as build_conv_state_store makes it: cells 1.., this conv's channels at offset 1024
-                ggml_tensor * state = ggml_view_3d(ctx, out, n_conv - 1, C, n_seqs, (n_conv - 1)*sizeof(float),
-                        (n_conv - 1)*C*sizeof(float), n_tokens*out->nb[1]);
-                ggml_tensor * dst_cache = fused ? cache : ggml_scale(ctx, cache, 1.0f);
-                ggml_tensor * cell = ggml_view_2d(ctx, dst_cache, (n_conv - 1)*C, n_seqs, dst_cache->nb[1],
-                        dst_cache->nb[1] + (n_conv - 1)*1024*sizeof(float));
-                ggml_tensor * stored = ggml_cont(ctx, ggml_cpy(ctx, state, cell));
-                ggml_tensor * y = ggml_cont(ctx, ggml_view_2d(ctx, out, C, n_tokens, out->nb[1], 0));
-                // the stored rows first: the graph then runs the op, the CPY next (the model's order), then the rest
-                return ggml_concat(ctx, ggml_reshape_1d(ctx, stored, ggml_nelements(stored)), ggml_reshape_1d(ctx, y, ggml_nelements(y)), 0);
-            };
-            c.init = [=](ggml_tensor * t, std::mt19937 & gen) {
-                fill_uniform(t, gen, strcmp(t->name, "w") == 0 ? -0.5f : -1.0f, strcmp(t->name, "w") == 0 ? 0.5f : 1.0f);
-            };
-            cases.push_back(c);
+            for (bool view : {false, true}) {
+                fuse_case c;
+                c.name = "short_conv + " + std::to_string(K) + " snapshots, n_t=" + std::to_string(n_t) + ", n_seqs=" +
+                    std::to_string(n_seqs) + (view ? ", strided x" : "");
+                c.op = "SHORT_CONV_SNAPSHOTS";
+                c.tol = 0.0;
+                auto st = std::make_shared<std::vector<ggml_tensor *>>();
+                c.build = [=](ggml_context * ctx, bool fused) -> ggml_tensor * {
+                    const int64_t n_tokens = n_t*n_seqs, Kw = std::min(n_t, K);
+                    if (!fused) {
+                        st->clear();
+                        st->push_back(input(ctx, GGML_TYPE_F32, {n_cols, C + 1024, n_seqs}, "history"));
+                        st->push_back(input(ctx, GGML_TYPE_F32, {C + (view ? 16 : 0), n_tokens}, "x"));
+                        st->push_back(input(ctx, GGML_TYPE_F32, {n_conv, C}, "w"));
+                        st->push_back(input(ctx, GGML_TYPE_F32, {row, n_cells*K}, "cache"));
+                        st->push_back(input(ctx, GGML_TYPE_I32, {K}, "slot_rev"));
+                    }
+                    ggml_tensor * hist = (*st)[0], * x = (*st)[1], * w = (*st)[2], * cache = (*st)[3], * slot_rev = (*st)[4];
+                    if (view) {
+                        x = ggml_view_2d(ctx, x, C, n_tokens, x->nb[1], 8*sizeof(float));
+                    }
+                    ggml_tensor * past = ggml_view_3d(ctx, hist, n_cols, C, n_seqs, hist->nb[1], hist->nb[2], 1024*hist->nb[1]);
+                    ggml_tensor * out  = ggml_short_conv(ctx, past, x, w, nullptr, nullptr, 1.0f/sqrtf(n_conv + 1));
+
+                    ggml_tensor * xc   = view || !fused ? ggml_cont(ctx, x) : x;
+                    ggml_tensor * join = ggml_concat(ctx, fused ? past : ggml_cont(ctx, past),
+                            ggml_transpose(ctx, ggml_reshape_3d(ctx, xc, C, n_t, n_seqs)), 0);
+                    ggml_tensor * windows = ggml_view_4d(ctx, join, n_cols, Kw, C, n_seqs, sizeof(float), join->nb[1], join->nb[2],
+                            (n_t - (Kw - 1))*sizeof(float));
+                    ggml_tensor * order = ggml_view_1d(ctx, slot_rev, Kw, (K - Kw)*sizeof(int32_t));
+                    // the reference stores into a copy, so that a store that is left out shows
+                    cache = fused ? cache : ggml_cont(ctx, cache);
+                    ggml_tensor * slots = ggml_view_4d(ctx, cache, n_cols, K, C, n_seqs, n_cells*cache->nb[1], n_cols*sizeof(float),
+                            cache->nb[1], cache->nb[1] + n_cols*1024*sizeof(float));
+                    ggml_tensor * stored = ggml_cont(ctx, ggml_set_rows(ctx, slots, windows, order));
+                    // the op first and the join next, the model's order
+                    return ggml_concat(ctx, ggml_reshape_1d(ctx, out, ggml_nelements(out)), ggml_reshape_1d(ctx, stored, ggml_nelements(stored)), 0);
+                };
+                c.init = [=](ggml_tensor * t, std::mt19937 & gen) {
+                    if (strcmp(t->name, "slot_rev") == 0) {
+                        std::vector<int32_t> v(K);
+                        for (int64_t i = 0; i < K; ++i) {
+                            v[i] = (int32_t) (K - 1 - i);
+                        }
+                        ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+                        return;
+                    }
+                    fill_uniform(t, gen, strcmp(t->name, "w") == 0 ? -0.5f : -1.0f, strcmp(t->name, "w") == 0 ? 0.5f : 1.0f);
+                };
+                cases.push_back(c);
+            }
         }
     }
 }
@@ -1172,10 +1242,9 @@ static void add_ctrl_batched_cases(std::vector<fuse_case> & cases) {
 // ---------------------------------------------------------------------------------------------------------------------
 // FWHT_QUANT: the expert rotations of build_rot before an expert matmul (the input rotation: x * signs, then the
 // Walsh-Hadamard transform of blocks of 256; the down rotation: the transform of blocks of 128 of the SITU output),
-// which CUDA runs inside the q8_1 quantization of the MMVQ MUL_MAT_ID's src1 (fwht_quantize_q8_1; GGML_CUDA_FWHT_QUANT_FUSE,
-// which main() sets for this process), against the same
-// graph with the transform's output marked as a graph output, which that fusion does not match. Release shapes (d =
-// 2304, 1152 per expert, 8 of 32 experts), T = 1, 2, 5, T3_1 and P5_1 experts. Bit for bit
+// which a back end may join with each other or with the matmul behind them, against the same graph with the transform's
+// output marked as a graph output, which no fusion takes. Release shapes (d = 2304, 1152 per expert, 8 of 32 experts),
+// T = 1, 2, 5, T3_1 and P5_1 experts. Bit for bit
 static void add_fwht_quant_cases(std::vector<fuse_case> & cases) {
     const int64_t d = 2304, ff = 1152, n_exp = 32, n_used = 8;
     for (ggml_type type : {GGML_TYPE_T3_1, GGML_TYPE_P5_1}) {
@@ -1263,16 +1332,6 @@ int main(int argc, char ** argv) {
         }
     }
 
-    // FWHT_QUANT checks a CUDA fusion that was off by default (GGML_CUDA_FWHT_QUANT_FUSE, now on): on for this process unless
-    // the environment says otherwise
-#ifdef _WIN32
-    if (getenv("GGML_CUDA_FWHT_QUANT_FUSE") == nullptr) {
-        _putenv_s("GGML_CUDA_FWHT_QUANT_FUSE", "1");
-    }
-#else
-    setenv("GGML_CUDA_FWHT_QUANT_FUSE", "1", 0);
-#endif
-
     ggml_backend_load_all();
     ggml_backend_dev_t dev = ggml_backend_dev_by_name(backend_name.c_str());
     if (!dev) {
@@ -1294,6 +1353,7 @@ int main(int argc, char ** argv) {
     add_attn_stacked_cases(cases);
     add_ctrl_batched_cases(cases);
     add_short_conv_state_cases(cases);
+    add_short_conv_snapshot_cases(cases);
     add_fwht_quant_cases(cases);
 
     int n_ok = 0, n_run = 0;
