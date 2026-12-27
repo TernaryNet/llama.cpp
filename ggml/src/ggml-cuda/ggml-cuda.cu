@@ -13,6 +13,7 @@
 #include "ggml-cuda/batch-copy.cuh"
 #include "ggml-cuda/binbcast.cuh"
 #include "ggml-cuda/clamp.cuh"
+#include "ggml-cuda/clip-rows.cuh"
 #include "ggml-cuda/col2im-1d.cuh"
 #include "ggml-cuda/concat.cuh"
 #include "ggml-cuda/conv-transpose-1d.cuh"
@@ -25,11 +26,13 @@
 #include "ggml-cuda/cpy.cuh"
 #include "ggml-cuda/cross-entropy-loss.cuh"
 #include "ggml-cuda/cumsum.cuh"
+#include "ggml-cuda/depth-mix.cuh"
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fp8.cuh"
 #include "ggml-cuda/fusion.cuh"
 #include "ggml-cuda/fwht.cuh"
+#include "ggml-cuda/gated-update.cuh"
 #include "ggml-cuda/getrows.cuh"
 #include "ggml-cuda/im2col.cuh"
 #include "ggml-cuda/internal-ops.cuh"
@@ -47,9 +50,13 @@
 #include "ggml-cuda/pool2d.cuh"
 #include "ggml-cuda/pool1d.cuh"
 #include "ggml-cuda/quantize.cuh"
+#include "ggml-cuda/rel-bias-mask.cuh"
+#include "ggml-cuda/rms-norm-cat.cuh"
 #include "ggml-cuda/rope.cuh"
 #include "ggml-cuda/roll.cuh"
 #include "ggml-cuda/scale.cuh"
+#include "ggml-cuda/short-conv.cuh"
+#include "ggml-cuda/situ.cuh"
 #include "ggml-cuda/sleep.cuh"
 #include "ggml-cuda/softmax.cuh"
 #include "ggml-cuda/ssm-conv.cuh"
@@ -2321,6 +2328,10 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
             return weight_scale != nullptr;
         }
     }
+    // fork: many short rows of F32, where the graph asks for it
+    if (ggml_get_op_params_i32(dst, 1) == GGML_HINT_SRC0_SHORT_ROWS && ggml_cuda_mul_mat_short_rows(ctx, src0, src1, dst)) {
+        return false;
+    }
     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
     return false;
 }
@@ -2994,6 +3005,27 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_FP8_ROUND:
             ggml_cuda_op_fp8_round(ctx, dst);
+            break;
+        case GGML_OP_REL_BIAS_MASK:
+            ggml_cuda_op_rel_bias_mask(ctx, dst);
+            break;
+        case GGML_OP_CLIP_ROWS:
+            ggml_cuda_op_clip_rows(ctx, dst);
+            break;
+        case GGML_OP_SHORT_CONV:
+            ggml_cuda_op_short_conv(ctx, dst);
+            break;
+        case GGML_OP_DEPTH_MIX:
+            ggml_cuda_op_depth_mix(ctx, dst);
+            break;
+        case GGML_OP_SITU:
+            ggml_cuda_op_situ(ctx, dst);
+            break;
+        case GGML_OP_RMS_NORM_CAT:
+            ggml_cuda_op_rms_norm_cat(ctx, dst);
+            break;
+        case GGML_OP_GATED_UPDATE:
+            ggml_cuda_op_gated_update(ctx, dst);
             break;
         case GGML_OP_CUSTOM:
             if (!ggml_cuda_op_internal(ctx, dst)) {
@@ -4951,6 +4983,36 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
         case GGML_OP_FP8_ROUND:
             return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(op->src[0]);
+        case GGML_OP_REL_BIAS_MASK:
+            // the optional sinks (src[3]) are f32
+            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_I32 &&
+                (op->src[2]->type == GGML_TYPE_F16 || op->src[2]->type == GGML_TYPE_F32) &&
+                (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
+                (op->src[3] == nullptr || op->src[3]->type == GGML_TYPE_F32);
+        case GGML_OP_CLIP_ROWS:
+            return ggml_cuda_clip_rows_supported(op);
+        case GGML_OP_SHORT_CONV:
+            return ggml_cuda_short_conv_supported(op);
+        case GGML_OP_DEPTH_MIX:
+            return ggml_cuda_depth_mix_supported(op);
+        case GGML_OP_SITU:
+            // gate_up f32 with contiguous rows (any row strides); the optional signs f32, contiguous
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
+                op->src[0]->nb[0] == sizeof(float) &&
+                (op->src[1] == nullptr || (op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[1])));
+        case GGML_OP_RMS_NORM_CAT:
+            // two f32 row sets, contiguous rows, any row stride (a multiple of 4 bytes); one row length fits an int
+            return op->type == GGML_TYPE_F32 && op->ne[0] <= INT_MAX && op->ne[1] <= INT_MAX &&
+                op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                op->src[0]->nb[0] == sizeof(float) && op->src[1]->nb[0] == sizeof(float) &&
+                op->src[0]->nb[1] % sizeof(float) == 0 && op->src[1]->nb[1] % sizeof(float) == 0;
+        case GGML_OP_GATED_UPDATE:
+            // c, m, f, g f32 with contiguous rows, any row stride
+            return op->type == GGML_TYPE_F32 &&
+                op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                op->src[2]->type == GGML_TYPE_F32 && op->src[3]->type == GGML_TYPE_F32 &&
+                op->src[0]->nb[0] == sizeof(float) && op->src[1]->nb[0] == sizeof(float) &&
+                op->src[2]->nb[0] == sizeof(float) && op->src[3]->nb[0] == sizeof(float);
         case GGML_OP_CUSTOM:
             return ggml_cuda_internal_op_supported(op);
         case GGML_OP_SLEEP:
