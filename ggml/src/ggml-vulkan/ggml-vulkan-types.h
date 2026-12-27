@@ -300,6 +300,7 @@ struct vk_matmul_pipeline_pair {
     vk_pipeline aligned;
     uint32_t align;
     uint32_t narrow_n_max = 0;
+    uint32_t n_max = 0; // fork: a tile for products of at most so many columns
 };
 
 struct vk_tile_config {
@@ -307,6 +308,7 @@ struct vk_tile_config {
     std::array<uint32_t, 3> wg_denoms;
     uint32_t align;
     uint32_t narrow_n_max = 0;
+    uint32_t n_max = 0; // fork: a tile for products of at most so many columns
 };
 
 using matmul_tile_selector_t = std::function<uint32_t(
@@ -614,6 +616,39 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
     { 3, 2, 2 }, // hc_post->src[2] == scale (post)
 };
 
+// fork: the same without the first scale
+static constexpr std::initializer_list<ggml_op> hc_post_sigmoid_pattern { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_post_sigmoid_edges {
+    { 1, 0, 0 }, // scale->src[0]   == sigmoid
+    { 2, 2, 1 }, // hc_post->src[2] == scale (post)
+};
+
+// fork: signs on the input of a Hadamard transform
+static constexpr std::initializer_list<ggml_op> fwht_signs_pattern { GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+
+static constexpr std::initializer_list<std::array<int, 3>> fwht_signs_edges {
+    { 1, 0, 0 }, // reshape->src[0] == mul
+    { 2, 1, 1 }, // mul_mat->src[1] == reshape
+};
+
+// fork: the same with a SILU before the signs
+static constexpr std::initializer_list<ggml_op> fwht_silu_signs_pattern { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT };
+
+static constexpr std::initializer_list<std::array<int, 3>> fwht_silu_signs_edges {
+    { 1, 0, 0 }, // mul->src[0]     == silu
+    { 2, 0, 1 }, // reshape->src[0] == mul
+    { 3, 1, 2 }, // mul_mat->src[1] == reshape
+};
+
+// fork: values of an F32 table as I32 (the rows of the experts in a stack)
+static constexpr std::initializer_list<ggml_op> get_rows_i32_pattern { GGML_OP_GET_ROWS, GGML_OP_RESHAPE, GGML_OP_CPY };
+
+static constexpr std::initializer_list<std::array<int, 3>> get_rows_i32_edges {
+    { 1, 0, 0 }, // reshape->src[0] == get_rows
+    { 2, 0, 1 }, // cpy->src[0]     == reshape
+};
+
 static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
     { 1, 0, 0 }, // reshape->src[0]  == softmax
     { 2, 0, 0 }, // argsort->src[0]  == softmax
@@ -888,11 +923,14 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    // fork: 2, 4 or 8 rows side by side in a subgroup: [MUL_MAT_ID][Q8_1 column][log2(rows) - 1]
+    vk_pipeline pipeline_mul_mat_vec_subgroup_rows[2][2][3][GGML_TYPE_COUNT];
 
     vk_pipeline pipeline_mul_mat_vec_p021_f16_f32[p021_max_gqa_ratio];
     vk_pipeline pipeline_mul_mat_vec_nc_f16_f32;
     vk_pipeline pipeline_get_rows[GGML_TYPE_COUNT];
     vk_pipeline pipeline_get_rows_f32[GGML_TYPE_COUNT];
+    vk_pipeline pipeline_get_rows_f32_i32; // fork
     vk_pipeline pipeline_get_rows_back_f32;
     vk_pipeline pipeline_acc_f32;
     vk_pipeline pipeline_set_f32;
@@ -1007,6 +1045,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
     vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
     vk_pipeline pipeline_fwht_f16[num_fwht_pipelines];
+    vk_pipeline pipeline_fwht_signs_f32[num_fwht_pipelines]; // fork
     uint32_t    fwht_rows_per_wg[num_fwht_pipelines] = {};
     vk_pipeline pipeline_cumsum_f32;
     vk_pipeline pipeline_cumsum_small_f32;
@@ -1083,6 +1122,7 @@ struct vk_device_struct {
     std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
     vk_pipeline pipeline_count_experts;
+    vk_pipeline pipeline_zero_skipped_slots; // fork
 
     // [2] is for whether to take n_experts from spec constant (0) or push constant (1)
     vk_pipeline pipeline_topk_moe[num_topk_moe_pipelines][2];
@@ -1410,6 +1450,9 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    // fork
+    bool fused_fwht_signs {};
+    bool fused_get_rows_i32 {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER
