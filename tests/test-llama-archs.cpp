@@ -1334,7 +1334,7 @@ static bool check_causal_attn_toggle(
 // speculative decoding: each step decodes a token and 0 to n_draft_max drafts, then rejects the drafts
 // the logits of the token must match a decode without drafts
 static double check_draft_rollback(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref,
-        const llama_flash_attn_type flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO) {
+        const llama_flash_attn_type flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO, const size_t moe_cache_size = 0, const float moe_cache_cpu_share = 0.0f) {
     const uint32_t n_vocab     = llama_vocab_n_tokens(llama_model_get_vocab(model));
     const uint32_t n_tokens    = tokens.size();
     const uint32_t n_draft_max = 2;
@@ -1346,6 +1346,13 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     ctx_params.n_ubatch        = 64;
     ctx_params.n_rs_seq        = n_draft_max;
     ctx_params.flash_attn_type = flash_attn_type;
+    if (moe_cache_size > 0) {
+        // the MoE cache is only used for small ubatches. A ubatch must hold more than the n_rs_seq + 1 tokens that a rollback
+        // keeps together, which is twice the tokens of get_model_and_ctx, so they need twice the slots
+        ctx_params.n_ubatch = n_draft_max + 2;
+        ctx_params.moe_cache_size = 2*moe_cache_size;
+        ctx_params.moe_cache_cpu_share = moe_cache_cpu_share;
+    }
 
     llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
     if (!lctx) {
@@ -1399,7 +1406,8 @@ static void set_env(const char * name, const char * value) {
 
 // Inkling 2: the steps of a layer that have an op of their own give the same logits as the chain of nodes in place of it, with and
 // without flash attention. A device takes the op or the chain, see llama_context::resolve_fused_ops
-static bool check_inkling_ops(llama_model * model, const bool cpu, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
+static bool check_inkling_ops(llama_model * model, const bool cpu, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref,
+        const size_t moe_cache_size, const float moe_cache_cpu_share) {
     struct variant {
         std::vector<std::pair<const char *, const char *>> env;
         // on the CPU, where the rounding alone gives up to 3e-10, and up to 2e-9 with the bias in an F16 mask. A factor missing in
@@ -1429,7 +1437,7 @@ static bool check_inkling_ops(llama_model * model, const bool cpu, const std::ve
             for (const auto & [name, value] : v.env) {
                 set_env(name, value);
             }
-            const double nmse_val = check_draft_rollback(model, tokens, logits_ref, flash_attn_type);
+            const double nmse_val = check_draft_rollback(model, tokens, logits_ref, flash_attn_type, moe_cache_size, moe_cache_cpu_share);
             for (const auto & [name, value] : v.env) {
                 set_env(name, nullptr);
             }
@@ -2057,7 +2065,7 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                         if ((arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
                             const bool cpu = dc.devs.empty() || ggml_backend_dev_type(dc.devs[0]) == GGML_BACKEND_DEVICE_TYPE_CPU;
                             const char * failed = nullptr;
-                            if (!check_inkling_ops(model_and_ctx_dev.first.get(), cpu, tokens, logits_dev)) {
+                            if (!check_inkling_ops(model_and_ctx_dev.first.get(), cpu, tokens, logits_dev, dc.moe_cache_size, dc.moe_cache_cpu_share)) {
                                 failed = "\033[1;31mFAIL\033[0m (ops)";
                             } else if (!(check_stacked_weights_refused(gguf_ctx.get(), seed, stdev, tokens, logits_cpu) <= 1e-4)) {
                                 failed = "\033[1;31mFAIL\033[0m (stacks)";
