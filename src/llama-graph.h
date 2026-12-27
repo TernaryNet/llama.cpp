@@ -56,6 +56,14 @@ enum llm_fused_op {
     LLM_FUSED_OP_DSV4_HC_COMB,
     LLM_FUSED_OP_DSV4_HC_POST,
     LLM_FUSED_OP_TOP_K_MASK,
+    LLM_FUSED_OP_REL_BIAS_MASK,
+    LLM_FUSED_OP_REL_BIAS_SINK,
+    LLM_FUSED_OP_CLIP_ROWS,
+    LLM_FUSED_OP_SHORT_CONV,
+    LLM_FUSED_OP_DEPTH_MIX,
+    LLM_FUSED_OP_SITU,
+    LLM_FUSED_OP_RMS_NORM_CAT,
+    LLM_FUSED_OP_GATED_UPDATE,
 };
 
 enum llm_ffn_op_type : int {
@@ -351,6 +359,15 @@ public:
     ggml_tensor * rep_cols_p = nullptr;
 
     void set_input_rep(const llama_memory_recurrent_context * mctx, const llama_ubatch * ubatch);
+
+    // Inkling 2 with the SHORT_CONV op: the rollback slot order {K - 1, ..., 0} of the conv-state snapshots
+    // (build_conv_state_store), K = n_rs_seq + 1, one input for all conv layers of the graph. nullptr: each layer builds its own.
+    // Its size never depends on the ubatch, so the reserved graph covers every ubatch
+    ggml_tensor * s_slot_rev   = nullptr; // I32 [n_rs_seq + 1]
+    // the tail {Kw - 1, ..., 0} that the conv layers of this ubatch read, Kw = min(n_seq_tokens, K): one view
+    ggml_tensor * s_slot_order = nullptr; // I32 [min(n_seq_tokens, n_rs_seq + 1)]
+
+    void set_input_slot_order();
 
     const llama_memory_recurrent_context * mctx;
 
@@ -1306,6 +1323,21 @@ struct llm_graph_context {
        llm_ffn_gate_type   type_gate,
                      int   il) const;
 
+    // x -> H (D x) along dim 0: D = diag(signs) (nullptr: x is D x already), H = a symmetric b x b block applied to each run of b
+    // values, the activation side of rotated weights W D H (inkling2). fwht: the block is known to be the normalized Sylvester
+    // Hadamard matrix, the matmul then carries GGML_HINT_SRC0_IS_HADAMARD
+    ggml_tensor * build_rot(ggml_tensor * x, ggml_tensor * signs, ggml_tensor * had, bool fwht) const;
+
+    // set by the model graph around build_moe_ffn, which then rotates the experts' input, after the routing, and the input of the
+    // down projection
+    struct moe_rot {
+        ggml_tensor * signs = nullptr;
+        ggml_tensor * had   = nullptr;
+        bool          fwht  = false;
+    };
+    mutable moe_rot moe_rot_in;
+    mutable moe_rot moe_rot_down;
+
     // build MoE FFN without bias tensors
     ggml_tensor * build_moe_ffn(
              ggml_tensor * cur,
@@ -1605,6 +1637,7 @@ struct llm_graph_context {
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
             ggml_tensor * bias, // [n_bins, n_head_q, n_tokens] or [n_kv, n_tokens, n_head_kv, n_stream]
+            ggml_tensor * bias_sinks, // [n_head_q, n_tokens] or nullptr: subtracted from the bias (cparams.fused_rel_bias_sink)
             ggml_tensor * sinks, // [n_head_q]
                   float   kq_scale,
                     int   il) const;

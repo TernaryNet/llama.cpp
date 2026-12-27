@@ -46,6 +46,16 @@ struct llama_cparams {
     bool auto_fhc;
     bool fused_top_k_mask;   // use fused top-k sparse attention mask
     bool auto_ftkm;
+    // Inkling 2 (false for every other model): one op for a chain of nodes each, where the back end has it
+    bool fused_rel_bias_mask; // the relative bias and the mask as a mask per head (ggml_rel_bias_mask)
+    bool fused_rel_bias_sink; // the sink logits subtracted inside it (ggml_rel_bias_mask_ext)
+    bool fused_clip_rows;     // the row clip of Q, K and R (ggml_clip_rows)
+    bool fused_short_conv;    // convolve() and the residual add after it (ggml_short_conv)
+    bool fused_depth_mix;     // mix(), the attention over the depth (ggml_depth_mix)
+    bool fused_situ;          // the activation of the experts and the signs of the down rotation (ggml_situ)
+    bool fused_rms_norm_cat;  // the two rms norms of the loop control's input (ggml_rms_norm_cat)
+    bool fused_gated_update;  // the gated update of the loop control (ggml_gated_update)
+    bool auto_finkling;
     bool fused_kv_rows;      // unified cache: attend to the cells of each sequence only (ggml_flash_attn_ext_rows)
     bool auto_fkvr;
     bool no_perf;

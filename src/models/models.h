@@ -2681,6 +2681,53 @@ struct llama_model_inkling2 : public llama_model_base {
     // the layers stored in the file
     virtual int n_layer_phys() const { return hparams.n_layer(); }
 
+    // weights stacked at load (pre_alloc_tensors, llama_model_base::stack_weights), per physical layer; the loaded
+    // weights are views of their rows, so they cost no memory. nullptr where not made (LLAMA_STACKED_ATTN_DISABLE=1,
+    // mmap on a device that maps the file, or weights that cannot stack)
+    struct attn_stack {
+        // [wq; wqkv_gate; wk; wv] (n_qgkv = 4), else [wq; wqkv_gate] (n_qgkv = 2): wq and wqkv_gate read the normed Q
+        // input, wk and wv the K and V inputs (the same one in a SWA layer without messages; otherwise one token's
+        // three inputs go in as three columns)
+        ggml_tensor * qgkv   = nullptr;
+        int           n_qgkv = 0;
+        // [attn_rel; attn_sink_proj], both read the normed Q input
+        ggml_tensor * rel_sink = nullptr;
+        // a full-attention layer's Q, K and V input norm weights as one [n_embd, 3]
+        ggml_tensor * qkv_norm = nullptr;
+        // the relative-bias table with the zero row that ggml_pad added per graph: [n_rel, n_extent + 1]
+        ggml_tensor * rel_bias_pad = nullptr;
+    };
+    std::vector<attn_stack> attn_stacks;
+
+    // a file written by llama-gguf-stack-attn (<arch>.attn_stacked = 1, <arch>.loop_ctrl_stacked = 1): the stacks above
+    // (and inkling2_loop's loop control stacks) are tensors of the file and their parts are not, so a load with the file
+    // mapping uses them without a copy. The parts are views of their stacks' rows (file_stack), in stack_views_ctx;
+    // post_load_data points them at the data
+    bool attn_stacked_file = false;
+    bool loop_stacked_file = false;
+    ggml_context_ptr stack_views_ctx;
+    std::vector<ggml_tensor *> stack_views;
+    struct stack_part {
+        ggml_tensor ** dst;  // the part's pointer in the layer
+        llm_tensor     tensor;
+        int64_t        ne0;
+        int64_t        ne1;  // 0: a 1-d part (ne0 values, one row of the stack)
+    };
+    // the stack tn_stack of the file, [ne0, rows of the parts + n_zero], and its parts as views of its rows; nullptr when
+    // the file has no such tensor (the parts must then be in the file)
+    ggml_tensor * file_stack(llama_model_loader & ml, llm_tensor t_stack, int il, const std::vector<stack_part> & parts, int64_t n_zero);
+
+    // the expert rotations (ffn_rot_lat_had: the MoE input, ffn_rot_ff_had: before the down projection) run as a
+    // Walsh-Hadamard transform (GGML_HINT_SRC0_IS_HADAMARD) when every loaded block is the normalized Sylvester Hadamard
+    // matrix (post_load_data checks the data). LLAMA_ROT_FWHT_DISABLE at load: 1 (or all) plain matmuls for both, lat
+    // only the input rotation a plain matmul, ff only the down rotation
+    bool rot_lat_fwht = false;
+    bool rot_ff_fwht  = false;
+
+    void post_load_data() override;
+
+    void pre_alloc_tensors(llama_model_loader & ml) override;
+
     // message controllers of the q, k, v and ffn inputs of a looped layer (inkling2_loop)
     enum { LOOP_CTRL_Q, LOOP_CTRL_K, LOOP_CTRL_V, LOOP_CTRL_FFN, LOOP_CTRL_COUNT };
 
@@ -2689,12 +2736,37 @@ struct llama_model_inkling2 : public llama_model_base {
         ggml_tensor * ctrl_down[LOOP_CTRL_COUNT]   = {};
         ggml_tensor * ctrl_gain[LOOP_CTRL_COUNT]   = {};
         ggml_tensor * ctrl_forget[LOOP_CTRL_COUNT] = {};
+        // made at load (inkling2_loop::post_load_data): [rank, 2*n_embd], the gain rows then the forget rows, one
+        // matmul for both logits; nullptr when not made (LLAMA_MERGED_CTRL_DISABLE=1, or weights it cannot merge)
+        ggml_tensor * ctrl_gain_forget[LOOP_CTRL_COUNT] = {};
+        // stacked at load (inkling2_loop::pre_alloc_tensors, the loaded weights views of their rows, no extra memory):
+        // the q, k and v controls' down weights [2*n_embd, 3*rank]; their gain and forget weights [rank, 6*n_embd]
+        // (gain q, forget q, gain k, ...) and the ffn control's [rank, 2*n_embd]. One batched matmul each for the
+        // three controls of a decode token; the gain / forget pairs replace ctrl_gain_forget. nullptr where not made
+        // (LLAMA_LOOP_CTRL_BATCH_DISABLE=1 or LLAMA_MERGED_CTRL_DISABLE=1, or weights that cannot stack)
+        ggml_tensor * ctrl_down_qkv = nullptr;
+        ggml_tensor * ctrl_gf_qkv   = nullptr;
+        ggml_tensor * ctrl_gf_ffn   = nullptr;
+
+        // the [rank, 2*n_embd] gain / forget weight of control ctrl, a view of a stack (into ctx) or the merged copy
+        ggml_tensor * gain_forget(ggml_context * ctx, int ctrl) const {
+            ggml_tensor * st = ctrl == LOOP_CTRL_FFN ? ctrl_gf_ffn : ctrl_gf_qkv;
+            if (st && st->data) {
+                const int64_t n = ctrl_gain[ctrl]->ne[1];
+                const int64_t k = ctrl == LOOP_CTRL_FFN ? 0 : ctrl;
+                return ggml_view_2d(ctx, st, st->ne[0], 2*n, st->nb[1], 2*k*n*st->nb[1]);
+            }
+            return ctrl_gain_forget[ctrl];
+        }
     };
 
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
-        ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
-        ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
+        // il names the op's node for the support probe (-1: the output mix, not probed)
+        ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query, int il);
+        ggml_tensor * mix_output(ggml_tensor * mixed, int q);
+        ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold, ggml_tensor * post, int il);
+        // residual: added inside the op (cparams.fused_short_conv only, the chain's is added at the call site)
         ggml_tensor * convolve(
                 ggml_tensor * cur,
                 ggml_tensor * weight,
@@ -2702,19 +2774,26 @@ struct llama_model_inkling2 : public llama_model_base {
                 ggml_tensor * state,
                 ggml_tensor * history,
                 llm_graph_input_rs * inp,
-                int64_t offset);
-        ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl);
+                int64_t offset,
+                int il,
+                ggml_tensor * residual = nullptr);
+        ggml_tensor * control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl, int il);
 
     protected:
+        ggml_tensor * cont(ggml_tensor * t);
+
         // the helpers alone, a derived graph builds its own body
         struct no_build {};
         graph(const llm_graph_params & params, no_build) : llm_graph_context(params) {}
 
         // the inputs and the token embeddings
         ggml_tensor * build_inputs();
-        // cache slot il of physical layer ip; messages [LOOP_CTRL_COUNT, n_embd, n_tokens] are mixed into its inputs
+        // cache slot il of physical layer ip; messages, a mix() of LOOP_CTRL_COUNT queries, are mixed into its inputs
         ggml_tensor * build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
                 ggml_tensor * messages = nullptr, const loop_layer * loop = nullptr);
+        // the final mix, norm and head on (cur, blocks): logits [n_vocab, n_outputs]; branch names an extra output's
+        // tensors (nullptr: the model's own output, which also sets t_embd)
+        ggml_tensor * build_logits(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks, const char * branch);
         void build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks);
 
         llm_graph_input_mem_hybrid_iswa_rel * inp  = nullptr;
@@ -2722,6 +2801,10 @@ struct llama_model_inkling2 : public llama_model_base {
 
         ggml_tensor * inp_out_ids = nullptr;
         ggml_tensor * tau         = nullptr; // log-scaled positions
+
+        // DSpark target features (t_layer_inp) are indexed by layer visit, a looped layer is visited once per pass: the visits
+        // built so far, after all of them the index of the final norm output
+        int n_visit = 0;
 
         // the normalized state stacks of mix(), keyed by their tensors
         ggml_tensor * mix_stack(const std::vector<ggml_tensor *> & list);
@@ -2739,6 +2822,8 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     void post_arch_tensors(llama_model_loader & ml) override;
+    void pre_alloc_tensors(llama_model_loader & ml) override;
+    void post_load_data() override;
 
     int n_layer_phys() const override { return n_phys; }
     int layer_phys(int il) const;
@@ -2749,6 +2834,15 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     uint32_t n_passes   = 0;
     uint32_t gate_rank  = 0;
     bool     varying    = false; // trained for a varying number of passes
+
+    // LoopCD-Logits, off unless the optional hparams <arch>.loopcd.mode / .w are given (e.g. --override-kv):
+    // z' = z3 + w (z3 - z1), z3 the model's logits, z1 the coda, final mix, norm and head on the state after the FIRST
+    // core pass, in cache slots of its own after the loop's (the model with one pass through the core);
+    // w fixed (logits) or w_max (1 - (p3_top1 - p3_top2)), p3 = softmax(z3) (adaptive); z1 alone for checks (z1)
+    enum loopcd_type { LOOPCD_OFF, LOOPCD_LOGITS, LOOPCD_ADAPTIVE, LOOPCD_Z1 };
+    loopcd_type loopcd      = LOOPCD_OFF;
+    float       loopcd_w    = 0.0f;
+    int         n_slot_loop = 0; // cache slots of the loop; the LoopCD coda slots follow
 
     // indexed by physical layer - core_start
     std::vector<loop_layer> loop_layers;

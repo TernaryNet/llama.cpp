@@ -160,6 +160,60 @@ static const llm_fused_op_probe llm_fused_op_top_k_mask_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_rel_bias_sink_probe = {
+    /*.op               =*/ LLM_FUSED_OP_REL_BIAS_SINK,
+    /*.name             =*/ "attention sinks inside the relative-bias mask",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_rel_bias_mask_probe = {
+    /*.op               =*/ LLM_FUSED_OP_REL_BIAS_MASK,
+    /*.name             =*/ "fused relative-bias mask",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_clip_rows_probe = {
+    /*.op               =*/ LLM_FUSED_OP_CLIP_ROWS,
+    /*.name             =*/ "fused row clip",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_short_conv_probe = {
+    /*.op               =*/ LLM_FUSED_OP_SHORT_CONV,
+    /*.name             =*/ "fused short convolution",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_depth_mix_probe = {
+    /*.op               =*/ LLM_FUSED_OP_DEPTH_MIX,
+    /*.name             =*/ "fused depth mix",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_situ_probe = {
+    /*.op               =*/ LLM_FUSED_OP_SITU,
+    /*.name             =*/ "fused SITU activation",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_rms_norm_cat_probe = {
+    /*.op               =*/ LLM_FUSED_OP_RMS_NORM_CAT,
+    /*.name             =*/ "fused rms norm + concat",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+static const llm_fused_op_probe llm_fused_op_gated_update_probe = {
+    /*.op               =*/ LLM_FUSED_OP_GATED_UPDATE,
+    /*.name             =*/ "fused gated update",
+    /*.n_tokens_per_seq =*/ 1,
+};
+
+// an environment switch: set and not 0
+static bool llama_env_flag(const char * name) {
+    const char * v = getenv(name);
+    return v && atoi(v) != 0;
+}
+
 llama_context::llama_context(
         const llama_model & model,
               llama_context_params params) :
@@ -314,6 +368,23 @@ llama_context::llama_context(
     // only the indexer models build this mask, skip the probe for the others
     cparams.fused_top_k_mask = true;
     cparams.auto_ftkm        = hparams.indexer_top_k > 0;
+
+    // Inkling 2: every one of its ops is probed, a back end without the kernel gets the chain of nodes, which the CUDA back end
+    // fuses in its own way. LLAMA_<OP>_DISABLE=1: the chain everywhere
+    {
+        const bool inkling = hparams.n_relative > 0;
+
+        cparams.fused_rel_bias_mask = inkling && !llama_env_flag("LLAMA_REL_BIAS_MASK_DISABLE");
+        cparams.fused_rel_bias_sink = cparams.fused_rel_bias_mask && !llama_env_flag("LLAMA_REL_BIAS_SINK_DISABLE");
+        cparams.fused_clip_rows     = inkling && !llama_env_flag("LLAMA_CLIP_ROWS_DISABLE");
+        cparams.fused_short_conv    = inkling && !llama_env_flag("LLAMA_SHORT_CONV_DISABLE");
+        cparams.fused_depth_mix     = inkling && !llama_env_flag("LLAMA_DEPTH_MIX_DISABLE");
+        cparams.fused_situ          = inkling && !llama_env_flag("LLAMA_SITU_DISABLE");
+        // the loop control (inkling2_loop only: the probe finds no such node elsewhere and keeps the flag)
+        cparams.fused_rms_norm_cat  = inkling && !llama_env_flag("LLAMA_RMS_NORM_CAT_DISABLE");
+        cparams.fused_gated_update  = inkling && !llama_env_flag("LLAMA_GATED_UPDATE_DISABLE");
+        cparams.auto_finkling       = inkling;
+    }
 
     // with causal attention, the batch size is limited by the context size
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
@@ -722,6 +793,22 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         LLAMA_LOG_INFO("%s: resolving fused top-k mask support:\n", func);
         resolve(llm_fused_op_top_k_mask_probe, cparams.fused_top_k_mask);
         cparams.auto_ftkm = false;
+    }
+
+    // after flash attention: the type of the mask follows it
+    if (cparams.auto_finkling) {
+        LLAMA_LOG_INFO("%s: resolving fused Inkling 2 op support:\n", func);
+        // the sinks variant first: a back end whose kernel has no sinks input loses the sinks alone, then the plain mask is probed
+        resolve(llm_fused_op_rel_bias_sink_probe, cparams.fused_rel_bias_sink);
+        resolve(llm_fused_op_clip_rows_probe,     cparams.fused_clip_rows);
+        resolve(llm_fused_op_short_conv_probe,    cparams.fused_short_conv);
+        resolve(llm_fused_op_depth_mix_probe,     cparams.fused_depth_mix);
+        resolve(llm_fused_op_situ_probe,          cparams.fused_situ);
+        resolve(llm_fused_op_rms_norm_cat_probe,  cparams.fused_rms_norm_cat);
+        resolve(llm_fused_op_gated_update_probe,  cparams.fused_gated_update);
+        resolve(llm_fused_op_rel_bias_mask_probe, cparams.fused_rel_bias_mask);
+        cparams.fused_rel_bias_sink = cparams.fused_rel_bias_sink && cparams.fused_rel_bias_mask;
+        cparams.auto_finkling = false;
     }
 }
 
