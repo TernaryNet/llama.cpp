@@ -2,6 +2,7 @@
 #include "log.h"
 #include "ggml-backend.h"
 #include "../ggml/src/ggml-backend-impl.h"
+#include "../ggml/src/ggml-impl.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "ggml-cpp.h"
@@ -1442,19 +1443,24 @@ static bool check_inkling_ops(llama_model * model, const bool cpu, const std::ve
     return ok;
 }
 
-// The CPU as a GPU device whose buffer type refuses its first allocation. The first thing that the loader allocates on a device
-// are the weights that a model stacks (llama_model_base::stack_weights)
+// The CPU as a GPU device that refuses things: the first allocation, which is that of the weights that a model stacks
+// (llama_model_base::stack_weights), or ops of Inkling 2
 struct refusing_device {
     ggml_backend_device      dev;
     ggml_backend_buffer_type buft;
-    int                      n_alloc = 0;
+    bool                     refuse_alloc         = false;
+    bool                     refuse_indexed_bias  = false; // of flash attention
+    bool                     refuse_rel_bias_mask = false;
+    int                      n_alloc              = 0;
+    int                      n_indexed_bias       = 0; // times that the scheduler asked for the op
+    int                      n_rel_bias_mask      = 0;
 
     static ggml_backend_dev_t cpu() { return ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU); }
 
     refusing_device() : dev(*cpu()), buft(*ggml_backend_dev_buffer_type(cpu())) {
         dev.context                    = this;
         dev.iface.get_name             = [](ggml_backend_dev_t) { return "refusing"; };
-        dev.iface.get_description      = [](ggml_backend_dev_t) { return "the CPU, the first allocation refused"; };
+        dev.iface.get_description      = [](ggml_backend_dev_t) { return "the CPU, refusing something"; };
         dev.iface.get_type             = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; };
         dev.iface.get_props            = [](ggml_backend_dev_t, ggml_backend_dev_props * props) {
             ggml_backend_dev_get_props(cpu(), props);
@@ -1468,13 +1474,30 @@ struct refusing_device {
         };
         dev.iface.get_buffer_type      = [](ggml_backend_dev_t dev) { return &((refusing_device *) dev->context)->buft; };
         dev.iface.buffer_from_host_ptr = nullptr;
+        dev.iface.supports_op          = [](ggml_backend_dev_t dev, const ggml_tensor * op) {
+            auto * rd = (refusing_device *) dev->context;
+            if (op->op == GGML_OP_FLASH_ATTN_EXT && ggml_flash_attn_ext_has_bias(op)) {
+                rd->n_indexed_bias++;
+                if (rd->refuse_indexed_bias) {
+                    return false;
+                }
+            }
+            if (op->op == GGML_OP_REL_BIAS_MASK) {
+                rd->n_rel_bias_mask++;
+                if (rd->refuse_rel_bias_mask) {
+                    return false;
+                }
+            }
+            return ggml_backend_dev_supports_op(cpu(), op);
+        };
 
         buft.device                    = &dev;
         buft.context                   = this;
         // the loader keeps its contexts by the name of the buffer type
         buft.iface.get_name            = [](ggml_backend_buffer_type_t) { return "refusing"; };
         buft.iface.alloc_buffer        = [](ggml_backend_buffer_type_t buft, size_t size) -> ggml_backend_buffer_t {
-            if (((refusing_device *) buft->context)->n_alloc++ == 0) {
+            auto * rd = (refusing_device *) buft->context;
+            if (rd->n_alloc++ == 0 && rd->refuse_alloc) {
                 return nullptr;
             }
             ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(cpu()), size);
@@ -1490,6 +1513,7 @@ struct refusing_device {
 static double check_stacked_weights_refused(gguf_context * gguf_ctx, const size_t seed, const float stdev,
         const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
     refusing_device rd;
+    rd.refuse_alloc = true;
     llama_model_ptr model = get_model(gguf_ctx, nullptr, seed, stdev, { &rd.dev });
     GGML_ASSERT(rd.n_alloc > 1 && "no weights on the device");
 
@@ -1507,6 +1531,34 @@ static double check_stacked_weights_refused(gguf_context * gguf_ctx, const size_
     llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
     GGML_ASSERT(lctx);
     return nmse(logits_ref, get_logits(model.get(), lctx.get(), tokens));
+}
+
+// Inkling 2 on devices that differ in what they can do with the relative bias: it goes into flash attention where that has an indexed
+// bias, else into a mask per head where the device has that op, else flash attention is off. Never a node that the device refuses
+static bool check_rel_bias_devices(gguf_context * gguf_ctx, const size_t seed, const float stdev,
+        const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
+    bool ok = true;
+    for (const bool refuse_indexed_bias : { false, true }) {
+        for (const bool refuse_rel_bias_mask : { false, true }) {
+            refusing_device rd;
+            rd.refuse_indexed_bias  = refuse_indexed_bias;
+            rd.refuse_rel_bias_mask = refuse_rel_bias_mask;
+            auto model_and_ctx = get_model_and_ctx(gguf_ctx, nullptr, seed, stdev, { &rd.dev });
+
+            // what the context tried on the way does not count
+            rd.n_indexed_bias = rd.n_rel_bias_mask = 0;
+            const double nmse_val = nmse(logits_ref, get_logits(model_and_ctx.first.get(), model_and_ctx.second.get(), tokens));
+
+            const bool use_indexed = !refuse_indexed_bias;
+            const bool use_mask    = refuse_indexed_bias && !refuse_rel_bias_mask;
+            if ((rd.n_indexed_bias > 0) != use_indexed || (rd.n_rel_bias_mask > 0) != use_mask || !(nmse_val <= 1e-8)) {
+                LOG_ERR("%s: indexed bias refused %d, REL_BIAS_MASK refused %d: asked %d and %d times for them, nmse %.2e\n", __func__,
+                        refuse_indexed_bias, refuse_rel_bias_mask, rd.n_indexed_bias, rd.n_rel_bias_mask, nmse_val);
+                ok = false;
+            }
+        }
+    }
+    return ok;
 }
 
 static bool moe_mandatory(const llm_arch arch) {
@@ -2009,6 +2061,8 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                                 failed = "\033[1;31mFAIL\033[0m (ops)";
                             } else if (!(check_stacked_weights_refused(gguf_ctx.get(), seed, stdev, tokens, logits_cpu) <= 1e-4)) {
                                 failed = "\033[1;31mFAIL\033[0m (stacks)";
+                            } else if (!check_rel_bias_devices(gguf_ctx.get(), seed, stdev, tokens, logits_cpu)) {
+                                failed = "\033[1;31mFAIL\033[0m (bias)";
                             }
                             if (failed) {
                                 if (test_ok) {
