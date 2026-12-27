@@ -3215,9 +3215,9 @@ int main(int argc, char ** argv) {
     }
 #endif
 #if defined(__x86_64__) || defined(_M_X64)
-    // (longer rows that are still summed one by one)
+    // (longer rows that are still summed one by one: the vectors of ggml_vec_dot_bf16 begin at 16 elements, without AVX)
     test_mul_mat_few(GGML_TYPE_BF16,  8, 1, 40, 9, 1, 1, 0);
-    test_mul_mat_few(GGML_TYPE_BF16, 31, 1, 40, 9, 1, 1, 0);
+    test_mul_mat_few(GGML_TYPE_BF16, 15, 1, 40, 9, 1, 1, 0);
 #endif
 
     for (int op = 0; op < 4; op++) {
