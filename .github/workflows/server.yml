@@ -59,7 +59,7 @@ concurrency:
 
 jobs:
   ubuntu:
-    runs-on: hf-jobs-cpu-performance
+    runs-on: ubuntu-26.04-arm
 
     steps:
       - name: Dependencies
@@ -95,7 +95,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}
         with:
-          key: server-cpu-performance
+          key: server-ubuntu-26.04-arm
           folder: llama.cpp
           hf_bucket: ggml-org/cache
 
@@ -112,7 +112,7 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN_CACHE_OUTPUT }}
         with:
-          key: server-cpu-performance
+          key: server-ubuntu-26.04-arm
           folder: llama.cpp
           evict-old-files: 1d
           hf_bucket: ggml-org/cache
@@ -162,7 +162,7 @@ jobs:
           SLOW_TESTS=1 ./tests.sh
 
   windows:
-    runs-on: [self-hosted, Windows, ARM64]
+    runs-on: windows-2025
 
     cache-mode: write
     permissions:
@@ -180,7 +180,7 @@ jobs:
       - name: ccache
         uses: ggml-org/ccache-action@v1.2.28
         with:
-          key: server-windows-arm64
+          key: server-windows-2025-x64
           evict-old-files: 1d
           save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
 
@@ -202,12 +202,11 @@ jobs:
         shell: cmd
         run: |
           cmake -B build -G "Ninja Multi-Config" ^
-            -DCMAKE_TOOLCHAIN_FILE=cmake/arm64-windows-llvm.cmake ^
+            -DCMAKE_TOOLCHAIN_FILE=cmake/x64-windows-llvm.cmake ^
             -DCMAKE_BUILD_TYPE=Release ^
             -DGGML_NATIVE=OFF ^
             -DLLAMA_BUILD_BORINGSSL=ON ^
-            -DGGML_SCHED_NO_REALLOC=ON ^
-            -DGGML_OPENMP_FETCH=ON
+            -DGGML_SCHED_NO_REALLOC=ON
           set /A NINJA_JOBS=%NUMBER_OF_PROCESSORS%-1
           cmake --build build --config Release -j %NINJA_JOBS% --target llama-server llama-app
 
@@ -244,7 +243,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         with:
-          key: server-windows-arm64
+          key: server-windows-2025-x64
           older: 5m
           min: 1
           dry-run: ${{ github.event_name != 'push' || github.ref != 'refs/heads/master' }}
