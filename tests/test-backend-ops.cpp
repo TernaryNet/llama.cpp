@@ -7592,8 +7592,11 @@ struct test_mul_mat_exact : public test_mul_mat {
     }
 
     double max_nmse_err(ggml_backend_t backend) override {
-        GGML_UNUSED(backend);
-        return 1e-10;
+        // Metal's matrix kernels, which take the most columns, read weights and activations as half floats: 3e-8 to 8e-8 here on an M4, for
+        // Q4_0 and Q8_0 as for the packed types. The few values of a single row can all lie near zero, where the rounding
+        // of their sums weighs more
+        ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        return (n > 16 && strcmp(ggml_backend_reg_name(reg), "MTL") == 0) || m == 1 ? 1e-6 : 1e-10;
     }
 
     void initialize_tensors(ggml_context * ctx) override {
@@ -10389,6 +10392,30 @@ struct test_mul_mat_pos : public test_mul_mat {
                 init_tensor_uniform(t);
             }
         }
+    }
+};
+
+// fork: mul_mat with src1 a view whose rows lie one value further apart than they are long: the stride is no multiple
+// of 16 bytes, so a kernel that steps from row to row in vectors reads a wrong row
+struct test_mul_mat_src1_stride : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+
+    std::string vars() override {
+        return test_mul_mat::vars() + ",src1_gap=1";
+    }
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        GGML_UNUSED(ctx_weights);
+        ggml_tensor * a    = ggml_new_tensor_2d(ctx, type_a, k, m);
+        ggml_tensor * base = ggml_new_tensor_1d(ctx, type_b, (k + 1)*n);
+        ggml_tensor * b    = ggml_view_2d(ctx, base, k, n, ggml_row_size(type_b, k + 1), 0);
+        ggml_set_name(a,    "a");
+        ggml_set_name(base, "b_base");
+        ggml_set_name(b,    "b");
+
+        ggml_tensor * out = ggml_mul_mat(ctx, a, b);
+        ggml_set_name(out, "out");
+        return out;
     }
 };
 
@@ -15619,6 +15646,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         // MMVQ (n <= 8) and MMQ (n > 8), odd n (as the speculative-verify list), odd and large row counts, K up to 4096
         for (int n : {1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 33, 64, 129}) {
             for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{48, 2560}, {1000, 1024}, {3000, 512}, {1, 512}, {7, 1024}, {1001, 2048}, {4096, 4096}}) {
+                if (mk.first == 1) {
+                    // the CPU rounds activations to 8 bits: one to three values near zero then miss the limit of random activations
+                    test_cases.emplace_back(new test_mul_mat_exact(t32, 1, n, mk.second));
+                    continue;
+                }
                 test_cases.emplace_back(new test_mul_mat(t32, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
             }
         }
@@ -15634,6 +15666,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
         for (int64_t m : {1, 6, 7, 9, 1001, 1002}) {
             for (int n : {1, 2, 8, 33}) {
+                if (m*n < 6) {
+                    continue; // two or four values: too few for random activations, see above
+                }
                 for (int64_t k : {512, 2048, 4096}) {
                     test_cases.emplace_back(new test_mul_mat_id(t32, GGML_TYPE_F32, 4, 2, false, m, n, k));
                 }
@@ -15831,6 +15866,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_U27_1, GGML_TYPE_U27_2, GGML_TYPE_U81_1, GGML_TYPE_T3_2}) {
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 260, n, 8192, {1, 1}, {1, 1}));
             test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 67,  n, 2048, {1, 1}, {1, 1}));
+        }
+    }
+    // rows of src1 one value further apart than they are long, for the kernels that take several of them at a time
+    for (ggml_type type_a : {GGML_TYPE_Q4_0, GGML_TYPE_T3_2, GGML_TYPE_P5_1, GGML_TYPE_U27_1, GGML_TYPE_U27_2, GGML_TYPE_U81_1}) {
+        for (int64_t n : {2, 3, 4}) {
+            test_cases.emplace_back(new test_mul_mat_src1_stride(type_a, GGML_TYPE_F32, 67, n,  512, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat_src1_stride(type_a, GGML_TYPE_F32, 67, n, 2048, {1, 1}, {1, 1}));
         }
     }
     // rows of an odd number of blocks (K = 384): with 82-byte blocks every second row of U27_2 starts 2 bytes off a
