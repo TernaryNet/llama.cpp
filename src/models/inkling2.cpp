@@ -414,7 +414,8 @@ std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const 
 
 // The steps of a layer that have an op of their own take it where the back end of the layer has it (cparams.fused_*, see
 // llama_context::resolve_fused_ops), and are the chain of nodes in the second part of their function otherwise. The CUDA back
-// end fuses such chains as well: a graph has the one or the other for each step.
+// end fuses such chains as well, and has an op only where it does more than the fused chain: SHORT_CONV and the loop control are
+// one kernel each for a prompt batch too, DEPTH_MIX reads the states where they are and needs no stack of them.
 
 // scale each row down to an L2 norm of at most threshold, after the optional per-channel scale; then the optional post factor
 ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor * scale, float threshold, ggml_tensor * post, int il) {
@@ -831,10 +832,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         Sproj = rows(out, layer.attn_rel->ne[1], layer.attn_sink_proj->ne[1]);
     }
 
-    // [n0, n1, n_tokens] of a [n0*n1, n_tokens] projection, a view of a strided one (the op of the clip takes any row stride)
+    // [n0, n1, n_tokens] of a [n0*n1, n_tokens] projection, a view of a strided one: the clip starts with a product by the scale of
+    // each channel, which takes any row stride, as the op does
     auto heads = [&](ggml_tensor * t, int64_t n0, int64_t n1) {
-        if (ggml_is_contiguous(t) || !cparams.fused_clip_rows) {
-            return ggml_reshape_3d(ctx0, cont(t), n0, n1, n_tokens);
+        if (ggml_is_contiguous(t)) {
+            return ggml_reshape_3d(ctx0, t, n0, n1, n_tokens);
         }
         return ggml_view_3d(ctx0, t, n0, n1, n_tokens, n0*ggml_element_size(t), t->nb[1], 0);
     };

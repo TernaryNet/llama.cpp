@@ -53,7 +53,7 @@ struct llama_cparams {
     bool fused_out_prod;     // weighted sums as an outer product instead of a transposed copy and mul_mat
     bool auto_fop;
     // Inkling 2 (false for every other model): one op for a chain of nodes each, where the back end has it
-    bool fused_rel_bias_mask; // the relative bias and the mask as a mask per head (ggml_rel_bias_mask)
+    bool fused_rel_bias_mask; // the relative bias and the mask as a mask per head (ggml_rel_bias_mask), no indexed bias in flash attention
     bool fused_rel_bias_sink; // the sink logits subtracted inside it (ggml_rel_bias_mask_ext)
     bool fused_clip_rows;     // the row clip of Q, K and R (ggml_clip_rows)
     bool fused_short_conv;    // convolve() and the residual add after it (ggml_short_conv)

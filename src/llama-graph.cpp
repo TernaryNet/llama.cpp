@@ -4947,8 +4947,7 @@ ggml_tensor * llm_graph_context::build_attn(
     GGML_ASSERT(attn_mask.rows == nullptr);
     ggml_tensor * bias_idxs = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
 
-    // one op puts the bias of each cell's distance into the mask, a mask per head. Every attention kernel takes that, for a
-    // prompt batch also the ones that have no indexed bias
+    // where flash attention has no indexed bias, one op puts the bias of each cell's distance into the mask, a mask per head
     if (cparams.fused_rel_bias_mask) {
         ggml_tensor * kq_mask = ggml_rel_bias_mask_ext(ctx0, bias, bias_idxs, attn_mask.raw, bias_sinks,
                 cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32);

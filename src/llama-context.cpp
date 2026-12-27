@@ -126,6 +126,7 @@ struct llm_fused_op_probe {
     llm_fused_op op;
     const char * name;
     uint32_t n_tokens_per_seq;
+    bool optional = false; // the devices without it have another way that is as good, nothing to warn of
 };
 
 static const llm_fused_op_probe llm_fused_op_flash_attn_probe = {
@@ -176,58 +177,77 @@ static const llm_fused_op_probe llm_fused_op_out_prod_probe = {
     /*.n_tokens_per_seq =*/ 1,
 };
 
+static const llm_fused_op_probe llm_fused_op_flash_attn_bias_probe = {
+    /*.op               =*/ LLM_FUSED_OP_FLASH_ATTN,
+    /*.name             =*/ "Flash Attention with an indexed bias",
+    /*.n_tokens_per_seq =*/ 1,
+    /*.optional         =*/ true,
+};
+
 static const llm_fused_op_probe llm_fused_op_rel_bias_sink_probe = {
     /*.op               =*/ LLM_FUSED_OP_REL_BIAS_SINK,
     /*.name             =*/ "attention sinks inside the relative-bias mask",
     /*.n_tokens_per_seq =*/ 1,
+    /*.optional         =*/ true,
 };
 
 static const llm_fused_op_probe llm_fused_op_rel_bias_mask_probe = {
     /*.op               =*/ LLM_FUSED_OP_REL_BIAS_MASK,
     /*.name             =*/ "fused relative-bias mask",
     /*.n_tokens_per_seq =*/ 1,
+    /*.optional         =*/ true,
 };
 
 static const llm_fused_op_probe llm_fused_op_clip_rows_probe = {
     /*.op               =*/ LLM_FUSED_OP_CLIP_ROWS,
     /*.name             =*/ "fused row clip",
     /*.n_tokens_per_seq =*/ 1,
+    /*.optional         =*/ true,
 };
 
 static const llm_fused_op_probe llm_fused_op_short_conv_probe = {
     /*.op               =*/ LLM_FUSED_OP_SHORT_CONV,
     /*.name             =*/ "fused short convolution",
     /*.n_tokens_per_seq =*/ 1,
+    /*.optional         =*/ true,
 };
 
 static const llm_fused_op_probe llm_fused_op_depth_mix_probe = {
     /*.op               =*/ LLM_FUSED_OP_DEPTH_MIX,
     /*.name             =*/ "fused depth mix",
     /*.n_tokens_per_seq =*/ 1,
+    /*.optional         =*/ true,
 };
 
 static const llm_fused_op_probe llm_fused_op_situ_probe = {
     /*.op               =*/ LLM_FUSED_OP_SITU,
     /*.name             =*/ "fused SITU activation",
     /*.n_tokens_per_seq =*/ 1,
+    /*.optional         =*/ true,
 };
 
 static const llm_fused_op_probe llm_fused_op_rms_norm_cat_probe = {
     /*.op               =*/ LLM_FUSED_OP_RMS_NORM_CAT,
     /*.name             =*/ "fused rms norm + concat",
     /*.n_tokens_per_seq =*/ 1,
+    /*.optional         =*/ true,
 };
 
 static const llm_fused_op_probe llm_fused_op_gated_update_probe = {
     /*.op               =*/ LLM_FUSED_OP_GATED_UPDATE,
     /*.name             =*/ "fused gated update",
     /*.n_tokens_per_seq =*/ 1,
+    /*.optional         =*/ true,
 };
 
 // an environment switch: set and not 0
 static bool llama_env_flag(const char * name) {
     const char * v = getenv(name);
     return v && atoi(v) != 0;
+}
+
+static bool llama_env_flag_is_0(const char * name) {
+    return getenv(name) && !llama_env_flag(name);
 }
 
 llama_context::llama_context(
@@ -431,7 +451,8 @@ llama_context::llama_context(
     cparams.auto_fop       = model.arch == LLM_ARCH_INKLING2 || model.arch == LLM_ARCH_INKLING2_LOOP;
 
     // Inkling 2: every one of its ops is probed, a back end without the kernel gets the chain of nodes, which the CUDA back end
-    // fuses in its own way. LLAMA_<OP>_DISABLE=1: the chain everywhere
+    // fuses in its own way. LLAMA_<OP>_DISABLE=1: the chain everywhere. LLAMA_REL_BIAS_MASK_DISABLE=0: the mask per head also where
+    // flash attention has an indexed bias
     {
         const bool inkling = hparams.n_relative > 0;
 
@@ -859,12 +880,14 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
                 ggml_backend_dev_type(device_layer) == GGML_BACKEND_DEVICE_TYPE_CPU;
 
             if (device_fused != device_layer && !is_cpu_accel) {
-                LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
-                        "is assigned to device %s (usually due to missing support)\n",
-                        func, node.il,
-                        device_layer ? ggml_backend_dev_name(device_layer) : "none",
-                        probe.name,
-                        device_fused ? ggml_backend_dev_name(device_fused) : "none");
+                if (!probe.optional) {
+                    LLAMA_LOG_WARN("%s: layer %d is assigned to device %s but %s "
+                            "is assigned to device %s (usually due to missing support)\n",
+                            func, node.il,
+                            device_layer ? ggml_backend_dev_name(device_layer) : "none",
+                            probe.name,
+                            device_fused ? ggml_backend_dev_name(device_fused) : "none");
+                }
                 device_mismatch = true;
                 break;
             }
@@ -872,12 +895,37 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
 
         if (device_mismatch) {
             enabled = false;
-            LLAMA_LOG_WARN("%s: %s not supported, set to disabled\n", func, probe.name);
+            if (probe.optional) {
+                LLAMA_LOG_INFO("%s: %s not supported\n", func, probe.name);
+            } else {
+                LLAMA_LOG_WARN("%s: %s not supported, set to disabled\n", func, probe.name);
+            }
         } else {
             enabled = true;
             LLAMA_LOG_INFO("%s: %s enabled\n", func, probe.name);
         }
     };
+
+    // before flash attention, which is then probed with the bias or the mask that it gets
+    if (cparams.auto_finkling) {
+        LLAMA_LOG_INFO("%s: resolving fused Inkling 2 op support:\n", func);
+        // flash attention with an indexed bias needs no mask per head (n_kv x n_tokens x n_head values). REL_BIAS_MASK is for the
+        // devices that do not have it, and for attention without flash attention
+        if (cparams.fused_rel_bias_mask && cparams.flash_attn && !llama_env_flag_is_0("LLAMA_REL_BIAS_MASK_DISABLE")) {
+            const bool sink = cparams.fused_rel_bias_sink;
+
+            bool indexed = true;
+            cparams.fused_rel_bias_mask = false;
+            cparams.fused_rel_bias_sink = false;
+            resolve(llm_fused_op_flash_attn_bias_probe, indexed);
+            cparams.fused_rel_bias_mask = !indexed;
+            cparams.fused_rel_bias_sink = !indexed && sink;
+        }
+        // the sinks variant first: a back end whose kernel has no sinks input loses the sinks alone, then the plain mask is probed
+        resolve(llm_fused_op_rel_bias_sink_probe, cparams.fused_rel_bias_sink);
+        resolve(llm_fused_op_rel_bias_mask_probe, cparams.fused_rel_bias_mask);
+        cparams.fused_rel_bias_sink = cparams.fused_rel_bias_sink && cparams.fused_rel_bias_mask;
+    }
 
     bool fa_auto_disabled = false;
     if (cparams.auto_fa) {
@@ -923,20 +971,14 @@ bool llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
         cparams.auto_fcdw = false;
     }
 
-    // after flash attention: the type of the mask follows it. Before OUT_PROD: it is in the graph only where the depth mix has no
-    // op of its own
+    // before OUT_PROD, which is in the graph only where the depth mix has no op of its own
     if (cparams.auto_finkling) {
-        LLAMA_LOG_INFO("%s: resolving fused Inkling 2 op support:\n", func);
-        // the sinks variant first: a back end whose kernel has no sinks input loses the sinks alone, then the plain mask is probed
-        resolve(llm_fused_op_rel_bias_sink_probe, cparams.fused_rel_bias_sink);
         resolve(llm_fused_op_clip_rows_probe,     cparams.fused_clip_rows);
         resolve(llm_fused_op_short_conv_probe,    cparams.fused_short_conv);
         resolve(llm_fused_op_depth_mix_probe,     cparams.fused_depth_mix);
         resolve(llm_fused_op_situ_probe,          cparams.fused_situ);
         resolve(llm_fused_op_rms_norm_cat_probe,  cparams.fused_rms_norm_cat);
         resolve(llm_fused_op_gated_update_probe,  cparams.fused_gated_update);
-        resolve(llm_fused_op_rel_bias_mask_probe, cparams.fused_rel_bias_mask);
-        cparams.fused_rel_bias_sink = cparams.fused_rel_bias_sink && cparams.fused_rel_bias_mask;
         cparams.auto_finkling = false;
     }
 
