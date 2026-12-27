@@ -39,6 +39,8 @@ static inline __m128i mul_sum_i8_pairs(const __m128i x, const __m128i y) {
     return _mm_madd_epi16(ones, dot);
 }
 
+#include "quants-sse.h"  // fork: dot products for processors without AVX
+
 #if __AVX__ || __AVX2__ || __AVX512F__
 // horizontally add 8 floats
 static inline float hsum_float_8(const __m256 x) {
@@ -1070,6 +1072,9 @@ void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
 
     sumf = hsum_float_8(accum);
 
+#elif defined(GGML_FORK_DOT_SSE)
+    sumf = fork_dot_mxfp4_q8_0(nb, x, y);
+    ib = nb;
 #endif
     for (; ib < nb; ++ib) {
         const float d = GGML_CPU_FP16_TO_FP32(y[ib].d)*GGML_CPU_E8M0_TO_FP32_HALF(x[ib].e);
@@ -1442,6 +1447,9 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
     }
 
     sumf = hsum_float_8(accum);
+#elif defined(GGML_FORK_DOT_SSE)
+    sumf = fork_dot_q8_0_q8_0(nb, x, y);
+    ib = nb;
 #endif
     for (; ib < nb; ++ib) {
         int sumi = 0;
@@ -2695,6 +2703,8 @@ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     *s = hsum_float_8(acc);
 
+#elif defined(GGML_FORK_DOT_SSE)
+    *s = fork_dot_q6_K_q8_K(nb, x, y);
 #else
     UNUSED(x);
     UNUSED(y);
