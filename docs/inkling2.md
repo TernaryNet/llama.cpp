@@ -29,8 +29,11 @@ smaller value on a device with less memory.
 
 - **Graph ops.** Seven ops, each for a chain of nodes of the graph: the relative bias in the
   attention mask, the clip of Q, K and R, the short convolution, the mix over the depth, the
-  activation of the experts, and the joined norms and the gated update of the loop control. They
-  have kernels for the CPU, CUDA and Metal. A device without them runs the chains.
+  activation of the experts, and the joined norms and the gated update of the loop control. The CPU
+  and Metal have kernels for all of them. CUDA has them for the short convolution, the mix over the
+  depth and the loop control, and fuses the chains of the others, which takes as few kernels. A
+  device without an op runs its chain. The mask with the relative bias is made only where flash
+  attention cannot take that bias itself, which the CPU and CUDA can.
 - **Rotated experts.** The input of the experts and of their down projection goes through signs
   and a Hadamard matrix, which runs as a Walsh-Hadamard transform.
 - **Two formats in one expert stack.** The gate and up projections of a layer can be stored as a
@@ -193,8 +196,8 @@ stacked already:
 
 ## Measured speed
 
-T-Inkling2-Mini, tokens per second, measured on branch `inkling` (release v1.3), which has the same
-kernels on an older llama.cpp. This branch has not been timed yet.
+T-Inkling2-Mini, tokens per second, measured on branch `inkling` (release v1.3), an older llama.cpp
+with partly other kernels on CUDA. This branch has not been timed yet.
 
 | Device | Prompt, 512 tokens | Decode | Decode with LoopCD | Decode with the draft head |
 |---|---|---|---|---|
@@ -225,7 +228,7 @@ They act on Inkling 2 only.
 
 | Variable | Effect |
 |---|---|
-| `LLAMA_REL_BIAS_MASK_DISABLE=1` | The relative bias goes into the attention as an indexed bias, not into the mask |
+| `LLAMA_REL_BIAS_MASK_DISABLE` | `1`: the relative bias goes into the attention as an indexed bias, `0`: into a mask per head wherever the device has the op for that. Unset: into a mask only where flash attention has no indexed bias |
 | `LLAMA_REL_BIAS_SINK_DISABLE=1` | The logits of the sink are subtracted outside the op of the bias |
 | `LLAMA_CLIP_ROWS_DISABLE=1`, `LLAMA_SHORT_CONV_DISABLE=1`, `LLAMA_DEPTH_MIX_DISABLE=1`, `LLAMA_SITU_DISABLE=1`, `LLAMA_RMS_NORM_CAT_DISABLE=1`, `LLAMA_GATED_UPDATE_DISABLE=1` | That op as its chain of nodes, which the CUDA back end can fuse in its own way |
 | `LLAMA_ROT_FWHT_DISABLE=1` | The rotations of the experts as matrix products (`lat`: only that of the input, `ff`: only that in front of the down projection) |
@@ -234,8 +237,6 @@ They act on Inkling 2 only.
 | `LLAMA_DSPARK_CONF_MIN` | Greedy drafts end where the draft's confidence falls below this value. Default 0.3 with a CUDA device and off otherwise; `0` turns it off |
 | `LLAMA_DSPARK_CONF_CUM` | `1`: that confidence is the product over the draft so far (default with a CUDA device), `0`: that of each token |
 | `GGML_CUDA_SHORT_CONV_STATE_FUSE_DISABLE=1`, `GGML_CUDA_SHORT_CONV_SNAP_FUSE_DISABLE=1`, `GGML_METAL_SHORT_CONV_STATE_FUSE_DISABLE=1` | The short convolution does not store its new state, or its rollback snapshots, itself |
-| `GGML_CUDA_MUL_MAT_SHORT_K=0` | No kernel of its own for the product of the relative bias |
-| `GGML_CUDA_FATTN_VEC_SMALL_NQ` | The most queries at which attention with the relative bias in its mask takes the one-query kernel (default 8) |
 | `GGML_METAL_DEPTH_MIX_1P=0`, `GGML_METAL_REL_BIAS_HEADS_Z=0` | The depth mix in two passes; the heads of the bias in one loop |
 
 ## License
