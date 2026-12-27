@@ -1332,7 +1332,8 @@ static bool check_causal_attn_toggle(
 
 // speculative decoding: each step decodes a token and 0 to n_draft_max drafts, then rejects the drafts
 // the logits of the token must match a decode without drafts
-static double check_draft_rollback(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
+static double check_draft_rollback(llama_model * model, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref,
+        const llama_flash_attn_type flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO) {
     const uint32_t n_vocab     = llama_vocab_n_tokens(llama_model_get_vocab(model));
     const uint32_t n_tokens    = tokens.size();
     const uint32_t n_draft_max = 2;
@@ -1343,6 +1344,7 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     ctx_params.n_threads_batch = 4;
     ctx_params.n_ubatch        = 64;
     ctx_params.n_rs_seq        = n_draft_max;
+    ctx_params.flash_attn_type = flash_attn_type;
 
     llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
     if (!lctx) {
@@ -1380,6 +1382,131 @@ static double check_draft_rollback(llama_model * model, const std::vector<llama_
     }
 
     return nmse(ref, logits);
+}
+
+static void set_env(const char * name, const char * value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) {
+        setenv(name, value, 1);
+    } else {
+        unsetenv(name);
+    }
+#endif
+}
+
+// Inkling 2: the steps of a layer that have an op of their own give the same logits as the chain of nodes in place of it, with and
+// without flash attention. A device takes the op or the chain, see llama_context::resolve_fused_ops
+static bool check_inkling_ops(llama_model * model, const bool cpu, const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
+    struct variant {
+        std::vector<std::pair<const char *, const char *>> env;
+        // on the CPU, where the rounding alone gives up to 3e-10, and up to 2e-9 with the bias in an F16 mask. A factor missing in
+        // one layer can be as little as 6e-9
+        double nmse_max = 1e-9;
+    };
+    static const std::vector<variant> variants = {
+        {},
+        // the relative bias in a mask per head, also where flash attention has an indexed bias
+        { { { "LLAMA_REL_BIAS_MASK_DISABLE", "0" } }, 1e-8 },
+        { { { "LLAMA_REL_BIAS_MASK_DISABLE", "0" }, { "LLAMA_REL_BIAS_SINK_DISABLE", "1" } }, 1e-8 },
+        { { { "LLAMA_REL_BIAS_MASK_DISABLE", "1" } } },
+        { { { "LLAMA_CLIP_ROWS_DISABLE",     "1" } } },
+        { { { "LLAMA_SHORT_CONV_DISABLE",    "1" } } },
+        { { { "LLAMA_DEPTH_MIX_DISABLE",     "1" } } },
+        { { { "LLAMA_SITU_DISABLE",          "1" } } },
+        { { { "LLAMA_RMS_NORM_CAT_DISABLE",  "1" } } },
+        { { { "LLAMA_GATED_UPDATE_DISABLE",  "1" } } },
+        { { { "LLAMA_REL_BIAS_MASK_DISABLE", "1" }, { "LLAMA_CLIP_ROWS_DISABLE",    "1" }, { "LLAMA_SHORT_CONV_DISABLE",   "1" },
+            { "LLAMA_DEPTH_MIX_DISABLE",     "1" }, { "LLAMA_SITU_DISABLE",         "1" }, { "LLAMA_RMS_NORM_CAT_DISABLE", "1" },
+            { "LLAMA_GATED_UPDATE_DISABLE",  "1" } } },
+    };
+
+    bool ok = true;
+    for (const llama_flash_attn_type flash_attn_type : { LLAMA_FLASH_ATTN_TYPE_AUTO, LLAMA_FLASH_ATTN_TYPE_DISABLED }) {
+        for (const variant & v : variants) {
+            for (const auto & [name, value] : v.env) {
+                set_env(name, value);
+            }
+            const double nmse_val = check_draft_rollback(model, tokens, logits_ref, flash_attn_type);
+            for (const auto & [name, value] : v.env) {
+                set_env(name, nullptr);
+            }
+            if (!(nmse_val <= (cpu ? v.nmse_max : 1e-6))) {
+                LOG_ERR("%s: flash attention %s, %s=%s: nmse %.2e\n", __func__, llama_flash_attn_type_name(flash_attn_type),
+                        v.env.empty() ? "all ops" : v.env[0].first, v.env.empty() ? "default" : v.env[0].second, nmse_val);
+                ok = false;
+            }
+        }
+    }
+    return ok;
+}
+
+// The CPU as a GPU device whose buffer type refuses its first allocation. The first thing that the loader allocates on a device
+// are the weights that a model stacks (llama_model_base::stack_weights)
+struct refusing_device {
+    ggml_backend_device      dev;
+    ggml_backend_buffer_type buft;
+    int                      n_alloc = 0;
+
+    static ggml_backend_dev_t cpu() { return ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU); }
+
+    refusing_device() : dev(*cpu()), buft(*ggml_backend_dev_buffer_type(cpu())) {
+        dev.context                    = this;
+        dev.iface.get_name             = [](ggml_backend_dev_t) { return "refusing"; };
+        dev.iface.get_description      = [](ggml_backend_dev_t) { return "the CPU, the first allocation refused"; };
+        dev.iface.get_type             = [](ggml_backend_dev_t) { return GGML_BACKEND_DEVICE_TYPE_GPU; };
+        dev.iface.get_props            = [](ggml_backend_dev_t, ggml_backend_dev_props * props) {
+            ggml_backend_dev_get_props(cpu(), props);
+            props->type                      = GGML_BACKEND_DEVICE_TYPE_GPU;
+            props->caps.buffer_from_host_ptr = false;
+        };
+        dev.iface.init_backend         = [](ggml_backend_dev_t dev, const char * params) {
+            ggml_backend_t backend = ggml_backend_dev_init(cpu(), params);
+            backend->device = dev;
+            return backend;
+        };
+        dev.iface.get_buffer_type      = [](ggml_backend_dev_t dev) { return &((refusing_device *) dev->context)->buft; };
+        dev.iface.buffer_from_host_ptr = nullptr;
+
+        buft.device                    = &dev;
+        buft.context                   = this;
+        // the loader keeps its contexts by the name of the buffer type
+        buft.iface.get_name            = [](ggml_backend_buffer_type_t) { return "refusing"; };
+        buft.iface.alloc_buffer        = [](ggml_backend_buffer_type_t buft, size_t size) -> ggml_backend_buffer_t {
+            if (((refusing_device *) buft->context)->n_alloc++ == 0) {
+                return nullptr;
+            }
+            ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(ggml_backend_dev_buffer_type(cpu()), size);
+            if (buf) {
+                buf->buft = buft;
+            }
+            return buf;
+        };
+    }
+};
+
+// Without room for the stacked weights their parts are loaded apart, and the outputs are the same
+static double check_stacked_weights_refused(gguf_context * gguf_ctx, const size_t seed, const float stdev,
+        const std::vector<llama_token> & tokens, const std::vector<float> & logits_ref) {
+    refusing_device rd;
+    llama_model_ptr model = get_model(gguf_ctx, nullptr, seed, stdev, { &rd.dev });
+    GGML_ASSERT(rd.n_alloc > 1 && "no weights on the device");
+
+    // what the loader freed is used again, so that a pointer into it is not read as it was
+    std::vector<std::vector<uint8_t>> used;
+    for (size_t size = 1024; size <= 1024*1024; size *= 2) {
+        for (int i = 0; i < 16; ++i) {
+            used.emplace_back(size, 0xFF);
+        }
+    }
+
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx    = 0;
+    ctx_params.n_ubatch = 64;
+    llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+    GGML_ASSERT(lctx);
+    return nmse(logits_ref, get_logits(model.get(), lctx.get(), tokens));
 }
 
 static bool moe_mandatory(const llm_arch arch) {
@@ -1870,6 +1997,22 @@ static int test_backends(const std::string & arch_filter, const size_t seed, con
                             if (!(nmse_rollback <= 1e-4)) {
                                 if (test_ok) {
                                     status_nmse = "\033[1;31mFAIL\033[0m (rollback)";
+                                }
+                                test_ok = false;
+                            }
+                        }
+
+                        if ((arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) && dc.split_mode != LLAMA_SPLIT_MODE_TENSOR) {
+                            const bool cpu = dc.devs.empty() || ggml_backend_dev_type(dc.devs[0]) == GGML_BACKEND_DEVICE_TYPE_CPU;
+                            const char * failed = nullptr;
+                            if (!check_inkling_ops(model_and_ctx_dev.first.get(), cpu, tokens, logits_dev)) {
+                                failed = "\033[1;31mFAIL\033[0m (ops)";
+                            } else if (!(check_stacked_weights_refused(gguf_ctx.get(), seed, stdev, tokens, logits_cpu) <= 1e-4)) {
+                                failed = "\033[1;31mFAIL\033[0m (stacks)";
+                            }
+                            if (failed) {
+                                if (test_ok) {
+                                    status_nmse = failed;
                                 }
                                 test_ok = false;
                             }
