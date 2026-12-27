@@ -27,7 +27,8 @@
     X(T3_4,  t3_4,  72u, 2) \
     X(U9_2,  u9_2,  73u, 2) \
     X(T3_7,  t3_7,  80u, 4) \
-    X(P5_2,  p5_2,  74u, 2)
+    X(P5_2,  p5_2,  74u, 2) \
+    X(P5_4,  p5_4,  79u, 4)
 
 // A byte b holds digits of base B: digit n is ((b B^n) % 256) B / 256. Four such bytes are decoded at once, the lanes 0..3 of
 // an int (four weights). x: (b B^n) % 256 of the lanes 0, 2 (x.x) and 1, 3 (x.y), 16 bits a lane.
@@ -312,6 +313,47 @@ struct block_p5_2
     fork_signed(p5_1_digits(P5_2_A(BLK, (J) >> 3u), P5_2_B(BLK, (J) >> 3u), P5_2_H(BLK, (J) >> 3u), (J) & 7u), 2u)
 #define P5_2_SCALE(BLK, J) unpackHalf2x16(uint(BLK.w[19u + ((J) >> 4u)])).x
 #define P5_2_UNPACK(BLK, C, Q) p5_1_chunk(P5_2_A(BLK, C), P5_2_B(BLK, C), P5_2_H(BLK, C), Q);
+
+// P5_4, five levels: 20 chunks and ten scales, one for 64 weights. The ints 0 .. 5 of a chunk are in two words a, b as P5_1's.
+// The ints 6, 7 are in x = S | P << 14: six digits of the fraction S / 2^14, then two of P / 2^5. Bit k < 8 of x is bit 0 of
+// byte k of a, b; the bits 8 .. 18 are the bits 11c .. 11c + 10 of the field qx.
+#define QUANT_K_P5_4 640
+struct block_p5_4
+{
+    uint32_t w[52]; // half d[10]; a, b of the chunks 0 .. 19; qx[28]
+};
+// h: the bits of qx (those above the eleventh do not matter)
+uint p5_4_x(const uint a, const uint b, const uint h) {
+    // the product collects bit 0 of the eight bytes in its upper byte
+    return ((((a & 0x01010101u) | ((b & 0x01010101u) << 4u)) * 0x01020408u) >> 24u) | ((h & 0x7FFu) << 8u);
+}
+// The digits of int 6 or 7, a byte a lane
+uint p5_4_last(const uint x, const uint i) {
+    const uint s = x & 0x3FFFu;
+    const uint p = (x >> 5u) & 0x3E00u; // P / 2^5 as a fraction of 2^14
+    const uvec4 f = i == 6u ? s * uvec4(1u, 5u, 25u, 125u) : uvec4(s * 625u, s * 3125u, p, p * 5u);
+    const uvec4 d = ((f & 0x3FFFu) * 5u) >> 14u;
+    return d.x | (d.y << 8u) | (d.z << 16u) | (d.w << 24u);
+}
+uint p5_4_digits(const uint a, const uint b, const uint h, const uint i) {
+    return i < 6u ? p5_1_digits(a, b, 0u, i) : p5_4_last(p5_4_x(a, b, h), i);
+}
+void p5_4_chunk(const uint a, const uint b, const uint h, out int32_t q[8]) {
+    // its ints 6, 7 are not used
+    p5_1_chunk(a, b, 0u, q);
+    const uint x = p5_4_x(a, b, h);
+    q[6] = fork_signed(p5_4_last(x, 6u), 2u);
+    q[7] = fork_signed(p5_4_last(x, 7u), 2u);
+}
+#define P5_4_A(BLK, C) BLK.w[5u + 2u * (C)]
+#define P5_4_B(BLK, C) BLK.w[6u + 2u * (C)]
+#define P5_4_H(BLK, C) \
+    ((BLK.w[45u + ((11u * (C)) >> 5u)] >> ((11u * (C)) & 31u)) | \
+     ((BLK.w[min(46u + ((11u * (C)) >> 5u), 51u)] << 1u) << (31u - ((11u * (C)) & 31u))))
+#define P5_4_CODES(BLK, J) \
+    fork_signed(p5_4_digits(P5_4_A(BLK, (J) >> 3u), P5_4_B(BLK, (J) >> 3u), P5_4_H(BLK, (J) >> 3u), (J) & 7u), 2u)
+#define P5_4_SCALE(BLK, J) unpackHalf2x16(BLK.w[(J) >> 5u] >> ((J) & 16u)).x
+#define P5_4_UNPACK(BLK, C, Q) p5_4_chunk(P5_4_A(BLK, C), P5_4_B(BLK, C), P5_4_H(BLK, C), Q);
 
 // ---- the type of source 0 in a shader for one type: vulkan-shaders-gen defines FORK_TYPE as X, FORK_BLOCK as block_X
 #if defined(FORK_TYPE)
