@@ -41,12 +41,19 @@ bool ggml_metal_op_mul_mat_use_mm(const struct ggml_tensor * op, bool has_simdgr
            has_simdgroup_mm && ne11 > 8 && ne00 >= 32;
 }
 
-// the fewest src1 rows an expert has in the mean at which the matrix kernels beat the mat-vec kernels (measured on an M4)
+// the fewest src1 rows an expert has in the mean at which the matrix kernels beat the mat-vec kernels. Measured with whole models on an
+// M4: they break even between 1.5 and 2 rows for T-Qwen4 and at 2.1 for T-NemoChonk Nano. (Products whose experts all get the same number
+// of rows break even later: a model gives some experts many rows and others none.)
 static int64_t ggml_metal_mul_mm_id_rows_min(enum ggml_type type) {
     switch (type) {
+        case GGML_TYPE_U27_1:
+        case GGML_TYPE_U9_1:
+        case GGML_TYPE_T3_2:
+        case GGML_TYPE_T3_1:
+        case GGML_TYPE_P5_1:
         case GGML_TYPE_T3_4:
         case GGML_TYPE_U9_2:
-            return 4;
+            return 2;
         default:
             return 0;
     }
@@ -144,14 +151,14 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_F32:
             return 6;
-        // this mat-vec takes two rows of src1 a thread and decodes a chunk once: up to 8 rows it is the faster
-        case GGML_TYPE_U27_1:
+        // measured on an M4 and an M1
         case GGML_TYPE_U81_1:
+            return 5;
+        case GGML_TYPE_U27_1:
+        case GGML_TYPE_U9_1:
         case GGML_TYPE_T3_2:
         case GGML_TYPE_T3_1:
         case GGML_TYPE_P5_1:
-            return 9;
-        // measured on an M4
         case GGML_TYPE_T3_4:
         case GGML_TYPE_U9_2:
             return 3;

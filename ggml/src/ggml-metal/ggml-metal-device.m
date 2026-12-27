@@ -1815,6 +1815,12 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                 if (op->src[2]->ne[0] % 4 != 0) {
                     return false;
                 }
+
+                // the kernels have no pad path for the row lists: their length must be a whole number of the
+                // kernels' K/V chunks (the KV cache pads it to a multiple of 256; the op asserts it)
+                if (kv_rows->ne[0] % OP_FLASH_ATTN_EXT_NCPSG != 0 || kv_rows->ne[0] % OP_FLASH_ATTN_EXT_VEC_NCPSG != 0) {
+                    return false;
+                }
             }
             // for new head sizes, add checks here
             if (op->src[0]->ne[0] != 32 &&
