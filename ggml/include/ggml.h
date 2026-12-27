@@ -301,6 +301,10 @@ extern "C" {
     enum ggml_op_hint {
         GGML_HINT_NONE             = 0,
         GGML_HINT_SRC0_IS_HADAMARD = 1,
+        // fork: src0 is one F32 matrix of short rows (up to 32 values). The products of a row may be added up in their order, starting
+        // from zero, one multiply-add each: such a kernel needs no sum over a vector at its end, and an output does not depend on
+        // the other rows and columns. A backend may ignore it, the result is then the same to the rounding
+        GGML_HINT_SRC0_SHORT_ROWS  = 2,
     };
 
     // model file types
@@ -454,6 +458,15 @@ extern "C" {
         GGML_OP_SLEEP,
 
         GGML_OP_SIGMOID_BACK,
+
+        // fork: Inkling 2 (behind all others, so that no op changes its number)
+        GGML_OP_REL_BIAS_MASK,
+        GGML_OP_CLIP_ROWS,
+        GGML_OP_SHORT_CONV,
+        GGML_OP_DEPTH_MIX,
+        GGML_OP_SITU,
+        GGML_OP_RMS_NORM_CAT,
+        GGML_OP_GATED_UPDATE,
 
         GGML_OP_COUNT,
     };
@@ -2637,6 +2650,193 @@ extern "C" {
             struct ggml_tensor  * a,
             int                   group,
             float                 amax_floor);
+
+    // per-head attention mask from a relative-position bias: the bias of each key's distance bin plus the mask
+    //
+    // table: [n_bins, n_head, n_tokens]                 f32, the bias of every distance bin, per head and token
+    // idx:   [n_kv,   n_tokens]                         i32, the distance bin of every key for every token, in [0, n_bins]
+    // mask:  [n_kv,   n_tokens/n_stream, 1, n_stream]   f16 or f32, the attention mask, broadcast over the heads
+    // sinks: [n_head, n_tokens]                         f32, optional (ggml_rel_bias_mask_ext), any strides
+    // res:   [n_kv,   n_tokens/n_stream, n_head, n_stream] of type (f16 or f32)
+    //
+    // with t = s*(n_tokens/n_stream) + j and b = idx[k, t]:
+    //   bias = b < n_bins ? table[b, h, t] : 0.0f       (b == n_bins: the implicit zero bin of an unpadded table)
+    //   v    = sinks ? bias - sinks[h, t] : bias        (one f32 subtraction, rounded)
+    //   res[k, j, h, s] = (type) (v + (f32) mask[k, j, 0, s])   (one f32 add, then one rounding to type)
+    // the same values as the chain
+    //   kq_b  = the bias of ggml_sub(table_padded, ggml_reshape_3d(sinks, 1, n_head, n_tokens)), gathered by
+    //           ggml_get_rows and permuted to the layout of res (table_padded: the table with a zero bin appended)
+    //   res   = ggml_cast(ggml_add(kq_b, ggml_cast(mask, F32)), type)
+    // bit for bit: the subtraction comes before the gather there too, the zero bin of the padded table is +0 or -0, and
+    // (+-0 - x) == -x, (+-0 - +-0) + mask round to the same value (the mask cells are finite or -inf)
+    //
+    // a backend whose kernel has no sinks input must refuse the op with src[3] != NULL (supports_op)
+    //
+    GGML_API struct ggml_tensor * ggml_rel_bias_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * table,
+            struct ggml_tensor  * idx,
+            struct ggml_tensor  * mask,
+            enum   ggml_type      type);
+
+    // as ggml_rel_bias_mask, with the sink logits subtracted inside (src[3]); sinks may be NULL
+    GGML_API struct ggml_tensor * ggml_rel_bias_mask_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * table,
+            struct ggml_tensor  * idx,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * sinks,
+            enum   ggml_type      type);
+
+    // scale every row down to an L2 norm of at most threshold (Inkling's clip of Q, K and the relative-position query R)
+    //
+    // a:     [m, n1, n2, n3] f32, rows of m contiguous values (nb[0] == 4), any row strides
+    // scale: f32 or NULL, broadcast to a like ggml_mul's src1 (ggml_can_repeat(scale, a)), contiguous rows
+    // post:  f32 or NULL, broadcast to a like ggml_mul's src1 (Inkling: tau, [1, 1, n_tokens])
+    // res:   [m, n1, n2, n3] f32, contiguous
+    //
+    // per row x (values written fl() are rounded to f32 once, exactly where the chain it replaces stores a tensor):
+    //   y_i = scale ? fl(x_i * scale_i) : x_i                    ggml_mul(x, scale)
+    //   s   = fl( sum_i fl(y_i * y_i) )                          ggml_sqr, then ggml_sum_rows
+    //   n   = sqrt(s)                                            ggml_sqrt
+    //   d   = fl(n * 1 + eps)                                    ggml_scale_bias(n, 1, eps)
+    //   f   = clamp(fl(threshold / d), 0, 1)                     ggml_div(ggml_fill(n, threshold), d), ggml_clamp
+    //   o_i = fl(y_i * f)                                        ggml_mul(y, f)
+    //   r_i = post ? fl(o_i * post_i) : o_i                      ggml_mul(o, post)
+    // the order of the sum is the backend's sum_rows order: the CPU sums in double, sequentially, then rounds once
+    // (ggml_vec_sum_f32); a backend kernel is bit for bit with that backend's chain only if it sums as its own
+    // sum_rows kernel does. Inkling: threshold = f_qk_clip or f_relative_clip, eps = 1e-6
+    GGML_API struct ggml_tensor * ggml_clip_rows(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * scale,
+            struct ggml_tensor  * post,
+            float                 threshold,
+            float                 eps);
+
+    // Inkling's short causal convolution: one op for the join of the input to its past (ggml_concat), ggml_ssm_conv,
+    // the optional input-dependent taps, the residual add of the input, the scale, an optional second residual, and the
+    // new conv state (the way ggml_ssm_scan returns y and its state)
+    //
+    // past:     [n_conv - 1, C, n_seqs] f32, the conv state (a view of the cache: nb[0] == 4, any nb[1], nb[2])
+    // x:        [C, n_tokens] f32, the input, n_tokens = n_t*n_seqs (n_t tokens per sequence, as ggml_ssm_conv),
+    //           rows of channels with any row stride (nb[0] == 4)
+    // w:        [n_conv, C] f32, contiguous
+    // taps:     [n_conv*H, n_tokens] f32 or NULL (nb[0] == 4): per token and head h the n_conv taps, tap[l, h] at
+    //           element h*n_conv + l (Inkling: the conv_proj matmul of the full-attention K and V input, H = 8)
+    // residual: [C, n_tokens] f32 or NULL (nb[0] == 4)
+    // result:   [C, n_tokens + (n_conv - 1)*n_seqs] f32, contiguous:
+    //           columns [0, n_tokens): y, the output per token;
+    //           the rest: the new state, [n_conv - 1, C, n_seqs] contiguous (time fastest), the last n_conv - 1 columns
+    //           of xx below for each channel and sequence
+    //
+    // xx = [past, x^T] along time (ggml_concat(past, transpose(x), 0)): xx[i, c, s] = past[i, c, s] for i < n_conv - 1,
+    // x[c, s*n_t + i - (n_conv - 1)] after. For channel c, token t = s*n_t + j and head h = c/(C/H):
+    //   y  = sum_{k=0..n_conv-1} xx[k + j, c, s]*w[k, c]      the ggml_ssm_conv sum: the backend's own accumulation
+    //                                                          (CPU: one multiply-add a tap from 0, k in order, fused
+    //                                                          where the build has the instruction)
+    //   y  = fl(y + fl(xx[n_conv - 1 - l + j, c, s]*tap[l, h]))  taps only, l = 0 .. n_conv-1 in order: ggml_mul then
+    //                                                          ggml_add, two roundings (never one fused multiply-add)
+    //   v  = fl(fl(x[c, t] + y)*scale)                         ggml_add(x, y), ggml_scale
+    //   y  = residual ? fl(residual[c, t] + v) : v             ggml_add(residual, v)
+    // Inkling: n_conv = 4, scale = 1/sqrt((taps ? 2 : 1)*n_conv + 1); every step bit for bit with the ggml chain.
+    GGML_API struct ggml_tensor * ggml_short_conv(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * past,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * taps,
+            struct ggml_tensor  * residual,
+            float                 scale);
+
+    // Inkling's depth mix (attention over the depth): k states, rms-normalized per token, scored against Q learned queries,
+    // a softmax over the k states and the weighted sum: one op for ggml_concat x (k - 1), ggml_rms_norm, ggml_repeat,
+    // ggml_mul_mat (the scores), ggml_soft_max_ext, ggml_cont(ggml_transpose) and ggml_mul_mat (the sum)
+    //
+    // states:  k tensors [d, n_tokens] f32 (nb[0] == 4, any row stride), in the order the chain concatenates them,
+    //          [b_last, ..., b_first, cur]; 1 <= k <= GGML_MAX_SRC - 1. The op holds query in src[0], states in src[1..k]
+    // query:   [d, Q] f32, contiguous
+    // result:  [d, Q, n_tokens] f32, contiguous (the layout of the chain's last ggml_mul_mat)
+    //
+    // per token t:
+    //   s_j       = rms_norm(states[j][:, t], eps)      ggml_rms_norm: sum = sum_i (double) fl(x_i*x_i) in i order,
+    //                                                   mean = (float) (sum/d), r = 1.0f/sqrtf(mean + eps), s = fl(x*r)
+    //   z[j, q]   = dot(s_j, query[:, q])               a dot product of length d, the order of the backend's mul_mat for
+    //                                                   [d, k] x [d, Q] (CPU: ggml_vec_dot_f32, whatever Q is)
+    //   p[:, q]   = softmax_j(fl(z[:, q]*scale))         ggml_soft_max_ext(z, NULL, scale, 0): the max, expf(x - max), the
+    //                                                   sum in double, then each value times (float) (1/sum)
+    //   out[:, q, t] = sum_j s_j*p[j, q]                a dot product of length k, the order of the backend's mul_mat for
+    //                                                   [k, d] x [k, Q] (CPU: one multiply-add a state from 0, j in order,
+    //                                                   fused where the build has the instruction)
+    // Inkling: eps = 1e-6, scale = 1/sqrt(d), d = 2304, k = 1 .. 5, Q = 1, 3 or 4.
+    // No backend has the chain's bits in general, which sums the two dot products in the order of its matmul for the shape:
+    // within a tolerance. On the CPU a token has the same bits alone and in a batch.
+    GGML_API struct ggml_tensor * ggml_depth_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor ** states,
+            int                   n_states,
+            struct ggml_tensor  * query,
+            float                 eps,
+            float                 scale);
+
+    // Inkling's SITU activation of the routed experts, with the sign flip that starts the down rotation: one op for
+    // ggml_scale, ggml_tanh, ggml_scale, ggml_sigmoid, ggml_mul (the gate), ggml_scale, ggml_tanh, ggml_scale (the up),
+    // ggml_mul, and build_rot's ggml_mul by the signs
+    //
+    // gate_up: [2*n_ff, n_used, n_tokens] f32 (nb[0] == 4, any row strides): the gate in [0, n_ff), the up in
+    //          [n_ff, 2*n_ff) of each row (the merged gate_up expert matmul)
+    // signs:   [n_ff] f32 or NULL, contiguous
+    // result:  [n_ff, n_used, n_tokens] f32, contiguous
+    // op_params: beta, 1/beta, lb, 1/lb (f32; the reciprocals rounded on the host, as the chain's ggml_scale takes them)
+    //
+    // per element, g the gate, u the up, every fl() one rounding:
+    //   a   = fl(fl(tanh(fl(g*fl(1/beta)))*beta)*sigmoid(g))    ggml_scale, ggml_tanh, ggml_scale, ggml_sigmoid, ggml_mul;
+    //                                                           sigmoid(g) = fl(1/fl(1 + exp(-g)))
+    //   b   = lb > 0 ? fl(tanh(fl(u*fl(1/lb)))*lb) : u          ggml_scale, ggml_tanh, ggml_scale (lb <= 0: none)
+    //   y   = fl(a*b)                                           ggml_mul
+    //   res = signs ? fl(y*signs[i0]) : y                       build_rot's ggml_mul
+    // tanh and the sigmoid are the backend's own (CPU: the vector functions of its unary ops, within 3 and 4 ulp of the exact
+    // values); no step feeds a multiply into an add, so there is no contraction to avoid. Inkling: beta = 4, lb = 25,
+    // n_ff = 1152, n_used = 8.
+    GGML_API struct ggml_tensor * ggml_situ(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * gate_up,
+            float                 beta,
+            float                 lb,
+            struct ggml_tensor  * signs);
+
+    // the rms norms of two row sets, joined along the rows: ggml_concat(ggml_rms_norm(a, eps), ggml_rms_norm(b, eps), 0)
+    // as one op (Inkling's loop control input)
+    //
+    // a:      [da, n_rows] f32 (nb[0] == 4, any row stride: views of a wider tensor are read in place)
+    // b:      [db, n_rows] f32 (nb[0] == 4, any row stride)
+    // result: [da + db, n_rows] f32, contiguous
+    //
+    // each row r of x (a, then b), as ggml_rms_norm computes it on the backend: CPU sum = sum_i (double) fl(x_i*x_i) in
+    // i order, mean = (float) (sum/n), s = 1.0f/sqrtf(mean + eps), y_i = fl(x_i*s); a backend kernel is bit for bit
+    // with that backend's chain when it reduces as its own rms_norm kernel does. Inkling: da = db = 2304, eps = 1e-6
+    GGML_API struct ggml_tensor * ggml_rms_norm_cat(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * b,
+            float                 eps);
+
+    // Inkling's gated update of a looped layer input c by a message m: c - tanh(f)*c + tanh(g)*m
+    //
+    // c, m:   [d, n_rows] f32 (nb[0] == 4, any row stride)
+    // f, g:   [d, n_rows] f32 (nb[0] == 4, any row stride), the forget and gain logits
+    // result: [d, n_rows] f32, contiguous
+    //
+    // per element, every fl() one rounding (the chain ggml_tanh x 2, ggml_mul, ggml_sub, ggml_mul, ggml_add):
+    //   res = fl( fl(c - fl(tanh(f)*c)) + fl(tanh(g)*m) )
+    // never as a fused multiply-add: fma(-tanh(f), c, c) or fma(tanh(g), m, .) would round differently. tanh is the
+    // backend's own (CPU: the vector function of its unary op, within 3 ulp of the exact value)
+    GGML_API struct ggml_tensor * ggml_gated_update(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * c,
+            struct ggml_tensor  * m,
+            struct ggml_tensor  * f,
+            struct ggml_tensor  * g);
 
     // custom operators
 

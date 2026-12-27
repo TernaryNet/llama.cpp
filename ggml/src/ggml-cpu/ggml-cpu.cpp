@@ -561,6 +561,11 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_GET_REL_POS:
             // the result is F16, the values are copied without conversion
             return src0->type == GGML_TYPE_F16;
+        case GGML_OP_REL_BIAS_MASK:
+            return src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_I32 &&
+                   (op->src[2]->type == GGML_TYPE_F32 || op->src[2]->type == GGML_TYPE_F16) &&
+                   (!op->src[3] || op->src[3]->type == GGML_TYPE_F32) &&
+                   (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
         case GGML_OP_RWKV_WKV6:
         case GGML_OP_GATED_LINEAR_ATTN:
         case GGML_OP_RWKV_WKV7:
@@ -570,6 +575,12 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
         case GGML_OP_CROSS_ENTROPY_LOSS_BACK:
         case GGML_OP_OPT_STEP_ADAMW:
         case GGML_OP_OPT_STEP_SGD:
+        case GGML_OP_CLIP_ROWS:
+        case GGML_OP_SHORT_CONV:
+        case GGML_OP_DEPTH_MIX:
+        case GGML_OP_SITU:
+        case GGML_OP_RMS_NORM_CAT:
+        case GGML_OP_GATED_UPDATE:
             // the kernels read every input as F32
             for (int i = 0; i < GGML_MAX_SRC && op->src[i]; ++i) {
                 if (op->src[i]->type != GGML_TYPE_F32) {
