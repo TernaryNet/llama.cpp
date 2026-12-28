@@ -1068,6 +1068,27 @@ static bool ggml_metal_fusion_match_raw_pattern(
     return true;
 }
 
+// fork: the ops of the patterns below follow each other in graphs that are not these fusions, too. The reorder moves such nodes apart, and
+// a dep that ends at a node ahead of the kept tensor would have it allocated before its sources. The nodes of a fusion stay together.
+static bool ggml_metal_fusion_match_raw_fusion(
+        const ggml_cgraph * gf, int node_idx, const ggml_metal_fusion & fusion) {
+    if (fusion.id != GGML_METAL_FUSION_FWHT_SIGNS && fusion.id != GGML_METAL_FUSION_HC_POST_GATE) {
+        return true;
+    }
+
+    const ggml_tensor * nodes[GGML_METAL_FUSION_MAX];
+    int                 idxs [GGML_METAL_FUSION_MAX];
+    int                 n = 0;
+    for (int i = 0; i < (int) fusion.ops_all.size(); ++i) {
+        if (!ggml_op_is_empty(fusion.ops_all[i])) {
+            nodes[n]  = gf->nodes[node_idx + i];
+            idxs[n++] = node_idx + i;
+        }
+    }
+
+    return fusion.check(&fusion, nodes, gf, idxs, 0, GGML_METAL_FUSION_STRUCTURAL);
+}
+
 static void ggml_metal_fusion_add_pattern_alloc_deps(
         void * user_data,
         void (*add_alloc_dep)(void *, ggml_tensor *, ggml_tensor *),
@@ -1102,7 +1123,7 @@ void ggml_metal_fusion_add_alloc_deps(
             if ((int) fusion.ops_all.size() <= best_raw) {
                 continue;
             }
-            if (ggml_metal_fusion_match_raw_pattern(gf, i, fusion.ops_all)) {
+            if (ggml_metal_fusion_match_raw_pattern(gf, i, fusion.ops_all) && ggml_metal_fusion_match_raw_fusion(gf, i, fusion)) {
                 best = &fusion;
                 best_raw = (int) fusion.ops_all.size();
             }
