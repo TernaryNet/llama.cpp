@@ -3383,6 +3383,11 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
+    if (node->op == GGML_OP_GATED_DELTA_NET) {
+        // fork: the new states go straight into the memory cells
+        return ggml_compute_forward_gated_delta_net_into_cells(params, cgraph, node_n);
+    }
+
     if (node->op == GGML_OP_CONCAT || node->op == GGML_OP_SSM_CONV) {
         // fork: CONCAT, SSM_CONV and SILU of a recurrent layer in one step
         return ggml_compute_forward_conv_step(params, cgraph, node_n);
