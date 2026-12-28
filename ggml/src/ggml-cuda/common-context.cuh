@@ -98,6 +98,10 @@ struct ggml_cuda_pool {
     virtual void free(void * ptr, size_t size) = 0;
 };
 
+// fork: memory that a kernel reads or writes and that no node of the graph names, for the kernels of a captured CUDA graph that are
+// ordered by their memory (GGML_CUDA_GRAPH_DEPS, ggml-cuda.cu)
+void ggml_cuda_dep_note_scratch(const void * ptr, size_t size);
+
 template<typename T>
 struct ggml_cuda_pool_alloc {
     ggml_cuda_pool * pool = nullptr;
@@ -124,6 +128,7 @@ struct ggml_cuda_pool_alloc {
         GGML_ASSERT(pool != nullptr);
         GGML_ASSERT(ptr == nullptr);
         ptr = (T *) pool->alloc(size * sizeof(T), &this->actual_size);
+        ggml_cuda_dep_note_scratch(ptr, this->actual_size);
         return ptr;
     }
 
@@ -248,6 +253,7 @@ struct ggml_cuda_q8_1_cache {
                     continue;
                 }
                 s.used = ++clock;
+                ggml_cuda_dep_note_scratch(s.q8, s.capacity);
                 return s.q8;
             }
         }
@@ -305,6 +311,7 @@ struct ggml_cuda_q8_1_cache {
         best->produced = produced;
         best->node     = node;
         best->used     = ++clock;
+        ggml_cuda_dep_note_scratch(best->q8, best->capacity);
         return best->q8;
     }
 
@@ -491,15 +498,21 @@ struct ggml_backend_cuda_context {
             CUBLAS_CHECK(cublasSetWorkspace(cublas_handles[device][curr_stream_no], cublas_workspaces[device][curr_stream_no], cublas_workspace_sizes[device]));
 #endif
         }
+        ggml_cuda_dep_note_scratch(cublas_workspaces[device][curr_stream_no] ? cublas_workspaces[device][curr_stream_no] :
+                (const void *) &cublas_handles[device][curr_stream_no], cublas_workspaces[device][curr_stream_no] ? cublas_workspace_sizes[device] : 1);
         return cublas_handles[device][curr_stream_no];
     }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
+    // fork: the kernels are ordered by their memory: what reads memory later than its node says stays off
+    bool deps_active = false;
+
     cublasLtHandle_t cublaslt_handle() {
         if (cublaslt_handles[device] == nullptr) {
             ggml_cuda_set_device(device);
             CUBLAS_CHECK(cublasLtCreate(&cublaslt_handles[device]));
         }
+        ggml_cuda_dep_note_scratch(&cublaslt_handles[device], 1);
         return cublaslt_handles[device];
     }
 #endif

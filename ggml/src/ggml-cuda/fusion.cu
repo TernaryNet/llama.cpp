@@ -3359,6 +3359,9 @@ static int ggml_cuda_try_fuse_concat_gather0(ggml_backend_cuda_context * cuda_ct
 
 // the nodes of a planned conv replay: its first node plans it
 static int ggml_cuda_try_fuse_conv_replay(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (cuda_ctx->deps_active) {
+        return 0;
+    }
     ggml_cuda_conv_replay_plan & p = cuda_ctx->conv_replay;
     switch (cgraph->nodes[i]->op) {
         case GGML_OP_GET_ROWS:
@@ -3514,7 +3517,7 @@ static bool ggml_cuda_match_reduction_tail(const ggml_cgraph * cgraph, int i, co
 // Leaves the sum to the kernel of the tail if that kernel can run: then nothing is launched at the nodes of the sum.
 static bool ggml_cuda_try_defer_reduction(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i,
         const ggml_cuda_moe_weighted_reduction_match & match) {
-    if (!cuda_ctx->stream_in_order() || cuda_ctx->deferred_reduction.tail_idx >= 0) {
+    if (!cuda_ctx->stream_in_order() || cuda_ctx->deps_active || cuda_ctx->deferred_reduction.tail_idx >= 0) {
         return false;
     }
 

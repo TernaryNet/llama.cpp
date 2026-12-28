@@ -2711,6 +2711,394 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
     }
 }
 
+#endif // USE_CUDA_GRAPH
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Kernels of a captured CUDA graph ordered by their memory dependencies (GGML_CUDA_GRAPH_DEPS; =0: the linear chain).
+//
+// Stream capture records every node of a chunk in one chain. Here each launch group (a ggml node, or the nodes one
+// fusion consumes) depends only on the earlier groups of its chunk that it conflicts with in memory: it reads what
+// they write (RAW), or writes what they read (WAR) or write (WAW). A group's memory: the byte extents of its nodes'
+// sources and destinations, and the scratch it takes while it is launched (pool buffers, which later groups get again
+// at the same addresses, and the cuBLAS workspace), counted as read and written. Before a group is launched, the
+// stream's capture dependencies are set to the last captured nodes of the groups that its first node conflicts with
+// (cudaStreamUpdateCaptureDependencies); conflicts known only after the launch (the other nodes of a fusion, the
+// scratch) become full edges into the group's first captured node (cudaGraphAddDependencies). A conflict already
+// ordered through another dependency adds no edge. Every kernel reads and writes exactly what it did in the chain,
+// after the same writers, so the results are the same bit for bit; the groups that do not conflict run at the same time.
+// PDL: a programmatic edge into a group's first node is kept when it is the node's only dependency (then, as in the
+// chain, the kernel's grid-dependency wait covers everything before it); with several dependencies every programmatic
+// edge is made a full edge. Keeping programmatic edges from several nodes (GGML_CUDA_GRAPH_DEPS_PDL=2) gave a Jetson Thor
+// different logits from run to run in a graph with more branches (LLAMA_RMS_NORM_CAT_DISABLE=1, tf 1 512: 418-598 of
+// 600 rows); with this rule they are bit for bit every run.
+// ---------------------------------------------------------------------------------------------------------------------
+#if defined(USE_CUDA_GRAPH) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 12030
+#define GGML_CUDA_GRAPH_DEPS_AVAILABLE
+#endif
+
+#ifdef GGML_CUDA_GRAPH_DEPS_AVAILABLE
+struct ggml_cuda_dep_range {
+    uintptr_t p0; // [p0, p1)
+    uintptr_t p1;
+};
+
+struct ggml_cuda_dep_group {
+    std::vector<ggml_cuda_dep_range> rd;
+    std::vector<ggml_cuda_dep_range> wr;
+    std::vector<cudaGraphNode_t>     tails; // what a dependent group waits for: the group's last captured node
+    std::vector<uint64_t>            anc;   // bit h: group h is ordered before this one (transitively)
+    bool                             serial      = false; // GGML_CUDA_GRAPH_DEPS_SERIAL
+    int                              depth       = 0; // longest chain of groups ending here
+    int                              depth_nodes = 0; // ... in captured nodes
+};
+
+struct ggml_cuda_dep_tracker {
+    bool                             active = false;
+    cudaStream_t                     stream = nullptr;
+    std::vector<ggml_cuda_dep_group> groups;
+    std::vector<ggml_cuda_dep_range> scratch;
+    std::vector<uint64_t>            covered; // the groups the current one is ordered after so far
+    std::vector<int>                 deps;    // its direct dependencies
+    std::vector<cudaGraphNode_t>     pre_tails;
+    size_t                           n_nodes_before = 0;
+    bool                             collecting     = false;
+    int                              cur_i0         = 0; // the current group's first node
+    cudaGraphNode_t                  last_node      = nullptr; // the last node captured (of the group before)
+    int64_t                          n_pdl_cut      = 0;
+    // per chunk and per capture, for GGML_CUDA_GRAPH_DEPS_LOG
+    int64_t n_chunk = 0, n_groups = 0, n_nodes = 0, n_edges = 0, n_late = 0, len_groups = 0, len_nodes = 0;
+};
+
+static thread_local ggml_cuda_dep_tracker ggml_cuda_deps;
+#endif // GGML_CUDA_GRAPH_DEPS_AVAILABLE
+
+void ggml_cuda_dep_note_scratch(const void * ptr, size_t size) {
+#ifdef GGML_CUDA_GRAPH_DEPS_AVAILABLE
+    ggml_cuda_dep_tracker & t = ggml_cuda_deps;
+    if (t.collecting && ptr != nullptr && size > 0) {
+        t.scratch.push_back({ (uintptr_t) ptr, (uintptr_t) ptr + size });
+    }
+#else
+    GGML_UNUSED(ptr);
+    GGML_UNUSED(size);
+#endif // GGML_CUDA_GRAPH_DEPS_AVAILABLE
+}
+
+#ifdef GGML_CUDA_GRAPH_DEPS_AVAILABLE
+static bool ggml_cuda_graph_deps_enabled() {
+    static const bool enabled = [] {
+        const bool on = ggml_cuda_env_int("GGML_CUDA_GRAPH_DEPS", 1) != 0;
+        GGML_LOG_INFO("ggml_cuda: kernels of a captured CUDA graph ordered by their memory dependencies %s\n",
+                on ? "enabled" : "disabled (GGML_CUDA_GRAPH_DEPS=0)");
+        return on;
+    }();
+    return enabled;
+}
+
+static int ggml_cuda_graph_deps_pdl() {
+    static const int mode = ggml_cuda_env_int("GGML_CUDA_GRAPH_DEPS_PDL", 3);
+    return mode;
+}
+
+// GGML_CUDA_GRAPH_DEPS_LOG=1: a line per captured chunk; 2: also a line per launch group
+static int ggml_cuda_graph_deps_log() {
+    static const int level = ggml_cuda_env_int("GGML_CUDA_GRAPH_DEPS_LOG", 0);
+    return level;
+}
+
+// CUDA 13 dropped the _v2 / _v3 suffixes of the edge-data variants (12.3+)
+#if CUDART_VERSION >= 13000
+#define GGML_CUDA_DEP_CAPTURE_INFO(s, st, g, d, e, n) cudaStreamGetCaptureInfo(s, st, nullptr, g, d, e, n)
+#define GGML_CUDA_DEP_SET_CAPTURE(s, d, n)            cudaStreamUpdateCaptureDependencies(s, d, nullptr, n, cudaStreamSetCaptureDependencies)
+#define GGML_CUDA_DEP_ADD_EDGES(g, from, to, n)       cudaGraphAddDependencies(g, from, to, nullptr, n)
+#define GGML_CUDA_DEP_NODE_DEPS(node, d, e, n)        cudaGraphNodeGetDependencies(node, d, e, n)
+#define GGML_CUDA_DEP_REMOVE_EDGES(g, from, to, e, n)  cudaGraphRemoveDependencies(g, from, to, e, n)
+#else
+#define GGML_CUDA_DEP_CAPTURE_INFO(s, st, g, d, e, n) cudaStreamGetCaptureInfo_v3(s, st, nullptr, g, d, e, n)
+#define GGML_CUDA_DEP_SET_CAPTURE(s, d, n)            cudaStreamUpdateCaptureDependencies_v2(s, d, nullptr, n, cudaStreamSetCaptureDependencies)
+#define GGML_CUDA_DEP_ADD_EDGES(g, from, to, n)       cudaGraphAddDependencies_v2(g, from, to, nullptr, n)
+#define GGML_CUDA_DEP_NODE_DEPS(node, d, e, n)        cudaGraphNodeGetDependencies_v2(node, d, e, n)
+#define GGML_CUDA_DEP_REMOVE_EDGES(g, from, to, e, n)  cudaGraphRemoveDependencies_v2(g, from, to, e, n)
+#endif // CUDART_VERSION >= 13000
+
+static void ggml_cuda_dep_add_tensor(std::vector<ggml_cuda_dep_range> & v, const ggml_tensor * t) {
+    if (t == nullptr || t->data == nullptr) {
+        return;
+    }
+    const size_t n = ggml_nbytes(t);
+    if (n > 0) {
+        v.push_back({ (uintptr_t) t->data, (uintptr_t) t->data + n });
+    }
+}
+
+// the ranges of the computing nodes [i0, i1] (views and no-ops launch nothing and touch nothing)
+static void ggml_cuda_dep_node_ranges(const ggml_cgraph * cgraph, int i0, int i1,
+        std::vector<ggml_cuda_dep_range> & rd, std::vector<ggml_cuda_dep_range> & wr) {
+    for (int k = i0; k <= i1; ++k) {
+        const ggml_tensor * n = cgraph->nodes[k];
+        if (ggml_cuda_is_view_or_noop(n) || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            ggml_cuda_dep_add_tensor(rd, n->src[s]);
+        }
+        ggml_cuda_dep_add_tensor(wr, n);
+    }
+}
+
+static bool ggml_cuda_dep_overlap(const std::vector<ggml_cuda_dep_range> & a, const std::vector<ggml_cuda_dep_range> & b) {
+    for (const ggml_cuda_dep_range & x : a) {
+        for (const ggml_cuda_dep_range & y : b) {
+            if (x.p0 < y.p1 && y.p0 < x.p1) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// debugging (GGML_CUDA_GRAPH_DEPS_SERIAL=OP1,OP2,...): a group whose first node has one of these ops depends on every
+// earlier group of its chunk, and every later group depends on it; "ALL" serialises every group (the chain as before)
+static bool ggml_cuda_dep_serial_op(const ggml_tensor * node) {
+    static const std::string list = [] {
+        const char * e = getenv("GGML_CUDA_GRAPH_DEPS_SERIAL");
+        return e ? "," + std::string(e) + "," : std::string();
+    }();
+    if (list.empty() || node == nullptr) {
+        return false;
+    }
+    return list == ",ALL," || list.find("," + std::string(ggml_op_name(node->op)) + ",") != std::string::npos;
+}
+
+// the earlier groups of the chunk that a group with ranges (rd, wr) conflicts with and that t.covered does not order
+// already, newest first; each one goes to `found` and its ancestors into t.covered (so the edges are a transitive
+// reduction of the conflicts)
+static void ggml_cuda_dep_scan(ggml_cuda_dep_tracker & t, int g, const std::vector<ggml_cuda_dep_range> & rd,
+        const std::vector<ggml_cuda_dep_range> & wr, std::vector<int> & found, const bool serial = false) {
+    for (int h = g - 1; h >= 0; --h) {
+        if ((t.covered[h >> 6] >> (h & 63)) & 1) {
+            continue;
+        }
+        const ggml_cuda_dep_group & e = t.groups[h];
+        if (!serial && !e.serial &&
+                !ggml_cuda_dep_overlap(e.wr, rd) && !ggml_cuda_dep_overlap(e.wr, wr) && !ggml_cuda_dep_overlap(e.rd, wr)) {
+            continue;
+        }
+        found.push_back(h);
+        for (size_t w = 0; w < e.anc.size(); ++w) {
+            t.covered[w] |= e.anc[w];
+        }
+        t.covered[h >> 6] |= 1ull << (h & 63);
+    }
+}
+
+static size_t ggml_cuda_dep_graph_size(cudaGraph_t graph) {
+    size_t n = 0;
+    CUDA_CHECK(cudaGraphGetNodes(graph, nullptr, &n));
+    return n;
+}
+
+static void ggml_cuda_dep_begin_chunk(ggml_backend_cuda_context * cuda_ctx) {
+    ggml_cuda_dep_tracker & t = ggml_cuda_deps;
+    t.active = cuda_ctx->deps_active && cuda_ctx->stream_context().concurrent_events.empty();
+    t.stream = cuda_ctx->stream();
+    t.groups.clear();
+    t.last_node = nullptr;
+    t.n_groups = t.n_nodes = t.n_edges = t.n_late = t.len_groups = t.len_nodes = t.n_pdl_cut = 0;
+}
+
+static void ggml_cuda_dep_end_chunk() {
+    ggml_cuda_dep_tracker & t = ggml_cuda_deps;
+    if (t.active && ggml_cuda_graph_deps_log()) {
+        GGML_LOG_INFO("ggml_cuda: graph deps chunk %" PRId64 ": %" PRId64 " groups, %" PRId64 " captured nodes, %" PRId64
+                " edges between groups (%" PRId64 " added after the launch), longest chain %" PRId64 " groups / %" PRId64
+                " nodes, %" PRId64 " programmatic edges made full\n", t.n_chunk, t.n_groups, t.n_nodes, t.n_edges, t.n_late,
+                t.len_groups, t.len_nodes, t.n_pdl_cut);
+    }
+    t.n_chunk++;
+    t.active = false;
+}
+
+// before node i is launched: its dependencies from its own ranges, set as the capture dependencies
+static void ggml_cuda_dep_begin_group(const ggml_cgraph * cgraph, int i) {
+    ggml_cuda_dep_tracker & t = ggml_cuda_deps;
+    t.cur_i0 = i;
+    const int g = (int) t.groups.size();
+    t.groups.emplace_back();
+    ggml_cuda_dep_group & cur = t.groups.back();
+    ggml_cuda_dep_node_ranges(cgraph, i, i, cur.rd, cur.wr);
+    cur.serial = ggml_cuda_dep_serial_op(cgraph->nodes[i]);
+
+    t.covered.assign((g + 64) / 64, 0);
+    t.deps.clear();
+    ggml_cuda_dep_scan(t, g, cur.rd, cur.wr, t.deps, cur.serial);
+
+    t.pre_tails.clear();
+    for (int h : t.deps) {
+        for (cudaGraphNode_t n : t.groups[h].tails) {
+            if (std::find(t.pre_tails.begin(), t.pre_tails.end(), n) == t.pre_tails.end()) {
+                t.pre_tails.push_back(n);
+            }
+        }
+    }
+
+    cudaStreamCaptureStatus status;
+    cudaGraph_t graph = nullptr;
+    const cudaGraphNode_t * deps_out = nullptr;
+    const cudaGraphEdgeData * edges_out = nullptr;
+    size_t n_deps_out = 0;
+    CUDA_CHECK(GGML_CUDA_DEP_CAPTURE_INFO(t.stream, &status, &graph, &deps_out, &edges_out, &n_deps_out));
+    GGML_ASSERT(status == cudaStreamCaptureStatusActive);
+    t.n_nodes_before = ggml_cuda_dep_graph_size(graph);
+    CUDA_CHECK(GGML_CUDA_DEP_SET_CAPTURE(t.stream, t.pre_tails.data(), t.pre_tails.size()));
+
+    t.scratch.clear();
+    t.collecting = true;
+}
+
+// after nodes [i0, i1] were launched (i1 > i0: a fusion); i0 is the group's first node (a fusion that split its
+// launch into two groups started the second one later, ggml_cuda_dep_split_group)
+static void ggml_cuda_dep_end_group(const ggml_cgraph * cgraph, int i0, int i1) {
+    ggml_cuda_dep_tracker & t = ggml_cuda_deps;
+    t.collecting = false;
+    i0 = t.cur_i0;
+    const int g = (int) t.groups.size() - 1;
+    ggml_cuda_dep_group & cur = t.groups.back();
+
+    if (i1 > i0) {
+        cur.rd.clear();
+        cur.wr.clear();
+        ggml_cuda_dep_node_ranges(cgraph, i0, i1, cur.rd, cur.wr);
+    }
+    cur.rd.insert(cur.rd.end(), t.scratch.begin(), t.scratch.end());
+    cur.wr.insert(cur.wr.end(), t.scratch.begin(), t.scratch.end());
+
+    std::vector<int> late;
+    if (i1 > i0 || !t.scratch.empty()) {
+        ggml_cuda_dep_scan(t, g, cur.rd, cur.wr, late);
+    }
+
+    cudaStreamCaptureStatus status;
+    cudaGraph_t graph = nullptr;
+    const cudaGraphNode_t * deps_out = nullptr;
+    const cudaGraphEdgeData * edges_out = nullptr;
+    size_t n_deps_out = 0;
+    CUDA_CHECK(GGML_CUDA_DEP_CAPTURE_INFO(t.stream, &status, &graph, &deps_out, &edges_out, &n_deps_out));
+    GGML_ASSERT(status == cudaStreamCaptureStatusActive);
+    const size_t n_new = ggml_cuda_dep_graph_size(graph) - t.n_nodes_before;
+
+    std::vector<cudaGraphNode_t> late_tails;
+    for (int h : late) {
+        for (cudaGraphNode_t n : t.groups[h].tails) {
+            if (std::find(late_tails.begin(), late_tails.end(), n) == late_tails.end() &&
+                std::find(t.pre_tails.begin(), t.pre_tails.end(), n) == t.pre_tails.end()) {
+                late_tails.push_back(n);
+            }
+        }
+    }
+
+    if (n_new > 0) {
+        if (n_deps_out != 1) {
+            GGML_ABORT("GGML_CUDA_GRAPH_DEPS: node %d (%s, %s) left %zu capture dependencies, expected 1 (set GGML_CUDA_GRAPH_DEPS=0)",
+                    i0, cgraph->nodes[i0]->name, ggml_op_name(cgraph->nodes[i0]->op), n_deps_out);
+        }
+        cur.tails.assign(deps_out, deps_out + 1);
+        // the group's first captured node: n_new - 1 steps back along the chain from its last one
+        cudaGraphNode_t first = cur.tails[0];
+        for (size_t k = 1; k < n_new; ++k) {
+            cudaGraphNode_t   prev[2];
+            cudaGraphEdgeData edata[2];
+            size_t            n_prev = 2;
+            CUDA_CHECK(GGML_CUDA_DEP_NODE_DEPS(first, prev, edata, &n_prev));
+            if (n_prev != 1) {
+                GGML_ABORT("GGML_CUDA_GRAPH_DEPS: node %d (%s, %s): a captured node with %zu dependencies inside the group (set GGML_CUDA_GRAPH_DEPS=0)",
+                        i0, cgraph->nodes[i0]->name, ggml_op_name(cgraph->nodes[i0]->op), n_prev);
+            }
+            first = prev[0];
+        }
+        // programmatic (PDL) edges into the first node: kept where it has a single dependency, made full edges where it
+        // has several (GGML_CUDA_GRAPH_DEPS_PDL: 3 that rule, the default; 1 kept only where the chain had it, the one
+        // dependency being the node captured just before; 0 none kept; 2 all kept, which races)
+        const int pdl_mode = ggml_cuda_graph_deps_pdl();
+        if (pdl_mode != 2) {
+            cudaGraphNode_t   prev[64];
+            cudaGraphEdgeData edata[64];
+            size_t            n_prev = 64;
+            CUDA_CHECK(GGML_CUDA_DEP_NODE_DEPS(first, prev, edata, &n_prev));
+            GGML_ASSERT(n_prev <= 64);
+            for (size_t k = 0; k < n_prev; ++k) {
+                if (edata[k].type != cudaGraphDependencyTypeProgrammatic) {
+                    continue;
+                }
+                if ((pdl_mode == 1 && n_prev == 1 && prev[k] == t.last_node) || (pdl_mode == 3 && n_prev == 1)) {
+                    continue;
+                }
+                CUDA_CHECK(GGML_CUDA_DEP_REMOVE_EDGES(graph, &prev[k], &first, &edata[k], 1));
+                CUDA_CHECK(GGML_CUDA_DEP_ADD_EDGES(graph, &prev[k], &first, 1));
+                t.n_pdl_cut++;
+            }
+        }
+        if (!late_tails.empty()) {
+            std::vector<cudaGraphNode_t> to(late_tails.size(), first);
+            CUDA_CHECK(GGML_CUDA_DEP_ADD_EDGES(graph, late_tails.data(), to.data(), late_tails.size()));
+        }
+        t.last_node = cur.tails[0];
+    } else {
+        // nothing captured: a dependent group waits for what this one would have waited for
+        cur.tails = t.pre_tails;
+        cur.tails.insert(cur.tails.end(), late_tails.begin(), late_tails.end());
+    }
+
+    cur.anc = t.covered;
+    int depth = 0, depth_nodes = 0;
+    for (int h : t.deps) {
+        depth       = std::max(depth, t.groups[h].depth);
+        depth_nodes = std::max(depth_nodes, t.groups[h].depth_nodes);
+    }
+    for (int h : late) {
+        depth       = std::max(depth, t.groups[h].depth);
+        depth_nodes = std::max(depth_nodes, t.groups[h].depth_nodes);
+    }
+    cur.depth       = depth + (n_new > 0 ? 1 : 0);
+    cur.depth_nodes = depth_nodes + (int) n_new;
+
+    if (ggml_cuda_graph_deps_log() >= 2) {
+        std::string d;
+        for (int h : t.deps) {
+            d += " " + std::to_string(h);
+        }
+        for (int h : late) {
+            d += " +" + std::to_string(h);
+        }
+        GGML_LOG_INFO("ggml_cuda: graph deps chunk %" PRId64 " group %d: nodes %d-%d %s (%s) -> %s, %zu captured, depth %d / %d, after:%s\n",
+                t.n_chunk, g, i0, i1, ggml_op_name(cgraph->nodes[i0]->op), cgraph->nodes[i0]->name,
+                ggml_op_name(cgraph->nodes[i1]->op), n_new, cur.depth, cur.depth_nodes, d.c_str());
+    }
+
+    t.n_groups++;
+    t.n_nodes   += n_new;
+    t.n_edges   += n_new > 0 ? t.pre_tails.size() + late_tails.size() : 0;
+    t.n_late    += n_new > 0 ? late_tails.size() : 0;
+    t.len_groups = std::max<int64_t>(t.len_groups, cur.depth);
+    t.len_nodes  = std::max<int64_t>(t.len_nodes, cur.depth_nodes);
+}
+
+// The kernels of Inkling 2 only: its graphs are where this was measured and checked. Not with custom ops, which can have work on
+// other streams (internal-ops.cu)
+static bool ggml_cuda_graph_deps_wanted(const ggml_cgraph * cgraph) {
+    bool inkling = false;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const enum ggml_op op = cgraph->nodes[i]->op;
+        if (op == GGML_OP_CUSTOM) {
+            return false;
+        }
+        inkling = inkling || op == GGML_OP_SHORT_CONV || op == GGML_OP_DEPTH_MIX || op == GGML_OP_GATED_UPDATE;
+    }
+    return inkling && ggml_cuda_graph_deps_enabled();
+}
+#endif // GGML_CUDA_GRAPH_DEPS_AVAILABLE
+
+#ifdef USE_CUDA_GRAPH
 // number of ggml nodes per CUDA graph chunk, 0 captures the whole ggml graph as one CUDA graph
 static int ggml_cuda_graph_chunk_size() {
     static const int chunk_size = [] {
@@ -2722,6 +3110,9 @@ static int ggml_cuda_graph_chunk_size() {
 
 // end the capture of chunk `idx`, update or create its executable and launch it
 static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
+#ifdef GGML_CUDA_GRAPH_DEPS_AVAILABLE
+    ggml_cuda_dep_end_chunk();
+#endif // GGML_CUDA_GRAPH_DEPS_AVAILABLE
     cudaGraph_t cuda_graph = nullptr;
     CUDA_CHECK(cudaStreamEndCapture(cuda_ctx->stream(), &cuda_graph));
 
@@ -3011,6 +3402,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         !ggml_cuda_internal_async_open(*cuda_ctx)) {
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+#ifdef GGML_CUDA_GRAPH_DEPS_AVAILABLE
+                    ggml_cuda_dep_begin_chunk(cuda_ctx);
+#endif // GGML_CUDA_GRAPH_DEPS_AVAILABLE
                     chunk_end = i + chunk_size;
                 }
 #endif // USE_CUDA_GRAPH
@@ -3056,6 +3450,21 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
+#ifdef GGML_CUDA_GRAPH_DEPS_AVAILABLE
+                // fork: this group of nodes depends on the earlier ones that it shares memory with
+                const bool track_deps = ggml_cuda_deps.active && !is_concurrent_event_active;
+                if (track_deps) {
+                    ggml_cuda_dep_begin_group(cgraph, i);
+                }
+#endif // GGML_CUDA_GRAPH_DEPS_AVAILABLE
+                const auto deps_end_group = [&]([[maybe_unused]] const int last) {
+#ifdef GGML_CUDA_GRAPH_DEPS_AVAILABLE
+                    if (track_deps) {
+                        ggml_cuda_dep_end_group(cgraph, i, last);
+                    }
+#endif // GGML_CUDA_GRAPH_DEPS_AVAILABLE
+                };
+
                 // the q8_1 cache drops what this node (or fused group of nodes) writes over
                 cuda_ctx->q8_1_cache.node = i;
                 const auto q8_1_cache_wrote = [&](const int last) {
@@ -3090,11 +3499,13 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #endif // USE_CUDA_GRAPH
 
                 if (nodes_to_skip == GGML_CUDA_FUSE_SKIP_NODE) {
+                    GGML_ASSERT(!cuda_ctx->deps_active);
                     // the kernel of a later node does the work of this one
                     continue;
                 }
 
                 if (computed_q8_1) {
+                    deps_end_group(i);
                     q8_1_cache_wrote(i);
                     continue;
                 }
@@ -3105,6 +3516,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 if (nodes_to_skip != 0) {
+                    deps_end_group(i + nodes_to_skip);
                     q8_1_cache_wrote(i + nodes_to_skip);
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
@@ -3137,6 +3549,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                deps_end_group(i);
                 q8_1_cache_wrote(i);
 
                 if (!is_concurrent_event_active) {
@@ -3263,9 +3676,20 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }
 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+#ifdef GGML_CUDA_GRAPH_DEPS_AVAILABLE
+        // fork: also no convert scratch then, whose readers do not name it
+        cuda_ctx->deps_active      = ggml_cuda_graph_deps_wanted(cgraph);
+        cuda_ctx->side_region_open = cuda_ctx->deps_active;
+        ggml_cuda_dep_begin_chunk(cuda_ctx);
+#endif // GGML_CUDA_GRAPH_DEPS_AVAILABLE
     }
 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
+
+    if (cuda_ctx->deps_active) {
+        cuda_ctx->deps_active      = false;
+        cuda_ctx->side_region_open = false;
+    }
 
     // [TAG_CONVERT_SCRATCH]
     cuda_ctx->convert_scratch_clear();
@@ -3330,7 +3754,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
 #endif
 
 #ifdef USE_CUDA_GRAPH
-    if (use_cuda_graph && ggml_cuda_side_stream_enabled()) {
+    if (use_cuda_graph && ggml_cuda_side_stream_enabled()
+#ifdef GGML_CUDA_GRAPH_DEPS_AVAILABLE
+            && !ggml_cuda_graph_deps_wanted(cgraph)
+#endif // GGML_CUDA_GRAPH_DEPS_AVAILABLE
+            ) {
         ggml_cuda_side_optimize(cuda_ctx->cuda_graph(graph_key), cgraph, params);
     }
 #endif
