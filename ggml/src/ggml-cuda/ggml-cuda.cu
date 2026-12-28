@@ -2775,9 +2775,10 @@ static void ggml_cuda_side_optimize(ggml_cuda_graph * graph, ggml_cgraph * cgrap
     static constexpr size_t max_region_nbytes = 4u << 20;
 
     // a custom op can write its sources and have work on other streams that a later node waits for (internal-ops.cu): the
-    // checks of the regions see neither
+    // checks of the regions see neither. The row lists of a sparse attention are a function of their sources alone
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        if (cgraph->nodes[i]->op == GGML_OP_CUSTOM) {
+        const char * id = ggml_internal_op_id(cgraph->nodes[i]);
+        if (cgraph->nodes[i]->op == GGML_OP_CUSTOM && (id == nullptr || strcmp(id, "ggml_internal_top_k_rows") != 0)) {
             graph->side_sig = 0;
             graph->side_spans.clear();
             return;
