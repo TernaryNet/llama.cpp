@@ -314,6 +314,10 @@ struct test_mul_mat_exact : public test_mul_mat {
         // Q4_0 and Q8_0 as for the packed types. The few values of a single row can all lie near zero, where the rounding
         // of their sums weighs more
         ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+        // so do Vulkan's, from 9 columns on: up to 6e-6 on an RTX PRO 6000
+        if (n > 8 && strcmp(ggml_backend_reg_name(reg), "Vulkan") == 0) {
+            return 1e-5;
+        }
         return (n > 16 && strcmp(ggml_backend_reg_name(reg), "MTL") == 0) || m == 1 ? 1e-6 : 1e-10;
     }
 
