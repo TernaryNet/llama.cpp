@@ -7,6 +7,10 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #endif
 
+#ifdef SUBGROUP_ROWS
+#extension GL_KHR_shader_subgroup_clustered : require
+#endif
+
 #ifdef MUL_MAT_ID
 #define EXPERT_COUNT 8
 #endif
@@ -42,7 +46,7 @@ layout (push_constant) uniform parameter
 
 #ifdef MUL_MAT_ID
 uint expert_id;
-bool expert_skip; // an id of -1 skips the slot, the result row is zeroed
+bool expert_skip; // a negative id skips the slot, the result row is zeroed
 #endif
 
 void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
@@ -65,7 +69,7 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
     }
 #else
     const int expert = data_ids[expert_i0 + p.expert_i1 * p.nbi1];
-    expert_skip = expert == -1;
+    expert_skip = expert < 0;
     expert_id   = expert_skip ? 0 : uint(expert); // clamp, so that the offsets below stay in range
 #endif
 
@@ -93,6 +97,43 @@ layout (constant_id = 0) const uint BLOCK_SIZE = 32;
 layout (constant_id = 1) const uint NUM_ROWS = 1;
 layout (constant_id = 2) const uint NUM_COLS = 1;
 
+#ifdef SUBGROUP_ROWS
+// fork: the workgroup is one subgroup and holds several rows side by side, ROW_LANES invocations each
+layout (constant_id = 3) const uint ROW_LANES = 8;
+
+// the size of a cluster has to be a literal
+FLOAT_TYPE row_add(const FLOAT_TYPE x) {
+    if (ROW_LANES == 4) {
+        return subgroupClusteredAdd(x, 4);
+    }
+    if (ROW_LANES == 8) {
+        return subgroupClusteredAdd(x, 8);
+    }
+    if (ROW_LANES == 16) {
+        return subgroupClusteredAdd(x, 16);
+    }
+    return subgroupClusteredAdd(x, 32);
+}
+#define ROW_TID (gl_SubgroupInvocationID % ROW_LANES)
+#define ROW_SET (BLOCK_SIZE / ROW_LANES * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z) + gl_SubgroupInvocationID / ROW_LANES)
+#else
+#define ROW_LANES BLOCK_SIZE
+#define ROW_TID gl_LocalInvocationID.x
+#define ROW_SET (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z)
+#define row_add subgroupAdd
+#endif
+
+#ifdef MUL_MAT_ID
+// fork: the rows of a skipped slot
+void zero_rows(const uint d_offset, const uint first_row, const uint num_rows, const uint tid) {
+    if (tid == 0) {
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            data_d[d_offset + first_row + n] = D_TYPE(0);
+        }
+    }
+}
+#endif
+
 #ifdef MUL_MAT_ID
 #define WEIGHT_SCALE_INDEX(row) (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_2D) != 0) ? (expert_id * p.stride_d + (row)) : (((p.fusion_flags & MAT_VEC_FUSION_FLAGS_WEIGHT_SCALE_VEC) != 0) ? expert_id : 0u))
 #else
@@ -107,7 +148,7 @@ layout (constant_id = 2) const uint NUM_COLS = 1;
 void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-            temp[j][n] = subgroupAdd(temp[j][n]);
+            temp[j][n] = row_add(temp[j][n]);
         }
     }
 

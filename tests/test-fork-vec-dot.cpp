@@ -8,6 +8,8 @@
 // within TOL of the sum of |w * y|: rounding in the kernels' float accumulation is ~1e-7 of that sum, one wrong weight
 // is ~1/n of it (>= 1e-4 for the lengths here). Every case also runs on a buffer offset by 2 bytes, since T3_3 rows are
 // only 2-byte aligned (no row is less aligned: an odd offset would make a sanitizer flag the test, not a kernel).
+//
+// Then the upstream types whose dot product the fork has for x86 without AVX (Q8_0, Q6_K, MXFP4, BF16), on rows that were quantized.
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -112,6 +114,56 @@ static int run_case(const fork_type & ft, int64_t n, size_t off, bool ext, std::
     return ok ? 0 : 1;
 }
 
+// a row in floats: what the blocks stand for
+static std::vector<double> values_of(ggml_type type, const std::vector<uint8_t> & row, int64_t n) {
+    std::vector<double> v(n);
+    if (type == GGML_TYPE_Q8_K) {
+        // (no dequantizer: a float d, 256 weights, 16 sums)
+        const size_t bsz = ggml_type_size(type);
+        for (int64_t i = 0; i < n; i++) {
+            const uint8_t * b = row.data() + i/256*bsz;
+            float d;
+            memcpy(&d, b, sizeof(d));
+            v[i] = (double) d*(int8_t) b[sizeof(d) + i % 256];
+        }
+        return v;
+    }
+    std::vector<float> f(n);
+    ggml_get_type_traits(type)->to_float(row.data(), f.data(), n);
+    v.assign(f.begin(), f.end());
+    return v;
+}
+
+static int run_upstream_case(ggml_type type, int64_t n, int rep, std::mt19937 & rng) {
+    const ggml_type_traits_cpu * tr = ggml_get_type_traits_cpu(type);
+    std::vector<float> w(n), a(n), importance(n, 1.0f);
+    for (int64_t i = 0; i < n; i++) {
+        // the first round: every value as large as the block can hold
+        w[i] = rep == 0 ? ((rng() & 1) ? 0.5f : -0.5f) : std::normal_distribution<float>(0.0f, 0.1f)(rng);
+        a[i] = rep == 0 ? ((rng() & 1) ? 3.0f : -3.0f) : std::normal_distribution<float>(0.0f, 1.0f)(rng);
+    }
+    std::vector<uint8_t> x(ggml_row_size(type, n)), y(ggml_row_size(tr->vec_dot_type, n));
+    if (ggml_is_quantized(type)) {
+        ggml_quantize_chunk(type, w.data(), x.data(), 0, 1, n, importance.data());
+    } else {
+        tr->from_float(w.data(), x.data(), n);
+    }
+    ggml_get_type_traits_cpu(tr->vec_dot_type)->from_float(a.data(), y.data(), n);
+    const std::vector<double> vx = values_of(type, x, n), vy = values_of(tr->vec_dot_type, y, n);
+    double ref = 0.0, sum = 0.0;
+    for (int64_t i = 0; i < n; i++) {
+        ref += vx[i]*vy[i];
+        sum += std::fabs(vx[i]*vy[i]);
+    }
+    float got = NAN;
+    tr->vec_dot((int) n, &got, 0, x.data(), 0, y.data(), 0, 1);
+    const bool ok = std::fabs(got - ref) <= TOL*sum;
+    if (!ok) {
+        printf("%s n=%d: %g, reference %g: FAIL\n", ggml_type_name(type), (int) n, got, ref);
+    }
+    return ok ? 0 : 1;
+}
+
 int main(int argc, char ** argv) {
     const bool verbose = argc > 1 && strcmp(argv[1], "-v") == 0;
     ggml_cpu_init();
@@ -133,6 +185,22 @@ int main(int argc, char ** argv) {
             }
         }
         printf("%-6s: %d / %d cases pass\n", ggml_type_name(ft.type), tcases - tfails, tcases);
+        fails += tfails;
+        cases += tcases;
+    }
+    for (ggml_type type : { GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_MXFP4, GGML_TYPE_BF16 }) {
+        int tfails = 0;
+        int tcases = 0;
+        for (int64_t n : { 32, 96, 256, 512, 2304, 7168 }) {
+            if (n % ggml_blck_size(type) != 0) {
+                continue;
+            }
+            for (int rep = 0; rep < 8; rep++) {
+                tfails += run_upstream_case(type, n, rep, rng);
+                tcases++;
+            }
+        }
+        printf("%-6s: %d / %d cases pass\n", ggml_type_name(type), tcases - tfails, tcases);
         fails += tfails;
         cases += tcases;
     }

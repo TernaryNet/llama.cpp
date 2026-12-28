@@ -1,0 +1,37 @@
+#version 450
+
+// fork: the matrix product of MUL_MAT_ID writes nothing for a slot with a negative id. The rows of these slots are zeroed here, each
+// workgroup takes slots_per_group slots.
+
+layout (push_constant) uniform parameter
+{
+    uint nei0;
+    uint nei1;
+    uint nbi0;
+    uint nbi1;
+    uint ids_offset;
+    uint slots_per_group;
+    uint ne0;
+    uint stride_d;
+    uint batch_stride_d;
+} p;
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer IDS {int data_ids[];};
+layout (binding = 1) writeonly buffer D {float data_d[];};
+
+void main() {
+    const uint first = gl_WorkGroupID.x * p.slots_per_group;
+    const uint end   = min(first + p.slots_per_group, p.nei0 * p.nei1);
+    for (uint slot = first; slot < end; ++slot) {
+        const uint i1 = slot / p.nei0;
+        const uint i0 = slot - i1 * p.nei0;
+        if (data_ids[p.ids_offset + i1 * p.nbi1 + i0 * p.nbi0] < 0) {
+            const uint row = i1 * p.batch_stride_d + i0 * p.stride_d;
+            for (uint i = gl_LocalInvocationID.x; i < p.ne0; i += gl_WorkGroupSize.x) {
+                data_d[row + i] = 0.0f;
+            }
+        }
+    }
+}
