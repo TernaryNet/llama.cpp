@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cmath>
+#include <cstdlib>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -642,6 +644,61 @@ ggml_tensor * llama_model_qwen4exp::graph::build_head(ggml_tensor * cur) const {
     return ggml_concat_gather0(ctx0, hi, lo, model.output_inv_perm);
 }
 
+// Whether this decode of the draft head takes its logits from output_hi alone. The rows of output_lo are -INFINITY then: their
+// tokens are not drafted. The target's graph has all rows, and it checks every draft. output_lo is most of what a drafted token
+// reads (265 of 336 MB of T-Qwen4's output matrix), and from host memory that takes time; from a device's own memory less than the
+// drafts that would be lost.
+// output_hi has the tokens of English and of code, but only a part of those of other languages. The tokens of this decode, the
+// ones that the target has just checked or the one drafted before, tell which it is: with one of them in output_lo the whole
+// matrix is read. LLAMA_SPEC_MTP_SHORT_HEAD=0 or 1 decides instead.
+static bool mtp_output_hi_alone(const llama_model & model, const llama_ubatch & ubatch) {
+    if (model.output_hi == nullptr) {
+        return false;
+    }
+    if (const char * set = getenv("LLAMA_SPEC_MTP_SHORT_HEAD")) {
+        return atoi(set) != 0;
+    }
+    const ggml_tensor * lo   = model.output_lo;
+    const ggml_tensor * rows = model.output_inv_perm;
+    if (lo->buffer == nullptr || rows->buffer == nullptr || !ggml_backend_buffer_is_host(rows->buffer)) {
+        return false;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(lo->buffer);
+    // (a weight that the CPU has repacked lies in host memory, but its buffer is not a host buffer)
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (!ggml_backend_buft_is_host(buft) && (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU)) {
+        return false;
+    }
+    if (ubatch.embd_state == nullptr && ubatch.embd_row == nullptr) {
+        // no decode, the memory of the graphs is planned: this one needs more of it
+        return true;
+    }
+    for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
+        // (a row of an image has no token)
+        const llama_token id = ubatch.token ? ubatch.token[i] : LLAMA_TOKEN_NULL;
+        if (id < 0 || ((const int32_t *) rows->data)[id] >= model.output_hi->ne[1]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// the graph of the decode before serves again only if this one takes the same rows
+class llm_graph_input_mtp_rows : public llm_graph_input_i {
+public:
+    llm_graph_input_mtp_rows(bool hi_alone) : hi_alone(hi_alone) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_UNUSED(ubatch);
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return mtp_output_hi_alone(*params.model, params.ubatch) == hi_alone;
+    }
+
+    const bool hi_alone;
+};
+
 llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     graph(params, no_build{}) {
     GGML_ASSERT(hparams.n_layer_nextn == 1 && "qwen4exp MTP has a single block");
@@ -728,7 +785,15 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_head(cur);
+    const bool hi_alone = mtp_output_hi_alone(model, ubatch);
+    res->add_input(std::make_unique<llm_graph_input_mtp_rows>(hi_alone));
+    if (hi_alone) {
+        ggml_tensor * hi = build_lora_mm(model.output_hi, cur);
+        ggml_tensor * lo = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, model.output_lo->ne[1], cur->ne[1]), -INFINITY);
+        cur = ggml_concat_gather0(ctx0, hi, lo, model.output_inv_perm);
+    } else {
+        cur = build_head(cur);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
