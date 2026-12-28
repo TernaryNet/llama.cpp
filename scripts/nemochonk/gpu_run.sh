@@ -105,7 +105,7 @@ build() { # dir targets extra-cmake-args...
 convert() { # out.gguf report.json [env...]
     local o=$1 rep=$2; shift 2
     env "$@" NEMOCHONK_REPORT="$rep" PYTHONPATH="$fork/gguf-py" \
-        "$py" "$fork/convert_hf_to_gguf.py" --mistral-format --outtype bf16 --outfile "$o" "$model"
+        "$py" "$fork/convert_hf_to_gguf.py" --mistral-format --mistral-large5 --outtype bf16 --outfile "$o" "$model"
 }
 
 # what the steps' own bash needs
@@ -151,7 +151,7 @@ export tiny
 tiny_run() {
     rm -rf "$tiny" && mkdir -p "$tiny" &&
     "$py" "$here/make_tiny.py" "$tiny/ckpt" --tekken "$model/tekken.json" &&
-    PYTHONPATH="$fork/gguf-py" "$py" "$fork/convert_hf_to_gguf.py" --mistral-format --outtype bf16 \
+    PYTHONPATH="$fork/gguf-py" "$py" "$fork/convert_hf_to_gguf.py" --mistral-format --mistral-large5 --outtype bf16 \
         --outfile "$tiny/bf16.gguf" "$tiny/ckpt" &&
     "$py" -c "
 import json

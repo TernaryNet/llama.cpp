@@ -1,4 +1,5 @@
-#include "common.cuh"
+#include "common-arch.cuh"
+#include "common-context.cuh"
 #include "mmq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
@@ -73,6 +74,12 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
             break;
         case GGML_TYPE_Q8_0:
             mul_mat_q_case<GGML_TYPE_Q8_0, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_TQ1_0:
+            mul_mat_q_case<GGML_TYPE_TQ1_0, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_TQ2_0:
+            mul_mat_q_case<GGML_TYPE_TQ2_0, GGML_PREC_Q8>(ctx, args, stream);
             break;
 // -----------------------------------------------------------------------
         case GGML_TYPE_Q2_K:
@@ -217,7 +224,7 @@ void ggml_cuda_mul_mat_q(
         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
     GGML_ASSERT(        src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
-    GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
+    GGML_ASSERT(        dst->type  == GGML_TYPE_F32 || dst->type  == GGML_TYPE_BF16);
     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
 
     // Fused gate/up/GLU: src0 is the up weight, dst the GLU output.
@@ -262,7 +269,7 @@ void ggml_cuda_mul_mat_q(
     GGML_ASSERT(!ids || ids->nb[0] == ggml_type_size(ids->type));
 
     const char  * src0_d = (const char  *) src0->data;
-    float       *  dst_d = (float       *)  dst->data;
+    void        *  dst_d =                  dst->data;
 
     // If src0 (or the fused gate weight) is a temporary compute buffer, clear any potential padding.
     for (const ggml_tensor * t : { src0, gate }) {
@@ -309,6 +316,10 @@ void ggml_cuda_mul_mat_q(
 
             // Each expert only sees ne12*n_expert_used/ne02 tokens on average.
             ncols_opt = (ne12*n_expert_used + ne02 - 1) / ne02;
+            if (cc == GGML_CUDA_CC_BLACKWELL && !fallback && ncols_opt <= 16 &&
+                    (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K)) {
+                ncols_opt = ncols_opt <= 8 ? 16 : 32;
+            }
         }
 
         J_best = ggml_cuda_mmq_get_J_best(src0->type, ncols_opt, fallback, cc, smpbo, prec_src1, &nthreads_best);
@@ -356,7 +367,7 @@ void ggml_cuda_mul_mat_q(
         const int64_t s13 = ne12*s12;
 
         const mmq_args args = {
-            src0_d, src0->type, (const int *) src1_q8_1.ptr, nullptr, nullptr, dst_d,
+            src0_d, src0->type, (const int *) src1_q8_1.ptr, nullptr, nullptr, dst_d, dst->type,
             src0->type == GGML_TYPE_NVFP4 && use_native_fp4 ? src1_scale.ptr : nullptr,
             ne00, ne01, ne1, s01, ne11, s1,
             ne02, ne12, s02, s12, s2,
@@ -377,7 +388,7 @@ void ggml_cuda_mul_mat_q(
     ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), ne_get_rows);
     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), ne_get_rows + J_best-1); // Needs to be padded for unconditional memory access.
 
-    const int ntj = (ne_get_rows + J_best - 1) / J_best + ne02;
+    const int ntj = ggml_cuda_mm_ids_n_tiles(ne02, ne_get_rows, J_best);
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
 
     // gate/up activations are broadcast across experts (ne11 == 1): quantize each token once and
@@ -390,8 +401,7 @@ void ggml_cuda_mul_mat_q(
         const int sis1 = nb12 / nb11;
 
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
-            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, stream,
-            /*skipped slots: zero rows of skipped slots =*/ dst_d, ne0, s1, s2);
+            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, dst->type, stream);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -438,7 +448,7 @@ void ggml_cuda_mul_mat_q(
 
     // Note that ne02 is used instead of ne12 because the number of y channels determines the z dimension of the CUDA grid.
     const mmq_args args = {
-        src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_d,
+        src0_d, src0->type, (const int *) src1_q8_1.get(), ids_dst.get(), tile_spec.get(), dst_d, dst->type,
         src1_scale.ptr,
         ne00, ne01, ne_get_rows, s01, ne_get_rows, s1,
         ne02,    1, s02, s12, s2,
@@ -497,6 +507,11 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         case GGML_TYPE_NVFP4:
             mmq_supported = true;
             break;
+        case GGML_TYPE_TQ1_0:
+        case GGML_TYPE_TQ2_0:
+            // MMQ configs exist for NVIDIA only.
+            mmq_supported = !GGML_CUDA_CC_IS_AMD(cc);
+            break;
         default:
             mmq_supported = false;
             break;
@@ -512,6 +527,48 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
         if (smpbo < 48 * 1024) {
             return false;
+        }
+    }
+
+    // sm_80: MMQ saturates earlier than cuBLAS.
+    if (cc == GGML_CUDA_CC_AMPERE && n_experts == 0) {
+        switch (type) {
+            case GGML_TYPE_IQ2_XS:
+            case GGML_TYPE_IQ2_S:
+            case GGML_TYPE_TQ1_0:
+                return ne11 < 192;
+            case GGML_TYPE_Q1_0:
+                return ne11 < 512;
+            case GGML_TYPE_Q2_0:
+            case GGML_TYPE_Q4_0:
+            case GGML_TYPE_Q4_1:
+            case GGML_TYPE_Q5_0:
+            case GGML_TYPE_Q5_1:
+            case GGML_TYPE_Q3_K:
+            case GGML_TYPE_Q4_K:
+            case GGML_TYPE_IQ1_S:
+            case GGML_TYPE_IQ4_XS:
+            case GGML_TYPE_IQ4_NL:
+            case GGML_TYPE_TQ2_0:
+                return ne11 < 384;
+            // fork: the packed N-level types stay in MMQ at every batch size, the crossover was not measured for them
+            case GGML_TYPE_T3_2:
+            case GGML_TYPE_U27_1:
+            case GGML_TYPE_U27_2:
+            case GGML_TYPE_U81_1:
+            case GGML_TYPE_U9_1:
+            case GGML_TYPE_T3_1:
+            case GGML_TYPE_T3_3:
+            case GGML_TYPE_T3_4:
+            case GGML_TYPE_U9_2:
+            case GGML_TYPE_T3_7:
+            case GGML_TYPE_P5_0:
+            case GGML_TYPE_P5_2:
+            case GGML_TYPE_P5_4:
+            case GGML_TYPE_P5_1:
+                return true;
+            default:
+                return ne11 < 256;
         }
     }
 
@@ -546,7 +603,7 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q5_1) {
             return true;
         }
-        if (ne11 <= 256 && (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K)) {
+        if (ne11 <= 256 && (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_S)) {
             return true;
         }
         return false;
@@ -564,8 +621,6 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
             // For some quantization types MMQ can have lower peak TOPS than hipBLAS
             //     so it's only faster for sufficiently small batch sizes:
             switch (type) {
-                case GGML_TYPE_Q2_K:
-                    return ne11 <= 128;
                 case GGML_TYPE_Q6_K:
                     return ne11 <= (GGML_CUDA_CC_IS_RDNA3_0(cc) ? 128 : 256);
                 case GGML_TYPE_IQ2_XS:
@@ -627,8 +682,8 @@ bool ggml_cuda_mmq_fusion_is_efficient(
 // rich-stack expert by the rich type's. The two types fill the same tile (the Q8_0 SRAM layout: int8 values and a float
 // scale per 32) and share the config, vec_dot and write-back (the rich type's are used for both), so a tile's sums are
 // those of its type's own launch wherever that launch runs the tile whole in one block. Every tile runs whole here
-// (tiling); the separate launches are stream-k, which runs each tile whole when the tiles fill >= 90 % of the waves (one
-// block a tile), so the support check asks that of both stacks' launches. A slot in neither stack has a zero row, as
+// (tiling); the separate launches are stream-k, which runs each tile whole with one tile per column or when the tiles fill
+// >= 90 % of the waves (one block a tile), so the support check asks that of both stacks' launches. A slot in neither stack has a zero row, as
 // after the ADD; the maps must give no expert a row in both stacks (ggml_cuda_tier_maps_exclusive, else the path
 // declines).
 
@@ -678,7 +733,6 @@ static __device__ __forceinline__ void mul_mat_q_tier_process_tile(
     constexpr int              I          = ggml_cuda_mmq_get_I(type_cfg, J, fallback, prec_src1);
     constexpr ggml_cuda_mmq_load_tiles_t load_tiles = ggml_cuda_mmq_get_load_tiles<type_load, J, fallback, prec_src1, false>();
     constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type_cfg, J, fallback, prec_src1>();
-    constexpr ggml_cuda_mmq_write_back_t write_back = ggml_cuda_mmq_get_write_back<type_cfg, J, fallback, prec_src1, false>();
 
     extern __shared__ int data_mul_mat_q[];
     int * tile_y = data_mul_mat_q + J;
@@ -730,7 +784,8 @@ static __device__ __forceinline__ void mul_mat_q_tier_process_tile(
     }
 
     // the separate launch's write-back arguments: no y scale, the zero fusion args, no weight scales
-    write_back(sum, ids_dst, dst, nullptr, stride_col_dst, tile_x_i_max, tile_y_j_sup, (ggml_glu_op) 0, 0.0f, nullptr, nullptr);
+    ggml_cuda_mmq_write_back<type_cfg, J, fallback, prec_src1, false, GGML_TYPE_F32>(
+        sum, ids_dst, dst, nullptr, stride_col_dst, tile_x_i_max, tile_y_j_sup, (ggml_glu_op) 0, 0.0f, nullptr, nullptr);
 }
 
 template <ggml_type type_lo, ggml_type type_hi, int J>
@@ -847,7 +902,7 @@ static bool mmq_tier_J_instanced(const int J) {
 
 // what ggml_cuda_mul_mat_id runs for one stack's product: MMQ (not few-row MMQ, past MMVQ's batch limit, MMQ for the
 // type), no fallback tiles, Q8 src1, and every tile whole in one block (no stream-k: tiling; stream-k on NVIDIA: one
-// block a tile at >= 90 % wave efficiency, see launch_mul_mat_q). split: only the last condition failed.
+// block a tile with one tile per column or at >= 90 % wave efficiency, see launch_mul_mat_q). split: only the last condition failed.
 static bool mmq_tier_product_whole_tiles(const ggml_tensor * mm, const int cc, const int nsm, const size_t smpbo, bool & split) {
     split = false;
     const ggml_tensor * w      = mm->src[0];
@@ -869,9 +924,9 @@ static bool mmq_tier_product_whole_tiles(const ggml_tensor * mm, const int cc, c
     if (!config.stream_k) {
         return true;
     }
-    const int64_t ntiles = ((n_tok*n_used + J - 1) / J + w->ne[2]) * ((w->ne[1] + config.I - 1) / config.I);
+    const int64_t ntiles = ggml_cuda_mm_ids_n_tiles(w->ne[2], n_tok*n_used, J) * ((w->ne[1] + config.I - 1) / config.I);
     const int64_t nwaves = (ntiles + nsm - 1) / nsm;
-    split = 100*ntiles / (nsm*nwaves) < 90;
+    split = !ggml_cuda_mm_ids_tiles_by_col(w->ne[2], n_tok*n_used, J) && 100*ntiles / (nsm*nwaves) < 90;
     return !split;
 }
 
@@ -921,7 +976,7 @@ bool ggml_cuda_mul_mat_q_tier_supported(const ggml_tensor * mm_lo, const ggml_te
             mmq_get_nbytes_shared(c_hi, cc) > smpbo) {
         return false;
     }
-    if ((dst->ne[0] + c_hi.I - 1) / c_hi.I > 65535 || (n_slots + J - 1) / J + n_exp > INT_MAX ||
+    if ((dst->ne[0] + c_hi.I - 1) / c_hi.I > 65535 || ggml_cuda_mm_ids_n_tiles(n_exp, n_slots, J) > INT_MAX ||
             ggml_nbytes(w_lo) / ggml_type_size(w_lo->type) * ggml_cuda_src0_units(w_lo->type) > INT_MAX ||
             ggml_nbytes(w_hi) / ggml_type_size(w_hi->type) * ggml_cuda_src0_units(w_hi->type) > INT_MAX) {
         return false;
@@ -986,14 +1041,16 @@ void ggml_cuda_mul_mat_q_tier(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     ggml_cuda_pool_alloc<int32_t> ids_src1(ctx.pool(), n_slots);
     ggml_cuda_pool_alloc<int32_t> ids_dst(ctx.pool(), n_slots + J-1); // padded for unconditional memory access
-    const int ntj = (n_slots + J - 1) / J + n_exp;
+    const int ntj = ggml_cuda_mm_ids_n_tiles(n_exp, n_slots, J);
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(ctx.pool(), ntj);
 
     const bool dedup_bcast = x->ne[1] == 1 && n_used > 1;
     float * dst_d = (float *) dst->data;
-    // the skipped slots' zero rows are written after the input is quantised (the output may take the input's place)
+    // no dst rows here (nrows 0): the skipped slots' zero rows are written after the input is quantised, as the output may
+    // take the input's place
     ggml_cuda_launch_mm_ids_helper(vids.get(), ids_src1.get(), ids_dst.get(), tile_spec.get(),
-        n_exp, n_tok, n_used, x->ne[1], J, /*si1 =*/ n_used, /*sis1 =*/ x->nb[2] / x->nb[1], /*write_inverse =*/ dedup_bcast, stream);
+        n_exp, n_tok, n_used, x->ne[1], J, /*si1 =*/ n_used, /*sis1 =*/ x->nb[2] / x->nb[1], /*write_inverse =*/ dedup_bcast,
+        dst_d, /*nrows =*/ 0, 0, 0, GGML_TYPE_F32, stream);
     CUDA_CHECK(cudaGetLastError());
 
     const int64_t ne10        = x->ne[0];

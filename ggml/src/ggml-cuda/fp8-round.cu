@@ -1,4 +1,5 @@
 #include "fp8-round.cuh"
+#include "common-reduce.cuh"
 
 // see ggml_fp8_round: each group of a row shares a power-of-two scale, each value is rounded to e4m3 (ties to even)
 

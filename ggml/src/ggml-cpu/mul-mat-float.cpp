@@ -810,7 +810,7 @@ bool ggml_compute_forward_mul_mat_float(const struct ggml_compute_params * param
     const ggml_tensor * src1 = dst->src[1];
 
     // One to three rows go to the dot product, at every number of columns: it is as fast as a tile there.
-    if (params->use_ref || src1->type != GGML_TYPE_F32 || src0->ne[1] < 4 || src0->ne[0] == 0) {
+    if (params->use_ref || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || src0->ne[1] < 4 || src0->ne[0] == 0) {
         return false;
     }
 #if defined(MUL_MAT_FLOAT_X86)

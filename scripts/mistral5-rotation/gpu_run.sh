@@ -104,7 +104,7 @@ build() { # dir targets
     cmake --build "$dir" -j "$jobs" --target "${tg[@]}"
 }
 
-# the new test-backend-ops cases (tests/test-backend-ops.cpp, test_mul_mat_id_folded)
+# the new test-backend-ops cases (tests/test-backend-ops/gemm.cpp, test_mul_mat_id_folded)
 backend_ops() {
     "$A/test-backend-ops" -b CUDA0 -o MUL_MAT_ID -p 'type_a=(t3_2|t3_4|u9_2),n_mats=8,n_used=2,m=[0-9]+,n=[0-9]+,k=[0-9]+,blk='
 }

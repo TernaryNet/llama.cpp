@@ -170,14 +170,14 @@ previous behaviour.
 | `GGML_CUDA_NO_MMVQ_ROWS=1` | No rows-side-by-side layout for mat-vecs with short rows |
 | `GGML_CUDA_NO_MMVQ_ROWS_MOE=1`, `GGML_CUDA_NO_MMVQ_ROWS_COLS=1`, `GGML_CUDA_MMVQ_ROWS_COLS_NO_FOLD=1` | That layout not for expert products, not at 2 to 4 columns, not with a chunk decoded once for the columns |
 | `GGML_CUDA_MMVQ_ROWS_FOLD=000` | Three digits: two chunks a thread at 64, 32 and 16 threads a row |
-| `GGML_CUDA_MMVQ_SPLIT_COLS=0`, `GGML_CUDA_NO_MMVQ_ONE_PASS=1` | No block per column for a small matrix at 2 to 4 columns; no four-rows-a-block layout for one-pass rows |
+| `GGML_CUDA_MMVQ_SPLIT_COLS=0` | No block per column for a small matrix at 2 to 4 columns |
 | `GGML_CUDA_NO_Q8_1_CACHE=1` | Kernels do not write the quantised copy of an activation for the mat-vec that reads it |
 | `GGML_CUDA_NO_HC_MIX=1`, `GGML_CUDA_NO_HC_MIX_ROT=1` | The mixer of a hyper-connection block not in one kernel; not when its weights' input is rotated |
 | `GGML_CUDA_NO_HC_POST_NORM=1`, `GGML_CUDA_NO_SHEXP_TAIL=1`, `GGML_CUDA_NO_REDUCTION_TAIL=1` | The output of a hyper-connection block without its norm, without the shared-expert tail, without the weighted sum of the routed experts |
-| `GGML_CUDA_NO_GDN_GATES=1`, `GGML_CUDA_NO_RMS_MUL_SILU=1`, `GGML_CUDA_NO_RMS_MUL_SILU_FWHT=1` | Gated delta net: gates not in one kernel; output norm and gate not in one kernel; not with the rotation behind them |
+| `GGML_CUDA_NO_GDN_GATES=1`, `GGML_CUDA_NO_RMS_MUL_SILU=1`, `GGML_CUDA_NO_RMS_MUL_SILU_FWHT=1` | Gated delta net: gates not in one kernel (where the fusion of all its inputs into the kernel of the net does not apply); output norm and gate not in one kernel; not with the rotation behind them |
 | `GGML_CUDA_NO_GDN_MMA_HOPPER=1` | No chunked delta net on Hopper |
 | `GGML_CUDA_MMVF_F16_THIN_COLS` | The most columns at which an F16 matrix of at most 512 columns goes through the mat-vec kernel (default 4; 1 is upstream's choice) |
-| `GGML_CUDA_NO_CONV_STEP=1`, `GGML_CUDA_NO_CONV_STEP_NORM=1`, `GGML_CUDA_NO_CONV_REPLAY=1` | Linear-attention convolution: one token not in one kernel; without the q and k norms; the replay after a rollback not in one kernel |
+| `GGML_CUDA_NO_CONV_STEP=1`, `GGML_CUDA_NO_CONV_STEP_NORM=1`, `GGML_CUDA_NO_CONV_REPLAY=1` | Linear-attention convolution, where the general fusion of the convolution and its state does not apply: one token not in one kernel; without the q and k norms; the replay after a rollback not in one kernel |
 | `GGML_CUDA_NO_GET_ROWS3=1` | The three gathers of a delta-net cell as three launches |
 | `GGML_CUDA_NO_FWHT_IN_PLACE=1` | The fused rotation of a weight's input not when its result lies on its input |
 | `GGML_CUDA_NO_CONCAT_GATHER0=1` | The two-part output head as a concat and a gather |

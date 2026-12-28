@@ -1,3 +1,4 @@
+#include "common-launch.cuh"
 #include "qwen4-hc.cuh"
 #include "quantize.cuh"
 #include "unary.cuh"

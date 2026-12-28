@@ -8060,7 +8060,7 @@ static ggml::cpu::tensor_traits * plain_product(const struct ggml_tensor * op) {
     const ggml_tensor * w = op->src[0];
     const ggml_tensor * x = op->src[1];
     // (a device that takes a part of the rows' weights may get none of them: its sums are zeros)
-    if (w->ne[1] < ROWS || w->ne[0] == 0 || w->ne[3] != 1 || x->type != GGML_TYPE_F32) {
+    if (w->ne[1] < ROWS || w->ne[0] == 0 || w->ne[3] != 1 || x->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
         return nullptr;
     }
     if (w->type == GGML_TYPE_Q8_0 || w->type == GGML_TYPE_Q5_0) {

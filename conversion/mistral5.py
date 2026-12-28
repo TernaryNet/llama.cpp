@@ -166,6 +166,30 @@ class MistralLarge5Model(MistralModel):
         self.n_mxfp8 = 0
         self.n_mxfp8_changed = 0
 
+    @staticmethod
+    def is_nemochonk_layout(hparams: dict) -> bool:
+        """Whether the 'nemochonk' arch (conversion/nemochonk.py, src/models/nemochonk.cpp) reads this params.json: it
+        fixes the update count, the activation's clamp, the stream count and the delta rule's sizes, and every sparse
+        block has an indexer of its own. The released Nano and Flash previews are so."""
+        gdp, moe, dsa = hparams["gdp"], hparams.get("moe") or {}, hparams.get("dsa") or {}
+        pattern = hparams["hybrid_layer_pattern"]
+        sharing = (dsa.get("sharing") or "full").split(",")
+        own_indexers = all(sharing[at % len(sharing)] == "full" for at, sym in enumerate(pattern) if sym == "*")
+        wres = (hparams.get("residual") or {}).get("wide_residual") or {}
+        return (
+            gdp.get("num_householder", 1) == 3
+            and gdp.get("conv_kernel_size") == 4
+            and gdp.get("qk_head_dim") == 128
+            and gdp.get("v_head_dim") == 64
+            and gdp.get("n_v_heads") == gdp.get("n_qk_heads")
+            and hparams.get("squared_relu_tanh_clamp_scale") == 16
+            and wres.get("num_residuals") == 3
+            and moe.get("num_shared_experts", 1) == 1
+            and hparams.get("n_kv_heads") == 1
+            and bool(dsa.get("topk"))
+            and own_indexers
+        )
+
     def set_vocab(self):
         self.disable_mistral_community_chat_template = True
         self._set_vocab_mistral()

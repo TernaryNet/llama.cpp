@@ -1,154 +1,45 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-float.cuh"
+#include "common-math.cuh"
+#include "quantize-unpack.cuh"
 
 #include <cstdint>
 #include <type_traits>
 
-static __device__ __forceinline__ int get_int_b1(const void * x, const int & i32) {
-    const uint8_t * x8 = (const uint8_t *) x;
-
-    int x32  = x8[4*i32 + 0] <<  0;
-    x32     |= x8[4*i32 + 1] <<  8;
-    x32     |= x8[4*i32 + 2] << 16;
-    x32     |= x8[4*i32 + 3] << 24;
-
-    return x32;
-}
-
-static __device__ __forceinline__ int get_int_b2(const void * x, const int & i32) {
-    const uint16_t * x16 = (const uint16_t *) x; // assume at least 2 byte alignment
-
-    int x32  = x16[2*i32 + 0] <<  0;
-    x32     |= x16[2*i32 + 1] << 16;
-
-    return x32;
-}
-
-static __device__ __forceinline__ int get_int_b4(const void * x, const int & i32) {
-    return ((const int *) x)[i32]; // assume at least 4 byte alignment
-}
-
-// q4 contains 8 indices with 4 bit each.
-// This function selects those bytes from table that are at those indices and returns them as int2.
-// The first int contains the bytes with even indices in q4, the second int contains the bytes with odd indices in q4.
-static __device__ __forceinline__ int2 get_int_from_table_16(const int & q4, const int8_t * table) {
-#if defined(GGML_USE_HIP)
-    // Load the 16-byte table into four 32-bit unsigned integers.
-    const uint32_t *values = (const uint32_t *)table;
-
-    const uint32_t q_even = q4;
-    const uint32_t q_odd  = (q4 >> 4);
-
-    // Perform lookups in the lower half of the table (indices 0-7).
-    uint32_t v_even_low = ggml_hip_perm(values[1], values[0], q_even & 0x07070707);
-    uint32_t v_odd_low  = ggml_hip_perm(values[1], values[0], q_odd & 0x07070707);
-
-    // Perform lookups in the upper half of the table (indices 8-15).
-    uint32_t v_even_high = ggml_hip_perm(values[3], values[2], q_even & 0x07070707);
-    uint32_t v_odd_high  = ggml_hip_perm(values[3], values[2], q_odd & 0x07070707);
-
-    // Select between the low and high results based on the MSB of each index nibble.
-    uint32_t mask_even = 0x03020100 | ((q_even & 0x08080808) >> 1);
-    uint32_t res_x     = ggml_hip_perm(v_even_high, v_even_low, mask_even);
-    uint32_t mask_odd = 0x03020100 | ((q_odd & 0x08080808) >> 1);
-    uint32_t res_y     = ggml_hip_perm(v_odd_high, v_odd_low, mask_odd);
-
-    return make_int2(res_x, res_y);
-#elif !defined(GGML_USE_MUSA)
-    // CUDA does not have an instruction for selecting bytes with 4 bit indices.
-    // However, __byte_perm is an instruction that selects bytes with 3 bit indices that can be used instead.
-    const uint32_t * table32 = (const uint32_t *) table;
-
-    // __byte_perm selects bytes based on the lower 16 bits in its third argument.
-    // Therefore, do 2 iterations over the 32 bits in q4 with 0 and 16 shift.
-    // To handle the fourth bit, first call _byte_perm both for the low and the high 64 bit of table, using the low 3 bits.
-    // Then, call __byte_perm again to select from the low and high bytes based on the fourth bit.
-    uint32_t tmp[2];
-    const uint32_t low_high_selection_indices = (0x32103210 | ((q4 & 0x88888888) >> 1));
-#pragma unroll
-    for (uint32_t i = 0; i < 2; ++i) {
-        const uint32_t shift = 16 * i;
-
-        const uint32_t low  = __byte_perm(table32[0], table32[1], q4 >> shift);
-        const uint32_t high = __byte_perm(table32[2], table32[3], q4 >> shift);
-        tmp[i] = __byte_perm(low, high, low_high_selection_indices >> shift);
-    }
-
-    // tmp contains the bytes from tyble in the same order as the 4 bit indices in q4.
-    // However, for the result we need ints with all even/odd 4 bit indices in q4.
-    // Therefore, 2 more calls to __byte_perm to put the bytes in the correct order.
-    return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
-#else
-    // Generic implementation.
-    const int      q0_32  = (q4 >> 0) & 0x0F0F0F0F;
-    const int8_t * q0_8   = (const int8_t *) &q0_32;
-    const char4    val0_8 = make_char4(
-        table[q0_8[0]], table[q0_8[1]], table[q0_8[2]], table[q0_8[3]]);
-
-    const int      q1_32  = (q4 >> 4) & 0x0F0F0F0F;
-    const int8_t * q1_8   = (const int8_t *) &q1_32;
-    const char4    val1_8 = make_char4(
-        table[q1_8[0]], table[q1_8[1]], table[q1_8[2]], table[q1_8[3]]);
-
-    return make_int2(*((const int *) &val0_8), *((const int *) &val1_8));
-#endif
-}
-
-static __device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
-    // v is a 7 bit int, with the 8th sign being encodable as popcnt
-    // with xor we can "correct" the bit instead of having to mask
-    const uint32_t p = __popc(v) & 1;
-    const uint32_t s = v ^ p << 7;
-    // broadcast over uint to allow for 0x08040201 / 0x80402010 as selectors
-    return s * 0x01010101;
-}
-
 // VDR = vec dot ratio, how many contiguous integers each thread processes when the vec dot kernel is called
-// MMVQ = mul_mat_vec_q, MMQ = mul_mat_q
+// MMVQ = mul_mat_vec_q
 
 #define VDR_Q1_0_Q8_1_MMVQ 1  // Process one 32-element chunk at a time for parallelism
-#define VDR_Q1_0_Q8_1_MMQ  4  // Q1_0 has 128 bits (4 ints) per block
 
 #define VDR_T3_2_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
-#define VDR_T3_2_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
 
 #define VDR_U27_1_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
-#define VDR_U27_1_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
 #define VDR_U27_2_Q8_1_MMVQ 1  // fork: as U27_1
 #define VDR_U81_1_Q8_1_MMVQ 1  // fork: as U27_1
-#define VDR_U81_1_Q8_1_MMQ  4
 
 #define VDR_U9_1_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
-#define VDR_U9_1_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
 
 #define VDR_T3_1_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
 #define VDR_T3_3_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
-#define VDR_T3_1_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
-#define VDR_T3_3_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
 #define VDR_T3_4_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
-#define VDR_T3_4_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
 #define VDR_U9_2_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
-#define VDR_U9_2_Q8_1_MMQ  4  // fork: as Q1_0 (Q8_0-layout tiles)
 
 #define VDR_Q2_0_Q8_1_MMVQ 1  // Process one 32-element chunk at a time for parallelism
-#define VDR_Q2_0_Q8_1_MMQ  2  // Q2_0 group 64: 128 bits (4 ints) per block, 2 32-element chunks
+
+#define VDR_TQ1_0_Q8_1_MMVQ 1
+
+#define VDR_TQ2_0_Q8_1_MMVQ 1
 
 #define VDR_P5_1_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
-#define VDR_P5_1_Q8_1_MMQ  4  // fork: four chunks a block
 
 #define VDR_P5_0_Q8_1_MMVQ 1  // fork: one 32-weight half at a time
-#define VDR_P5_0_Q8_1_MMQ  2  // fork: two halves a block
 
 #define VDR_P5_2_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time, as P5_0
-#define VDR_P5_2_Q8_1_MMQ  2  // fork: P5_0's (the dp4a MMQ path's float partial sums as P5_0's)
 #define VDR_P5_4_Q8_1_MMVQ VDR_P5_2_Q8_1_MMVQ  // fork: P5_2's
-#define VDR_P5_4_Q8_1_MMQ  VDR_P5_2_Q8_1_MMQ
 #define VDR_T3_7_Q8_1_MMVQ VDR_T3_3_Q8_1_MMVQ  // fork: T3_3's
-#define VDR_T3_7_Q8_1_MMQ  VDR_T3_3_Q8_1_MMQ
 
 #define VDR_Q4_0_Q8_1_MMVQ 2
-#define VDR_Q4_0_Q8_1_MMQ  4
 
 template <int vdr> static __device__ __forceinline__ float vec_dot_q4_0_q8_1_impl(
     const int * v, const int * u, const float & d4, const half2 & ds8) {
@@ -172,7 +63,6 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q4_0_q8_1_imp
 }
 
 #define VDR_Q4_1_Q8_1_MMVQ 2
-#define VDR_Q4_1_Q8_1_MMQ  4
 
 template <int vdr> static __device__ __forceinline__ float vec_dot_q4_1_q8_1_impl(
     const int * v, const int * u, const half2 & dm4, const half2 & ds8) {
@@ -205,7 +95,6 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q4_1_q8_1_imp
 }
 
 #define VDR_Q5_0_Q8_1_MMVQ 2
-#define VDR_Q5_0_Q8_1_MMQ  4
 
 template <int vdr> static __device__ __forceinline__ float vec_dot_q5_0_q8_1_impl(
     const int * vl, const int * vh, const int * u, const float & d5, const half2 & ds8) {
@@ -236,7 +125,6 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q5_0_q8_1_imp
 }
 
 #define VDR_Q5_1_Q8_1_MMVQ 2
-#define VDR_Q5_1_Q8_1_MMQ  4
 
 template <int vdr> static __device__ __forceinline__ float vec_dot_q5_1_q8_1_impl(
     const int * vl, const int * vh, const int * u, const half2 & dm5, const half2 & ds8) {
@@ -276,7 +164,6 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q5_1_q8_1_imp
 }
 
 #define VDR_Q8_0_Q8_1_MMVQ 2
-#define VDR_Q8_0_Q8_1_MMQ 8
 
 template <typename T, int vdr> static __device__ __forceinline__ T vec_dot_q8_0_q8_1_impl(
     const int * v, const int * u, const T & d8_0, const T & d8_1) {
@@ -340,7 +227,6 @@ template <int vdr> static __device__ __forceinline__ float vec_dot_q8_0_16_q8_1_
 }
 
 #define VDR_MXFP4_Q8_1_MMVQ 2
-#define VDR_MXFP4_Q8_1_MMQ  4
 
 static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
@@ -364,7 +250,6 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
 }
 
 #define VDR_NVFP4_Q8_1_MMVQ 4
-#define VDR_NVFP4_Q8_1_MMQ  8
 
 static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
                                         const void * __restrict__ vbq,
@@ -396,7 +281,6 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
     return sum;
 }
 #define VDR_Q2_K_Q8_1_MMVQ 2
-#define VDR_Q2_K_Q8_1_MMQ  4
 
 // contiguous v/x values
 static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmvq(
@@ -429,60 +313,7 @@ static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmvq(
     return dm2f.x*sumf_d - dm2f.y*sumf_m;
 }
 
-// contiguous v/x + u/y values
-template <int ns8>
-static __device__ __forceinline__ float vec_dot_q2_K_q8_1_impl_mmq(
-    const int * __restrict__ v, const int * __restrict__ u, const half2 * dm2, const float & d8, const half2 * s8) {
-
-    float sumf    = 0.0f;
-    float sumf_d8 = 0.0f;
-
-#pragma unroll
-    for (int i0 = 0; i0 < QR2_K*VDR_Q2_K_Q8_1_MMQ; i0 += QI8_1) {
-        const float2 dm2f0 = __half22float2(dm2[i0/(QI8_1/2) + 0]);
-        int sumi_d0 = 0;
-
-        const float2 dm2f1 = __half22float2(dm2[i0/(QI8_1/2) + 1]);
-        int sumi_d1 = 0;
-
-#pragma unroll
-        for (int i = i0; i < i0 + QI8_1/2; ++i) {
-            sumi_d0 = ggml_cuda_dp4a(v[i], u[i], sumi_d0);
-        }
-        sumf_d8 += dm2f0.x * sumi_d0;
-
-#pragma unroll
-        for (int i = i0 + QI8_1/2; i < i0 + QI8_1; ++i) {
-            sumi_d1 = ggml_cuda_dp4a(v[i], u[i], sumi_d1);
-        }
-        sumf_d8 += dm2f1.x * sumi_d1;
-
-        if (i0/QI8_1 < ns8) {
-            const float2 s8f = __half22float2(s8[i0/QI8_1]);
-            sumf -= dm2f0.y*s8f.x;
-            sumf -= dm2f1.y*s8f.y;
-        } else {
-            int sumi_m0 = 0;
-#pragma unroll
-            for (int i = i0; i < i0 + QI8_1/2; ++i) {
-                sumi_m0 = ggml_cuda_dp4a(0x01010101, u[i], sumi_m0);
-            }
-            sumf_d8 -= dm2f0.y * sumi_m0;
-
-            int sumi_m1 = 0;
-#pragma unroll
-            for (int i = i0 + QI8_1/2; i < i0 + QI8_1; ++i) {
-                sumi_m1 = ggml_cuda_dp4a(0x01010101, u[i], sumi_m1);
-            }
-            sumf_d8 -= dm2f1.y * sumi_m1;
-        }
-    }
-
-    return sumf + d8*sumf_d8;
-}
-
 #define VDR_Q3_K_Q8_1_MMVQ 2
-#define VDR_Q3_K_Q8_1_MMQ  2
 
 // contiguous v/x values
 static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmvq(
@@ -515,30 +346,7 @@ static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmvq(
     return d3 * sumf;
 }
 
-// contiguous v/x + u/y values
-static __device__ __forceinline__ float vec_dot_q3_K_q8_1_impl_mmq(
-    const int * __restrict__ v, const int * __restrict__ u, const int8_t * __restrict__ scales,
-    const float & d3, const float & d8) {
-
-    int sumi = 0;
-
-#pragma unroll
-    for (int i0 = 0; i0 < QR3_K*VDR_Q3_K_Q8_1_MMQ; i0 += QI8_1/2) {
-        int sumi_sc = 0;
-
-#pragma unroll
-        for (int i = i0; i < i0 + QI8_1/2; ++i) {
-            sumi_sc = ggml_cuda_dp4a(v[i], u[i], sumi_sc); // SIMD dot product
-        }
-
-        sumi += sumi_sc * scales[i0 / (QI8_1/2)];
-    }
-
-    return d3*d8 * sumi;
-}
-
 #define VDR_Q4_K_Q8_1_MMVQ 2
-#define VDR_Q4_K_Q8_1_MMQ  8
 
 // contiguous v/x values
 static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(
@@ -565,36 +373,7 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(
     return dm4f.x*sumf_d - dm4f.y*sumf_m;
 }
 
-// contiguous v/x + u/y values
-static __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_mmq(
-    const int * __restrict__ v, const int * __restrict__ u, const uint8_t * __restrict__ sc,
-    const uint8_t * __restrict__ m, const half2 & dm4, const half2 * __restrict__ ds8) {
-
-    float sumf_d = 0.0f;
-    float sumf_m = 0.0f;
-
-#pragma unroll
-    for (int i = 0; i < QR4_K*VDR_Q4_K_Q8_1_MMQ/QI8_1; ++i) {
-        int sumi_d = 0;
-
-#pragma unroll
-        for (int j = 0; j < QI8_1; ++j) {
-            sumi_d = ggml_cuda_dp4a((v[j] >> (4*i)) & 0x0F0F0F0F, u[i*QI8_1 + j], sumi_d); // SIMD dot product
-        }
-
-        const float2 ds8f = __half22float2(ds8[i]);
-
-        sumf_d += ds8f.x * (sc[i] * sumi_d);
-        sumf_m += ds8f.y *   m[i]; // sum of q8_1 block * q4_K min val
-    }
-
-    const float2 dm4f = __half22float2(dm4);
-
-    return dm4f.x*sumf_d - dm4f.y*sumf_m;
-}
-
 #define VDR_Q5_K_Q8_1_MMVQ 2
-#define VDR_Q5_K_Q8_1_MMQ  8
 
 // contiguous v/x values
 static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
@@ -628,36 +407,7 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_vmmq(
     return dm5f.x*sumf_d - dm5f.y*sumf_m;
 }
 
-// contiguous v/x + u/y values
-static __device__ __forceinline__ float vec_dot_q5_K_q8_1_impl_mmq(
-    const int * __restrict__ v, const int * __restrict__ u, const uint8_t * __restrict__ sc,
-    const uint8_t * __restrict__ m, const half2 & dm4, const half2 * __restrict__ ds8) {
-
-    float sumf_d = 0.0f;
-    float sumf_m = 0.0f;
-
-#pragma unroll
-    for (int i = 0; i < QR5_K*VDR_Q5_K_Q8_1_MMQ/QI8_1; ++i) {
-        int sumi_d = 0;
-
-#pragma unroll
-        for (int j = 0; j < QI8_1; ++j) {
-            sumi_d = ggml_cuda_dp4a(v[i*QI8_1 + j], u[i*QI8_1 + j], sumi_d); // SIMD dot product
-        }
-
-        const float2 ds8f = __half22float2(ds8[i]);
-
-        sumf_d += ds8f.x * (sc[i] * sumi_d);
-        sumf_m += ds8f.y *   m[i]; // sum of q8_1 block * q4_K min val
-    }
-
-    const float2 dm4f = __half22float2(dm4);
-
-    return dm4f.x*sumf_d - dm4f.y*sumf_m;
-}
-
 #define VDR_Q6_K_Q8_1_MMVQ 2
-#define VDR_Q6_K_Q8_1_MMQ  8
 
 // contiguous v/x values
 static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
@@ -685,35 +435,6 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmvq(
     }
 
     return d*sumf;
-}
-
-// contiguous v/x + u/y values
-static __device__ __forceinline__ float vec_dot_q6_K_q8_1_impl_mmq(
-    const int * __restrict__ v, const int * __restrict__ u, const int8_t * __restrict__ sc,
-    const float & d6, const float * __restrict__ d8) {
-
-    float sumf_d = 0.0f;
-
-    const int      sc_packed = get_int_b4(sc, 0);
-    const int8_t * sc_reg    = (const int8_t *) &sc_packed;
-
-#pragma unroll
-    for (int i0 = 0; i0 < VDR_Q6_K_Q8_1_MMQ; i0 += 4) {
-        int2 sumi_d = {0, 0}; // 2 q6_K scales per q8_1 scale
-
-#pragma unroll
-        for (int i = i0; i < i0 + 2; ++i) {
-            sumi_d.x = ggml_cuda_dp4a(v[2*i+0], u[2*i+0], sumi_d.x); // SIMD dot product
-            sumi_d.x = ggml_cuda_dp4a(v[2*i+1], u[2*i+1], sumi_d.x); // SIMD dot product
-
-            sumi_d.y = ggml_cuda_dp4a(v[2*i+4], u[2*i+4], sumi_d.y); // SIMD dot product
-            sumi_d.y = ggml_cuda_dp4a(v[2*i+5], u[2*i+5], sumi_d.y); // SIMD dot product
-        }
-
-        sumf_d += d8[i0/4] * (sc_reg[i0/2+0]*sumi_d.x + sc_reg[i0/2+1]*sumi_d.y);
-    }
-
-    return d6 * sumf_d;
 }
 
 static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
@@ -786,45 +507,6 @@ static __device__ __forceinline__ float vec_dot_q1_0_q8_1(
     return d1 * d8 * sumi;
 }
 
-// T3_1 (fork): the 8 dp4a operands of chunk c (0..3) of a block (layout in ggml-common.h), each 4 byte lanes of
-// digits t = code + 1 (signed_codes = false) or of codes -1..1 as int8 (signed_codes = true). Byte lanes stay
-// independent: every 16-bit slot product is below 2^16 and every digit word is exact per lane (0..2).
-template <bool signed_codes>
-static __device__ __forceinline__ void t3_1_decode_chunk(const block_t3_1 * __restrict__ bx, const int c, int * __restrict__ v) {
-    const uint32_t * b32 = (const uint32_t *) bx;            // 28-byte blocks: 4-byte aligned
-    const uint32_t w0 = b32[0];                             // d | qh[0] << 16 | qh[1] << 24
-    const uint32_t W  = b32[1 + c];                         // qs[4c .. 4c+3]
-    const uint32_t V  = b32[5 + (c >> 1)] >> (16*(c & 1));  // qs[16+2c] | qs[17+2c] << 8
-    uint32_t dw[8];
-    // ints 0..4: digit i of the four bytes of W: P_i = floor(b * 3^(i+1) / 256) per byte, digit = P_i - 3 P_(i-1)
-    const uint32_t e = W & 0x00FF00FFu;
-    const uint32_t o = (W >> 8) & 0x00FF00FFu;
-    uint32_t prev = 0;
-#pragma unroll
-    for (int i = 0; i < 5; ++i) {
-        const uint32_t m = i == 0 ? 3u : (i == 1 ? 9u : (i == 2 ? 27u : (i == 3 ? 81u : 243u)));
-        const uint32_t p = __byte_perm(e*m, o*m, 0x7351);
-        dw[i] = p - 3u*prev;
-        prev = p;
-    }
-    // ints 5, 6: digits 0..3 of one byte: [P0, P1, P2, P3] * (1 - 3*256) gives P_j - 3 P_(j-1) in lane j
-    const uint32_t x0 = V & 0xFFu;
-    const uint32_t x1 = (V >> 8) & 0xFFu;
-    dw[5] = __byte_perm(x0*(3u | (9u << 16)), x0*(27u | (81u << 16)), 0x7531) * 0xFFFFFD01u;
-    dw[6] = __byte_perm(x1*(3u | (9u << 16)), x1*(27u | (81u << 16)), 0x7531) * 0xFFFFFD01u;
-    // int 7: digit 4 of x0 and x1, digits 2p and 2p+1 of s = qh[c/2] (p = c & 1)
-    const uint32_t xx = x0 | (x1 << 16);
-    const uint32_t s  = (w0 >> (16 + 8*(c >> 1))) & 0xFFu;
-    const uint32_t m1 = (c & 1) ? (27u | (81u << 16)) : (3u | (9u << 16));
-    const uint32_t m0 = (c & 1) ? ( 9u | (27u << 16)) : (1u | (3u << 16));
-    dw[7] = __byte_perm(xx*243u, s*m1, 0x7531) - 3u*__byte_perm(xx*81u, s*m0, 0x7531);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        // lanes 0..2 -> int8 -1..1
-        v[i] = signed_codes ? (int) ((dw[i] + 0x7F7F7F7Fu) ^ 0x80808080u) : (int) dw[i];
-    }
-}
-
 static __device__ __forceinline__ float vec_dot_t3_1_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -844,44 +526,6 @@ static __device__ __forceinline__ float vec_dot_t3_1_q8_1(
     }
     const float d = bx->d;
     return d * __low2float(by->ds) * ((float) sumi);
-}
-
-// T3_3 (fork): T3_1's chunk decode with 16-bit loads (see ggml-common.h); chunk c takes d[c / 2]
-template <bool signed_codes>
-static __device__ __forceinline__ void t3_3_decode_chunk(const block_t3_3 * __restrict__ bx, const int c, int * __restrict__ v) {
-    // T3_3: 30-byte blocks, 2-byte aligned: d[0..1] in halves 0, 1, qh in half 2, qs[j] at byte 6 + j
-    const uint16_t * b16 = (const uint16_t *) bx;
-    const uint32_t w0 = (uint32_t) b16[2] << 16;                         // qh[0] << 16 | qh[1] << 24, as T3_1's word 0
-    const uint32_t W  = b16[3 + 2*c] | ((uint32_t) b16[4 + 2*c] << 16);  // qs[4c .. 4c+3]
-    const uint32_t V  = b16[11 + c];                                      // qs[16+2c] | qs[17+2c] << 8
-    uint32_t dw[8];
-    // ints 0..4: digit i of the four bytes of W: P_i = floor(b * 3^(i+1) / 256) per byte, digit = P_i - 3 P_(i-1)
-    const uint32_t e = W & 0x00FF00FFu;
-    const uint32_t o = (W >> 8) & 0x00FF00FFu;
-    uint32_t prev = 0;
-#pragma unroll
-    for (int i = 0; i < 5; ++i) {
-        const uint32_t m = i == 0 ? 3u : (i == 1 ? 9u : (i == 2 ? 27u : (i == 3 ? 81u : 243u)));
-        const uint32_t p = __byte_perm(e*m, o*m, 0x7351);
-        dw[i] = p - 3u*prev;
-        prev = p;
-    }
-    // ints 5, 6: digits 0..3 of one byte: [P0, P1, P2, P3] * (1 - 3*256) gives P_j - 3 P_(j-1) in lane j
-    const uint32_t x0 = V & 0xFFu;
-    const uint32_t x1 = (V >> 8) & 0xFFu;
-    dw[5] = __byte_perm(x0*(3u | (9u << 16)), x0*(27u | (81u << 16)), 0x7531) * 0xFFFFFD01u;
-    dw[6] = __byte_perm(x1*(3u | (9u << 16)), x1*(27u | (81u << 16)), 0x7531) * 0xFFFFFD01u;
-    // int 7: digit 4 of x0 and x1, digits 2p and 2p+1 of s = qh[c/2] (p = c & 1)
-    const uint32_t xx = x0 | (x1 << 16);
-    const uint32_t s  = (w0 >> (16 + 8*(c >> 1))) & 0xFFu;
-    const uint32_t m1 = (c & 1) ? (27u | (81u << 16)) : (3u | (9u << 16));
-    const uint32_t m0 = (c & 1) ? ( 9u | (27u << 16)) : (1u | (3u << 16));
-    dw[7] = __byte_perm(xx*243u, s*m1, 0x7531) - 3u*__byte_perm(xx*81u, s*m0, 0x7531);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        // lanes 0..2 -> int8 -1..1
-        v[i] = signed_codes ? (int) ((dw[i] + 0x7F7F7F7Fu) ^ 0x80808080u) : (int) dw[i];
-    }
 }
 
 static __device__ __forceinline__ float vec_dot_t3_3_q8_1(
@@ -925,64 +569,6 @@ static __device__ __forceinline__ float vec_dot_t3_7_q8_1(
     return d * __low2float(by->ds) * sumi;
 }
 
-// U9_1 (fork): the P words of chunk c of one part (as the id-63 type decodes it), from W = qs[4c..4c+3], V = qs[16+2c] | qs[17+2c] << 8 and
-// s = qh[c >> 1]: P[0..4] (ints 0..4: P_i = floor(b 3^(i+1) / 256) per byte lane), P[5], P[6] (ints 5, 6: [P0..P3] of
-// one byte), P[7], P[8] (int 7: Pcur, Pprev). The part's digit word is P - 3 P' (ints 0..4, 7) or Pw * (1 - 3*256)
-// (ints 5, 6). Every 16-bit slot product is below 2^16, so byte lanes stay independent.
-static __device__ __forceinline__ void u9_1_part_p(const uint32_t W, const uint32_t V, const uint32_t s, const int c, uint32_t * __restrict__ P) {
-    const uint32_t e = W & 0x00FF00FFu;
-    const uint32_t o = (W >> 8) & 0x00FF00FFu;
-#pragma unroll
-    for (int i = 0; i < 5; ++i) {
-        const uint32_t m = i == 0 ? 3u : (i == 1 ? 9u : (i == 2 ? 27u : (i == 3 ? 81u : 243u)));
-        P[i] = __byte_perm(e*m, o*m, 0x7351);
-    }
-    const uint32_t x0 = V & 0xFFu;
-    const uint32_t x1 = (V >> 8) & 0xFFu;
-    P[5] = __byte_perm(x0*(3u | (9u << 16)), x0*(27u | (81u << 16)), 0x7531);
-    P[6] = __byte_perm(x1*(3u | (9u << 16)), x1*(27u | (81u << 16)), 0x7531);
-    const uint32_t xx = x0 | (x1 << 16);
-    const uint32_t m1 = (c & 1) ? (27u | (81u << 16)) : (3u | (9u << 16));
-    const uint32_t m0 = (c & 1) ? ( 9u | (27u << 16)) : (1u | (3u << 16));
-    P[7] = __byte_perm(xx*243u, s*m1, 0x7531);
-    P[8] = __byte_perm(xx*81u, s*m0, 0x7531);
-}
-
-// U9_1: the 8 dp4a operands of chunk c (0..3) of a block, 4 byte lanes each: code + 4 (0..8; signed_codes = false) or
-// the codes -4..4 as int8 (signed_codes = true). The block is 54 bytes (2-byte aligned): every 32-bit word is two 16-bit
-// loads. The digit words are linear in the P words, so v = 3 Da + Db is formed on S = 3 Pa + Pb: lanes of S may exceed
-// a byte, but the result is sum_k 256^k (code_k + 4) with every term 0..8, exact mod 2^32.
-template <bool signed_codes>
-static __device__ __forceinline__ void u9_1_decode_chunk(const block_u9_1 * __restrict__ bx, const int c, int * __restrict__ v) {
-    const uint16_t * b16 = (const uint16_t *) bx;
-    const uint32_t w0 = b16[0] | ((uint32_t) b16[1] << 16);                 // d | qha[0] << 16 | qha[1] << 24
-    const uint32_t Wa = b16[2 + 2*c] | ((uint32_t) b16[3 + 2*c] << 16);     // qsa[4c .. 4c+3]
-    const uint32_t Va = b16[10 + c];                                        // qsa[16+2c] | qsa[17+2c] << 8
-    const uint32_t Wb = b16[14 + 2*c] | ((uint32_t) b16[15 + 2*c] << 16);   // qsb[4c .. 4c+3]
-    const uint32_t Vb = b16[22 + c];                                        // qsb[16+2c] | qsb[17+2c] << 8
-    const uint32_t hb = b16[26];                                            // qhb[0] | qhb[1] << 8
-    uint32_t pa[9];
-    uint32_t pb[9];
-    u9_1_part_p(Wa, Va, (w0 >> (16 + 8*(c >> 1))) & 0xFFu, c, pa);
-    u9_1_part_p(Wb, Vb, (hb >> (8*(c >> 1))) & 0xFFu, c, pb);
-    uint32_t dw[8];
-    uint32_t sp = 0;
-#pragma unroll
-    for (int i = 0; i < 5; ++i) {
-        const uint32_t S = 3u*pa[i] + pb[i];
-        dw[i] = S - 3u*sp;
-        sp = S;
-    }
-    dw[5] = (3u*pa[5] + pb[5]) * 0xFFFFFD01u;
-    dw[6] = (3u*pa[6] + pb[6]) * 0xFFFFFD01u;
-    dw[7] = (3u*pa[7] + pb[7]) - 3u*(3u*pa[8] + pb[8]);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        // lanes 0..8 -> int8 -4..4 (v + 124 <= 132: no carry between lanes)
-        v[i] = signed_codes ? (int) ((dw[i] + 0x7C7C7C7Cu) ^ 0x80808080u) : (int) dw[i];
-    }
-}
-
 static __device__ __forceinline__ float vec_dot_u9_1_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -1002,163 +588,6 @@ static __device__ __forceinline__ float vec_dot_u9_1_q8_1(
     const float d = bx->d;
     return d * __low2float(by->ds) * ((float) sumi);
 }
-
-// U27_1 (fork): the P words of chunk c of one part (as the id-63 type decodes it), from W = qs[4c..4c+3],
-// x0 = qs[16+2c], x1 = qs[17+2c] and s = qh[c >> 1]: P[0..4] (ints 0..4: P_i = floor(b 3^(i+1) / 256) per byte lane),
-// P[5], P[6] (ints 5, 6: [P0..P3] of one byte), P[7], P[8] (int 7: Pcur, Pprev). The part's digit word is P - 3 P'
-// (ints 0..4, 7) or Pw * (1 - 3*256) (ints 5, 6). Every 16-bit slot product is below 2^16, so byte lanes stay
-// independent.
-static __device__ __forceinline__ void u27_1_part_p(const uint32_t W, const uint32_t x0, const uint32_t x1, const uint32_t s, const int c, uint32_t * __restrict__ P) {
-    const uint32_t e = W & 0x00FF00FFu;
-    const uint32_t o = (W >> 8) & 0x00FF00FFu;
-#pragma unroll
-    for (int i = 0; i < 5; ++i) {
-        const uint32_t m = i == 0 ? 3u : (i == 1 ? 9u : (i == 2 ? 27u : (i == 3 ? 81u : 243u)));
-        P[i] = __byte_perm(e*m, o*m, 0x7351);
-    }
-    P[5] = __byte_perm(x0*(3u | (9u << 16)), x0*(27u | (81u << 16)), 0x7531);
-    P[6] = __byte_perm(x1*(3u | (9u << 16)), x1*(27u | (81u << 16)), 0x7531);
-    const uint32_t xx = x0 | (x1 << 16);
-    const uint32_t m1 = (c & 1) ? (27u | (81u << 16)) : (3u | (9u << 16));
-    const uint32_t m0 = (c & 1) ? ( 9u | (27u << 16)) : (1u | (3u << 16));
-    P[7] = __byte_perm(xx*243u, s*m1, 0x7531);
-    P[8] = __byte_perm(xx*81u, s*m0, 0x7531);
-}
-
-// U27_1: the 8 dp4a operands of chunk c (0..3) of a block: the codes -13..13 as int8 lanes. 80-byte blocks are 4-byte
-// aligned, so every word is one aligned 32-bit load (8 per chunk: d | qha, qhb | qhc, and W / V of each part). The
-// digit words are linear in the P words, so v = 9 Da + 3 Db + Dc is formed on S = 9 Pa + 3 Pb + Pc: lanes of S exceed a
-// byte, but the result is sum_k 256^k (code_k + 13) with every term 0..26, exact mod 2^32; (v + 0x73737373) ^ 0x80808080
-// then turns lanes 0..26 into int8 -13..13 (v + 115 <= 141: no carry between lanes). Returns word 0 (d | qha << 16).
-static __device__ __forceinline__ uint32_t u27_1_decode_chunk(const block_u27_1 * __restrict__ bx, const int c, int * __restrict__ v) {
-    const uint32_t * b32 = (const uint32_t *) bx;
-    const int h  = c >> 1;
-    const int sh = 16*(c & 1);
-    const uint32_t w0 = b32[0];               // d | qha[0] << 16 | qha[1] << 24
-    const uint32_t hh = b32[13];              // qhb[0] | qhb[1] << 8 | qhc[0] << 16 | qhc[1] << 24
-    const uint32_t Va = b32[5 + h]  >> sh;    // qsa[16+2c] | qsa[17+2c] << 8 in the low 16 bits
-    const uint32_t Vb = b32[11 + h] >> sh;    // qsb[16+2c] | qsb[17+2c] << 8
-    const uint32_t Vc = b32[18 + h] >> sh;    // qsc[16+2c] | qsc[17+2c] << 8
-    uint32_t pa[9];
-    uint32_t pb[9];
-    uint32_t pc[9];
-    u27_1_part_p(b32[1 + c],  Va & 0xFFu, (Va >> 8) & 0xFFu, (w0 >> (16 + 8*h)) & 0xFFu, c, pa);
-    u27_1_part_p(b32[7 + c],  Vb & 0xFFu, (Vb >> 8) & 0xFFu, (hh >> (8*h)) & 0xFFu,      c, pb);
-    u27_1_part_p(b32[14 + c], Vc & 0xFFu, (Vc >> 8) & 0xFFu, (hh >> (16 + 8*h)) & 0xFFu, c, pc);
-    uint32_t S[9];
-#pragma unroll
-    for (int i = 0; i < 9; ++i) {
-        S[i] = 9u*pa[i] + 3u*pb[i] + pc[i];
-    }
-    uint32_t dw[8];
-    dw[0] = S[0];
-#pragma unroll
-    for (int i = 1; i < 5; ++i) {
-        dw[i] = S[i] - 3u*S[i - 1];
-    }
-    dw[5] = S[5] * 0xFFFFFD01u;
-    dw[6] = S[6] * 0xFFFFFD01u;
-    dw[7] = S[7] - 3u*S[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        v[i] = (int) ((dw[i] + 0x73737373u) ^ 0x80808080u);
-    }
-    return w0;
-}
-
-// U81_1 (fork): the 8 dp4a operands of chunk c (0..3) of a block: the codes -40..40 as int8 lanes. A U27_1 block with
-// a fourth part behind it (108 bytes, 4-byte aligned): 10 aligned 32-bit loads per chunk (d | qha, qhb | qhc, qhe and
-// W / V of each part). As for U27_1 the sum S = 27 Pa + 9 Pb + 3 Pc + Pe gives sum_k 256^k (code_k + 40) with every
-// term 0..80, exact mod 2^32; (v + 0x58585858) ^ 0x80808080 turns lanes 0..80 into int8 -40..40 (v + 88 <= 168: no
-// carry between lanes). Returns word 0 (d | qha << 16).
-static __device__ __forceinline__ uint32_t u81_1_decode_chunk(const block_u81_1 * __restrict__ bx, const int c, int * __restrict__ v) {
-    const uint32_t * b32 = (const uint32_t *) bx;
-    const int h  = c >> 1;
-    const int sh = 16*(c & 1);
-    const uint32_t w0 = b32[0];               // d | qha[0] << 16 | qha[1] << 24
-    const uint32_t hh = b32[13];              // qhb[0] | qhb[1] << 8 | qhc[0] << 16 | qhc[1] << 24
-    const uint32_t he = b32[26];              // qhe[0] | qhe[1] << 8 | pad
-    const uint32_t Va = b32[5 + h]  >> sh;    // qsa[16+2c] | qsa[17+2c] << 8 in the low 16 bits
-    const uint32_t Vb = b32[11 + h] >> sh;    // qsb[16+2c] | qsb[17+2c] << 8
-    const uint32_t Vc = b32[18 + h] >> sh;    // qsc[16+2c] | qsc[17+2c] << 8
-    const uint32_t Ve = b32[24 + h] >> sh;    // qse[16+2c] | qse[17+2c] << 8
-    uint32_t pa[9];
-    uint32_t pb[9];
-    uint32_t pc[9];
-    uint32_t pe[9];
-    u27_1_part_p(b32[1 + c],  Va & 0xFFu, (Va >> 8) & 0xFFu, (w0 >> (16 + 8*h)) & 0xFFu, c, pa);
-    u27_1_part_p(b32[7 + c],  Vb & 0xFFu, (Vb >> 8) & 0xFFu, (hh >> (8*h)) & 0xFFu,      c, pb);
-    u27_1_part_p(b32[14 + c], Vc & 0xFFu, (Vc >> 8) & 0xFFu, (hh >> (16 + 8*h)) & 0xFFu, c, pc);
-    u27_1_part_p(b32[20 + c], Ve & 0xFFu, (Ve >> 8) & 0xFFu, (he >> (8*h)) & 0xFFu,      c, pe);
-    uint32_t S[9];
-#pragma unroll
-    for (int i = 0; i < 9; ++i) {
-        S[i] = 27u*pa[i] + 9u*pb[i] + 3u*pc[i] + pe[i];
-    }
-    uint32_t dw[8];
-    dw[0] = S[0];
-#pragma unroll
-    for (int i = 1; i < 5; ++i) {
-        dw[i] = S[i] - 3u*S[i - 1];
-    }
-    dw[5] = S[5] * 0xFFFFFD01u;
-    dw[6] = S[6] * 0xFFFFFD01u;
-    dw[7] = S[7] - 3u*S[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        v[i] = (int) ((dw[i] + 0x58585858u) ^ 0x80808080u);
-    }
-    return w0;
-}
-
-// the chunk decode of the two types with three and four parts, by block type
-// U27_2 (fork): the 8 dp4a operands of chunk c (0..3) of a block: the codes -13..13 as int8 lanes. Operand i (weights
-// 4i..4i+3 of the chunk) is bits 20i..20i+19 of the chunk's 160 bits, four 5-bit fields of code + 13: they are spread
-// to byte lanes, and (v + 0x73737373) ^ 0x80808080 turns lanes 0..26 into int8 -13..13 (no carry between lanes). A block
-// is 2-byte aligned (82 bytes), so the ten 16-bit words of the chunk are loaded one by one. Returns the scale (fp16) in
-// the low 16 bits, as u27_1_decode_chunk.
-static __device__ __forceinline__ uint32_t u27_2_spread(const uint32_t f) {
-    const uint32_t y = (f & 0x000003FFu) | ((f << 6) & 0x03FF0000u);
-    return (y & 0x001F001Fu) | ((y << 3) & 0x1F001F00u);
-}
-
-static __device__ __forceinline__ uint32_t u27_2_decode_chunk(const block_u27_2 * __restrict__ bx, const int c, int * __restrict__ v) {
-    const uint16_t * b16 = (const uint16_t *) bx;
-    const uint32_t q0 = b16[10*c + 0] | ((uint32_t) b16[10*c + 1] << 16);
-    const uint32_t q1 = b16[10*c + 2] | ((uint32_t) b16[10*c + 3] << 16);
-    const uint32_t q2 = b16[10*c + 4] | ((uint32_t) b16[10*c + 5] << 16);
-    const uint32_t q3 = b16[10*c + 6] | ((uint32_t) b16[10*c + 7] << 16);
-    const uint32_t q4 = b16[10*c + 8] | ((uint32_t) b16[10*c + 9] << 16);
-    uint32_t f[8];
-    f[0] = q0;
-    f[1] = (q0 >> 20) | (q1 << 12);
-    f[2] = q1 >> 8;
-    f[3] = (q1 >> 28) | (q2 << 4);
-    f[4] = (q2 >> 16) | (q3 << 16);
-    f[5] = q3 >> 4;
-    f[6] = (q3 >> 24) | (q4 << 8);
-    f[7] = q4 >> 12;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        v[i] = (int) ((u27_2_spread(f[i]) + 0x73737373u) ^ 0x80808080u);
-    }
-    return (uint32_t) b16[40];
-}
-
-static __device__ __forceinline__ uint32_t trit_parts_decode_chunk(const block_u27_1 * __restrict__ bx, const int c, int * __restrict__ v) {
-    return u27_1_decode_chunk(bx, c, v);
-}
-static __device__ __forceinline__ uint32_t trit_parts_decode_chunk(const block_u27_2 * __restrict__ bx, const int c, int * __restrict__ v) {
-    return u27_2_decode_chunk(bx, c, v);
-}
-static __device__ __forceinline__ uint32_t trit_parts_decode_chunk(const block_u81_1 * __restrict__ bx, const int c, int * __restrict__ v) {
-    return u81_1_decode_chunk(bx, c, v);
-}
-
-// the block of the types that trit_parts_decode_chunk decodes
-template <ggml_type type>
-using trit_parts_block_t = typename std::conditional<type == GGML_TYPE_U81_1, block_u81_1,
-        typename std::conditional<type == GGML_TYPE_U27_2, block_u27_2, block_u27_1>::type>::type;
 
 static __device__ __forceinline__ float vec_dot_u81_1_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
@@ -1219,46 +648,6 @@ static __device__ __forceinline__ float vec_dot_u27_2_q8_1(
     return d*__low2float(by->ds) * ((float) sumi);
 }
 
-// T3_2 (fork): the 8 dp4a operands of chunk c (0..3) of sub-block s (0..3) of a block (layout in ggml-common.h), each 4
-// byte lanes of digits t = code + 1 (signed_codes = false) or of codes -1..1 as int8 (signed_codes = true). The trit
-// arithmetic is the 28-byte ternary type's (id 63): every 16-bit slot product is below 2^16 and every digit word is exact
-// per lane (0..2). 108-byte blocks are 4-byte aligned: three aligned 32-bit loads here (the scale code is the caller's).
-template <bool signed_codes>
-static __device__ __forceinline__ void t3_2_decode_chunk(const block_t3_2 * __restrict__ bx, const int s, const int c, int * __restrict__ v) {
-    const uint32_t * b32 = (const uint32_t *) bx;
-    const uint32_t h  = b32[1 + (s >> 1)];                         // the qh bytes of sub-blocks 2(s/2) and 2(s/2)+1
-    const uint32_t W  = b32[3 + 6*s + c];                          // qs[s][4c .. 4c+3]
-    const uint32_t V  = b32[7 + 6*s + (c >> 1)] >> (16*(c & 1));   // qs[s][16+2c] | qs[s][17+2c] << 8
-    const uint32_t sh = (h >> (16*(s & 1) + 8*(c >> 1))) & 0xFFu;  // qh[s][c >> 1]
-    uint32_t dw[8];
-    // ints 0..4: digit i of the four bytes of W: P_i = floor(b * 3^(i+1) / 256) per byte, digit = P_i - 3 P_(i-1)
-    const uint32_t e = W & 0x00FF00FFu;
-    const uint32_t o = (W >> 8) & 0x00FF00FFu;
-    uint32_t prev = 0;
-#pragma unroll
-    for (int i = 0; i < 5; ++i) {
-        const uint32_t m = i == 0 ? 3u : (i == 1 ? 9u : (i == 2 ? 27u : (i == 3 ? 81u : 243u)));
-        const uint32_t p = __byte_perm(e*m, o*m, 0x7351);
-        dw[i] = p - 3u*prev;
-        prev = p;
-    }
-    // ints 5, 6: digits 0..3 of one byte: [P0, P1, P2, P3] * (1 - 3*256) gives P_j - 3 P_(j-1) in lane j
-    const uint32_t x0 = V & 0xFFu;
-    const uint32_t x1 = (V >> 8) & 0xFFu;
-    dw[5] = __byte_perm(x0*(3u | (9u << 16)), x0*(27u | (81u << 16)), 0x7531) * 0xFFFFFD01u;
-    dw[6] = __byte_perm(x1*(3u | (9u << 16)), x1*(27u | (81u << 16)), 0x7531) * 0xFFFFFD01u;
-    // int 7: digit 4 of x0 and x1, digits 2p and 2p+1 of sh = qh[s][c/2] (p = c & 1)
-    const uint32_t xx = x0 | (x1 << 16);
-    const uint32_t m1 = (c & 1) ? (27u | (81u << 16)) : (3u | (9u << 16));
-    const uint32_t m0 = (c & 1) ? ( 9u | (27u << 16)) : (1u | (3u << 16));
-    dw[7] = __byte_perm(xx*243u, sh*m1, 0x7531) - 3u*__byte_perm(xx*81u, sh*m0, 0x7531);
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        // lanes 0..2 -> int8 -1..1
-        v[i] = signed_codes ? (int) ((dw[i] + 0x7F7F7F7Fu) ^ 0x80808080u) : (int) dw[i];
-    }
-}
-
 static __device__ __forceinline__ float vec_dot_t3_2_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -1282,35 +671,6 @@ static __device__ __forceinline__ float vec_dot_t3_2_q8_1(
     return d * __low2float(by->ds) * ((float) sumi);
 }
 
-// T3_4 (fork): the 8 dp4a operands of chunk c (0..3) of sub-block s (0..1) of a block, 4 byte lanes each: digits
-// t = code + 1 (signed_codes = false) or the codes -1..1 as int8 (signed_codes = true). A sub-block's trit bytes are laid
-// out as a U9_1 part's, decoded as U9_1 decodes one part. The block is 54 bytes (2-byte aligned): qs[s] starts at byte
-// 6 + 24 s, so every 32-bit word is two 16-bit loads.
-template <bool signed_codes>
-static __device__ __forceinline__ void t3_4_decode_chunk(const block_t3_4 * __restrict__ bx, const int s, const int c, int * __restrict__ v) {
-    const uint16_t * q16 = (const uint16_t *) bx->qs[s];
-    const uint32_t W  = q16[2*c] | ((uint32_t) q16[2*c + 1] << 16);  // qs[s][4c .. 4c+3]
-    const uint32_t V  = q16[8 + c];                                   // qs[s][16+2c] | qs[s][17+2c] << 8
-    const uint32_t sh = bx->qh[s][c >> 1];
-    uint32_t P[9];
-    u9_1_part_p(W, V, sh, c, P);
-    uint32_t dw[8];
-    uint32_t prev = 0;
-#pragma unroll
-    for (int i = 0; i < 5; ++i) {
-        dw[i] = P[i] - 3u*prev;
-        prev = P[i];
-    }
-    dw[5] = P[5] * 0xFFFFFD01u;
-    dw[6] = P[6] * 0xFFFFFD01u;
-    dw[7] = P[7] - 3u*P[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        // lanes 0..2 -> int8 -1..1
-        v[i] = signed_codes ? (int) ((dw[i] + 0x7F7F7F7Fu) ^ 0x80808080u) : (int) dw[i];
-    }
-}
-
 static __device__ __forceinline__ float vec_dot_t3_4_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -1331,14 +691,6 @@ static __device__ __forceinline__ float vec_dot_t3_4_q8_1(
         sumi = ggml_cuda_dp4a(v[i], get_int_b4(by->qs, i), sumi);
     }
     return d * __low2float(by->ds) * ((float) sumi);
-}
-
-// U9_2 (fork): sub-block s of a block holds U9_1's two parts at byte 2 + 52 s, which is where a U9_1 block's parts start
-// after its d: the sub-block decodes as a U9_1 block based two bytes before it (u9_1_decode_chunk reads those two bytes
-// only as the low half of a word it shifts away), with 16-bit loads.
-template <bool signed_codes>
-static __device__ __forceinline__ void u9_2_decode_chunk(const block_u9_2 * __restrict__ bx, const int s, const int c, int * __restrict__ v) {
-    u9_1_decode_chunk<signed_codes>((const block_u9_1 *) ((const uint16_t *) bx + 26*s), c, v);
 }
 
 static __device__ __forceinline__ float vec_dot_u9_2_q8_1(
@@ -1496,6 +848,125 @@ static __device__ __forceinline__ float vec_dot_p5_0_q8_1(
     }
     const float d = bp->d;
     return d * __low2float(bq8_1_chunk->ds) * sumi;
+}
+
+static __device__ __forceinline__ float vec_dot_tq1_0_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_tq1_0 * bq = (const block_tq1_0 *) vbq + kbx;
+    const int odd = ((uintptr_t) bq->qs >> 1) & 1;
+    const uint32_t * p = (const uint32_t *)((const char *) bq->qs - 2 * odd);
+
+    const int w_04 = ggml_cuda_tq_load_u32(p, iqs, odd);
+    const int w_56 = ggml_cuda_tq_load_u32(p, 8 + (iqs & 3), odd);
+    const int w_7  = (iqs < 4) ? w_56 : ggml_cuda_tq_load_u32(p, 12, odd);
+
+    int v_lo = w_04 & 0x00FF00FF;
+    int v_hi = (w_04 >> 8) & 0x00FF00FF;
+
+    float sumf = 0.0f;
+    float sumy = 0.0f;
+
+#pragma unroll
+    for (int k = 0; k < 5; ++k) {
+        const int u = get_int_b4(bq8_1[k].qs, iqs);
+        const float2 ds8f = __half22float2(bq8_1[k].ds);
+        sumy += ds8f.y;
+
+        const int dlo = v_lo * 3;
+        const int dhi = v_hi * 3;
+        if (k < 4) {
+            v_lo = dlo & 0x00FF00FF;
+            v_hi = dhi & 0x00FF00FF;
+        }
+        const int s4 = ggml_cuda_tq1_0_pack_digits4(dlo, dhi);
+        const int sumi = ggml_cuda_dp4a(s4, u, 0);
+        sumf += ds8f.x * sumi;
+    }
+
+    {
+        const int p3_5 = (iqs < 4) ? 1 : 3;
+        const int u5 = get_int_b4(bq8_1[5].qs, iqs);
+        const float2 ds8f = __half22float2(bq8_1[5].ds);
+        sumy += ds8f.y;
+
+        const int wlo5 = (w_56 & 0x00FF00FF) * p3_5;
+        const int whi5 = ((w_56 >> 8) & 0x00FF00FF) * p3_5;
+        const int dlo5 = (wlo5 & 0x00FF00FF) * 3;
+        const int dhi5 = (whi5 & 0x00FF00FF) * 3;
+        v_lo = dlo5 & 0x00FF00FF;
+        v_hi = dhi5 & 0x00FF00FF;
+
+        const int s4 = ggml_cuda_tq1_0_pack_digits4(dlo5, dhi5);
+        const int sumi = ggml_cuda_dp4a(s4, u5, 0);
+        sumf += ds8f.x * sumi;
+    }
+
+    {
+        const int u6 = get_int_b4(bq8_1[6].qs, iqs);
+        const float2 ds8f = __half22float2(bq8_1[6].ds);
+        sumy += ds8f.y;
+
+        const int v_lo6 = v_lo * 3;
+        const int v_hi6 = v_hi * 3;
+        const int dlo6 = (v_lo6 & 0x00FF00FF) * 3;
+        const int dhi6 = (v_hi6 & 0x00FF00FF) * 3;
+
+        const int s4 = ggml_cuda_tq1_0_pack_digits4(dlo6, dhi6);
+        const int sumi = ggml_cuda_dp4a(s4, u6, 0);
+        sumf += ds8f.x * sumi;
+    }
+
+    {
+        static constexpr int p3_7_table[8] = {81, 81, 81, 81, 1, 3, 9, 27};
+        const int u7 = get_int_b4(bq8_1[7].qs, iqs);
+        const float2 ds8f = __half22float2(bq8_1[7].ds);
+        sumy += ds8f.y;
+
+        const int s4 = ggml_cuda_tq1_0_digits4(w_7, p3_7_table[iqs]);
+        const int sumi = ggml_cuda_dp4a(s4, u7, 0);
+        sumf += ds8f.x * sumi;
+    }
+
+    // Divide y bias by 8 (shared by 8 threads).
+    return (float) bq->d * (sumf - 0.125f * sumy);
+}
+
+static __device__ __forceinline__ float vec_dot_tq2_0_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const int c    = iqs >> 2;
+    const int lane = iqs & 3;
+    const int j    = 2 * iqs;
+    const block_q8_1 * bq8_half = bq8_1 + 4 * c;
+
+    const block_tq2_0 * bq = (const block_tq2_0 *) vbq + kbx;
+    const int odd = ((uintptr_t) bq->qs >> 1) & 1;
+    const uint32_t * p = (const uint32_t *)((const char *) bq->qs - 2 * odd);
+
+    const uint32_t p0 = p[j + 0];
+    const uint32_t p1 = p[j + 1];
+    const uint32_t p2 = odd ? p[j + 2] : 0u;
+
+    const int my_w0 = ggml_cuda_tq_funnelshift_r(p0, p1, odd);
+    const int my_w1 = ggml_cuda_tq_funnelshift_r(p1, p2, odd);
+
+    float sumf = 0.0f;
+
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const int u0 = get_int_b4(bq8_half[l].qs, 2 * lane + 0);
+        const int u1 = get_int_b4(bq8_half[l].qs, 2 * lane + 1);
+        const float d8 = __low2float(bq8_half[l].ds);
+
+        const int d4_a = ggml_cuda_tq2_0_unpack4(my_w0, 2 * l);
+        const int d4_b = ggml_cuda_tq2_0_unpack4(my_w1, 2 * l);
+        int sumi = ggml_cuda_dp4a(d4_a, u0, 0);
+        sumi     = ggml_cuda_dp4a(d4_b, u1, sumi);
+        sumf    += d8 * sumi;
+    }
+
+    return (float) bq->d * sumf;
 }
 
 static __device__ __forceinline__ float vec_dot_q4_0_q8_1(
@@ -1807,7 +1278,6 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
 }
 
 #define VDR_IQ2_XXS_Q8_1_MMVQ 2
-#define VDR_IQ2_XXS_Q8_1_MMQ  2
 
 static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
@@ -1842,7 +1312,6 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
 }
 
 #define VDR_IQ2_XS_Q8_1_MMVQ 2
-#define VDR_IQ2_XS_Q8_1_MMQ  2
 
 static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
@@ -1883,7 +1352,6 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
 }
 
 #define VDR_IQ2_S_Q8_1_MMVQ 2
-#define VDR_IQ2_S_Q8_1_MMQ  2
 
 static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
@@ -1931,7 +1399,6 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
 }
 
 #define VDR_IQ3_XXS_Q8_1_MMVQ 2
-#define VDR_IQ3_XXS_Q8_1_MMQ  2
 
 static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
@@ -1969,7 +1436,6 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
 }
 
 #define VDR_IQ3_S_Q8_1_MMVQ 2
-#define VDR_IQ3_S_Q8_1_MMQ  2
 
 // TODO: don't use lookup table for signs
 static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
@@ -2012,7 +1478,6 @@ static __device__ __forceinline__ float vec_dot_iq3_s_q8_1(
 }
 
 #define VDR_IQ1_S_Q8_1_MMVQ 1
-#define VDR_IQ1_S_Q8_1_MMQ  1
 
 static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
@@ -2045,7 +1510,6 @@ static __device__ __forceinline__ float vec_dot_iq1_s_q8_1(
 }
 
 #define VDR_IQ1_M_Q8_1_MMVQ 1
-#define VDR_IQ1_M_Q8_1_MMQ  1
 
 static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
@@ -2092,7 +1556,6 @@ static __device__ __forceinline__ float vec_dot_iq1_m_q8_1(
 }
 
 #define VDR_IQ4_NL_Q8_1_MMVQ 2
-#define VDR_IQ4_NL_Q8_1_MMQ  4
 
 static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
@@ -2116,7 +1579,6 @@ static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
 }
 
 #define VDR_IQ4_XS_Q8_1_MMVQ 4
-#define VDR_IQ4_XS_Q8_1_MMQ  4
 
 static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {

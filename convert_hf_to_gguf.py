@@ -143,6 +143,10 @@ def parse_args() -> argparse.Namespace:
         help="Whether the model is stored following the Mistral format.",
     )
     parser.add_argument(
+        "--mistral-large5", action="store_true",
+        help="With --mistral-format, write a NemoChonk checkpoint as the 'mistral-large5' arch (the lab's FP8 weight and K/V rounding, foldable and tiered weights, no MTP head) instead of 'nemochonk'.",
+    )
+    parser.add_argument(
         "--disable-mistral-community-chat-template", action="store_true",
         help=(
             "Whether to disable usage of Mistral community chat templates. If set, use the Mistral official `mistral-common` library for tokenization and detokenization of Mistral models. "
@@ -205,7 +209,7 @@ def main() -> None:
     if args.remote:
         hf_repo_id = args.model
         from huggingface_hub import snapshot_download
-        allowed_patterns = ["LICENSE", "*.json", "*.md", "*.txt", "tokenizer.model"]
+        allowed_patterns = ["LICENSE", "*.jinja", "*.json", "*.jsonl", "*.md", "*.txt", "*.model", "*.tiktoken"]
         if args.sentence_transformers_dense_modules:
             # include sentence-transformers dense modules safetensors files
             allowed_patterns.append("*.safetensors")
@@ -268,9 +272,15 @@ def main() -> None:
             assert hparams.get("vision_encoder") is not None, "This model does not support multimodal"
             from conversion.pixtral import PixtralModel
             model_class = PixtralModel
-        elif hparams.get("hybrid_layer_pattern") and hparams.get("gdp"):
+        elif hparams.get("gdp") is not None and hparams.get("hybrid_layer_pattern"):
+            # one checkpoint format, two archs: the released NemoChonk previews go to 'nemochonk'; the layouts that it does
+            # not read, and any checkpoint with --mistral-large5, to 'mistral-large5'
             from conversion.mistral5 import MistralLarge5Model
-            model_class = MistralLarge5Model
+            if args.mistral_large5 or not MistralLarge5Model.is_nemochonk_layout(hparams):
+                model_class = MistralLarge5Model
+            else:
+                from conversion.nemochonk import NemoChonkModel
+                model_class = NemoChonkModel
         elif hparams.get("moe") is not None and hparams.get("dsa") is not None:
             from conversion.mistral4 import MistralLarge4Model
             model_class = MistralLarge4Model

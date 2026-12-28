@@ -142,7 +142,7 @@ static std::vector<llama_token> ids_of_prompt(const llama_vocab * ctx, const com
     std::vector<llama_token> ids;
     for (size_t i = 0; i < params.prompt.parts.size(); ++i) {
         const auto & part = params.prompt.parts[i];
-        const auto t = common_tokenize(ctx, part.text, add_bos && i == 0, !part.is_input);
+        const auto t = common_tokenize(ctx, part.text, add_bos && i == 0, !part.is_input());
         ids.insert(ids.end(), t.begin(), t.end());
     }
     return ids;

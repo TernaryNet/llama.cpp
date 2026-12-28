@@ -1,8 +1,8 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 
-// matmul with a tiny inner dimension, e.g. the residual stream mixing of Mistral Large 5 (K = 3 and 1)
+// matmul with a tiny inner dimension, e.g. the hyper-connection stream mixing of NemoChonk (K = 3)
 #define MM_SMALL_K_MAX_K 8
 #define MM_SMALL_K_MAX_M 16
 
