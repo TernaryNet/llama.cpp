@@ -12,6 +12,7 @@
 #include "binary-ops.h"
 #include "vec.h"
 #include "ops.h"
+#include "conv-step.h"
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
@@ -132,15 +133,20 @@ static void atomic_store(atomic_int * ptr, LONG val) {
     InterlockedExchange(ptr, val);
 }
 static void atomic_store_explicit(atomic_int * ptr, LONG val, memory_order mo) {
-    // TODO: add support for explicit memory order
-    InterlockedExchange(ptr, val);
+    // fork: a store that need not be ordered with later loads
+    if (mo == memory_order_seq_cst) {
+        InterlockedExchange(ptr, val);
+    } else {
+        WriteRelease(ptr, val);
+    }
 }
+// fork: a load is a read. As an exchange, each turn of a thread that waits in a loop takes the cache line away from the others
 static LONG atomic_load(atomic_int * ptr) {
-    return InterlockedCompareExchange(ptr, 0, 0);
+    return ReadAcquire(ptr);
 }
 static LONG atomic_load_explicit(atomic_int * ptr, memory_order mo) {
-    // TODO: add support for explicit memory order
-    return InterlockedCompareExchange(ptr, 0, 0);
+    (void) mo;
+    return ReadAcquire(ptr);
 }
 static LONG atomic_fetch_add(atomic_int * ptr, LONG inc) {
     return InterlockedExchangeAdd(ptr, inc);
@@ -597,6 +603,10 @@ static inline void ggml_thread_cpu_relax(void) {
         /* Encoding of the pause instruction */
         __asm__ __volatile__ (".4byte 0x100000F");
     #endif
+}
+#elif defined(_MSC_VER)
+static inline void ggml_thread_cpu_relax(void) {
+    YieldProcessor(); // fork
 }
 #else
 static inline void ggml_thread_cpu_relax(void) {;}
@@ -3376,6 +3386,11 @@ static int ggml_cpu_try_fuse_ops(
     if (node->op == GGML_OP_GATED_DELTA_NET) {
         // fork: the new states go straight into the memory cells
         return ggml_compute_forward_gated_delta_net_into_cells(params, cgraph, node_n);
+    }
+
+    if (node->op == GGML_OP_CONCAT || node->op == GGML_OP_SSM_CONV) {
+        // fork: CONCAT, SSM_CONV and SILU of a recurrent layer in one step
+        return ggml_compute_forward_conv_step(params, cgraph, node_n);
     }
 
     return 0;
