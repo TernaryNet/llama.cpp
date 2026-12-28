@@ -1,0 +1,2 @@
+# its checksum is compared: no other line ends on Windows
+llvm-openmp-*-LICENSE.TXT -text

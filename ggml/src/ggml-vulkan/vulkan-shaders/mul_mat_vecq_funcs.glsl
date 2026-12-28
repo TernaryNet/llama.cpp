@@ -681,6 +681,33 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 }
 #endif
 
+// fork: the block types of fork_types.glsl
+#if defined(FORK_CODES)
+struct a_tile {
+    int32_t qs[8];
+    float d;
+};
+
+a_tile load_a_tile(const uint ib_a, const uint iqs) {
+    const uint ib = ib_a / (QUANT_K / 32);
+    const uint c  = ib_a % (QUANT_K / 32);
+
+    a_tile t;
+    FORK_UNPACK(data_a[ib], c, t.qs)
+    t.d = FORK_SCALE(data_a[ib], 8u * c);
+    return t;
+}
+
+FLOAT_TYPE dot_a_tile(const a_tile t) {
+    int32_t q_sum = 0;
+    [[unroll]] for (uint i = 0; i < 8; ++i) {
+        q_sum += dotPacked4x8EXT(t.qs[i], cache_b_qs[i]);
+    }
+
+    return FLOAT_TYPE(float(cache_b_ds.x) * t.d * float(q_sum));
+}
+#endif
+
 // Non-hoisted path (legacy 4/8-bit types): reproduce the base per-column
 // load+dot without an indexed a_tile array.
 FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {

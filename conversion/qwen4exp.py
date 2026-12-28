@@ -289,3 +289,12 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
 @ModelBase.example("Qwen/Qwen3.8-Flash-Next")
 class Qwen4ExpVisionModel(Qwen3VLVisionModel):
     """The vision tower is an unmodified Qwen3-VL ViT."""
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        # the processor's image budget in pixels (Qwen4-35B-A3B: 65,536-16,777,216, i.e. 64-16,384 tokens of 32 x 32);
+        # without these keys mtmd falls back to its Qwen-VL default of 8-4,096 tokens an image
+        size = (self.preprocessor_config or {}).get("size") or {}
+        if "shortest_edge" in size and "longest_edge" in size:
+            self.gguf_writer.add_vision_min_pixels(int(size["shortest_edge"]))
+            self.gguf_writer.add_vision_max_pixels(int(size["longest_edge"]))

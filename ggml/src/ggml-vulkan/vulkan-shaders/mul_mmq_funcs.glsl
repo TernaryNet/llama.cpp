@@ -201,6 +201,21 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 }
 #endif
 
+#if defined(FORK_CODES)
+// fork: chunk ib of 32 weights
+void chunk_a_to_shmem(const uint buf_ib, const uint ib) {
+    const uint c = ib % (QUANT_K / 32);
+    int32_t q[8];
+    FORK_UNPACK(data_a[ib / (QUANT_K / 32)], c, q)
+
+    [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
+        buf_a[buf_ib].qs[iqs] = mmq_a_store(q[iqs]);
+    }
+    buf_a[buf_ib].dm = FLOAT_TYPE(FORK_SCALE(data_a[ib / (QUANT_K / 32)], 8u * c));
+}
+#endif
+
+#if defined(DATA_A_Q8_0) || defined(FORK_CODES)
 #if defined(DATA_A_Q8_0)
 // 2-byte loads for Q8_0 blocks (34 bytes)
 void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
@@ -219,6 +234,7 @@ void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bo
         }
     }
 }
+#endif
 
 void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
     cache_a[reg_ib].dm = buf_a[buf_ib].dm;
