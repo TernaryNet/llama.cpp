@@ -189,6 +189,11 @@ endif()
 
 target_link_libraries(${TARGET} PUBLIC llama Threads::Threads)
 
+# fork: common_init has a word of advice on GCC's OpenMP library
+if (GGML_OPENMP_ENABLED AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    target_compile_definitions(${TARGET} PRIVATE LLAMA_GCC_OPENMP)
+endif()
+
 if (CMAKE_SYSTEM_NAME MATCHES "AIX")
     # AIX's flock() function comes from libbsd.a
     target_link_libraries(${TARGET} PRIVATE -lbsd)
