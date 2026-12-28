@@ -1,8 +1,8 @@
 # T-Qwen4-35B-A3B on llama.cpp
 
 This branch adds what llama.cpp needs to run T-Qwen4-35B-A3B, a low-bit build of
-Qwen4-35B-A3B, on CUDA and Metal, and the kernels that make it fast. It is based on upstream
-llama.cpp commit `59b716523`.
+Qwen4-35B-A3B, on CUDA, Vulkan, Metal and processors, and the kernels that make it fast. It is
+based on upstream llama.cpp commit `a7309679f`.
 
 ## Quick start
 
@@ -67,6 +67,15 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=ON
 ninja -C build llama-server llama-bench
 ```
 
+Processor only (x86 and Arm; Linux, macOS and Windows):
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+ninja -C build llama-server llama-bench
+```
+
+On a Mac add `-DGGML_METAL=OFF`, which is on by default there.
+
 Add `-DLLAMA_BUILD_TESTS=ON` to build `test-backend-ops` and `test-quantize-fns`.
 
 ## Model files
@@ -112,6 +121,14 @@ tokens in one step:
     -ngl 99 -fa on -c 16384 -np 1 --spec-type draft-mtp --spec-draft-n-max 1
 ```
 
+The output matrix is stored in two parts: `output_hi` has 40960 rows of the vocabulary, nearly all
+that English text and code are written in, `output_lo` the rest. Where `output_lo` lies in host memory
+(the CPU backend, or a card that does not hold the whole model) and the last tokens of the text are all
+in `output_hi`, the draft head leaves `output_lo` out: a drafted token then reads 71 MB of the matrix
+instead of 336. In a text of other tokens it reads the whole matrix. The model itself always computes
+all rows and checks every draft. On a card that holds the matrix nothing changes.
+`LLAMA_SPEC_MTP_SHORT_HEAD=0` gives the drafts the whole matrix, `=1` always the short one.
+
 ### Benchmark
 
 ```bash
@@ -119,6 +136,54 @@ tokens in one step:
     --shard T-Qwen4-35B-A3B-00002-of-00002.gguf -ot per_layer_token_embd=CPU \
     -ngl 99 -fa 1 -ub 512 -b 2048 -p 512 -n 128 -r 5
 ```
+
+### Without a graphics card
+
+The model also runs on the processor alone. The command has no `-ngl` and no `-ot`:
+
+```bash
+./build/bin/llama-server -m T-Qwen4-35B-A3B-00001-of-00002.gguf \
+    --ple T-Qwen4-35B-A3B-00002-of-00002.gguf -c 16384 -np 1 \
+    --spec-type draft-mtp --spec-draft-n-max 1
+```
+
+A build takes the kernels that the processor it is built on has: AVX-512, AVX-VNNI, AVX2, or
+SSE4.2 on older ones, and on Arm NEON with the dot-product and matrix instructions. When the model
+is loaded, its weights are laid out anew for these kernels, in memory of their own. `--no-repack`
+leaves them in the mapped file instead: that takes 9 GB less memory of its own, and the draft
+head brings nothing then.
+
+Tokens per second on a Core i5-12400F with 6 threads, built with GCC 13:
+
+| | Prompt, 512 tokens | Decode | Decode with the draft head | Own memory |
+|---|---|---|---|---|
+| default | 220 | 27.8 | 33.8 | 9.7 GB |
+| `--no-repack` | 208 | 24.1 | 24.0 | 0.8 GB |
+
+The first two columns are `llama-bench -p 512 -n 128`. The draft-head column is `llama-server` with
+greedy decoding, six short questions of 256 generated tokens each; 82 % of the drafted tokens were
+accepted. Besides its own memory the server maps the two files. 11.3 GB of them were in memory
+during these runs; the system can drop those pages when memory is short.
+
+- A generated token reads about 1.8 GB of weights, so the speed of the memory decides how fast an
+  answer comes: two memory modules in two channels are better than one. For a prompt the processor's
+  cores count.
+- By default there is one thread for each core, or for each large core where a processor has two
+  kinds.
+- On Linux, on Intel processors with large and small cores, a build with GCC 14 or newer lets the
+  threads fall asleep between two operations. Set `GOMP_SPINCOUNT=300000` in the environment: on a
+  Core Ultra 9 285K with 8 threads, answers went from 18.2 to 25.2 tokens per second. With it the
+  small cores help as well: 37.9 with `--threads 20`.
+- For an answer that repeats a part of the question, such as a file with a few changes, drafts out
+  of the text itself do better than the draft head:
+  `--spec-type ngram-simple --spec-draft-n-max 32 --spec-ngram-simple-size-n 8 --spec-ngram-simple-size-m 32`.
+  A Python file of 1,509 tokens with one name changed came 5.6 times as fast as without drafts on a
+  Ryzen 7 7800X3D and 2.4 times as fast on an Apple M4. Ordinary answers are as fast as without
+  drafts.
+- On Windows with 16 GB of memory, add `--load-mode none`. The mapped file and the weights that are
+  laid out anew do not fit into memory together. On a machine with two cores of an EPYC 9V45,
+  loading took 30 to 72 seconds by default and 9 to 13 with the option, and the first prompt of 512
+  tokens ran at 47 to 55 tokens per second by default and at 144 to 150 with the option.
 
 ## Measured speed
 
@@ -183,6 +248,7 @@ previous behaviour.
 | `GGML_CUDA_NO_CONCAT_GATHER0=1` | The two-part output head as a concat and a gather |
 | `GGML_CUDA_NO_SIDE_STREAM=1` | One CUDA stream (`GGML_CUDA_SIDE_DEBUG=1` prints the regions that run on the second) |
 | `LLAMA_SPEC_MTP_NO_DEFER=1`, `LLAMA_SPEC_MTP_NO_PAD=1` | Draft head: the catch-up of a verified batch as its own decode; draft batches not kept at one size |
+| `LLAMA_SPEC_MTP_SHORT_HEAD=0`, `=1` | Draft head: the whole output matrix, or `output_hi` alone, wherever the matrix lies |
 | `LLAMA_FILE_BUFFERS=1` | Metal: weights read from the file without mapping it, as on a device with a small address space |
 
 ## License

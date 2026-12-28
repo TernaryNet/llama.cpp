@@ -102,6 +102,10 @@ struct test_pool2d_masked_view : public test_case {
             scores[2*block*row + 2*block - 2] = -2.0f - row;
         }
         ggml_backend_tensor_set(input, scores.data(), 0, scores.size()*sizeof(float));
+        // the callback checks the sentinels for NaN: without values of their own they have what lay in the memory before
+        for (ggml_tensor * sentinel : sentinels) {
+            init_tensor_uniform(sentinel);
+        }
     }
 };
 
