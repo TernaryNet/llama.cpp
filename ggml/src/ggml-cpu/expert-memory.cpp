@@ -662,7 +662,7 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
     bool supports_op(ggml_backend_dev_t, const struct ggml_tensor * op) override {
         const struct ggml_tensor * x = op->src[1];
         return op->op == GGML_OP_MUL_MAT_ID && ggml_repack_fork_takes_experts(op->src[0]) && x->type == GGML_TYPE_F32 &&
-               (x->buffer == nullptr || ggml_backend_buft_is_host(x->buffer->buft));
+               op->type == GGML_TYPE_F32 && (x->buffer == nullptr || ggml_backend_buft_is_host(x->buffer->buft));
     }
 
     ggml::cpu::tensor_traits * get_tensor_traits(const struct ggml_tensor * op) override {

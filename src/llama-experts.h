@@ -14,12 +14,13 @@
 
 struct ggml_context;
 
-// RAM that programs can still take, as far as the system says: 0 if it does not
-size_t llama_experts_available_memory();
+// whether these are the experts that stay in the file: the buffer type CPU_EXPERTS
+bool llama_experts_in_file(ggml_backend_buffer_type_t buft);
 
 // Bytes of memory for the experts, 0: all of them are loaded as ever.
 // ram_mib: -1 = decide here, 0 = never, or this many MiB
 // experts: bytes of all experts that the processor computes, as they lie in memory; others: what else of the model will be in RAM
+// available: RAM that programs can still take, see llama_get_memory_available(), 0: unknown
 size_t llama_experts_memory_size(int64_t ram_mib, size_t experts, size_t others, size_t available);
 
 // Reads pieces of a file, from several threads at once, around the system's page cache where it can be done: what is read

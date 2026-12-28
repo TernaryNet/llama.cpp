@@ -1496,10 +1496,11 @@ static void plan_experts(llama_model_loader & ml) {
             if (key.experts) {
                 const auto & w = ml.require_weight(ggml_get_name(t));
                 ml.experts.ranges[w.idx].emplace_back(w.offs, w.offs + ggml_nbytes(t));
+                ml.experts.n_bytes += ggml_nbytes(t);
             }
         }
     }
-    const size_t available = llama_experts_available_memory();
+    const size_t available = llama_get_memory_available();
     ml.experts.size = llama_experts_memory_size(ml.experts.ram_mib, experts, others, available);
     if (experts > 0) {
         LLAMA_LOG_INFO("%s: experts for the processor: %.2f GiB, the rest of the model in RAM: %.2f GiB, free RAM: %.2f GiB: %s\n", __func__,
@@ -2139,10 +2140,13 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         can_prefetch.insert(per_layer_tok_embd);
     }
 
+    // fork: do the experts for the processor stay in the file?
+    plan_experts(ml);
+
     // populate tensors_by_name
     bool has_host_exps = false;
     for (auto & [ctx_key, ctx_ptr] : ml.ctx_map) {
-        const bool is_host = ggml_backend_buft_is_host(ctx_key.buft);
+        const bool is_host = ggml_backend_buft_is_host(ctx_key.buft) && !(ctx_key.experts && ml.experts.size > 0);
         for (auto * cur = ggml_get_first_tensor(ctx_ptr.get()); cur != NULL; cur = ggml_get_next_tensor(ctx_ptr.get(), cur)) {
             const char * name = ggml_get_name(cur);
             tensors_by_name.emplace_back(name, cur);
@@ -2154,8 +2158,6 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_prec_policy(ml);
 
-    plan_experts(ml);
-
     // simple heuristic to disable prefetch when it is (probably) not helpful
     // if the model (without the lazy tensors, which are never prefetched) is larger than host RAM, then the first shards may be evicted before they are uploaded,
     // defeating the purpose of prefetching in the first place
@@ -2163,7 +2165,9 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     if (ml.use_mmap && !use_mlock && act_gpu_layers > 0) {
         size_t free, total;
         ggml_backend_dev_memory(cpu_dev, &free, &total);
-        prefetch = !has_host_exps && (total == 0 || ml.n_bytes - ml.lazy.n_bytes() <= total);
+        // fork: the experts that stay in the file are not prefetched either
+        const size_t n_in_file = ml.lazy.n_bytes() + (ml.experts.size > 0 ? ml.experts.n_bytes : 0);
+        prefetch = !has_host_exps && (total == 0 || ml.n_bytes - n_in_file <= total);
     }
     ml.init_mappings(prefetch, use_mlock ? &pimpl->mlock_mmaps : nullptr);
     pimpl->mappings.reserve(ml.mappings.size());

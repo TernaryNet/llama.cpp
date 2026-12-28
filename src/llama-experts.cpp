@@ -3,12 +3,10 @@
 #include "llama-impl.h"
 #include "llama-mmap.h"
 
+#include "ggml-cpu.h"
+
 #include <algorithm>
 #include <cerrno>
-#include <cstdlib>
-#include <cstring>
-#include <fstream>
-#include <sstream>
 #include <stdexcept>
 
 #if defined(_WIN32)
@@ -23,85 +21,18 @@
     #include <unistd.h>
 #endif
 
-#if defined(__APPLE__)
-    #include <mach/mach.h>
-#endif
-
 //
 // memory
 //
 
-#if defined(__linux__)
-static std::string read_text(const std::string & path) {
-    std::ifstream f(path);
-    std::stringstream ss;
-    ss << f.rdbuf();
-    return ss.str();
-}
-
-// the value behind `key` in lines of "key value", 0 if there is none
-static size_t find_value(const std::string & text, const std::string & key) {
-    std::istringstream lines(text);
-    std::string line, k;
-    while (std::getline(lines, line)) {
-        std::istringstream ss(line);
-        size_t v = 0;
-        if (ss >> k >> v && k == key) {
-            return v;
-        }
-    }
-    return 0;
-}
-#endif
-
-size_t llama_experts_available_memory() {
-#if defined(__linux__)
-    size_t avail = find_value(read_text("/proc/meminfo"), "MemAvailable:")*1024;
-
-    // a container has a limit of its own, or one of its parents has. Pages of files that are charged to it can go
-    std::string group;
-    {
-        std::istringstream lines(read_text("/proc/self/cgroup"));
-        for (std::string line; std::getline(lines, line);) {
-            if (line.rfind("0::", 0) == 0) {
-                group = line.substr(3);
-            }
-        }
-    }
-    for (;;) {
-        const std::string dir = "/sys/fs/cgroup" + group;
-        const std::string max = read_text(dir + "/memory.max");
-        if (!max.empty() && max.rfind("max", 0) != 0) {
-            const size_t limit   = std::strtoull(max.c_str(), nullptr, 10);
-            const size_t current = std::strtoull(read_text(dir + "/memory.current").c_str(), nullptr, 10);
-            const size_t file    = find_value(read_text(dir + "/memory.stat"), "file");
-            const size_t used    = current > file ? current - file : 0;
-            const size_t left    = limit > used ? limit - used : 0;
-            avail = avail == 0 ? left : std::min(avail, left);
-        }
-        const size_t pos = group.find_last_of('/');
-        if (group.empty() || pos == std::string::npos) {
-            break;
-        }
-        group.resize(pos);
-    }
-    return avail;
-#elif defined(__APPLE__)
-    vm_statistics64_data_t vm;
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vm, &count) != KERN_SUCCESS) {
-        return 0;
-    }
-    // the speculative pages are counted among the free ones and among those of files
-    const size_t free_pages = vm.free_count > vm.speculative_count ? (size_t) (vm.free_count - vm.speculative_count) : 0;
-    return (free_pages + vm.external_page_count + vm.purgeable_count)*(size_t) sysconf(_SC_PAGESIZE);
-#elif defined(_WIN32)
-    MEMORYSTATUSEX st;
-    st.dwLength = sizeof(st);
-    return GlobalMemoryStatusEx(&st) ? (size_t) st.ullAvailPhys : 0;
-#else
-    return 0;
-#endif
+bool llama_experts_in_file(ggml_backend_buffer_type_t buft) {
+    static const ggml_backend_buffer_type_t experts_buft = [] {
+        auto * dev      = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        auto * reg      = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        auto * get_buft = reg ? (decltype(ggml_backend_cpu_experts_buffer_type) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_experts_buffer_type") : nullptr;
+        return get_buft ? get_buft() : nullptr;
+    }();
+    return buft != nullptr && buft == experts_buft;
 }
 
 size_t llama_experts_memory_size(int64_t ram_mib, size_t experts, size_t others, size_t available) {

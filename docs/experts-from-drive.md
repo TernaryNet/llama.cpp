@@ -25,12 +25,12 @@ answers from the newer kernels for weights that are not packed, without any of t
   switched by environment variables and is not meant to be merged. Read it for the mechanism and for its scripts, do not build on it.
 - Branch `cpu-experts-one-step`: a layer's experts in one step, with all expert ids known before the first product. In
   `all-models` already.
-- Upstream's `src/llama-moe-cache.cpp` (from a7309679f on): a cache of experts on a graphics card, with a reader that goes around the
-  page cache on Linux, Windows and macOS (`moe_cache_reader`), and a function for the free memory, with the limits of
-  containers. Use both, do not write them again.
+- Upstream's `src/llama-moe-cache.cpp`, in `all-models` now: a cache of experts on a graphics card (`docs/moe-cache.md`), with a reader
+  that goes around the page cache on Linux, Windows and macOS (`moe_cache_reader`), and a function for the free memory with the
+  limits of containers (`llama_get_memory_available`).
 - Upstream's `--lazy-mode`: rows of one large table, read through the mapping. It does not cover experts: no packing, no order of last
   use, and the reads are page faults.
-- Branch `experts-drive-draft`: this page and a draft of steps 1 and 2 below, on `all-models` before the merge with upstream. Start
+- Branch `experts-drive-draft`: this page and a draft of steps 1 and 2 below, on `all-models` with upstream's a7309679f in it. Start
   there. What is tested and what is not stands under "State of the draft".
 
 ## State of the draft
@@ -44,13 +44,20 @@ Known gaps of the loader: `llama-bench` has no option for it yet, so there the d
 compute buffers and other programs is a guess (2 GiB, or a sixteenth of the free memory if that is more); with a graphics card a long prompt is
 computed by the processor when the experts stay in the file; nobody has compiled it on Windows or macOS.
 
-After the merge with upstream the draft gets its new base. These parts of upstream should replace ours or work with it:
+What the merge with upstream changed:
 
-- the reader around the page cache and the function for the free memory in `llama-moe-cache.cpp`: `src/llama-experts.cpp` does the same and
-  should go, or both should use one place;
-- its cache on the card takes experts from CPU buffers that are not host memory (`llama_moe_cache::required`), which is what
-  `CPU_EXPERTS` is: the way in for step 4;
-- the warm-up of that cache and `--moe-cache-fit`: the same questions for the memory of the processor's experts.
+- The free memory comes from `llama_get_memory_available`. Ours is gone.
+- The reader stays ours. Upstream's reads into pinned memory for an upload to a card and cannot be reached from outside
+  `llama-moe-cache.cpp`. The two do the same around the page cache, so a repair of one belongs into the other. 8 threads and 2 MiB a
+  read there, 12 threads and 256 KiB here.
+- Upstream refuses to start when experts lie in a CPU buffer that is not host memory and there is no cache on a card
+  (`llama_moe_cache::required`). `CPU_EXPERTS` is such a buffer, but its experts are computed by the processor, so the cache passes over
+  them now (`llama_experts_in_file`).
+- With `--moe-cache-mib` or `--moe-cache-fit` the default (-1) leaves nothing in the file: the cache cannot read `CPU_EXPERTS` yet. With
+  both `--experts-ram N` and a cache, the cache leaves out the layers that stay in the file.
+- Products can have results in BF16 now. `CPU_EXPERTS` takes only those in F32, as `CPU_REPACK` does.
+- Upstream does not read ahead in a mapped file when experts for the processor are in it and a card takes a part of the model. Experts that stay
+  in the file do not count there.
 
 ## How it works
 
@@ -87,12 +94,24 @@ Each step is a change of its own, with its test, and leaves the behaviour as it 
    log if the memory is too small. Option `--experts-ram N` in MiB: -1 decides by itself, 0 never. `llama-bench` needs the same option.
 3. Measure on a real model (below), then set the default to -1.
 4. Prompts through a graphics card. Upstream's cache can only take experts from host memory or from the file. It gets the experts that
-   are in RAM by `try_get` as a second source, so that a long prompt does not read them again. In the experiment this gave 1.36 times
+   are in RAM by `try_get` as a second source, so that a long prompt does not read them again. See "The cache on a card" for what is in the way. In the experiment this gave 1.36 times
    the prompt speed on a PC with 64 GB and 1.13 times with 32 GB, against reading everything from the drive.
 5. Later: experts on the card and in RAM that are not the same ones; a list of the most used experts, kept from the last run, to fill the
    memory at the start; copies back to the file's bytes on Arm, which the newest packed forms cannot do yet.
 
-Steps 1 to 3 do not need the merge with upstream; the loader then takes its reader and its memory function from there. Step 4 needs it.
+## The cache on a card
+
+Read in the code of the merge, not measured:
+
+- It takes a layer only if all of its experts are in the processor's memory, and it looks up experts for up to 32 tokens at a time. Larger
+  batches copy whole experts.
+- Its reader goes around the page cache by itself when the mapped experts are more than 1.2 times the available memory.
+  `LLAMA_MOE_CACHE_DIRECT_IO=0` or `1` decides instead. A read that fails falls back to the mapped file.
+- It does not work with layers whose experts are split into two stacks of different types, as in most of our models: `llama-context.cpp`
+  refuses to start with both. A slot map has one row for each expert of one stack, and only the first stack is collected.
+- The smallest step that opens it: a slot map for each stack, filled from the maps that say in which stack an expert is, and the second
+  stack collected as a bank of its own.
+- The processor's share of the misses (`--moe-cache-cpu-share`) is off for rotated weights.
 
 ## Rules
 

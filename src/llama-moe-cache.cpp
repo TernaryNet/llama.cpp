@@ -1,5 +1,6 @@
 #include "llama-moe-cache.h"
 
+#include "llama-experts.h"
 #include "llama-ext.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -403,6 +404,10 @@ static bool llama_moe_cache_is_cpu_weight(const ggml_tensor * t) {
         return true;
     }
     ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+    // fork: experts that stay in the model file are computed by the CPU backend, they cannot be read with ggml_backend_tensor_get
+    if (llama_experts_in_file(buft)) {
+        return false;
+    }
     ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
     return (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) && !llama_moe_cache_is_cpu_extra_buft(buft);
 }

@@ -148,6 +148,7 @@ struct llama_model_loader {
 
         // where they are in the files: a mapping does not read them ahead
         std::map<uint32_t, llama_mmap::ranges> ranges;
+        size_t n_bytes = 0; // of these ranges
     } experts;
 
     llama_files files;
