@@ -921,6 +921,11 @@ public:
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
+        // fork: with a single sequence there are no cells of others to skip, and the mask is faster up to some 100k cells: T-Qwen4 on an
+        // RTX PRO 6000 at 8k cells, prompts 3.7 % and one token 1 %. Fixed for a context, so its graphs keep their shape
+        if (cparams.n_seq_max == 1) {
+            return 0;
+        }
         return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
     }
 
