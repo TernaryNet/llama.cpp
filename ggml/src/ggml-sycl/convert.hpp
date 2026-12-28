@@ -23,6 +23,9 @@ typedef to_t_sycl_t<sycl::half> to_fp16_sycl_t;
 to_fp16_sycl_t ggml_get_to_fp16_sycl(ggml_type type, ggml_tensor * dst);
 to_fp32_sycl_t ggml_get_to_fp32_sycl(ggml_type type, ggml_tensor * dst);
 
+// whether the products can take weights of this type: what has no kernel of its own is converted to fp32
+bool ggml_sycl_has_to_fp32(ggml_type type);
+
 #ifdef GGML_SYCL_HAS_BF16
 typedef to_t_sycl_t<sycl::ext::oneapi::bfloat16> to_bf16_sycl_t;
 to_bf16_sycl_t ggml_get_to_bf16_sycl(ggml_type type, ggml_tensor * dst);

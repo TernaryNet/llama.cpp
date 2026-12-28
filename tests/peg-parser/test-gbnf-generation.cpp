@@ -29,6 +29,25 @@ void test_gbnf_generation(testing &t) {
         )""", gbnf);
     });
 
+    // the escapes are those that the parser reads: a backslash and a blank ended a tool call that was being streamed
+    t.test("string content grammar", [](testing &t) {
+        auto parser = build_peg_parser([](common_peg_parser_builder & p) {
+            return p.string_content('"');
+        });
+
+        auto gbnf = build_grammar([&](const common_grammar_builder & builder) {
+            parser.build_grammar(builder);
+        });
+
+        assert_gbnf_equal(t, R"""(
+            root ::= ( [^"\\] | "\\" ( ["\\/bfnrt] | "u" [0-9a-fA-F]{4} ) )*
+            space ::= | " " | "\n"{1,2} [ \t]{0,20}
+        )""", gbnf);
+
+        common_peg_parse_context ctx("my\\ file\"", COMMON_PEG_PARSE_FLAG_LENIENT);
+        t.assert_true("a backslash and a blank is no escape", parser.parse(ctx).fail());
+    });
+
     t.test("char class grammar", [](testing &t) {
         auto parser = build_peg_parser([](common_peg_parser_builder & p) {
             return p.chars("[a-z]", 1, 1);
