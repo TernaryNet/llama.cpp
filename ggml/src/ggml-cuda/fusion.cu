@@ -1964,6 +1964,28 @@ static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx,
     return n - 1 + skip;
 }
 
+// fork: whether the kernel of the convolution in front of the gdn takes the norms of q and k in (ggml_cuda_match_conv_step_norms):
+// then they stay behind the convolution, one kernel less than with the prologue
+static bool ggml_cuda_conv_step_takes_norms(const ggml_tensor * q, const ggml_tensor * k) {
+    static const bool enabled = getenv("GGML_CUDA_NO_CONV_STEP") == nullptr && getenv("GGML_CUDA_NO_CONV_STEP_NORM") == nullptr;
+    const int64_t     cols    = ggml_cuda_ssm_conv_step_norm_cols();
+    const ggml_tensor * out = q->src[0]->src[0]->view_src;
+    if (!enabled || out == nullptr) {
+        return false;
+    }
+    for (const ggml_tensor * t : { q, k }) {
+        const ggml_tensor * rows = t->src[0]->src[0];
+        if (rows->op != GGML_OP_VIEW || rows->view_src != out || rows->type != GGML_TYPE_F32 || rows->ne[0] != cols ||
+                rows->nb[0] != sizeof(float) || rows->nb[1] != cols*sizeof(float)) {
+            return false;
+        }
+    }
+    const ggml_tensor * conv = out->op == GGML_OP_UNARY && ggml_get_unary_op(out) == GGML_UNARY_OP_SILU ? out->src[0] : out;
+    return conv->op == GGML_OP_SSM_CONV && conv->type == GGML_TYPE_F32 && conv->src[0]->type == GGML_TYPE_F32 && conv->src[1]->type == GGML_TYPE_F32 &&
+        conv->ne[0] % cols == 0 && conv->ne[1] <= ggml_cuda_ssm_conv_step_max_tokens() && conv->ne[2] == 1 && conv->ne[3] == 1 &&
+        ggml_cuda_ssm_conv_step_supported(conv->src[1]->ne[0]);
+}
+
 // gather the nodes of ggml_cuda_try_fuse_gdn_prologue in front of the gdn at gdn_idx, and keep what the kernel reads
 // in their place until the gdn. no batch size checks here (see ggml_cuda_gather_ssm_conv_state)
 static void ggml_cuda_gather_gdn_prologue(ggml_cgraph * cgraph, int gdn_idx, ggml_backend_graph_optimize_params * params) {
@@ -1979,6 +2001,9 @@ static void ggml_cuda_gather_gdn_prologue(ggml_cgraph * cgraph, int gdn_idx, ggm
     if (q->op != GGML_OP_SCALE || q->src[0]->op != GGML_OP_RMS_NORM || k->op != GGML_OP_SCALE || k->src[0]->op != GGML_OP_RMS_NORM ||
         gate->op != GGML_OP_RESHAPE || gate->src[0]->op != GGML_OP_MUL || gate->src[0]->src[0]->op != GGML_OP_UNARY ||
         gate->src[0]->src[0]->src[0]->op != GGML_OP_ADD || beta->op != GGML_OP_UNARY) {
+        return;
+    }
+    if (ggml_cuda_conv_step_takes_norms(q, k)) {
         return;
     }
     const ggml_tensor * mul = gate->src[0];
@@ -3674,6 +3699,35 @@ static int ggml_cuda_try_fuse_short_conv_store(ggml_backend_cuda_context * cuda_
     return 0;
 }
 
+// keeps the inputs of ggml_cuda_try_fuse_rms_mul_silu at node i allocated until the last node that its kernel may write
+static void ggml_cuda_rms_mul_silu_alloc_deps(const ggml_cgraph * cgraph, int i, ggml_backend_graph_optimize_params * params) {
+    int u = i + 2;
+    while (u < cgraph->n_nodes && u <= i + 6 && ggml_cuda_is_view_or_noop(cgraph->nodes[u])) {
+        u++;
+    }
+    if (u + 1 >= cgraph->n_nodes || u > i + 6) {
+        return;
+    }
+    const ggml_tensor * rms  = cgraph->nodes[i];
+    const ggml_tensor * mul  = cgraph->nodes[i + 1];
+    const ggml_tensor * silu = cgraph->nodes[u];
+    ggml_tensor *       last = cgraph->nodes[u + 1];
+    if (mul->op != GGML_OP_MUL || (mul->src[0] != rms && mul->src[1] != rms) || silu->op != GGML_OP_UNARY || last->op != GGML_OP_MUL ||
+            (ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU && ggml_get_unary_op(silu) != GGML_UNARY_OP_SIGMOID) ||
+            !((last->src[0] == mul && last->src[1] == silu) || (last->src[0] == silu && last->src[1] == mul)) ||
+            !ggml_cuda_rms_norm_mul_silu_supported(rms, mul, silu->src[0], last)) {
+        return;
+    }
+    if (u + 5 < cgraph->n_nodes && cgraph->nodes[u + 5]->op == GGML_OP_MUL_MAT && cgraph->nodes[u + 5]->src[1] == cgraph->nodes[u + 4] &&
+            cgraph->nodes[u + 4]->op == GGML_OP_RESHAPE && cgraph->nodes[u + 4]->src[0] == cgraph->nodes[u + 3] &&
+            cgraph->nodes[u + 3]->op == GGML_OP_MUL && cgraph->nodes[u + 3]->src[0] == cgraph->nodes[u + 2] &&
+            cgraph->nodes[u + 2]->op == GGML_OP_RESHAPE && cgraph->nodes[u + 2]->src[0] == last) {
+        last = cgraph->nodes[u + 5];
+    }
+    params->add_alloc_dep(params->user_data, rms->src[0], last);
+    params->add_alloc_dep(params->user_data, silu->src[0], last);
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (cuda_ctx->deferred_reduction.tail_idx >= 0 && i >= cuda_ctx->deferred_reduction.tail_idx) {
@@ -4390,6 +4444,12 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             if (const int u = ggml_cuda_match_hc_mix(cgraph, i)) {
                 params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[0], cgraph->nodes[i + u + 2]);
             }
+        }
+
+        // the normed and gated output of the delta net in one kernel (ggml_cuda_try_fuse_rms_mul_silu), which may end with the
+        // rotation: its result does not land on what it reads
+        if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM) {
+            ggml_cuda_rms_mul_silu_alloc_deps(cgraph, i, params);
         }
 
         // the gather of a split head's logits reads the two parts while it writes the result
