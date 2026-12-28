@@ -70,6 +70,11 @@ static __device__ __forceinline__ void dump_store(
     ggml_cuda_syncwarp(); // the caller refills the store after this
 }
 
+// fork: every negative id skips the slot, as -1 does
+static __device__ __forceinline__ int mm_ids_expert(const int32_t id) {
+    return max(int(id), -1);
+}
+
 constexpr int n_unroll = 4; // Manually unroll this many loop iterations for better performance.
 
 // Helper function for mul_mat_id, converts ids to a more convenient format and zeroes the dst rows of the skipped slots.
@@ -129,7 +134,7 @@ static __global__ void mm_ids_helper(
         for (; it < n_tokens && it_compact + max(warp_size, n_expert_used) <= ne_store; ++it) {
             for (int iex0 = 0; iex0 < n_expert_used; iex0 += warp_size) {
                 const int iex = iex0 + threadIdx.x;
-                const int expert_found = iex < n_expert_used ? ids[it*si1 + iex] : INT_MAX;
+                const int expert_found = iex < n_expert_used ? mm_ids_expert(ids[it*si1 + iex]) : INT_MAX;
 
                 constexpr bool increment_nex_prev = true;
                 constexpr bool write_to_store     = true;
@@ -141,7 +146,7 @@ static __global__ void mm_ids_helper(
         for (; it < n_tokens; ++it) {
             for (int iex0 = 0; iex0 < n_expert_used; iex0 += warp_size) {
                 const int iex = iex0 + threadIdx.x;
-                const int expert_found = iex < n_expert_used ? ids[it*si1 + iex] : INT_MAX;
+                const int expert_found = iex < n_expert_used ? mm_ids_expert(ids[it*si1 + iex]) : INT_MAX;
 
                 constexpr bool increment_nex_prev = true;
                 constexpr bool write_to_store     = false;
@@ -158,7 +163,7 @@ static __global__ void mm_ids_helper(
         for (int it = it_dumped; it < n_tokens; ++it) {
             for (int iex0 = 0; iex0 < n_expert_used; iex0 += warp_size) {
                 const int iex = iex0 + threadIdx.x;
-                const int expert_found = iex < n_expert_used ? ids[it*si1 + iex] : INT_MAX;
+                const int expert_found = iex < n_expert_used ? mm_ids_expert(ids[it*si1 + iex]) : INT_MAX;
 
                 constexpr bool increment_nex_prev = false;
                 constexpr bool write_to_store     = true;
@@ -188,7 +193,7 @@ static __global__ void mm_ids_helper(
             for (int it1 = 0; it1 < n_unroll*warp_size/neu_padded; it1 += warp_size/neu_padded) {
                 const int it = it0 + it1 + threadIdx.x / neu_padded;
                 const int expert_found = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
-                    ids[it*si1 + iex] : INT_MAX;
+                    mm_ids_expert(ids[it*si1 + iex]) : INT_MAX;
 
                 constexpr bool increment_nex_prev = true;
                 constexpr bool write_to_store     = true;
@@ -202,7 +207,7 @@ static __global__ void mm_ids_helper(
             for (int it1 = 0; it1 < n_unroll*warp_size/neu_padded; it1 += warp_size/neu_padded) {
                 const int it = it0 + it1 + threadIdx.x / neu_padded;
                 const int expert_found = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
-                    ids[it*si1 + iex] : INT_MAX;
+                    mm_ids_expert(ids[it*si1 + iex]) : INT_MAX;
 
                 constexpr bool increment_nex_prev = true;
                 constexpr bool write_to_store     = false;
@@ -221,7 +226,7 @@ static __global__ void mm_ids_helper(
             for (int it1 = 0; it1 < n_unroll*warp_size/neu_padded; it1 += warp_size/neu_padded) {
                 const int it = it0 + it1 + threadIdx.x / neu_padded;
                 const int expert_found = (neu_padded == n_expert_used || iex < n_expert_used) && it < n_tokens ?
-                    ids[it*si1 + iex] : INT_MAX;
+                    mm_ids_expert(ids[it*si1 + iex]) : INT_MAX;
 
                 constexpr bool increment_nex_prev = false;
                 constexpr bool write_to_store     = true;
