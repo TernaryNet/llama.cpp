@@ -3539,6 +3539,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 #else
             // It's preferable to do the calculation as a matrix-matrix multiplication with n_tokens in dimension 1.
             // The permutations are noops and only change how the tensor data is interpreted.
+            if (cur->ne[3] > 1) {
+                // the tokens of all streams together: a product per stream reads the matrix anew for each, often for one token
+                cur = ggml_reshape_3d(ctx0, cur, cur->ne[0], cur->ne[1], cur->ne[2]*cur->ne[3]);
+            }
             cur = ggml_permute(ctx0, cur, 0, 2, 1, 3);
             cur = build_lora_mm(v_mla, cur);
             cb(cur, "fattn_mla", il);
