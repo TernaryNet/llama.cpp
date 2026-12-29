@@ -362,6 +362,12 @@ class KimiK31Model(KimiK3Model):
 
         # --- DSA indexer ---
         dsa = self.hparams["dsa_config"]
+        # the graph builds the indexer's key norm as a LayerNorm with bias; vLLM reads index_k_norm_type and defaults
+        # to RMSNorm when the key is absent, so the two engines would disagree on a config without it
+        k_norm = dsa.get("index_k_norm_type")
+        if k_norm != "layernorm":
+            raise ValueError(f"dsa_config.index_k_norm_type is {k_norm!r}: kimi-k31 builds a LayerNorm for the "
+                             "indexer's keys, and vLLM defaults to RMSNorm when the key is absent")
         dsa_layers = dsa["dsa_layers"]
         # the layer lists are 1-indexed, like linear_attn_config's
         assert sorted(dsa_layers) == sorted(self.hparams["linear_attn_config"]["full_attn_layers"]), \
