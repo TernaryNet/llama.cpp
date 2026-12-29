@@ -614,6 +614,8 @@ struct ggml_threadpool {
     atomic_bool pause;        // Used for pausing the threadpool or individual threads
     atomic_int  abort;        // Used for aborting processing of a graph
 
+    bool        skip_barriers; // fork: see ggml_cpu_barrier_needed
+
     struct ggml_compute_state * workers;   // per thread state
     int          n_threads;   // Number of threads in the pool
     int32_t      prio;        // Scheduling priority
@@ -3648,6 +3650,72 @@ static int ggml_cpu_try_fuse_ops(
     return 0;
 }
 
+// fork: nodes that need no barrier between them
+//
+// Behind every node of a graph all threads meet. Many nodes of a generated token are a single row, of an operation that gives
+// each thread whole rows: the first thread computes them, the others have nothing to do but to come to the barrier. Between two
+// such nodes the barrier is not needed. The first thread takes one after the other, whatever the second one reads of the first,
+// and no other thread touches memory in either of them.
+
+// Whether no thread but the first has anything to do in the node. Listed are the operations that share out whole rows of their
+// result and have no barrier inside. Not listed: DUP, CPY, CONT, IM2COL, SSM_CONV, DSV4_HC_PRE, DSV4_HC_POST and CONCAT_GATHER0,
+// whose threads share a row, SET_ROWS, which shares out the rows of its source, and RMS_NORM, which may run fused with the node
+// behind it
+static bool ggml_cpu_first_thread_alone(const struct ggml_tensor * node) {
+#ifdef GGML_USE_CPU_RISCV64_SPACEMIT
+    return false; // (it has operations of its own)
+#endif
+    if (ggml_is_empty(node)) {
+        return true; // no elements, as a copy of none of the states of a recurrent model: ggml_compute_forward returns at once
+    }
+    if (ggml_nrows(node) != 1) {
+        return false;
+    }
+    switch (node->op) {
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+        case GGML_OP_SCALE:
+        case GGML_OP_CLAMP:
+        case GGML_OP_SQR:
+        case GGML_OP_SQRT:
+        case GGML_OP_UNARY:
+        case GGML_OP_GLU:
+        case GGML_OP_NORM:
+        case GGML_OP_SOFT_MAX:
+        case GGML_OP_ROPE:
+        case GGML_OP_FILL:
+        case GGML_OP_REPEAT:
+        case GGML_OP_CONCAT:
+        case GGML_OP_SUM_ROWS:
+        case GGML_OP_GET_ROWS:
+        case GGML_OP_ARGSORT:
+        case GGML_OP_TOP_K:
+        case GGML_OP_TOP_K_MASK:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Whether the threads have to meet behind a node; node_n is its index, or the last one of a fused group. Every thread finds
+// the same answer, from the graph alone
+static bool ggml_cpu_barrier_needed(const struct ggml_cgraph * cgraph, int node_n, const struct ggml_tensor * node) {
+    if (!ggml_cpu_first_thread_alone(node)) {
+        return true;
+    }
+    for (int i = node_n + 1; i < cgraph->n_nodes; i++) {
+        const struct ggml_tensor * next = cgraph->nodes[i];
+        // the nodes that ggml_graph_compute_thread passes over
+        if (ggml_op_is_empty(next->op) || (next->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        return !ggml_cpu_first_thread_alone(next);
+    }
+    return true;
+}
+
 static thread_ret_t ggml_graph_compute_thread(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
@@ -3696,6 +3764,12 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             node_n += n_fused;
         } else {
             ggml_compute_forward(&params, node);
+        }
+
+        // fork: without a barrier the other threads may be ahead of this one, and would not leave the graph where it does: the
+        // abort callback is asked where they meet
+        if (tp->skip_barriers && !ggml_cpu_barrier_needed(cgraph, node_n, node)) {
+            continue;
         }
 
         if (state->ith == 0 && cplan->abort_callback &&
@@ -3879,6 +3953,7 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->stop             = false;
         threadpool->pause            = tpp->paused;
         threadpool->abort            = -1;
+        threadpool->skip_barriers    = getenv("GGML_CPU_ALL_BARRIERS") == NULL; // for comparisons
         threadpool->workers          = NULL;
         threadpool->n_threads        = tpp->n_threads;
         threadpool->poll             = tpp->poll;
