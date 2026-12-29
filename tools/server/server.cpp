@@ -24,6 +24,8 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 static std::function<void(int)> shutdown_handler;
@@ -865,6 +867,32 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
     GGML_ABORT("invalid server role");
 }
 
+#ifndef _WIN32
+// fork: LLAMA_SERVER_CONTEXTS=K in the environment: K servers in one process, on the ports from --port on, each with the
+// context and the slots that the options ask for, over one copy of the weights. With the layers of a model on several
+// devices, one context keeps one device busy at a time; K contexts keep up to K busy.
+static int server_run_contexts(const common_params & params, int argc, char ** argv, const int n) {
+    std::vector<std::thread> threads;
+    for (int i = 0; i < n; ++i) {
+        threads.emplace_back([&, i]() {
+            common_params mine = params;
+            mine.port += i;
+            server_role role;
+            server_run_opts opts;
+            opts.install_signal_handlers = false;
+            const int result = server_run(mine, argc, argv, role, opts);
+            // one that ends ends the process: whoever asks the others sees it at once
+            common_log_flush(common_log_main());
+            _exit(result == 0 ? 1 : result);
+        });
+    }
+    for (auto & t : threads) {
+        t.join();
+    }
+    return 0;
+}
+#endif
+
 int llama_server(int argc, char ** argv) {
     server_role role;
 
@@ -892,6 +920,16 @@ int llama_server(int argc, char ** argv) {
 
     llama_backend_init();
     llama_numa_init(params.numa);
+
+#ifndef _WIN32
+    const char * env_contexts = getenv("LLAMA_SERVER_CONTEXTS");
+    if (env_contexts && atoi(env_contexts) > 1) {
+        setenv("LLAMA_SHARE_MODEL", "1", 1);
+        signal(SIGINT,  [](int) { _exit(0); });
+        signal(SIGTERM, [](int) { _exit(0); });
+        return server_run_contexts(params, argc, argv, atoi(env_contexts));
+    }
+#endif
 
     const int result = server_run(params, argc, argv, role, server_run_opts{});
     common_log_flush(common_log_main());
