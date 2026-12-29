@@ -27,6 +27,9 @@ struct ggml_compute_params {
 
     // use reference implementation
     bool use_ref;
+
+    // fork: a MUL_MAT_ID leaves the rows of the slots it skips as they are, instead of zeroing them
+    bool keep_skipped;
 };
 
 

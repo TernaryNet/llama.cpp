@@ -195,6 +195,34 @@ void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * 
     sumf += (ggml_float)_mm_cvtss_f32(g);
 
 #undef LOAD
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    // fork: a NEON body (upstream has none on Arm: the loop below ran alone, in double). A BF16 value is the upper
+    // half of an F32 one, so both sides are widened in the register by a zip with zeros; eight sums of four.
+#define LO(v) vreinterpretq_f32_u16(vzip1q_u16(zero, v))
+#define HI(v) vreinterpretq_f32_u16(vzip2q_u16(zero, v))
+    const uint16x8_t zero = vdupq_n_u16(0);
+    float32x4_t c[8];
+    for (int j = 0; j < 8; j++) {
+        c[j] = vdupq_n_f32(0.0f);
+    }
+    for (; i + 32 <= n; i += 32) {
+        for (int j = 0; j < 4; j++) {
+            const uint16x8_t a = vld1q_u16((const uint16_t *)(x + i + 8*j));
+            const uint16x8_t b = vld1q_u16((const uint16_t *)(y + i + 8*j));
+            c[2*j]     = vfmaq_f32(c[2*j],     LO(a), LO(b));
+            c[2*j + 1] = vfmaq_f32(c[2*j + 1], HI(a), HI(b));
+        }
+    }
+    for (; i + 8 <= n; i += 8) {
+        const uint16x8_t a = vld1q_u16((const uint16_t *)(x + i));
+        const uint16x8_t b = vld1q_u16((const uint16_t *)(y + i));
+        c[0] = vfmaq_f32(c[0], LO(a), LO(b));
+        c[1] = vfmaq_f32(c[1], HI(a), HI(b));
+    }
+    sumf += (ggml_float)vaddvq_f32(vaddq_f32(vaddq_f32(vaddq_f32(c[0], c[1]), vaddq_f32(c[2], c[3])),
+                                             vaddq_f32(vaddq_f32(c[4], c[5]), vaddq_f32(c[6], c[7]))));
+#undef LO
+#undef HI
 #elif defined(__riscv_v) && defined(__riscv_zvfbfwma)
     size_t vl = __riscv_vsetvlmax_e32m4();
 
@@ -422,6 +450,23 @@ void ggml_vec_dot_f16_f32(int n, float * GGML_RESTRICT s, size_t bs, const ggml_
     r = _mm_add_ps(r, _mm_movehl_ps(r, r));
     r = _mm_add_ss(r, _mm_movehdup_ps(r));
     sumf = _mm_cvtss_f32(r);
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(_MSC_VER)
+    // fork: x is widened to F32 in the register, as in the AVX bodies above, over eight sums of four. The body
+    // below converts 64 values one by one into a buffer and calls the F32 dot product on it.
+    float32x4_t acc[8];
+    for (int j = 0; j < 8; j++) {
+        acc[j] = vdupq_n_f32(0.0f);
+    }
+    for (; i + 32 <= n; i += 32) {
+        for (int j = 0; j < 8; j++) {
+            acc[j] = vfmaq_f32(acc[j], vcvt_f32_f16(vld1_f16((const __fp16 *)(x + i + 4*j))), vld1q_f32(y + i + 4*j));
+        }
+    }
+    for (; i + 4 <= n; i += 4) {
+        acc[0] = vfmaq_f32(acc[0], vcvt_f32_f16(vld1_f16((const __fp16 *)(x + i))), vld1q_f32(y + i));
+    }
+    sumf = vaddvq_f32(vaddq_f32(vaddq_f32(vaddq_f32(acc[0], acc[1]), vaddq_f32(acc[2], acc[3])),
+                                vaddq_f32(vaddq_f32(acc[4], acc[5]), vaddq_f32(acc[6], acc[7]))));
 #elif defined(GGML_SIMD)
     // convert chunks of x to F32 and reuse the F32 SIMD dot
     // TODO: convert F16 to F32 in-register and fuse the dot (needs a new SIMD macro); also avoid the per-chunk call overhead for tiny k
@@ -495,6 +540,67 @@ void ggml_vec_silu_f32(const int n, float * y, const float * x) {
     for (; i < n; ++i) {
         y[i] = ggml_silu_f32(x[i]);
     }
+}
+
+// fork: tanh and the sigmoid with the vector forms of vec.h, a whole vector at a time and the last elements through a padded
+// copy (SVE: under a predicate), so an element's result does not depend on where it is in its row
+template <int N, typename F>
+static inline void ggml_vec_map_f32(const int n, float * y, const float * x, const F & map) {
+    int i = 0;
+    for (; i + N <= n; i += N) {
+        map(y + i, x + i);
+    }
+    if (i < n) {
+        float tx[N] = { 0.0f };
+        float ty[N];
+        for (int j = 0; i + j < n; ++j) {
+            tx[j] = x[i + j];
+        }
+        map(ty, tx);
+        for (int j = 0; i + j < n; ++j) {
+            y[i + j] = ty[j];
+        }
+    }
+}
+
+void ggml_vec_tanh_f32(const int n, float * y, const float * x) {
+#if defined(__ARM_FEATURE_SVE) && defined(__aarch64__)
+    for (int i = 0; i < n; i += (int) svcntw()) {
+        const svbool_t pg = svwhilelt_b32_s32(i, n);
+        svst1_f32(pg, y + i, ggml_v_tanhf(pg, svld1_f32(pg, x + i)));
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    ggml_vec_map_f32<4>(n, y, x, [](float * r, const float * v) { vst1q_f32(r, ggml_v_tanhf(vld1q_f32(v))); });
+#elif defined(__AVX512F__) && defined(__AVX512DQ__)
+    ggml_vec_map_f32<16>(n, y, x, [](float * r, const float * v) { _mm512_storeu_ps(r, ggml_v_tanhf(_mm512_loadu_ps(v))); });
+#elif defined(__AVX2__) && defined(__FMA__)
+    ggml_vec_map_f32<8>(n, y, x, [](float * r, const float * v) { _mm256_storeu_ps(r, ggml_v_tanhf(_mm256_loadu_ps(v))); });
+#else
+    for (int i = 0; i < n; ++i) {
+        y[i] = tanhf(x[i]);
+    }
+#endif
+}
+
+void ggml_vec_sigmoid_f32(const int n, float * y, const float * x) {
+#if defined(__ARM_FEATURE_SVE) && defined(__aarch64__)
+    for (int i = 0; i < n; i += (int) svcntw()) {
+        const svbool_t pg = svwhilelt_b32_s32(i, n);
+        svst1_f32(pg, y + i, ggml_v_sigmoid(pg, svld1_f32(pg, x + i)));
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    ggml_vec_map_f32<4>(n, y, x, [](float * r, const float * v) { vst1q_f32(r, ggml_v_sigmoid(vld1q_f32(v))); });
+#elif defined(__AVX512F__) && defined(__AVX512DQ__)
+    ggml_vec_map_f32<16>(n, y, x, [](float * r, const float * v) { _mm512_storeu_ps(r, ggml_v_sigmoid(_mm512_loadu_ps(v))); });
+#elif defined(__AVX2__) && defined(__FMA__)
+    ggml_vec_map_f32<8>(n, y, x, [](float * r, const float * v) { _mm256_storeu_ps(r, ggml_v_sigmoid(_mm256_loadu_ps(v))); });
+#elif defined(__SSE2__)
+    ggml_vec_map_f32<4>(n, y, x, [](float * r, const float * v) { _mm_storeu_ps(r, ggml_v_sigmoid(_mm_loadu_ps(v))); });
+#else
+    for (int i = 0; i < n; ++i) {
+        y[i] = 1.f / (1.f + expf(-x[i]));
+    }
+#endif
 }
 
 void ggml_vec_swiglu_f32(const int n, float * y, const float * x, const float * g) {
@@ -742,8 +848,9 @@ ggml_float ggml_vec_soft_max_f32(const int n, float * y, const float * x, float 
     const int vlen = svcntw();
     for (; i < n; i += vlen) {
         const svbool_t pg = svwhilelt_b32_s32(i, n);
+        // fork: svdup_n_f32(max), see ggml_v_expf
         svfloat32_t val = ggml_v_expf(pg, svsub_f32_x(pg, svld1_f32(pg, x + i),
-                                                svdup_n_f32_x(pg, max)));
+                                                svdup_n_f32(max)));
         svst1_f32(pg, y + i, val);
         sum += (ggml_float)svaddv_f32(pg, val);
     }

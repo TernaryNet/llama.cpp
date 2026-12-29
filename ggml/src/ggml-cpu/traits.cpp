@@ -34,3 +34,17 @@ bool ggml_cpu_extra_work_size(int n_threads, const struct ggml_tensor * op, size
     }
     return false;
 }
+
+// fork
+bool ggml_cpu_extra_keeps_skipped(const struct ggml_tensor * op) {
+    for (auto extra : ggml_backend_cpu_get_extra_buffer_types()) {
+        if (extra && extra->context) {
+            auto buf_extra     = (ggml::cpu::extra_buffer_type *) extra->context;
+            auto tensor_traits = buf_extra->get_tensor_traits(op);
+            if (tensor_traits) {
+                return tensor_traits->keeps_skipped();
+            }
+        }
+    }
+    return true;
+}

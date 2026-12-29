@@ -1,12 +1,14 @@
-// Fork block types (T3_2, T3_4, U9_2, U27_1, T3_6, U9_3) x Q8_0: the CPU backend's vec_dot (SIMD where the build has it, else the
+// Fork block types (T3_2, T3_3, T3_4, T3_6, U9_2, U9_3, P5_1, U27_1, U81_1) x Q8_0: the CPU backend's vec_dot (SIMD where the build has it, else the
 // generic C) against a double-precision reference built from the base library's own dequantizers.
 //
-// The weights are random bytes, not quantizer output, so every byte value of every trit position is decoded (the
-// dequantizer and the kernels share the digit formula, which is defined for any byte); the grid codes are random too.
+// The weights are random bytes, not quantizer output, so every byte value of every digit position is decoded (the
+// dequantizer and the kernels share the digit formula, which is defined for any byte); the fp16 scales are random, and
+// T3_2's grid codes are random bytes.
 // The activations are random Q8_0 blocks over the whole int8 range, -128 included. A dot product passes when it is
 // within TOL of the sum of |w * y|: rounding in the kernels' float accumulation is ~1e-7 of that sum, one wrong weight
-// is ~1/n of it (>= 1e-4 for the lengths here). Every case also runs on buffers offset by 1 and 2 bytes, since T3_4,
-// U9_2 and T3_6 rows are only 2-byte aligned and U9_3 rows byte aligned.
+// is ~1/n of it (>= 1e-4 for the lengths here). Every case also runs on a buffer offset by 2 bytes, since T3_3 rows are
+// only 2-byte aligned, and U9_3's weights by 1 byte too: its rows alone are byte aligned (an odd offset of any other
+// would make a sanitizer flag the test, not a kernel).
 
 #include "ggml.h"
 #include "ggml-cpu.h"
@@ -22,17 +24,20 @@ static const double TOL = 2e-6;
 
 struct fork_type {
     ggml_type type;
-    // byte offset of the fp16 scale in a block, or -1 when the block's scales are grid codes (any byte is valid)
-    int fp16_scale_offset;
+    // byte offsets of the fp16 scales in a block (-1: none)
+    int fp16_scale_offset[2];
 };
 
 static const fork_type k_types[] = {
-    { GGML_TYPE_T3_2,  -1 },
-    { GGML_TYPE_T3_4,  -1 },
-    { GGML_TYPE_U9_2,  -1 },
-    { GGML_TYPE_T3_6,  -1 },
-    { GGML_TYPE_U9_3,  -1 },
-    { GGML_TYPE_U27_1,  0 },
+    { GGML_TYPE_T3_2,  { -1, -1 } },
+    { GGML_TYPE_T3_3,  {  0,  2 } },
+    { GGML_TYPE_T3_4,  { -1, -1 } },
+    { GGML_TYPE_U9_2,  { -1, -1 } },
+    { GGML_TYPE_T3_6,  { -1, -1 } },
+    { GGML_TYPE_U9_3,  { -1, -1 } },
+    { GGML_TYPE_P5_1,  { 38, -1 } },
+    { GGML_TYPE_U27_1, {  0, -1 } },
+    { GGML_TYPE_U81_1, {  0, -1 } },
 };
 
 static const int64_t k_lengths[] = { 64, 512, 1856, 2304, 2688, 5120, 7168 };
@@ -56,14 +61,17 @@ static void fill_weights(std::vector<uint8_t> & buf, const fork_type & ft, int64
     for (auto & b : buf) {
         b = (uint8_t) rng();
     }
-    if (ft.fp16_scale_offset >= 0) {
-        const size_t bsz = ggml_type_size(ft.type);
-        const int64_t nb = n / ggml_blck_size(ft.type);
-        std::uniform_real_distribution<float> ud(-8.0f, 0.0f);
-        for (int64_t i = 0; i < nb; i++) {
+    const size_t bsz = ggml_type_size(ft.type);
+    const int64_t nb = n / ggml_blck_size(ft.type);
+    std::uniform_real_distribution<float> ud(-8.0f, 0.0f);
+    for (int64_t i = 0; i < nb; i++) {
+        for (int k = 0; k < 2; k++) {
+            if (ft.fp16_scale_offset[k] < 0) {
+                continue;
+            }
             const float v = std::exp2(ud(rng)) * ((rng() & 1) ? 1.0f : -1.0f);
             const ggml_fp16_t d = ggml_fp32_to_fp16(v);
-            memcpy(buf.data() + i*bsz + ft.fp16_scale_offset, &d, sizeof(d));
+            memcpy(buf.data() + i*bsz + ft.fp16_scale_offset[k], &d, sizeof(d));
         }
     }
 }
@@ -79,12 +87,13 @@ static int run_case(const fork_type & ft, int64_t n, size_t off, bool ext, std::
     }
     const size_t wsz = ggml_row_size(ft.type, n);
     const size_t ysz = ggml_row_size(GGML_TYPE_Q8_0, n);
-    std::vector<uint8_t> wbuf(wsz + off), ybuf(ysz + off);
+    const size_t yoff = off & ~(size_t) 1; // a Q8_0 row begins with an fp16
+    std::vector<uint8_t> wbuf(wsz + off), ybuf(ysz + yoff);
     std::vector<uint8_t> w(wsz), y(ysz);
     fill_weights(w, ft, n, rng);
     fill_q8_0(y, n, rng, ext);
     memcpy(wbuf.data() + off, w.data(), wsz);
-    memcpy(ybuf.data() + off, y.data(), ysz);
+    memcpy(ybuf.data() + yoff, y.data(), ysz);
 
     std::vector<float> wf(n), yf(n);
     tt->to_float(w.data(), wf.data(), n);
@@ -97,7 +106,7 @@ static int run_case(const fork_type & ft, int64_t n, size_t off, bool ext, std::
     }
 
     float got = 0.0f;
-    cpu->vec_dot((int) n, &got, 0, wbuf.data() + off, 0, ybuf.data() + off, 0, 1);
+    cpu->vec_dot((int) n, &got, 0, wbuf.data() + off, 0, ybuf.data() + yoff, 0, 1);
 
     const double err = std::fabs((double) got - ref);
     const bool ok = std::isfinite(got) && err <= TOL*mag + 1e-30;
@@ -121,7 +130,10 @@ int main(int argc, char ** argv) {
             if (n % ggml_blck_size(ft.type) != 0) {
                 continue;
             }
-            for (size_t off = 0; off <= 2; off++) {
+            for (size_t off : {(size_t) 0, (size_t) 1, (size_t) 2}) {
+                if (off == 1 && ft.type != GGML_TYPE_U9_3) {
+                    continue;
+                }
                 for (int rep = 0; rep < 8; rep++) {
                     tfails += run_case(ft, n, off, rep == 0, rng, verbose && rep < 2);
                     tcases++;

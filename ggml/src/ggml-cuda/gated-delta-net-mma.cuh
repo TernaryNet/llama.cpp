@@ -30,6 +30,8 @@ struct ggml_cuda_gdn_mma_args {
     int64_t sb3;
     float   scale;
     bool    eligible;
+    // channel-wise gate (KDA): g holds S_v log-decays per token and head, at (beta offset) * S_v
+    bool    kda;
 };
 
 // true when ggml_cuda_gdn_mma_launch would run the chunked kernel for these args

@@ -17176,6 +17176,42 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         }
     }
 
+    // KDA (channel-wise gate) at a head size of 128, across the chunked kernel's 32-token threshold, partial chunks
+    // of 16, long runs, the layouts and the replay form; gates down to -5 and the test's default (-20)
+    for (float g_min : { -5.0f, -20.0f }) {
+        for (int64_t n : { 31, 32, 33, 64, 65, 127, 257 }) {
+            test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 96, 128, n, 1, 1, false, true, false, false, false, false, g_min));
+        }
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 96, 128,   65, 2, 1, false, true, false, false, false, false, g_min));
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  8, 128, 2048, 1, 1, false, true, false, false, false, false, g_min));
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32,  4, 128, 4097, 1, 1, false, true, false, false, false, false, g_min));
+    }
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 24, 128,  65, 2, 2, false, true));  // 2 v heads a k head
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 24, 128,  65, 2, 1, true,  true));  // permuted q, k, v
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 24, 128,  65, 1, 1, false, true, false, true));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 24, 128,  65, 1, 1, false, true, false, false, true));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 24, 128,  65, 1, 1, false, true, false, false, false, true));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 24, 128,  65, 1, 1, false, true, true));  // correlated
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 24, 128, 257, 2, 1, false, true, true));
+    for (bool keep : { false, true }) {
+        test_cases.emplace_back(new test_gated_delta_net_replay(16, 128,   65, 1, 1, true, 4, keep));
+        test_cases.emplace_back(new test_gated_delta_net_replay( 8, 128,  257, 2, 1, true, 8, keep));
+        test_cases.emplace_back(new test_gated_delta_net_replay( 8, 128,  129, 1, 2, true, 4, keep));
+    }
+    test_cases.emplace_back(new test_gated_delta_net_replay( 4, 128, 2048, 1, 1, true, 4, false));
+    // T3_2 MUL_MAT_ID past MMVQ's batch limit (on Blackwell MMVQ takes up to ggml_cuda_mmvq_mmid_max_tokens tokens in
+    // groups of the limit; GGML_CUDA_MMID_MMVQ_TOKENS moves it): the MoE kernel (3 or more blocks a row) and the rows
+    // layout (1-2 blocks), uneven groups, an odd row count, skipped slots, a scale per row and expert
+    for (int64_t k : { 5120, 3584, 1536, 1024, 512 }) {
+        for (int64_t n : { 9, 16, 17, 24, 33, 64 }) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_T3_2, GGML_TYPE_F32, 64, 16, false, 96, n, k, 0, false, false, 2));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_T3_2, GGML_TYPE_F32, 64, 16, false, 97, 13, 3584, 0, false, false, 2));
+    for (int64_t n : { 12, 16 }) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_T3_2, GGML_TYPE_F32, 64, 16, false, 96, n, 3584, 0, false, true, 2));
+    }
+
     return test_cases;
 }
 #ifdef _MSC_VER
@@ -18018,6 +18054,37 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_l2_norm_batch(GGML_TYPE_F32, { n, 16, 16, 1 }, 4, 1e-12f, true));
     }
 
+    // KDA at 96 heads of 128, decode to long prompts; gates down to -5
+    for (int64_t n : { 1, 16, 32, 64, 128, 512, 2048, 8192 }) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 96, 128, n, 1, 1, false, true, false, false, false, false, -5.0f));
+    }
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 96, 128, 512, 4, 1, false, true, false, false, false, false, -5.0f));
+    // the grid against the card's SMs: several sequences, and other head counts
+    for (auto [n, s] : std::vector<std::pair<int64_t, int64_t>>{{512, 2}, {512, 8}, {2048, 2}, {2048, 3}, {2048, 4}, {2048, 8}}) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 96, 128, n, s, 1, false, true, false, false, false, false, -5.0f));
+    }
+    for (int64_t h : { 16, 32, 48, 64 }) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, h, 128, 2048, 1, 1, false, true, false, false, false, false, -5.0f));
+    }
+
+    // T3_2 experts at 896 stacks, top-16, gate / up 3072 x 3584 and down 3584 x 3072, a scale per row and
+    // expert (.scale); one token, 1-64 streams' decode across MMVQ's batch limit, prompt chunks
+    for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{3072, 3584}, {3584, 3072}}) {
+        for (int64_t n : {1, 2, 4, 8, 9, 12, 16, 24, 32, 64, 512}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_T3_2, GGML_TYPE_F32, 896, 16, false, m, n, k, 0, false, false, 2));
+        }
+    }
+    // Qwen4's T3_2 experts (256 stacks, top-8, gate / up 512 x 2048, down 2048 x 512) across the same limit
+    for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{512, 2048}, {2048, 512}}) {
+        for (int64_t n : {1, 4, 8, 9, 12, 16, 24, 32, 64}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_T3_2, GGML_TYPE_F32, 256, 8, false, m, n, k, 0, false, false, 2));
+        }
+    }
+    // DeepSeek V4.1 Flash's T3_2 experts (384 stacks, top-6, gate / up 2304 x 5120; its down rows of 2304 are not
+    // T3_2's 512-blocks) across the same limit
+    for (int64_t n : {1, 4, 8, 9, 12, 16, 24, 32, 64}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_T3_2, GGML_TYPE_F32, 384, 6, false, 2304, n, 5120, 0, false, false, 2));
+    }
 
     return test_cases;
 }

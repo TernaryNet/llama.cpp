@@ -9,6 +9,7 @@
 #include "vec.h"
 
 #include <algorithm>
+#include <bitset>
 #include <cfloat>
 #include <cmath>
 
@@ -322,6 +323,36 @@ static void ggml_compute_forward_dup_to_q(
     }
 }
 
+// fork: rows of sizeof(T) to 2*sizeof(T) bytes: the first and the last sizeof(T) bytes of each
+template <typename T>
+static void ggml_copy_rows_short(char * y, size_t nby, const char * x, size_t nbx, size_t row_size, int64_t n_rows) {
+    const size_t last = row_size - sizeof(T);
+    for (int64_t r = 0; r < n_rows; r++) {
+        T a;
+        T b;
+        memcpy(&a, x + r*nbx,        sizeof(T));
+        memcpy(&b, x + r*nbx + last, sizeof(T));
+        memcpy(y + r*nby,        &a, sizeof(T));
+        memcpy(y + r*nby + last, &b, sizeof(T));
+    }
+}
+
+// fork: copy n_rows rows of row_size bytes, nbx bytes apart in x and nby bytes apart in y. A row of a few values, as in the state of
+// a short convolution, takes less time than a call of memcpy
+static void ggml_copy_rows(char * y, size_t nby, const char * x, size_t nbx, size_t row_size, int64_t n_rows) {
+    if (row_size >= 4 && row_size <= 8) {
+        ggml_copy_rows_short<uint32_t>(y, nby, x, nbx, row_size, n_rows);
+    } else if (row_size > 8 && row_size <= 16) {
+        ggml_copy_rows_short<uint64_t>(y, nby, x, nbx, row_size, n_rows);
+    } else {
+        for (int64_t r = 0; r < n_rows; r++) {
+            memcpy(y + r*nby, x + r*nbx, row_size);
+        }
+    }
+}
+
+static void ggml_concat_copy_rows(char * y, size_t nby, const ggml_tensor * src, const char * x, size_t nbx, int64_t n, int64_t n_rows);
+
 // A simplified version of ggml_compute_forward_dup that doesn't do float upcasting, and just plain old memcpy.
 static void ggml_compute_forward_dup_bytes(
         const ggml_compute_params * params,
@@ -358,19 +389,16 @@ static void ggml_compute_forward_dup_bytes(
         const size_t rs = ggml_row_size(src0->type, ne00);
         for (int64_t i03 = 0; i03 < ne03; i03++) {
             for (int64_t i02 = 0; i02 < ne02; i02++) {
-                for (int64_t i01 = ir0; i01 < ir1; i01++) {
-                    memcpy(
-                        ((char *)  dst->data + i01*nb1  + i02*nb2  + i03*nb3),
-                        ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03),
-                        rs);
-                }
+                ggml_copy_rows(
+                    ((char *)  dst->data + ir0*nb1  + i02*nb2  + i03*nb3), nb1,
+                    ((char *) src0->data + ir0*nb01 + i02*nb02 + i03*nb03), nb01,
+                    rs, ir1 - ir0);
             }
         }
         return;
     }
 
     if (ggml_is_contiguous(dst)) {
-        size_t id = 0;
         char * dst_ptr = (char *) dst->data;
         const size_t rs = ne00 * type_size;
 
@@ -378,30 +406,19 @@ static void ggml_compute_forward_dup_bytes(
             // src0 is contiguous on first dimension, copy by rows
             for (int64_t i03 = 0; i03 < ne03; i03++) {
                 for (int64_t i02 = 0; i02 < ne02; i02++) {
-                    id += rs * ir0;
-                    for (int64_t i01 = ir0; i01 < ir1; i01++) {
-                        const char * src0_ptr = (char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03;
-                        memcpy(dst_ptr + id, src0_ptr, rs);
-                        id += rs;
-                    }
-                    id += rs * (ne01 - ir1);
+                    const char * src0_ptr = (char *) src0->data + ir0*nb01 + i02*nb02 + i03*nb03;
+                    ggml_copy_rows(dst_ptr + ((i03*ne02 + i02)*ne01 + ir0)*rs, rs, src0_ptr, nb01, rs, ir1 - ir0);
                 }
             }
         } else {
-            //printf("%s: this is not optimal - fix me\n", __func__);
-
+            // fork: tiles of neighboring rows, a strided source is read along them
+            static constexpr int64_t TILE = 32;
             for (int64_t i03 = 0; i03 < ne03; i03++) {
                 for (int64_t i02 = 0; i02 < ne02; i02++) {
-                    id += rs * ir0;
-                    for (int64_t i01 = ir0; i01 < ir1; i01++) {
-                        for (int64_t i00 = 0; i00 < ne00; i00++) {
-                            const char * src0_ptr = (char *) src0->data + i00*nb00 + i01*nb01 + i02*nb02 + i03*nb03;
-                            memcpy(dst_ptr + id, src0_ptr, type_size);
-
-                            id += type_size;
-                        }
+                    for (int64_t i01 = ir0; i01 < ir1; i01 += TILE) {
+                        const char * src0_ptr = (const char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03;
+                        ggml_concat_copy_rows(dst_ptr + ((i03*ne02 + i02)*ne01 + i01)*rs, rs, src0, src0_ptr, nb01, ne00, MIN(TILE, ir1 - i01));
                     }
-                    id += rs * (ne01 - ir1);
                 }
             }
         }
@@ -1529,10 +1546,6 @@ static void ggml_compute_forward_sum_rows_f32(
 
     const ggml_tensor * src0 = dst->src[0];
 
-    if (params->ith != 0) {
-        return;
-    }
-
     GGML_ASSERT(src0->nb[0] == sizeof(float));
     GGML_ASSERT(dst->nb[0] == sizeof(float));
 
@@ -1543,16 +1556,24 @@ static void ggml_compute_forward_sum_rows_f32(
     GGML_ASSERT(ne2 == ne02);
     GGML_ASSERT(ne3 == ne03);
 
-    for (int64_t i3 = 0; i3 < ne03; i3++) {
-        for (int64_t i2 = 0; i2 < ne02; i2++) {
-            for (int64_t i1 = 0; i1 < ne01; i1++) {
-                float * src_row = (float *) ((char *) src0->data + i1*nb01 + i2*nb02 + i3*nb03);
-                float * dst_row = (float *) ((char *) dst->data  + i1*nb1  + i2*nb2  + i3*nb3);
-                float row_sum = 0;
-                ggml_vec_sum_f32(ne00, &row_sum, src_row);
-                dst_row[0] = row_sum;
-            }
+    // fork: split over the threads by rows
+    const auto [ir0, ir1] = get_thread_range(params, src0);
+
+    for (int64_t ir = ir0; ir < ir1; ) {
+        // the rows of this thread that follow each other in dim 1
+        const int64_t i1 = ir%ne01;
+        const int64_t i2 = ir/ne01%ne02;
+        const int64_t i3 = ir/(ne01*ne02);
+        const int64_t n  = MIN(ne01 - i1, ir1 - ir);
+
+        for (int64_t i = i1; i < i1 + n; i++) {
+            float * src_row = (float *) ((char *) src0->data + i*nb01 + i2*nb02 + i3*nb03);
+            float * dst_row = (float *) ((char *) dst->data  + i*nb1  + i2*nb2  + i3*nb3);
+            float row_sum = 0;
+            ggml_vec_sum_f32(ne00, &row_sum, src_row);
+            dst_row[0] = row_sum;
         }
+        ir += n;
     }
 }
 
@@ -1767,40 +1788,34 @@ static void ggml_compute_forward_repeat_f32(
 
     const ggml_tensor * src0 = dst->src[0];
 
-    if (params->ith != 0) {
-        return;
-    }
-
     GGML_ASSERT(ggml_can_repeat(src0, dst));
 
     GGML_TENSOR_UNARY_OP_LOCALS
 
     // guaranteed to be an integer due to the check in ggml_can_repeat
     const int nr0 = (int)(ne0/ne00);
-    const int nr1 = (int)(ne1/ne01);
-    const int nr2 = (int)(ne2/ne02);
-    const int nr3 = (int)(ne3/ne03);
 
     // TODO: support for transposed / permuted tensors
     GGML_ASSERT(nb0  == sizeof(float));
     GGML_ASSERT(nb00 == sizeof(float));
 
-    // TODO: maybe this is not optimal?
-    for                         (int i3 = 0; i3 < nr3;  i3++) {
-        for                     (int k3 = 0; k3 < ne03; k3++) {
-            for                 (int i2 = 0; i2 < nr2;  i2++) {
-                for             (int k2 = 0; k2 < ne02; k2++) {
-                    for         (int i1 = 0; i1 < nr1;  i1++) {
-                        for     (int k1 = 0; k1 < ne01; k1++) {
-                            for (int i0 = 0; i0 < nr0;  i0++) {
-                                ggml_vec_cpy_f32(ne00,
-                                        (float *) ((char *)  dst->data + (i3*ne03 + k3)*nb3  + (i2*ne02 + k2)*nb2  + (i1*ne01 + k1)*nb1  + (i0*ne00)*nb0),
-                                        (float *) ((char *) src0->data + (          k3)*nb03 + (          k2)*nb02 + (          k1)*nb01));
-                            }
-                        }
-                    }
-                }
-            }
+    // fork: split over the threads by rows of dst
+    const auto [ir0, ir1] = get_thread_range(params, dst);
+
+    for (int64_t ir = ir0; ir < ir1; ir++) {
+        const int64_t i3 = ir/(ne2*ne1);
+        const int64_t i2 = (ir - i3*ne2*ne1)/ne1;
+        const int64_t i1 = (ir - i3*ne2*ne1 - i2*ne1);
+
+        float * y = (float *) ((char *)  dst->data + i3*nb3 + i2*nb2 + i1*nb1);
+        float * x = (float *) ((char *) src0->data + i3%ne03*nb03 + i2%ne02*nb02 + i1%ne01*nb01);
+
+        if (ne00 == 1) {
+            ggml_vec_set_f32(ne0, y, x[0]);
+            continue;
+        }
+        for (int i0 = 0; i0 < nr0; i0++) {
+            ggml_vec_cpy_f32(ne00, y + i0*ne00, x);
         }
     }
 }
@@ -1811,42 +1826,32 @@ static void ggml_compute_forward_repeat_f16(
 
     const ggml_tensor * src0 = dst->src[0];
 
-    if (params->ith != 0) {
-        return;
-    }
-
     GGML_ASSERT(ggml_can_repeat(src0, dst));
 
     GGML_TENSOR_UNARY_OP_LOCALS
 
     // guaranteed to be an integer due to the check in ggml_can_repeat
     const int nr0 = (int)(ne0/ne00);
-    const int nr1 = (int)(ne1/ne01);
-    const int nr2 = (int)(ne2/ne02);
-    const int nr3 = (int)(ne3/ne03);
 
     // TODO: support for transposed / permuted tensors
     GGML_ASSERT(nb0  == sizeof(ggml_fp16_t));
     GGML_ASSERT(nb00 == sizeof(ggml_fp16_t));
 
-    // TODO: maybe this is not optimal?
-    for                         (int i3 = 0; i3 < nr3;  i3++) {
-        for                     (int k3 = 0; k3 < ne03; k3++) {
-            for                 (int i2 = 0; i2 < nr2;  i2++) {
-                for             (int k2 = 0; k2 < ne02; k2++) {
-                    for         (int i1 = 0; i1 < nr1;  i1++) {
-                        for     (int k1 = 0; k1 < ne01; k1++) {
-                            for (int i0 = 0; i0 < nr0;  i0++) {
-                                ggml_fp16_t * y = (ggml_fp16_t *) ((char *)  dst->data + (i3*ne03 + k3)*nb3  + (i2*ne02 + k2)*nb2  + (i1*ne01 + k1)*nb1  + (i0*ne00)*nb0);
-                                ggml_fp16_t * x = (ggml_fp16_t *) ((char *) src0->data + (          k3)*nb03 + (          k2)*nb02 + (          k1)*nb01);
-                                // ggml_vec_cpy_f16(ne00, y, x)
-                                for (int i = 0; i < ne00; ++i) {
-                                    y[i]  = x[i];
-                                }
-                            }
-                        }
-                    }
-                }
+    // fork: split over the threads by rows of dst
+    const auto [ir0, ir1] = get_thread_range(params, dst);
+
+    for (int64_t ir = ir0; ir < ir1; ir++) {
+        const int64_t i3 = ir/(ne2*ne1);
+        const int64_t i2 = (ir - i3*ne2*ne1)/ne1;
+        const int64_t i1 = (ir - i3*ne2*ne1 - i2*ne1);
+
+        ggml_fp16_t * y = (ggml_fp16_t *) ((char *)  dst->data + i3*nb3 + i2*nb2 + i1*nb1);
+        ggml_fp16_t * x = (ggml_fp16_t *) ((char *) src0->data + i3%ne03*nb03 + i2%ne02*nb02 + i1%ne01*nb01);
+
+        for (int i0 = 0; i0 < nr0; i0++) {
+            // ggml_vec_cpy_f16(ne00, y, x)
+            for (int i = 0; i < ne00; ++i) {
+                y[i0*ne00 + i] = x[i];
             }
         }
     }
@@ -1966,11 +1971,72 @@ void ggml_compute_forward_repeat_back(
 // rows of dst copied together, so that a strided source is read along neighboring rows
 static constexpr int64_t GGML_CONCAT_TILE = 32;
 
-// copy n_rows rows of n elements of es bytes from a source with element stride nb0, element by element
+// fork: rows of a transposed source are neighbors in memory (nbx == es): N x N values of 4 bytes at a time,
+// y[r*nby + i*4] = x[r*4 + i*nb0]
+#if defined(__AVX__)
+#define GGML_TRANSPOSE_32_N 8
+
+static inline void ggml_transpose_32(char * y, size_t nby, const char * x, size_t nb0) {
+#define LOAD2(i, k) _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_loadu_ps((const float *) (x + (i)*nb0) + (k))), _mm_loadu_ps((const float *) (x + ((i) + 4)*nb0) + (k)), 1)
+    for (int k = 0; k < 8; k += 4) {
+        const __m256 x0 = LOAD2(0, k);
+        const __m256 x1 = LOAD2(1, k);
+        const __m256 x2 = LOAD2(2, k);
+        const __m256 x3 = LOAD2(3, k);
+        const __m256 a0 = _mm256_unpacklo_ps(x0, x1);
+        const __m256 a1 = _mm256_unpackhi_ps(x0, x1);
+        const __m256 a2 = _mm256_unpacklo_ps(x2, x3);
+        const __m256 a3 = _mm256_unpackhi_ps(x2, x3);
+        _mm256_storeu_ps((float *) (y + (k + 0)*nby), _mm256_shuffle_ps(a0, a2, 0x44));
+        _mm256_storeu_ps((float *) (y + (k + 1)*nby), _mm256_shuffle_ps(a0, a2, 0xee));
+        _mm256_storeu_ps((float *) (y + (k + 2)*nby), _mm256_shuffle_ps(a1, a3, 0x44));
+        _mm256_storeu_ps((float *) (y + (k + 3)*nby), _mm256_shuffle_ps(a1, a3, 0xee));
+    }
+#undef LOAD2
+}
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#define GGML_TRANSPOSE_32_N 4
+
+static inline void ggml_transpose_32(char * y, size_t nby, const char * x, size_t nb0) {
+    const uint32x4_t x0 = vld1q_u32((const uint32_t *) (x + 0*nb0));
+    const uint32x4_t x1 = vld1q_u32((const uint32_t *) (x + 1*nb0));
+    const uint32x4_t x2 = vld1q_u32((const uint32_t *) (x + 2*nb0));
+    const uint32x4_t x3 = vld1q_u32((const uint32_t *) (x + 3*nb0));
+    const uint32x4_t a0 = vzip1q_u32(x0, x2);
+    const uint32x4_t a1 = vzip2q_u32(x0, x2);
+    const uint32x4_t a2 = vzip1q_u32(x1, x3);
+    const uint32x4_t a3 = vzip2q_u32(x1, x3);
+    vst1q_u32((uint32_t *) (y + 0*nby), vzip1q_u32(a0, a2));
+    vst1q_u32((uint32_t *) (y + 1*nby), vzip2q_u32(a0, a2));
+    vst1q_u32((uint32_t *) (y + 2*nby), vzip1q_u32(a1, a3));
+    vst1q_u32((uint32_t *) (y + 3*nby), vzip2q_u32(a1, a3));
+}
+#endif
+
+// copy n_rows rows of n elements of es bytes from a source with element stride nb0
 template <size_t es>
 static void ggml_concat_copy_strided(char * y, size_t nby, const char * x, size_t nbx, size_t nb0, int64_t n, int64_t n_rows) {
+    int64_t r0 = 0;
+#if defined(GGML_TRANSPOSE_32_N)
+    if (es == 4 && nbx == es) {
+        static constexpr int64_t N = GGML_TRANSPOSE_32_N;
+        const int64_t n0 = n - n%N;
+        r0 = n_rows - n_rows%N;
+        for (int64_t i0 = 0; i0 < n0; i0 += N) {
+            for (int64_t r = 0; r < r0; r += N) {
+                ggml_transpose_32(y + r*nby + i0*es, nby, x + r*es + i0*nb0, nb0);
+            }
+        }
+        for (int64_t i0 = n0; i0 < n; i0++) {
+            for (int64_t r = 0; r < r0; r++) {
+                memcpy(y + r*nby + i0*es, x + r*es + i0*nb0, es);
+            }
+        }
+    }
+#endif
+    // element by element
     for (int64_t i0 = 0; i0 < n; i0++) {
-        for (int64_t r = 0; r < n_rows; r++) {
+        for (int64_t r = r0; r < n_rows; r++) {
             memcpy(y + r*nby + i0*es, x + r*nbx + i0*nb0, es);
         }
     }
@@ -1981,10 +2047,7 @@ static void ggml_concat_copy_rows(char * y, size_t nby, const ggml_tensor * src,
     const size_t es = ggml_type_size(src->type);
 
     if (src->nb[0] == es) {
-        const size_t row_size = ggml_row_size(src->type, n);
-        for (int64_t r = 0; r < n_rows; r++) {
-            memcpy(y + r*nby, x + r*nbx, row_size);
-        }
+        ggml_copy_rows(y, nby, x, nbx, ggml_row_size(src->type, n), n_rows);
         return;
     }
 
@@ -2022,11 +2085,14 @@ void ggml_compute_forward_concat(
     const int64_t ir0 = dr*params->ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
+    // short rows: 8 KB of them
+    const int64_t tile = MAX(GGML_CONCAT_TILE, (int64_t) (8192/MAX(nb1, 1)));
+
     for (int64_t ir = ir0; ir < ir1; ) {
         int64_t i[4] = { 0, ir % ne1, (ir/ne1) % ne2, ir/(ne1*ne2) };
 
         // a tile of consecutive rows sharing i2, i3 and their source
-        int64_t nt = MIN(MIN(ir1 - ir, ne1 - i[1]), GGML_CONCAT_TILE);
+        int64_t nt = MIN(MIN(ir1 - ir, ne1 - i[1]), tile);
         if (dim == 1 && i[1] < ne01) {
             nt = MIN(nt, ne01 - i[1]);
         }
@@ -3755,6 +3821,9 @@ static void ggml_compute_forward_swiglu_clamp_f32(const ggml_compute_params * pa
     const int ir0 = dr * ith;
     const int ir1 = MIN(ir0 + dr, nr);
 
+    constexpr int PART = 128;
+    float gate[PART], up[PART], out[PART];
+
     for (int i1 = ir0; i1 < ir1; i1++) {
         float * src0_p = (float *) (src0_d + i1 * src0_o);
         float * src1_p = (float *) (src1_d + i1 * src1_o);
@@ -3765,10 +3834,18 @@ static void ggml_compute_forward_swiglu_clamp_f32(const ggml_compute_params * pa
             src1_p += swapped ? 0 : nc;
         }
 
-        for (int k = 0; k < nc; k++) {
-            const float gate = std::min(src0_p[k], limit);
-            const float up   = std::clamp(src1_p[k], -limit, limit);
-            dst_p[k]         = gate / (1.f + expf(-gate)) * up;
+        // a few elements at a time: the limits, then SWIGLU's kernel. A last part is filled up to whole vectors, so that no
+        // element's bits depend on its place in the row
+        for (int k = 0; k < nc; k += PART) {
+            const int n = std::min(PART, nc - k);
+            for (int i = 0; i < n; i++) {
+                gate[i] = std::min(src0_p[k + i], limit);
+                up[i]   = std::clamp(src1_p[k + i], -limit, limit);
+            }
+            std::fill(gate + n, gate + PART, 0.0f);
+            std::fill(up + n, up + PART, 0.0f);
+            ggml_vec_swiglu_f32(PART, out, gate, up);
+            memcpy(dst_p + k, out, n*sizeof(float));
         }
 
 #ifndef NDEBUG
@@ -4255,6 +4332,44 @@ void ggml_compute_forward_norm(
 
 // ggml_compute_forward_group_rms_norm
 
+// The mean of the squares of a row, as one chain of double adds in element order gives it. Such a chain is as slow as
+// the latency of an add, so the squares are summed in lanes. No square is negative, so both sums are within ne*2^-53 of
+// the exact one (as a part of it). If the ends of a range that is twice as wide as the two can lie apart have the same
+// mean in single precision, it is the chain's mean too. The few other rows (and sums that are not finite) take the chain.
+static float ggml_rms_norm_mean(const int64_t ne, const float * x) {
+    constexpr int64_t n_lanes = 16;
+
+    ggml_float sums[n_lanes] = {};
+
+    int64_t i = 0;
+    for (; i + n_lanes <= ne; i += n_lanes) {
+        for (int64_t l = 0; l < n_lanes; l++) {
+            sums[l] += (ggml_float)(x[i + l] * x[i + l]);
+        }
+    }
+
+    ggml_float sum = 0.0;
+    for (int64_t l = 0; l < n_lanes; l++) {
+        sum += sums[l];
+    }
+    for (; i < ne; i++) {
+        sum += (ggml_float)(x[i] * x[i]);
+    }
+
+    const ggml_float d  = sum*ne*0x1p-51;
+    const float      m0 = (sum - d)/ne;
+    const float      m1 = (sum + d)/ne;
+    if (m0 == m1) {
+        return m0;
+    }
+
+    sum = 0.0;
+    for (i = 0; i < ne; i++) {
+        sum += (ggml_float)(x[i] * x[i]);
+    }
+    return sum/ne;
+}
+
 // fusion kinds that can be combined with the rms_norm computation in a single pass.
 // extend this enum when adding new fused variants (e.g. FUSE_ADD, FUSE_MUL_ADD, ...).
 enum ggml_rms_norm_fuse_op {
@@ -4290,39 +4405,48 @@ static void ggml_compute_forward_rms_norm_f32(
     memcpy(&eps, dst_rms_norm->op_params, sizeof(float));
     GGML_ASSERT(eps >= 0.0f);
 
-    // TODO: optimize
-    for (int64_t i03 = 0; i03 < ne03; i03++) {
-        for (int64_t i02 = 0; i02 < ne02; i02++) {
-            for (int64_t i01 = ith; i01 < ne01; i01 += nth) {
-                const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+    // the rows of all the outer dimensions, split evenly over the threads (a split of dimension 1 alone leaves
+    // threads idle when it is short, as with a few streams of many tokens)
+    const int64_t nr  = ne01*ne02*ne03;
+    const int64_t dr  = (nr + nth - 1)/nth;
+    const int64_t ir0 = dr*ith;
+    const int64_t ir1 = MIN(ir0 + dr, nr);
 
-                ggml_float sum = 0.0;
-                // worth switching to explicit SIMD?
+    for (int64_t ir = ir0; ir < ir1; ir++) {
+        const int64_t i01 = ir % ne01;
+        const int64_t i02 = (ir / ne01) % ne02;
+        const int64_t i03 = ir / (ne01*ne02);
+
+        const float * x = (float *) ((char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+        float       * y = (float *) ((char *) dst->data  + i01*nb1  + i02*nb2  + i03*nb3);
+
+        const float mean  = ggml_rms_norm_mean(ne00, x);
+        const float scale = 1.0f/sqrtf(mean + eps);
+
+        // if you hit this, likely you got an inf somewhere earlier
+        assert(scale > 0.0f);
+
+        if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL) {
+            const int64_t i11 = i01 % ne11;
+            const int64_t i12 = i02 % ne12;
+            const int64_t i13 = i03 % ne13;
+            const float * w = (float *) ((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13);
+
+            if (y == x) {
+                // in place: with one pointer, or clang's check for overlaps sends the row to its scalar loop
                 for (int64_t i00 = 0; i00 < ne00; i00++) {
-                    sum += (ggml_float)(x[i00] * x[i00]);
+                    y[i00] = y[i00] * scale * w[i00];
                 }
-
-                const float mean  = sum/ne00;
-                const float scale = 1.0f/sqrtf(mean + eps);
-
-                // if you hit this, likely you got an inf somewhere earlier
-                assert(scale > 0.0f);
-
-                float * y = (float *) ((char *) dst->data + i01*nb1 + i02*nb2 + i03*nb3);
-
-                if constexpr (FUSE_OP == GGML_RMS_NORM_FUSE_OP_MUL) {
-                    const int64_t i11 = i01 % ne11;
-                    const int64_t i12 = i02 % ne12;
-                    const int64_t i13 = i03 % ne13;
-                    const float * w = (float *) ((char *) src1->data + i11*nb11 + i12*nb12 + i13*nb13);
-
-                    for (int64_t i00 = 0; i00 < ne00; i00++) {
-                        y[i00] = x[i00] * scale * w[i00];
-                    }
-                } else {
-                    memcpy(y, x, ne00 * sizeof(float));
-                    ggml_vec_scale_f32(ne00, y, scale);
+            } else {
+                for (int64_t i00 = 0; i00 < ne00; i00++) {
+                    y[i00] = x[i00] * scale * w[i00];
                 }
+            }
+        } else if (y == x) {
+            ggml_vec_scale_f32(ne00, y, scale);
+        } else {
+            for (int64_t i00 = 0; i00 < ne00; i00++) {
+                y[i00] = x[i00] * scale;
             }
         }
     }
@@ -6933,6 +7057,101 @@ void ggml_compute_forward_conv_transpose_1d(
     }
 }
 
+// ggml_compute_forward_mul_mat_few
+
+#if !defined(__riscv_v)
+
+template <int K>
+static void ggml_mul_mat_few_rows(const ggml_bf16_t * w, const float * x, float * y, const int64_t n) {
+    float wf[K];
+    for (int k = 0; k < K; ++k) {
+        wf[k] = GGML_BF16_TO_FP32(w[k]);
+    }
+    for (int64_t j = 0; j < n; ++j) {
+        ggml_float sum = 0.0;
+        for (int k = 0; k < K; ++k) {
+            sum += (ggml_float) (wf[k]*x[j*K + k]);
+        }
+        y[j] = (float) sum;
+    }
+}
+
+#endif
+
+// fork: MUL_MAT of one BF16 row of a few elements a matrix by many F32 rows: a depthwise convolution, after IM2COL. The rows are
+// too short for the vectors of ggml_vec_dot_bf16, so its rule holds: src1 rounded to BF16, the products added up in order in double
+// precision. Returns false if it does not apply.
+bool ggml_compute_forward_mul_mat_few(const ggml_compute_params * params, ggml_tensor * dst) {
+#if !defined(__riscv_v)
+    static constexpr int64_t K_MAX = 7;
+    static constexpr int64_t N_MAX = 256;
+
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    if (src0->type != GGML_TYPE_BF16 || src1->type != GGML_TYPE_F32 || src0->ne[0] > K_MAX || src0->ne[1] != 1 || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst)) {
+        return false;
+    }
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const int64_t nr = ne11*ne12*ne13;
+    const int64_t r1 = nr*(params->ith + 1)/params->nth;
+
+    for (int64_t r = nr*params->ith/params->nth; r < r1; r += N_MAX) {
+        const int64_t n = MIN(N_MAX, r1 - r);
+
+        ggml_bf16_t xb[N_MAX*K_MAX];
+        float       x [N_MAX*K_MAX];
+        ggml_cpu_fp32_to_bf16((const float *) src1->data + r*ne00, xb, n*ne00);
+        ggml_cpu_bf16_to_fp32(xb, x, n*ne00);
+
+        // the rows of one matrix at a time
+        for (int64_t j = 0, m = 0; j < n; j += m) {
+            m = MIN(ne11 - (r + j)%ne11, n - j);
+
+            const int64_t i2 = (r + j)/ne11%ne12;
+            const int64_t i3 = (r + j)/ne11/ne12;
+
+            const ggml_bf16_t * w = (const ggml_bf16_t *) ((const char *) src0->data + i2/(ne12/ne02)*nb02 + i3/(ne13/ne03)*nb03);
+            float             * y = (float *) dst->data + r + j;
+            switch (ne00) {
+                case 1: ggml_mul_mat_few_rows<1>(w, x + j*ne00, y, m); break;
+                case 2: ggml_mul_mat_few_rows<2>(w, x + j*ne00, y, m); break;
+                case 3: ggml_mul_mat_few_rows<3>(w, x + j*ne00, y, m); break;
+                case 4: ggml_mul_mat_few_rows<4>(w, x + j*ne00, y, m); break;
+                case 5: ggml_mul_mat_few_rows<5>(w, x + j*ne00, y, m); break;
+                case 6: ggml_mul_mat_few_rows<6>(w, x + j*ne00, y, m); break;
+                case 7: ggml_mul_mat_few_rows<7>(w, x + j*ne00, y, m); break;
+                default: GGML_ABORT("fatal error");
+            }
+        }
+    }
+    return true;
+#else
+    GGML_UNUSED(params);
+    GGML_UNUSED(dst);
+    return false;
+#endif
+}
+
+// y[i][k] = x[i*s0 + k*d0] for n places and KW elements of the kernel
+static void ggml_im2col_places_f32(const int64_t n, float * GGML_RESTRICT y, const float * GGML_RESTRICT x, const int64_t KW, const int64_t s0, const int64_t d0) {
+    if (KW == 4 && s0 == 1) {
+        for (int64_t i = 0; i < n; ++i) {
+            for (int64_t k = 0; k < 4; ++k) {
+                y[i*4 + k] = x[i + k*d0];
+            }
+        }
+        return;
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        for (int64_t k = 0; k < KW; ++k) {
+            y[i*KW + k] = x[i*s0 + k*d0];
+        }
+    }
+}
+
 // ggml_compute_forward_im2col_f32
 // src0: kernel [OC, IC, KH, KW]
 // src1: image [N, IC, IH, IW]
@@ -6980,10 +7199,31 @@ static void ggml_compute_forward_im2col_f32(
     {
         float * const wdata = (float *) dst->data;
 
+        // fork: the threads share the longer of the two: the channels or the places of the kernel (a depthwise convolution has
+        // one channel)
+        const int64_t n_place  = N*OH*OW;
+        const bool    by_place = n_place > IC;
+        const int64_t place0   = by_place ? n_place*ith/nth       : 0;
+        const int64_t place1   = by_place ? n_place*(ith + 1)/nth : n_place;
+        const int64_t iic0     = by_place ? 0 : ith;
+        const int64_t diic     = by_place ? 1 : nth;
+
         for (int64_t in = 0; in < N; in++) {
             for (int64_t ioh = 0; ioh < OH; ioh++) { // 1
-                for (int64_t iow = 0; iow < OW; iow++) {
-                    for (int64_t iic = ith; iic < IC; iic += nth) {
+                const int64_t row = (in*OH + ioh)*OW;
+                for (int64_t iow = MAX(0, place0 - row); iow < MIN(OW, place1 - row); iow++) {
+                    // fork: a kernel of one row over one channel: the places at which all of it lies inside the image, side by side
+                    const int64_t ix   = iow*s0 - p0;
+                    const int64_t rest = IW - 1 - (ix + (KW - 1)*d0);
+                    if (IC*KH == 1 && ix >= 0 && rest >= 0 && ioh*s1 >= p1 && ioh*s1 - p1 < IH) {
+                        const int64_t n = MIN(MIN(OW, place1 - row) - iow, rest/s0 + 1);
+                        const float * x = (const float *) ((const char *) src1->data + in*ofs0) + (ioh*s1 - p1)*IW + ix;
+                        ggml_im2col_places_f32(n, wdata + (row + iow)*KW, x, KW, s0, d0);
+                        iow += n - 1;
+                        continue;
+                    }
+
+                    for (int64_t iic = iic0; iic < IC; iic += diic) {
 
                         // micro kernel
                         float * dst_data = wdata + (in*OH*OW + ioh*OW + iow)*(IC*KH*KW); // [IC, KH, KW]
@@ -7056,10 +7296,20 @@ static void ggml_compute_forward_im2col_f16(
     {
         ggml_fp16_t * const wdata = (ggml_fp16_t *) dst->data;
 
+        // fork: the threads share the longer of the two: the channels or the places of the kernel (a depthwise convolution has
+        // one channel)
+        const int64_t n_place  = N*OH*OW;
+        const bool    by_place = n_place > IC;
+        const int64_t place0   = by_place ? n_place*ith/nth       : 0;
+        const int64_t place1   = by_place ? n_place*(ith + 1)/nth : n_place;
+        const int64_t iic0     = by_place ? 0 : ith;
+        const int64_t diic     = by_place ? 1 : nth;
+
         for (int64_t in = 0; in < N; in++) {
             for (int64_t ioh = 0; ioh < OH; ioh++) { // 1
-                for (int64_t iow = 0; iow < OW; iow++) {
-                    for (int64_t iic = ith; iic < IC; iic += nth) {
+                const int64_t row = (in*OH + ioh)*OW;
+                for (int64_t iow = MAX(0, place0 - row); iow < MIN(OW, place1 - row); iow++) {
+                    for (int64_t iic = iic0; iic < IC; iic += diic) {
 
                         // micro kernel
                         ggml_fp16_t * dst_data = wdata + (in*OH*OW + ioh*OW + iow)*(IC*KH*KW); // [IC, KH, KW]
@@ -8914,6 +9164,181 @@ void ggml_compute_forward_timestep_embedding(
 
 // ggml_compute_forward_argsort
 
+// fork: ARGSORT and TOP_K sort by the digits of a key instead of comparing: no branches that depend on the values. A row in which
+// equal values leave the result open (any two for ARGSORT, the k-th and the next one for TOP_K) goes through std::sort or
+// std::partial_sort, as in upstream
+
+struct ggml_sort_item {
+    uint32_t key;
+    int32_t  idx;
+};
+
+// the smaller the key, the larger the value; -0 is 0
+static inline uint32_t ggml_sort_key(float x) {
+    uint32_t u;
+    x += 0.0f;
+    memcpy(&u, &x, sizeof(u));
+    return u ^ (~(uint32_t) ((int32_t) u >> 31) & 0x7fffffffu);
+}
+
+// sorts n items by key, equal keys keep their order. b: space for n more. Returns where they are now, a or b
+template <int BITS>
+static ggml_sort_item * ggml_radix_sort(const int64_t n, ggml_sort_item * a, ggml_sort_item * b) {
+    constexpr int DIGITS = 1 << BITS;
+    constexpr int PASSES = (32 + BITS - 1)/BITS;
+
+    uint32_t count[PASSES][DIGITS] = {};
+    for (int64_t i = 0; i < n; i++) {
+        for (int p = 0; p < PASSES; p++) {
+            count[p][(a[i].key >> p*BITS) & (DIGITS - 1)]++;
+        }
+    }
+    for (int p = 0; p < PASSES; p++) {
+        uint32_t * c = count[p];
+        if (c[(a[0].key >> p*BITS) & (DIGITS - 1)] == (uint32_t) n) {
+            // all have the same digit
+            continue;
+        }
+        uint32_t pos = 0;
+        for (int d = 0; d < DIGITS; d++) {
+            const uint32_t m = c[d];
+            c[d] = pos;
+            pos += m;
+        }
+        for (int64_t i = 0; i < n; i++) {
+            b[c[(a[i].key >> p*BITS) & (DIGITS - 1)]++] = a[i];
+        }
+        std::swap(a, b);
+    }
+    return a;
+}
+
+static ggml_sort_item * ggml_sort_items(const int64_t n, ggml_sort_item * a, ggml_sort_item * b) {
+    return n < 1536 ? ggml_radix_sort<8>(n, a, b) : ggml_radix_sort<11>(n, a, b);
+}
+
+// row lengths of ARGSORT that are sorted in this way: std::sort is as fast below, and in longer rows two values are likely equal
+static constexpr int64_t GGML_ARGSORT_MIN = 32;
+static constexpr int64_t GGML_ARGSORT_MAX = 4096;
+
+// idx = the order of the n values of x. False if two are equal
+static bool ggml_vec_argsort_f32(const int64_t n, const float * x, int32_t * idx, const bool desc, ggml_sort_item * a) {
+    const uint32_t flip = desc ? 0 : ~0u;
+    for (int64_t i = 0; i < n; i++) {
+        a[i] = { ggml_sort_key(x[i]) ^ flip, (int32_t) i };
+    }
+    const ggml_sort_item * r = ggml_sort_items(n, a, a + n);
+
+    bool equal = false;
+    for (int64_t i = 0; i < n; i++) {
+        idx[i] = r[i].idx;
+        equal |= i > 0 && r[i].key == r[i - 1].key;
+    }
+    return !equal;
+}
+
+// for a smaller k the heap of std::partial_sort is as fast
+static constexpr int64_t GGML_TOP_K_MIN = 16;
+
+// TOP_K sorts a sample of the row, takes a value from it that most likely has k others or more above it, and sorts only those
+static constexpr int64_t GGML_TOP_K_SAMPLE = 256;
+
+// 4*sqrt(x/y), rounded up. (Integers: the size of the work buffer and its use have to agree)
+static int64_t ggml_top_k_margin(const int64_t x, const int64_t y) {
+    int64_t s = 0;
+    while (s*s*y < 16*x) {
+        s++;
+    }
+    return s;
+}
+
+// the place of that value in the sorted sample: k in n are r in the sample, more or less sqrt(r). GGML_TOP_K_SAMPLE if sorting
+// the whole row is less work
+static int64_t ggml_top_k_rank(const int64_t n, const int64_t k) {
+    const int64_t rank = k*GGML_TOP_K_SAMPLE/n + ggml_top_k_margin(k*GGML_TOP_K_SAMPLE, n) + 1;
+    return GGML_TOP_K_SAMPLE + (rank + 1)*n/GGML_TOP_K_SAMPLE < n ? rank : GGML_TOP_K_SAMPLE;
+}
+
+// how many items there is room for: more values than this are above it only if the sample is not like the row
+static int64_t ggml_top_k_items(const int64_t n, const int64_t k) {
+    const int64_t m = ggml_top_k_rank(n, k) + 1;
+    return m > GGML_TOP_K_SAMPLE ? n : MIN(n, MAX(GGML_TOP_K_SAMPLE, (m + ggml_top_k_margin(m, 1))*n/GGML_TOP_K_SAMPLE));
+}
+
+// the place of the lowest bit that is set
+static inline int ggml_ctz(const uint32_t x) {
+#if defined(_MSC_VER) && !defined(__clang__)
+    unsigned long i;
+    _BitScanForward(&i, x);
+    return (int) i;
+#else
+    return __builtin_ctz(x);
+#endif
+}
+
+// idx = the places of the k largest of the n values of x, the largest first, equal ones in the order of their places. False if
+// the k-th value is also the next one's, or if the sample was not like the row
+static bool ggml_vec_top_k_f32(const int64_t n, const int64_t k, const float * x, int32_t * idx, ggml_sort_item * a) {
+    const int64_t cap  = ggml_top_k_items(n, k);
+    const int64_t rank = ggml_top_k_rank(n, k);
+
+    int64_t m = 0;
+    if (rank == GGML_TOP_K_SAMPLE) {
+        for (; m < n; m++) {
+            a[m] = { ggml_sort_key(x[m]), (int32_t) m };
+        }
+    } else {
+        for (int64_t i = 0; i < GGML_TOP_K_SAMPLE; i++) {
+            const int64_t p = i*n/GGML_TOP_K_SAMPLE;
+            a[i] = { ggml_sort_key(x[p]), (int32_t) p };
+        }
+        const float v = x[ggml_sort_items(GGML_TOP_K_SAMPLE, a, a + cap)[rank].idx];
+
+        // 32 comparisons at a time: a loop that the compiler makes vectors of
+        int64_t i = 0;
+        for (; i + 32 <= n && m + 32 <= cap; i += 32) {
+            uint32_t above = 0;
+            for (int b = 0; b < 32; b++) {
+                above |= (uint32_t) (x[i + b] > v) << b;
+            }
+            for (; above != 0; above &= above - 1) {
+                a[m++].idx = (int32_t) i + ggml_ctz(above);
+            }
+        }
+        for (; i < n && m < cap; i++) {
+            a[m].idx = (int32_t) i;
+            m += x[i] > v;
+        }
+        if (m < k || i < n) {
+            return false;
+        }
+        for (int64_t i = 0; i < m; i++) {
+            a[i].key = ggml_sort_key(x[a[i].idx]);
+        }
+    }
+    const ggml_sort_item * r = ggml_sort_items(m, a, a + cap);
+    if (k < m && r[k].key == r[k - 1].key) {
+        return false;
+    }
+    for (int64_t i = 0; i < k; i++) {
+        idx[i] = r[i].idx;
+    }
+    return true;
+}
+
+size_t ggml_compute_forward_sort_work(const ggml_tensor * dst) {
+    const int64_t n = dst->src[0]->ne[0];
+    size_t size = 0;
+    if (dst->op == GGML_OP_ARGSORT) {
+        size = n >= GGML_ARGSORT_MIN && n <= GGML_ARGSORT_MAX ? 2*n*sizeof(ggml_sort_item) : 0;
+    } else {
+        // the items, or the indices for std::partial_sort
+        const int64_t k = dst->ne[0];
+        size = MAX(k >= GGML_TOP_K_MIN ? 2*ggml_top_k_items(n, k)*sizeof(ggml_sort_item) : 0, n*sizeof(int32_t));
+    }
+    return GGML_PAD(size, CACHE_LINE_SIZE);
+}
+
 template<enum ggml_sort_order order>
 struct cmp_argsort {
     const float * data;
@@ -8943,10 +9368,19 @@ static void ggml_compute_forward_argsort_f32(
 
     ggml_sort_order order = (ggml_sort_order) ggml_get_op_params_i32(dst, 0);
 
+    // fork
+    ggml_sort_item * work = (ggml_sort_item *) ((char *) params->wdata + ith*ggml_compute_forward_sort_work(dst));
+
     for (int64_t i = ith; i < nr; i += nth) {
         const float * src_data = (float *)((char *) src0->data + i*nb01);
 
         int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);
+
+        // fork
+        if (ne0 >= GGML_ARGSORT_MIN && ne0 <= GGML_ARGSORT_MAX &&
+            ggml_vec_argsort_f32(ne0, src_data, dst_data, order == GGML_SORT_ORDER_DESC, work)) {
+            continue;
+        }
 
         for (int64_t j = 0; j < ne0; j++) {
             dst_data[j] = j;
@@ -9011,20 +9445,23 @@ static void ggml_compute_forward_top_k_f32(
 
     const int top_k = ne0;
 
-    int32_t * tmp = (int32_t *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32) * ith;
+    int32_t * tmp = (int32_t *) ((char *) params->wdata + ith*ggml_compute_forward_sort_work(dst)); // fork
 
     for (int64_t i = ith; i < nr; i += nth) {
         const float * src_data = (float *)((char *) src0->data + i*nb01);
 
-        for (int64_t j = 0; j < ne00; j++) {
-            tmp[j] = j;
-        }
-
-        std::partial_sort(tmp, tmp + top_k, tmp + ne00, cmp_top_k{src_data});
-
         int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);
 
-        std::copy(tmp, tmp + top_k, dst_data);
+        // fork: else as upstream does it
+        if (top_k < GGML_TOP_K_MIN || !ggml_vec_top_k_f32(ne00, top_k, src_data, dst_data, (ggml_sort_item *) tmp)) {
+            for (int64_t j = 0; j < ne00; j++) {
+                tmp[j] = j;
+            }
+
+            std::partial_sort(tmp, tmp + top_k, tmp + ne00, cmp_top_k{src_data});
+
+            std::copy(tmp, tmp + top_k, dst_data);
+        }
 
         // emphasize that the order is not important
         if (top_k > 1) {
@@ -9663,6 +10100,961 @@ static void ggml_flash_attn_ext_reduce_partials(
     }
 }
 
+#if defined(SIMD_GEMM_ROWS)
+
+// fork: the scores of a tile (see below) in the vectors of the matrix kernels. GGML_FA_VEC_EXP: where vec.h has the
+// exponential function for these vectors
+#if !defined(GEMM_F32_VEC)
+    // (no vector kernels)
+#elif defined(__AVX512F__)
+    #define GGML_FA_VEC_MIN(a, b) _mm512_min_ps(a, b)
+    #define GGML_FA_VEC_MAX(a, b) _mm512_max_ps(a, b)
+    #define GGML_FA_VEC_ADD(a, b) _mm512_add_ps(a, b)
+    #define GGML_FA_VEC_SUB(a, b) _mm512_sub_ps(a, b)
+    #define GGML_FA_VEC_MUL(a, b) _mm512_mul_ps(a, b)
+    #define GGML_FA_VEC_REDUCE_MAX(x) _mm512_reduce_max_ps(x)
+    #if defined(__AVX512DQ__)
+        #define GGML_FA_VEC_EXP(x)    ggml_v_expf(x)
+    #endif
+#elif defined(__AVX__)
+    #define GGML_FA_VEC_MIN(a, b) _mm256_min_ps(a, b)
+    #define GGML_FA_VEC_MAX(a, b) _mm256_max_ps(a, b)
+    #define GGML_FA_VEC_ADD(a, b) _mm256_add_ps(a, b)
+    #define GGML_FA_VEC_SUB(a, b) _mm256_sub_ps(a, b)
+    #define GGML_FA_VEC_MUL(a, b) _mm256_mul_ps(a, b)
+    #define GGML_FA_VEC_REDUCE_MAX(x) ggml_fa_reduce_max(_mm_max_ps(_mm256_castps256_ps128(x), _mm256_extractf128_ps(x, 1)))
+    #if defined(__AVX2__) && defined(__FMA__)
+        #define GGML_FA_VEC_EXP(x)    ggml_v_expf(x)
+    #endif
+#elif defined(__SSE2__)
+    #define GGML_FA_VEC_MIN(a, b) _mm_min_ps(a, b)
+    #define GGML_FA_VEC_MAX(a, b) _mm_max_ps(a, b)
+    #define GGML_FA_VEC_ADD(a, b) _mm_add_ps(a, b)
+    #define GGML_FA_VEC_SUB(a, b) _mm_sub_ps(a, b)
+    #define GGML_FA_VEC_MUL(a, b) _mm_mul_ps(a, b)
+    #define GGML_FA_VEC_REDUCE_MAX(x) ggml_fa_reduce_max(x)
+    #define GGML_FA_VEC_EXP(x)    ggml_v_expf(x)
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    #define GGML_FA_VEC_MIN(a, b) vminnmq_f32(a, b)
+    #define GGML_FA_VEC_MAX(a, b) vmaxq_f32(a, b)
+    #define GGML_FA_VEC_ADD(a, b) vaddq_f32(a, b)
+    #define GGML_FA_VEC_SUB(a, b) vsubq_f32(a, b)
+    #define GGML_FA_VEC_MUL(a, b) vmulq_f32(a, b)
+    #define GGML_FA_VEC_REDUCE_MAX(x) vmaxvq_f32(x)
+    #if !defined(__ARM_FEATURE_SVE)
+        #define GGML_FA_VEC_EXP(x)    ggml_v_expf(x)
+    #endif
+#endif
+
+#if defined(GGML_FA_VEC_MAX) && defined(__SSE2__)
+static inline float ggml_fa_reduce_max(__m128 x) {
+    x = _mm_max_ps(x, _mm_movehl_ps(x, x));
+    x = _mm_max_ss(x, _mm_shuffle_ps(x, x, 1));
+    return _mm_cvtss_f32(x);
+}
+#endif
+
+static constexpr int GGML_FA_KV = 64; // the most cells of a tile
+
+// x[j] = x[j]*scale for j < n, -INFINITY for the others of GGML_FA_KV. Returns the maximum
+static inline float ggml_fa_scale_max(float * x, const int n, const float scale) {
+    static constexpr int N = GGML_FA_KV;
+#if defined(GGML_FA_VEC_MAX)
+    static constexpr int EPR = GEMM_F32_EPR;
+
+    // INFINITY for the n elements, -INFINITY after them
+    #define GGML_FA_X8(x)  x, x, x, x, x, x, x, x
+    #define GGML_FA_X64(x) GGML_FA_X8(GGML_FA_X8(x))
+    static const float limits[2*N] = { GGML_FA_X64(INFINITY), GGML_FA_X64(-INFINITY) };
+    #undef GGML_FA_X8
+    #undef GGML_FA_X64
+
+    const float      * lim = limits + N - n;
+    const GEMM_F32_VEC vs  = GEMM_F32_VEC_SET1(scale);
+
+    // the elements after the n are not set and may be NaN: the minimum has to be the limit then (on x86 it is the second
+    // value, FMINNM gives the number)
+    GEMM_F32_VEC max[4];
+    for (int j = 0; j < N; j += 4*EPR) {
+        for (int r = 0; r < 4; ++r) {
+            const int i = j + r*EPR;
+            const GEMM_F32_VEC y = GGML_FA_VEC_MIN(GGML_FA_VEC_MUL(GEMM_F32_VEC_LOAD(x + i), vs), GEMM_F32_VEC_LOAD(lim + i));
+            GEMM_F32_VEC_STORE(x + i, y);
+            max[r] = j == 0 ? y : GGML_FA_VEC_MAX(max[r], y);
+        }
+    }
+    return GGML_FA_VEC_REDUCE_MAX(GGML_FA_VEC_MAX(GGML_FA_VEC_MAX(max[0], max[1]), GGML_FA_VEC_MAX(max[2], max[3])));
+#else
+    float res = -INFINITY;
+    for (int j = 0; j < N; ++j) {
+        x[j] = j < n ? x[j]*scale : -INFINITY;
+        res  = MAX(res, x[j]);
+    }
+    return res;
+#endif
+}
+
+// x[j] = exp(x[j] - max) for GGML_FA_KV elements. Returns their sum
+static inline float ggml_fa_exp(float * x, const float max) {
+    static constexpr int N = GGML_FA_KV;
+#if defined(GGML_FA_VEC_EXP)
+    static constexpr int EPR = GEMM_F32_EPR;
+
+    const GEMM_F32_VEC vm = GEMM_F32_VEC_SET1(max);
+
+    GEMM_F32_VEC sum[4];
+    for (int j = 0; j < N; j += 4*EPR) {
+        for (int r = 0; r < 4; ++r) {
+            const int i = j + r*EPR;
+            const GEMM_F32_VEC y = GGML_FA_VEC_EXP(GGML_FA_VEC_SUB(GEMM_F32_VEC_LOAD(x + i), vm));
+            GEMM_F32_VEC_STORE(x + i, y);
+            sum[r] = j == 0 ? y : GGML_FA_VEC_ADD(sum[r], y);
+        }
+    }
+    float s[4];
+    simd_gemm_hsum4(sum[0], sum[1], sum[2], sum[3], s);
+    return (s[0] + s[1]) + (s[2] + s[3]);
+#else
+    return (float) ggml_vec_soft_max_f32(N, x, x, max);
+#endif
+}
+
+// fork: attention with the query rows of a K/V head side by side
+//
+// The rows of q (heads and tokens) that read the same K/V head run together over tiles of its cells: a row of K or V is
+// read once for some or all of them, and the scores are dot products of whole rows of K. A tile has the next cells that
+// the mask leaves open to a row of q, up to 64 of them, however far they are apart.
+//
+// The rounding: a row of q has sums of its own for every tile, relative to the maximum of its scores there. They are added
+// up in the order of the tiles, scaled to the maximum so far (a running softmax). Where a row's tiles end depends on its
+// mask alone, and hidden cells behind its last open one don't matter. So its output has the same bits at any thread count,
+// with any other tokens in the batch and in a cache of any size.
+struct ggml_fa_grouped {
+    static constexpr int64_t KV       = GGML_FA_KV; // also the cells of a word of the mask, the bits of a uint64_t
+    static constexpr int64_t EPR      = 16;         // rows are padded to a multiple of this
+    static constexpr int64_t KX       = KV + EPR;   // from the scores of a row to those of the next (the kernels write past 64)
+    static constexpr int64_t MAX_ROWS = 264;        // rows of q in a chunk of work
+    static constexpr int64_t MAX_SUMS = 65536;      // sums of single tiles in memory
+    static constexpr int64_t MAX_COPY = 128;        // rows of K or V in memory, padded and in F32
+    static constexpr int64_t MAX_PART = 16*1024;    // bytes of K or V that many rows of q read before the next ones
+    // rows of q a cell from which those with different cells run together
+#if defined(__ARM_NEON)
+    static constexpr int64_t MIN_USE  = 12;
+#else
+    static constexpr int64_t MIN_USE  = 40;
+#endif
+
+    ggml_tensor * dst;
+
+    const ggml_tensor * q;
+    const ggml_tensor * k;
+    const ggml_tensor * v;
+    const ggml_tensor * mask;
+    const ggml_tensor * kv_rows;
+    const ggml_tensor * bias;
+    const ggml_tensor * bias_idxs;
+
+    int64_t DKP; // the padded sizes of a row
+    int64_t DVP;
+
+    bool v_is_k;   // one tensor for both
+    bool in_place; // the kernels read the rows of K and V where they are
+
+    int64_t n_token;
+    int64_t n_cell;
+    int64_t n_group;  // rows of q that read a K/V head: [head, token]
+    int64_t n_row;    // rows of q:                      [n_group, K/V head, stream]
+    int64_t n_mask;   // rows of the mask:               [token, head, stream]
+    int64_t n_word;   // words of a row of the mask
+
+    // the work: blocks of rows, times ranges of words if there are few rows for the threads
+    bool    split;
+    int64_t n_block;
+    int64_t block;    // rows of a block
+    int64_t n_range;
+    int64_t range;    // words of a range
+
+    // floats of the sums of a row: those of V, the maximum of the scores, the sum of the softmax
+    int64_t n_sum;
+
+    float scale;
+    float max_bias;
+    float logit_softcap;
+
+    // a row of q and what belongs to it
+    struct row {
+        const float       * q;
+        const uint64_t    * open; // the cells that the mask leaves open, a bit each
+        const ggml_fp16_t * mask;
+        const float       * bias;
+        const int32_t     * bins;
+        float               slope;
+        float             * sum;
+    };
+
+    // a tile of a row of the mask
+    struct tile {
+        int64_t i0;        // the word where it starts, n_word: there is none
+        int64_t i1;        // the word after its last cell
+        int64_t next;      // where the next tile starts
+        int     n;         // its cells
+        bool    listed;    // cells is set
+        int32_t cells[KV];
+    };
+
+    // rows of q that have the same cells in their tile
+    struct group {
+        const row * rows;
+        int         n_rows;
+        tile     ** t;
+        float     * x; // their scores     [KX, n_rows]
+        float     * y; // their sums of V  [n_sum, n_rows]
+        int         j; // cells that are done
+    };
+
+    // K or V of a K/V head
+    struct head {
+        const char    * data;
+        size_t          nb;
+        const int32_t * rows; // the rows of the cells if they are not in order
+        int64_t         D;
+        int64_t         DP;
+
+        const void * row(const int64_t c) const {
+            if (!rows) {
+                return data + c*nb;
+            }
+            // (the mask hides the padding of kv_rows)
+            GGML_ASSERT(rows[c] >= 0);
+            return data + rows[c]*nb;
+        }
+    };
+
+    head get_head(const ggml_tensor * kv, const int64_t ig, const int64_t DP) const {
+        const int64_t s = ig/kv->ne[2];
+        head h;
+        h.data = (const char *) kv->data + ig%kv->ne[2]*kv->nb[2] + (s*kv->ne[3]/q->ne[3])*kv->nb[3];
+        h.nb   = kv->nb[1];
+        h.rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + s*kv_rows->nb[1]) : nullptr;
+        h.D    = kv->ne[0];
+        h.DP   = DP;
+        return h;
+    }
+
+    ggml_fa_grouped(ggml_tensor * dst, const int nth) : dst(dst) {
+        q         = dst->src[0];
+        k         = dst->src[1];
+        v         = dst->src[2];
+        mask      = dst->src[3];
+        kv_rows   = dst->src[5];
+        bias      = dst->src[6];
+        bias_idxs = dst->src[7];
+
+        DKP = GGML_PAD(k->ne[0], EPR);
+        DVP = GGML_PAD(v->ne[0], EPR);
+
+        v_is_k   = k->data == v->data && ggml_are_same_shape(k, v) && ggml_are_same_stride(k, v);
+        in_place = DKP == k->ne[0] && DVP == v->ne[0] && (k->type == GGML_TYPE_F32 || GEMM_ROWS_F16);
+
+        n_token = q->ne[1];
+        n_cell  = kv_rows ? kv_rows->ne[0] : k->ne[1];
+        n_group = q->ne[2]/k->ne[2]*n_token;
+        n_row   = q->ne[2]*n_token*q->ne[3];
+        n_mask  = mask ? n_token*mask->ne[2]*q->ne[3] : 0;
+        n_word  = (n_cell + KV - 1)/KV;
+        n_sum   = DVP + EPR;
+
+        // Few rows for the threads: the cells are shared out too, and the sums of their tiles added up afterwards. That
+        // gives the same bits.
+        split = nth > 1 && n_word > 1 && n_row < 32*nth && n_row*n_word <= MAX_SUMS;
+
+        // two chunks a thread, or four of them if they are large: whole K/V heads or whole blocks of the kernels
+        const int64_t n_all   = split ? n_row*n_word : n_row;
+        const int64_t n_chunk = nth == 1 ? 1 : n_all < 256*nth ? 2*nth : 4*nth;
+        const int64_t n       = (n_all + n_chunk - 1)/n_chunk;
+        const int64_t n_max   = MIN(n, split ? MIN(n_group, MAX_ROWS) : MAX_ROWS);
+        block   = n_max >= n_group ? n_max/n_group*n_group : MIN(MAX(n_max/GEMM_ROWS_RM, 1)*GEMM_ROWS_RM, n_group);
+        n_block = (n_row + block - 1)/block;
+        range   = split ? MAX(n/block, 1) : n_word;
+        n_range = (n_word + range - 1)/range;
+
+        scale         = ggml_get_op_params_f32(dst, 0);
+        max_bias      = ggml_get_op_params_f32(dst, 1);
+        logit_softcap = ggml_get_op_params_f32(dst, 2);
+
+        if (logit_softcap != 0.0f) {
+            scale /= logit_softcap;
+        }
+    }
+
+    static bool supported(const ggml_tensor * dst) {
+        const ggml_tensor * q = dst->src[0];
+        const ggml_tensor * k = dst->src[1];
+        const ggml_tensor * v = dst->src[2];
+        return q->type == GGML_TYPE_F32 && (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16) && k->type == v->type &&
+            k->ne[2] == v->ne[2] && k->ne[3] == v->ne[3];
+    }
+
+    // The memory of a thread: copies of rows of K and V, the scores and the sums of V of a tile, padded rows of q, the tiles
+    // of the rows of the mask
+    struct memory {
+        float * copy;
+        float * x;
+        float * y;
+        float * q;
+        tile  * tiles;
+    };
+
+    static constexpr int64_t TILES_SIZE = GGML_PAD((MAX_ROWS + 1)*sizeof(tile), CACHE_LINE_SIZE)/sizeof(float);
+
+    // in floats
+    int64_t buf_size() const {
+        return MAX_COPY*MAX(DKP, DVP) + MAX_ROWS*(KX + n_sum) + (DKP != k->ne[0] ? MAX_ROWS*DKP : 0) + TILES_SIZE;
+    }
+
+    memory get_memory(float * buf) const {
+        memory mem;
+        mem.copy  = buf;
+        mem.x     = mem.copy + MAX_COPY*MAX(DKP, DVP);
+        mem.y     = mem.x    + MAX_ROWS*KX;
+        mem.q     = mem.y    + MAX_ROWS*n_sum;
+        mem.tiles = (tile *) (buf + buf_size() - TILES_SIZE);
+        return mem;
+    }
+
+    // enough for nth threads or fewer
+    size_t work_size(const int nth) const {
+        const int64_t n_sums = MAX(split ? n_row*n_word : 0, nth*MAX_ROWS);
+        return CACHE_LINE_SIZE*(nth + 2) + sizeof(uint64_t)*n_mask*n_word + sizeof(float)*(nth*buf_size() + n_sums*n_sum);
+    }
+
+    const ggml_fp16_t * mask_row(const int64_t t, const int64_t h, const int64_t s) const {
+        return (const ggml_fp16_t *) ((const char *) mask->data + t*mask->nb[1] + (h%mask->ne[2])*mask->nb[2] + (s%mask->ne[3])*mask->nb[3]);
+    }
+
+    // the open cells in the words i0 .. i1 of all rows of the mask [n_word, n_mask]. Returns whether the mask is 0 there.
+    bool find_open(const int64_t i0, const int64_t i1, uint64_t * open) const {
+        ggml_fp16_t nonzero = 0;
+        for (int64_t i = i0; i < i1; ++i) {
+            const int64_t im = i/n_word;
+            const int64_t ic = i%n_word*KV;
+            const int64_t s  = im/(n_mask/q->ne[3]);
+            const int64_t n  = MIN(KV, n_cell - ic);
+
+            const ggml_fp16_t * mp = mask_row(im%n_token, im/n_token, s) + ic;
+
+            // 0: hidden
+            uint16_t x[KV] = {};
+            for (int64_t j = 0; j < n; ++j) {
+                x[j] = mp[j] ^ 0xfc00; // -INFINITY
+            }
+
+            int n_open = 0;
+            for (int64_t j = 0; j < KV; ++j) {
+                n_open += x[j] != 0;
+            }
+
+            uint64_t bits = 0;
+            if (n_open == KV) {
+                bits = ~bits;
+            } else if (n_open > 0) {
+                for (int64_t j = 0; j < KV; ++j) {
+                    bits |= (uint64_t) (x[j] != 0) << j;
+                }
+            }
+            open[i] = bits;
+
+            for (int64_t j = 0; j < n; ++j) {
+                nonzero |= x[j] != 0 ? mp[j] : 0;
+            }
+        }
+        return nonzero == 0;
+    }
+
+    static int count(const uint64_t bits) {
+        return (int) std::bitset<KV>(bits).count();
+    }
+
+    // the zeros below the lowest one
+    static int lowest(const uint64_t bits) {
+#if defined(__GNUC__)
+        return __builtin_ctzll(bits);
+#else
+        return count(~bits & (bits - 1));
+#endif
+    }
+
+    // word i of a row of the mask
+    uint64_t word(const uint64_t * open, const int64_t i) const {
+        return open ? open[i] : ~(uint64_t) 0 >> (KV - MIN(KV, n_cell - i*KV));
+    }
+
+    // the tile of a row that starts in word i: the next words join it while the open cells of all of them fit in
+    void find_tile(const uint64_t * open, const int64_t i, tile & t) const {
+        t.i0   = i;
+        t.i1   = i + 1;
+        t.next = i + 1;
+        t.n    = count(word(open, i));
+        t.listed = false;
+        for (; t.next < n_word; ++t.next) {
+            const int m = count(word(open, t.next));
+            if (m > 0) {
+                if (t.n + m > KV) {
+                    break;
+                }
+                t.n += m;
+                t.i1 = t.next + 1;
+            }
+        }
+    }
+
+    void next_tile(const uint64_t * open, tile & t) const {
+        if (t.next < n_word) {
+            find_tile(open, t.next, t);
+        } else {
+            t.i0 = n_word;
+        }
+    }
+
+    // the first tile of a row that starts in word i or after it
+    void first_tile(const uint64_t * open, const int64_t i, tile & t) const {
+        t.next = 0;
+        while (t.next < n_word && word(open, t.next) == 0) {
+            ++t.next;
+        }
+        do {
+            next_tile(open, t);
+        } while (t.i0 < i);
+    }
+
+    void list_cells(const uint64_t * open, tile & t) const {
+        if (t.listed) {
+            return;
+        }
+        t.listed = true;
+        if (t.n == KV && t.i1 == t.i0 + 1) {
+            for (int j = 0; j < KV; ++j) {
+                t.cells[j] = (int32_t) (t.i0*KV + j);
+            }
+            return;
+        }
+        int n = 0;
+        for (int64_t i = t.i0; i < t.i1; ++i) {
+            for (uint64_t bits = word(open, i); bits != 0; bits &= bits - 1) {
+                t.cells[n++] = (int32_t) (i*KV + lowest(bits));
+            }
+        }
+    }
+
+    // a row of K or V, padded and in F32: where it is or in y
+    const void * load_row(const head & h, const int64_t c, float * y) const {
+        const void * x = h.row(c);
+        if (k->type == GGML_TYPE_F16) {
+            ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) x, y, h.D);
+        } else if (h.D == h.DP) {
+            return x;
+        } else {
+            memcpy(y, x, h.D*sizeof(float));
+        }
+        for (int64_t j = h.D; j < h.DP; ++j) {
+            y[j] = 0.0f;
+        }
+        return y;
+    }
+
+    // from the products x of a row in the cells of a tile to its scores. Returns their maximum
+    float finish_scores(const row & r, const tile & t, const bool mask_zero, float * x) const {
+        const int n = t.n;
+
+        float last = scale; // the factor of the last step
+        if (logit_softcap != 0.0f) {
+            ggml_vec_scale_f32(n, x, scale);
+            ggml_vec_tanh_f32(n, x, x);
+            last = logit_softcap;
+        }
+        if (r.mask && (!mask_zero || bias)) {
+            ggml_vec_scale_f32(n, x, last);
+            last = 1.0f;
+            for (int j = 0; j < n; ++j) {
+                float y = GGML_CPU_FP16_TO_FP32(r.mask[t.cells[j]]);
+                if (bias) {
+                    const int32_t bin = r.bins[t.cells[j]];
+                    GGML_ASSERT(bin >= 0 && bin < bias->ne[0]);
+                    y += r.bias[bin];
+                }
+                x[j] += y*r.slope;
+            }
+        }
+        return ggml_fa_scale_max(x, n, last);
+    }
+
+    void clear(float * sum) const {
+        memset(sum, 0, n_sum*sizeof(float));
+        sum[DVP] = -INFINITY;
+    }
+
+    // The next tile joins the sums of a row: x are its sums of V, m the maximum of its scores and s the sum of its softmax
+    void join(float * sum, const float * x, const float m, const float s) const {
+        // (every score is -INFINITY)
+        if (m == -INFINITY) {
+            return;
+        }
+        float & M = sum[DVP];
+        float & S = sum[DVP + 1];
+
+        float a = 1.0f;
+        float b = 1.0f;
+        if (m > M) {
+            a = expf(M - m);
+            S = S*a + s;
+            M = m;
+        } else {
+            b = expf(m - M);
+            S = S + s*b;
+        }
+        simd_gemm_rows_join(sum, x, a, b, (int) DVP);
+    }
+
+    // (split) the sums of the tile of a row that starts in word i, sums: those of its first word
+    float * tile_sum(float * sums, const int64_t i) const {
+        return sums + i*n_row*n_sum;
+    }
+
+    // (split) adds the sums of the single tiles of a row in their order
+    void add_tiles(float * sum, const uint64_t * open, float * sums) const {
+        tile t;
+        for (first_tile(open, 0, t); t.i0 < n_word; next_tile(open, t)) {
+            const float * x = tile_sum(sums, t.i0);
+            join(sum, x, x[DVP], x[DVP + 1]);
+        }
+    }
+
+    // row r of q, sum: for its sums, buf: for a padded copy
+    row get_row(const int64_t r, const uint64_t * open, float * sum, float * buf) const {
+        const int64_t n_rep = n_group/n_token;
+        const int64_t s     = r/n_group/k->ne[2];
+        const int64_t t     = r%n_group/n_rep;
+        const int64_t h     = r%n_group%n_rep + r/n_group%k->ne[2]*n_rep;
+
+        row x = {};
+        x.q     = (const float *) ((const char *) q->data + t*q->nb[1] + h*q->nb[2] + s*q->nb[3]);
+        x.slope = 1.0f;
+        x.sum   = sum;
+
+        if (DKP != k->ne[0]) {
+            memcpy(buf, x.q, k->ne[0]*sizeof(float));
+            memset(buf + k->ne[0], 0, (DKP - k->ne[0])*sizeof(float));
+            x.q = buf;
+        }
+        if (mask) {
+            x.open = open + (h%mask->ne[2]*n_token + t + s*(n_mask/q->ne[3]))*n_word;
+            x.mask = mask_row(t, h, s);
+        }
+        if (bias) {
+            // the queries of all streams are flattened
+            x.bias = (const float   *) ((const char *) bias->data      + (s*n_token + t)*bias->nb[2] + h*bias->nb[1]);
+            x.bins = (const int32_t *) ((const char *) bias_idxs->data + (s*n_token + t)*bias_idxs->nb[1]);
+        }
+        if (max_bias > 0.0f) {
+            const uint32_t n_head      = q->ne[2];
+            const uint32_t n_head_log2 = 1u << (uint32_t) floor(log2(n_head));
+
+            const float m0 = powf(2.0f, -(max_bias       ) / n_head_log2);
+            const float m1 = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
+
+            x.slope = h < n_head_log2 ? powf(m0, h + 1) : powf(m1, 2*(h - n_head_log2) + 1);
+        }
+        return x;
+    }
+
+    // the products of the rows of a group and n rows of K, those of its cells from j on
+    // ahead: n_ahead other rows of K or V that are needed after these
+    void dot(const group & g, const int j, const int n, const void * const * pk, const void * const * ahead, const int n_ahead, const bool f16) const {
+        for (int i = 0, nr; i < g.n_rows; i += nr) {
+            nr = simd_gemm_rows_next(g.n_rows - i);
+            float       * px[GEMM_ROWS_RM];
+            const float * pq[GEMM_ROWS_RM];
+            for (int l = 0; l < nr; ++l) {
+                px[l] = g.x + (i + l)*KX + j;
+                pq[l] = g.rows[i + l].q;
+            }
+            simd_gemm_rows_dot(px, pq, pk, ahead, i == 0 ? n_ahead : 0, f16, nr, (int) DKP, n);
+        }
+    }
+
+    // from the products to the softmax of each row, relative to the maximum of its scores in the tile
+    void softmax(const group & g, const bool mask_zero) const {
+        for (int i = 0; i < g.n_rows; ++i) {
+            g.y[i*n_sum + DVP] = finish_scores(g.rows[i], **g.t, mask_zero, g.x + i*KX);
+        }
+        for (int i = 0; i < g.n_rows; ++i) {
+            g.y[i*n_sum + DVP + 1] = ggml_fa_exp(g.x + i*KX, g.y[i*n_sum + DVP]);
+        }
+    }
+
+    // adds the products of the softmax and n rows of V, those of the cells from j on, to the sums of the tile
+    void add(const group & g, const int j, const int n, const void * const * pv, const void * const * ahead, const int n_ahead, const bool f16) const {
+        for (int i = 0, nr; i < g.n_rows; i += nr) {
+            nr = simd_gemm_rows_next(g.n_rows - i);
+            float       * py[GEMM_ROWS_RM];
+            const float * px[GEMM_ROWS_RM];
+            for (int l = 0; l < nr; ++l) {
+                py[l] = g.y + (i + l)*n_sum;
+                px[l] = g.x + (i + l)*KX + j;
+            }
+            simd_gemm_rows_add(py, px, pv, ahead, i == 0 ? n_ahead : 0, j == 0, f16, nr, n, (int) DVP);
+        }
+    }
+
+    // the tile joins the sums of the rows (split: afterwards, see add_tiles)
+    void join(const group & g) const {
+        for (int i = 0; i < g.n_rows && !split; ++i) {
+            const float * y = g.y + i*n_sum;
+            join(g.rows[i].sum, y, y[DVP], y[DVP + 1]);
+        }
+    }
+
+    // Loads K or V part by part, so that the rows of q find them in a near cache: fn(group, j, n, p), p are the rows of the
+    // group's n cells from j on that are in the part
+    template <typename F>
+    void for_parts(group * g, const int n_g, const head & h, float * copy, const F & fn) const {
+        // (the kernels want more pointers than there are rows)
+        const auto pad = [](const void ** p, const int n) {
+            for (int l = 0; l < GEMM_ROWS_PAD; ++l) {
+                p[n + l] = p[0];
+            }
+        };
+
+        if (n_g == 1) {
+            const int n_part = (int) MAX(MIN(MAX_PART/(h.DP*(int64_t) sizeof(float)), KV)/4*4, 4);
+
+            const tile & t = **g[0].t;
+            for (int j = 0; j < t.n; j += n_part) {
+                const void * p[KV + GEMM_ROWS_PAD];
+                const int n = MIN(n_part, t.n - j);
+                for (int l = 0; l < n; ++l) {
+                    p[l] = load_row(h, t.cells[j + l], copy + l*h.DP);
+                }
+                pad(p, n);
+                fn(g[0], j, n, p);
+            }
+            return;
+        }
+
+        // a part has the next MAX_COPY cells that are open in any of the groups, from RANGE words at most
+        static constexpr int64_t RANGE = 8;
+        const void * p[RANGE*KV] = {};
+
+        int64_t i_end = 0;
+        for (int a = 0; a < n_g; ++a) {
+            g[a].j = 0;
+            i_end  = MAX(i_end, (*g[a].t)->i1);
+        }
+        int64_t  i    = (*g[0].t)->i0;
+        uint64_t bits = any_cells(g, n_g, i);
+        while (i < i_end) {
+            const int64_t ic = i*KV;
+            for (int n = 0; i < i_end && i*KV < ic + RANGE*KV; ) {
+                for (; bits != 0 && n < MAX_COPY; bits &= bits - 1) {
+                    const int64_t c = i*KV + lowest(bits);
+                    p[c - ic] = load_row(h, c, copy + n*h.DP);
+                    n++;
+                }
+                if (bits != 0) {
+                    break;
+                }
+                bits = ++i < i_end ? any_cells(g, n_g, i) : 0;
+            }
+            // the cell after the part
+            const int64_t end = i*KV + (bits != 0 ? lowest(bits) : 0);
+
+            for (int a = 0; a < n_g; ++a) {
+                const tile & t = **g[a].t;
+                const int    j = g[a].j;
+
+                const void * pg[KV + GEMM_ROWS_PAD];
+                int n = 0;
+                for (; j + n < t.n && t.cells[j + n] < end; ++n) {
+                    pg[n] = p[t.cells[j + n] - ic];
+                }
+                if (n > 0) {
+                    pad(pg, n);
+                    fn(g[a], j, n, pg);
+                    g[a].j = j + n;
+                }
+            }
+        }
+    }
+
+    // the cells of word i that are in a tile of one of the groups or more
+    uint64_t any_cells(const group * g, const int n_g, const int64_t i) const {
+        uint64_t bits = 0;
+        for (int a = 0; a < n_g; ++a) {
+            bits |= i < (*g[a].t)->i1 ? word(g[a].rows[0].open, i) : 0;
+        }
+        return bits;
+    }
+
+    // adds the tiles of the groups to the sums of their rows
+    void add_groups(group * g, const int n_g, const head & hk, const head & hv, const bool mask_zero, const memory & mem) const {
+        for (int a = 0; a < n_g; ++a) {
+            list_cells(g[a].rows[0].open, **g[a].t);
+        }
+        for_parts(g, n_g, hk, mem.copy, [&](const group & x, const int j, const int n, const void * const * p) {
+            dot(x, j, n, p, nullptr, 0, false);
+        });
+        for (int a = 0; a < n_g; ++a) {
+            softmax(g[a], mask_zero);
+        }
+        for_parts(g, n_g, hv, mem.copy, [&](const group & x, const int j, const int n, const void * const * p) {
+            add(x, j, n, p, nullptr, 0, false);
+        });
+        for (int a = 0; a < n_g; ++a) {
+            join(g[a]);
+        }
+    }
+
+    // the same for one group of a few rows, which read K and V where they are. next: their next tile
+    void add_few(const group & g, tile & next, const head & hk, const head & hv, const bool mask_zero) const {
+        const uint64_t * open = g.rows[0].open;
+        const bool       f16  = k->type == GGML_TYPE_F16;
+        const bool       same = DKP == DVP;
+
+        tile & t = **g.t;
+        list_cells(open, t);
+
+        const void * pk[KV + GEMM_ROWS_PAD];
+        const void * pv[KV];
+        for (int j = 0; j < t.n; ++j) {
+            pk[j] = hk.row(t.cells[j]);
+        }
+        for (int j = 0; j < t.n; ++j) {
+            pv[j] = hv.row(t.cells[j]);
+        }
+        for (int l = 0; l < GEMM_ROWS_PAD; ++l) {
+            pk[t.n + l] = pk[0];
+        }
+        const void * pn[KV];
+        int n_next = 0;
+        if (same && next.i0 < n_word) {
+            list_cells(open, next);
+            n_next = next.n;
+            for (int j = 0; j < n_next; ++j) {
+                pn[j] = hk.row(next.cells[j]);
+            }
+        }
+        dot(g, 0, t.n, pk, pv, same && !v_is_k ? t.n : 0, f16);
+        softmax(g, mask_zero);
+        add(g, 0, t.n, pv, pn, n_next, f16);
+        join(g);
+    }
+
+    // Adds the tiles that start in the words i0 .. i1 to the sums of n_rows rows, all of K/V head ig (of all streams)
+    void add_words(const int64_t ig, const row * rows, const int n_rows, const int64_t i0, const int64_t i1, const bool mask_zero,
+            const memory & mem) const {
+        const head hk = get_head(k, ig, DKP);
+        const head hv = get_head(v, ig, DVP);
+
+        // the rows with the same row of the mask have the same tiles
+        int    first[MAX_ROWS + 1];
+        tile * tiles[MAX_ROWS];
+        int    n_run = 0;
+        for (int i = 0; i < n_rows; ++i) {
+            if (i == 0 || rows[i].open != rows[i - 1].open) {
+                first[n_run] = i;
+                tiles[n_run] = mem.tiles + n_run;
+                first_tile(rows[i].open, i0, *tiles[n_run]);
+                n_run++;
+            }
+        }
+        first[n_run] = n_rows;
+        tile * spare = mem.tiles + n_run;
+
+        for (int64_t iw = i0; iw < i1; ++iw) {
+            // the tiles that start here
+            group   g[MAX_ROWS];
+            int     n_g   = 0;
+            int64_t n_r   = 0; // rows
+            int64_t n_use = 0; // their cells
+            int64_t i_end = iw;
+            for (int a = 0, b; a < n_run; a = b) {
+                b = a + 1;
+                if (tiles[a]->i0 != iw) {
+                    continue;
+                }
+                const uint64_t * open = rows[first[a]].open;
+                const tile     & t    = *tiles[a];
+
+                // the next rows with the same cells
+                for (; b < n_run && tiles[b]->i0 == iw && tiles[b]->i1 == t.i1; ++b) {
+                    if (memcmp(rows[first[b]].open + iw, open + iw, (t.i1 - iw)*sizeof(uint64_t)) != 0) {
+                        break;
+                    }
+                    next_tile(rows[first[b]].open, *tiles[b]);
+                }
+                group & x = g[n_g++];
+                x.rows   = rows + first[a];
+                x.n_rows = first[b] - first[a];
+                x.t      = tiles + a;
+                x.x      = mem.x + n_r*KX;
+                x.y      = split ? tile_sum(x.rows[0].sum, iw) : mem.y + n_r*n_sum;
+                n_r   += x.n_rows;
+                n_use += x.n_rows*t.n;
+                i_end  = MAX(i_end, t.i1);
+            }
+            bool together = false;
+            if (n_g > 1) {
+                int64_t n_any = 0;
+                for (int64_t i = iw; i < i_end; ++i) {
+                    n_any += count(any_cells(g, n_g, i));
+                }
+                together = n_use >= MIN_USE*n_any;
+            }
+            if (together) {
+                add_groups(g, n_g, hk, hv, mask_zero, mem);
+            }
+            for (int a = 0; a < n_g; ++a) {
+                group & x = g[a];
+
+                spare->next = (*x.t)->next;
+                next_tile(x.rows[0].open, *spare);
+                if (!together) {
+                    // (all of them in the same memory, which stays in the first cache)
+                    x.x = mem.x;
+                    x.y = split ? x.y : mem.y;
+                    if (in_place && x.n_rows <= 2*GEMM_ROWS_RM) {
+                        add_few(x, *spare, hk, hv, mask_zero);
+                    } else {
+                        add_groups(&x, 1, hk, hv, mask_zero, mem);
+                    }
+                }
+                std::swap(*x.t, spare);
+            }
+        }
+    }
+
+    // the sums of the rows r0 .. r1 (a chunk of them) over the tiles that start in the words i0 .. i1
+    void compute(const int64_t r0, const int64_t r1, const int64_t i0, const int64_t i1, const uint64_t * open, const bool mask_zero,
+            float * sums, float * buf) const {
+        const memory mem = get_memory(buf);
+
+        row rows[MAX_ROWS];
+        for (int64_t r = r0; r < r1; ++r) {
+            rows[r - r0] = get_row(r, open, sums + (r - r0)*n_sum, mem.q + (r - r0)*DKP);
+            if (!split) {
+                clear(rows[r - r0].sum);
+            }
+        }
+        for (int64_t ra = r0, rb; ra < r1; ra = rb) {
+            rb = MIN((ra/n_group + 1)*n_group, r1);
+            add_words(ra/n_group, rows + ra - r0, (int) (rb - ra), i0, i1, mask_zero, mem);
+        }
+    }
+
+    // the output of row r from its sums
+    void finish(const int64_t r, float * y) const {
+        const ggml_tensor * sinks = dst->src[4];
+
+        const int64_t DV = v->ne[0];
+
+        const int64_t n_rep = n_group/n_token;
+        const int64_t s     = r/n_group/k->ne[2];
+        const int64_t t     = r%n_group/n_rep;
+        const int64_t h     = r%n_group%n_rep + r/n_group%k->ne[2]*n_rep;
+
+        // (all of them 0 and M = -INFINITY if the mask hides every cell)
+        const float M = y[DVP];
+        float       S = y[DVP + 1];
+        if (sinks) {
+            const float sink = ((const float *) sinks->data)[h];
+            if (sink > M) {
+                const float ms = expf(M - sink);
+                ggml_vec_scale_f32((int) DV, y, ms);
+                S = S*ms + 1.0f;
+            } else {
+                S += expf(sink - M);
+            }
+        }
+        // V /= S
+        ggml_vec_scale_f32((int) DV, y, S == 0.0f ? 0.0f : 1.0f/S);
+        // permute(0, 2, 1, 3)
+        memcpy((char *) dst->data + h*dst->nb[1] + t*dst->nb[2] + s*dst->nb[3], y, DV*sizeof(float));
+    }
+};
+
+static void ggml_compute_forward_flash_attn_ext_grouped(const ggml_compute_params * params, ggml_tensor * dst) {
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const ggml_fa_grouped fa(dst, nth);
+
+    GGML_ASSERT(params->wsize >= fa.work_size(nth));
+
+    // a flag of each thread, the open cells, the memory of each thread, the sums
+    char     * flags = (char *) GGML_PAD((uintptr_t) params->wdata, CACHE_LINE_SIZE);
+    uint64_t * open  = (uint64_t *) (flags + nth*CACHE_LINE_SIZE);
+    float    * bufs  = (float *) GGML_PAD((uintptr_t) (open + fa.n_mask*fa.n_word), CACHE_LINE_SIZE);
+    float    * sums  = bufs + nth*fa.buf_size();
+    float    * buf   = bufs + ith*fa.buf_size();
+
+    const int64_t n_open = fa.n_mask*fa.n_word;
+    flags[ith*CACHE_LINE_SIZE] = fa.find_open(n_open*ith/nth, n_open*(ith + 1)/nth, open);
+
+    // one chunk a thread, then the next one for the thread that is done with its own
+    const int64_t n_chunk = fa.n_range*fa.n_block;
+    const bool    dynamic = !ggml_is_numa();
+    if (ith == 0) {
+        ggml_threadpool_chunk_set(params->threadpool, nth);
+    }
+    ggml_barrier(params->threadpool);
+
+    bool mask_zero = true;
+    for (int i = 0; i < nth; ++i) {
+        mask_zero = mask_zero && flags[i*CACHE_LINE_SIZE];
+    }
+
+    for (int64_t ch = ith; ch < n_chunk; ch = dynamic ? ggml_threadpool_chunk_add(params->threadpool, 1) : ch + nth) {
+        const int64_t r0 = ch%fa.n_block*fa.block;
+        const int64_t r1 = MIN(r0 + fa.block, fa.n_row);
+        const int64_t i0 = ch/fa.n_block*fa.range;
+        const int64_t i1 = MIN(i0 + fa.range, fa.n_word);
+
+        if (fa.split) {
+            fa.compute(r0, r1, i0, i1, open, mask_zero, sums + r0*fa.n_sum, buf);
+        } else {
+            float * sum = sums + ith*fa.block*fa.n_sum;
+            fa.compute(r0, r1, i0, i1, open, mask_zero, sum, buf);
+            for (int64_t r = r0; r < r1; ++r) {
+                fa.finish(r, sum + (r - r0)*fa.n_sum);
+            }
+        }
+    }
+
+    if (fa.split) {
+        ggml_barrier(params->threadpool);
+
+        for (int64_t r = fa.n_row*ith/nth; r < fa.n_row*(ith + 1)/nth; ++r) {
+            fa.clear(buf);
+            fa.add_tiles(buf, fa.get_row(r, open, nullptr, buf + fa.n_sum).open, sums + r*fa.n_sum);
+            fa.finish(r, buf);
+        }
+    }
+}
+
+#endif // SIMD_GEMM_ROWS
+
+size_t ggml_compute_forward_flash_attn_ext_grouped_work_size(ggml_tensor * dst, const int nth) {
+#if defined(SIMD_GEMM_ROWS)
+    if (ggml_fa_grouped::supported(dst)) {
+        // (the graph may run on fewer threads than it was planned for)
+        return ggml_fa_grouped(dst, nth).work_size(nth);
+    }
+#endif
+    GGML_UNUSED(dst);
+    GGML_UNUSED(nth);
+    return 0;
+}
+
 static void ggml_compute_forward_flash_attn_ext_f16(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -9712,6 +11104,14 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 
     // When use_ref is set, force the vec-only reference implementation (no tiling, no KV-chunking)
     const bool use_ref = params->use_ref;
+
+#if defined(SIMD_GEMM_ROWS)
+    // fork: the query rows of a K/V head side by side
+    if (!use_ref && ggml_fa_grouped::supported(dst)) {
+        ggml_compute_forward_flash_attn_ext_grouped(params, dst);
+        return;
+    }
+#endif
 
     // with kv_rows the loops run over the mask columns, the split KV path does not support it
     const ggml_tensor * kv_rows = dst->src[5];
@@ -10160,7 +11560,150 @@ void ggml_compute_forward_flash_attn_back(
     }
 }
 
+// Sums of products whose rounding is written out: SSM_CONV and, further down, the hyper-connection ops
+// (DSV4_HC_PRE, DSV4_HC_POST). They are taken in a fixed order, one multiply-add a term:
+//     sum = a*b + sum
+// A multiply-add is one fused operation (a single rounding) where the build has an instruction for it, and a product
+// rounded to float followed by an add where it has none:
+//   - vector code takes it from GGML_F32_VEC_FMA: fused with AVX-512, with AVX or SSE3 when the build has FMA, with
+//     NEON and the other extensions that have the instruction; a multiply and an add with AVX or SSE3 without FMA
+//     and with WASM SIMD;
+//   - where the loops here are scalar it is fmaf on the targets that have it as an instruction (SVE and RVV builds;
+//     of the builds with no vector extension those for Arm with FMA, RISC-V with F, PowerPC, s390x and LoongArch),
+//     and a rounded product on the others (x86 with no vector extension, ...), where fmaf is a library call.
+// Left to the compiler, the same scalar loop is fused by some compilers, versions and tunings and not by others;
+// written out, the outputs do not depend on the compiler, on the position of an element in its row or on the split
+// over the threads.
+
+#if defined(_MSC_VER)
+#define GGML_MADD_NOINLINE __declspec(noinline)
+#else
+#define GGML_MADD_NOINLINE __attribute__((noinline))
+#endif
+
+// GGML_MADD_VEC:  the multiply-add goes through the GGML_F32_VEC macros, a whole vector at a time
+// GGML_MADD_FMAF: it is fmaf (scalar loops on a target with the instruction; the scalable vector extensions are
+//                 among them, their loops here are scalar but for NEON's in SSM_CONV)
+// neither:        a rounded product and an add
+#if defined(__ARM_FEATURE_SVE) || defined(__riscv_v)
+#define GGML_MADD_FMAF
+#elif defined(GGML_SIMD)
+#define GGML_MADD_VEC
+#elif defined(__ARM_FEATURE_FMA) || defined(__riscv_flen) || defined(__powerpc64__) || defined(__s390x__) || \
+      (defined(__loongarch_frlen) && __loongarch_frlen >= 32)
+#define GGML_MADD_FMAF
+#endif
+
+#if !defined(GGML_MADD_VEC) && !defined(GGML_MADD_FMAF)
+// a product rounded to float. A function of its own: a compiler that saw the product next to the add that follows
+// it could make a fused multiply-add of the two.
+static GGML_MADD_NOINLINE float ggml_mul_rounded_f32(const float a, const float b) {
+    return a*b;
+}
+#endif
+
+// one multiply-add of floats by the rule above: a*b + sum
+static inline float ggml_madd_f32(const float a, const float b, const float sum) {
+#if defined(GGML_MADD_VEC) && defined(__FMA__)
+    return _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(a), _mm_set_ss(b), _mm_set_ss(sum)));
+#elif defined(GGML_MADD_VEC) && !defined(__AVX512F__) && (defined(__AVX__) || defined(__SSE3__))
+    return _mm_cvtss_f32(_mm_add_ss(_mm_mul_ss(_mm_set_ss(a), _mm_set_ss(b)), _mm_set_ss(sum)));
+#elif defined(GGML_MADD_VEC) && defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA)
+    return vgetq_lane_f32(vfmaq_f32(vdupq_n_f32(sum), vdupq_n_f32(a), vdupq_n_f32(b)), 0);
+#elif defined(GGML_MADD_VEC)
+    // the vector multiply-add with the values in every lane
+    float lanes[GGML_F32_EPR];
+    GGML_F32_VEC_STORE(lanes, GGML_F32_VEC_FMA(GGML_F32_VEC_SET1(sum), GGML_F32_VEC_SET1(a), GGML_F32_VEC_SET1(b)));
+    return lanes[0];
+#elif defined(GGML_MADD_FMAF)
+    return fmaf(a, b, sum);
+#else
+    return sum + ggml_mul_rounded_f32(a, b);
+#endif
+}
+
 // ggml_compute_forward_ssm_conv
+
+// tokens from which the rows are worked on in blocks, and the rows and tokens of a block
+#define GGML_SSM_CONV_BLOCK_MIN 16
+#define GGML_SSM_CONV_ROWS      16
+#define GGML_SSM_CONV_TOKENS    256
+
+// one output: sum = 0; sum = x[k]*c[k] + sum for every tap in order
+static inline float ggml_ssm_conv_one(const int nc, const float * x, const float * c) {
+#if defined(GGML_MADD_VEC) && defined(__FMA__)
+    // x86 with FMA: the scalar form of the instruction of the whole-vector loop of a row
+    __m128 acc = _mm_setzero_ps();
+    for (int k = 0; k < nc; ++k) {
+        acc = _mm_fmadd_ss(_mm_load_ss(x + k), _mm_load_ss(c + k), acc);
+    }
+    return _mm_cvtss_f32(acc);
+#elif defined(GGML_MADD_VEC) && !defined(__AVX512F__) && (defined(__AVX__) || defined(__SSE3__))
+    // x86 without FMA: the scalar forms of the multiply and the add of the whole-vector loop of a row
+    __m128 acc = _mm_setzero_ps();
+    for (int k = 0; k < nc; ++k) {
+        acc = _mm_add_ss(_mm_mul_ss(_mm_load_ss(x + k), _mm_load_ss(c + k)), acc);
+    }
+    return _mm_cvtss_f32(acc);
+#elif defined(GGML_MADD_VEC)
+    // the vector multiply-add with the element in every lane: the bits of the whole-vector loop of a row
+    GGML_F32_VEC acc = GGML_F32_VEC_ZERO;
+    for (int k = 0; k < nc; ++k) {
+        acc = GGML_F32_VEC_FMA(acc, GGML_F32_VEC_SET1(x[k]), GGML_F32_VEC_SET1(c[k]));
+    }
+    float lanes[GGML_F32_EPR];
+    GGML_F32_VEC_STORE(lanes, acc);
+    return lanes[0];
+#elif defined(GGML_MADD_FMAF)
+    float sum = 0.0f;
+    for (int k = 0; k < nc; ++k) {
+        sum = fmaf(x[k], c[k], sum);
+    }
+    return sum;
+#else
+    float sum = 0.0f;
+    for (int k = 0; k < nc; ++k) {
+        sum += ggml_mul_rounded_f32(x[k], c[k]);
+    }
+    return sum;
+#endif
+}
+
+// n_t outputs of one row: sum[t] = the taps' multiply-adds over x[t], x[t + 1], ... (x holds n_t + nc - 1 elements)
+static inline void ggml_ssm_conv_row_n(
+        const int nc, const int n_t, const float * GGML_RESTRICT x, const float * GGML_RESTRICT c, float * GGML_RESTRICT sum) {
+    int t = 0;
+#if defined(GGML_MADD_VEC)
+    for (; t + GGML_F32_EPR <= n_t; t += GGML_F32_EPR) {
+        GGML_F32_VEC acc = GGML_F32_VEC_ZERO;
+        for (int k = 0; k < nc; ++k) {
+            acc = GGML_F32_VEC_FMA(acc, GGML_F32_VEC_LOAD(x + t + k), GGML_F32_VEC_SET1(c[k]));
+        }
+        GGML_F32_VEC_STORE(sum + t, acc);
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    // a build with SVE: NEON's multiply-add gives an element the bits of fmaf, whatever the length of the SVE registers
+    for (; t + 4 <= n_t; t += 4) {
+        float32x4_t acc = vdupq_n_f32(0.0f);
+        for (int k = 0; k < nc; ++k) {
+            acc = vfmaq_f32(acc, vld1q_f32(x + t + k), vdupq_n_f32(c[k]));
+        }
+        vst1q_f32(sum + t, acc);
+    }
+#endif
+    for (; t < n_t; ++t) {
+        sum[t] = ggml_ssm_conv_one(nc, x + t, c);
+    }
+}
+
+static void ggml_ssm_conv_row(const int nc, const int n_t, const float * x, const float * c, float * sum) {
+    if (nc == 4) {
+        // the usual kernel: its four taps without a loop
+        ggml_ssm_conv_row_n(4, n_t, x, c, sum);
+    } else {
+        ggml_ssm_conv_row_n(nc, n_t, x, c, sum);
+    }
+}
 
 static void ggml_compute_forward_ssm_conv_f32(
         const ggml_compute_params * params,
@@ -10172,15 +11715,16 @@ static void ggml_compute_forward_ssm_conv_f32(
     const int nth = params->nth;
 
     const int nc  = src1->ne[0]; // d_conv
-    const int ncs = src0->ne[0]; // d_conv - 1 + n_t
     const int nr  = src0->ne[1]; // d_inner
     const int n_t =  dst->ne[1]; // tokens per sequence
     const int n_s =  dst->ne[2]; // number of sequences in the batch
 
     GGML_ASSERT( dst->ne[0] == nr);
+    GGML_ASSERT(src0->ne[0] == nc - 1 + n_t);
     GGML_ASSERT(src0->nb[0] == sizeof(float));
     GGML_ASSERT(src1->nb[0] == sizeof(float));
     GGML_ASSERT(src0->nb[1] == src0->ne[0]*sizeof(float));
+    GGML_ASSERT( dst->nb[0] == sizeof(float));
 
     // rows per thread
     const int dr = (nr + nth - 1)/nth;
@@ -10188,28 +11732,58 @@ static void ggml_compute_forward_ssm_conv_f32(
     // row range for this thread
     const int ir0 = dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
-    const int ir  = ir1 - ir0;
+
+    // a row (channel) of the input holds the d_conv - 1 + n_t elements of its sliding windows, {d_conv - 1 + n_t,
+    // d_inner, n_s}; the output is {d_inner, n_t, n_s}. An output is the sum over the taps, in tap order, of
+    //     sum = x[t + k]*c[k] + sum
+    // (not ggml_vec_dot_f32: its sum is in double precision)
+
+    if (n_t < GGML_SSM_CONV_BLOCK_MIN) {
+        // few tokens (a generated token): a token at a time, its outputs side by side
+        const size_t nbs = src0->nb[1];
+        const size_t nbc = src1->nb[1];
+        for (int i3 = 0; i3 < n_s; ++i3) {
+            for (int i2 = 0; i2 < n_t; ++i2) {
+                const char * s = (const char *) src0->data + i2*(src0->nb[0]) + ir0*nbs + i3*(src0->nb[2]);
+                const char * c = (const char *) src1->data + ir0*nbc;
+                float * x = (float *) ((char *) dst->data + ir0*(dst->nb[0]) + i2*(dst->nb[1]) + i3*(dst->nb[2]));
+                if (nc == 4) {
+                    // the usual kernel: its four taps without a loop
+                    for (int i1 = 0; i1 < ir1 - ir0; ++i1) {
+                        x[i1] = ggml_ssm_conv_one(4, (const float *) (s + i1*nbs), (const float *) (c + i1*nbc));
+                    }
+                } else {
+                    for (int i1 = 0; i1 < ir1 - ir0; ++i1) {
+                        x[i1] = ggml_ssm_conv_one(nc, (const float *) (s + i1*nbs), (const float *) (c + i1*nbc));
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // A prompt: blocks of GGML_SSM_CONV_ROWS rows by GGML_SSM_CONV_TOKENS tokens. The sums of a row are taken along
+    // the row, where its inputs are contiguous, into a scratch; the block is then stored a token at a time, its rows
+    // side by side. A token at a time (the loop above) would visit every row again for each token, d_conv - 1 + n_t
+    // floats apart, and could not use a whole vector for a row's sums.
+    float sums[GGML_SSM_CONV_ROWS*GGML_SSM_CONV_TOKENS];
 
     for (int i3 = 0; i3 < n_s; ++i3) {
-        for (int i2 = 0; i2 < n_t; ++i2) {
-            // {d_conv - 1 + n_t, d_inner, n_seqs}
-            // sliding window
-            const float * s = (const float *) ((const char *) src0->data + ir0*(src0->nb[1]) + i2*(src0->nb[0]) + i3*(src0->nb[2])); // {d_conv, d_inner, n_s}
-            const float * c = (const float *) ((const char *) src1->data + ir0*(src1->nb[1])); // {d_conv, d_inner}
-            float * x = (float *) ((char *) dst->data + ir0*(dst->nb[0]) + i2*(dst->nb[1]) + i3*(dst->nb[2])); // {d_inner, n_t, n_s}
-
-            // TODO: transpose the output for smaller strides for big batches?
-            // d_inner
-            for (int i1 = 0; i1 < ir; ++i1) {
-                // rowwise dot product
-                // NOTE: not using ggml_vec_dot_f32, because its sum is in double precision
-                float sumf = 0.0f;
-
-                // d_conv
-                for (int i0 = 0; i0 < nc; ++i0) {
-                    sumf += s[i0 + i1*ncs] * c[i0 + i1*nc];
+        for (int ib = ir0; ib < ir1; ib += GGML_SSM_CONV_ROWS) {
+            const int nb = MIN(GGML_SSM_CONV_ROWS, ir1 - ib);
+            for (int t0 = 0; t0 < n_t; t0 += GGML_SSM_CONV_TOKENS) {
+                const int nt = MIN(GGML_SSM_CONV_TOKENS, n_t - t0);
+                for (int r = 0; r < nb; ++r) {
+                    const float * s = (const float *) ((const char *) src0->data + t0*(src0->nb[0]) + (ib + r)*(src0->nb[1]) + i3*(src0->nb[2]));
+                    const float * c = (const float *) ((const char *) src1->data + (ib + r)*(src1->nb[1]));
+                    ggml_ssm_conv_row(nc, nt, s, c, sums + r*GGML_SSM_CONV_TOKENS);
                 }
-                x[i1] = sumf;
+                for (int t = 0; t < nt; ++t) {
+                    float * x = (float *) ((char *) dst->data + ib*(dst->nb[0]) + (t0 + t)*(dst->nb[1]) + i3*(dst->nb[2]));
+                    for (int r = 0; r < nb; ++r) {
+                        x[r] = sums[r*GGML_SSM_CONV_TOKENS + t];
+                    }
+                }
             }
         }
     }
@@ -11375,6 +12949,544 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
 }
 
 // ggml_compute_forward_gated_delta_net
+
+// The exp of the gates of a token, one for each channel of a head (the gate per channel). Through the vector
+// function of vec.h where the build has one, every element the same way: whole vectors, then the end of the row
+// through a padded copy (under a predicate with SVE). A gate's value then does not depend on its place in the row
+// or on the row's length, and the two forms of the op, which both call this, agree bit for bit. exp(0) is 1 and
+// exp(-inf) is 0 in every form. A build without a vector function takes the C library's.
+static inline void ggml_gated_delta_net_gate(const int64_t n, float * y, const float * x) {
+    int64_t i = 0;
+#if defined(__ARM_FEATURE_SVE) && defined(__aarch64__)
+    const int64_t step = (int64_t) svcntw();
+    for (; i < n; i += step) {
+        const svbool_t pg = svwhilelt_b32_s64(i, n);
+        svst1_f32(pg, y + i, ggml_v_expf(pg, svld1_f32(pg, x + i)));
+    }
+#elif (defined(__ARM_NEON) && defined(__aarch64__)) || (defined(__AVX512F__) && defined(__AVX512DQ__)) || \
+      (defined(__AVX2__) && defined(__FMA__)) || defined(__SSE2__)
+#if defined(__ARM_NEON) && defined(__aarch64__)
+#define GGML_GATED_DELTA_NET_GATE_STEP 4
+#define GGML_GATED_DELTA_NET_GATE_EXP(dst, src) vst1q_f32(dst, ggml_v_expf(vld1q_f32(src)))
+#elif defined(__AVX512F__) && defined(__AVX512DQ__)
+#define GGML_GATED_DELTA_NET_GATE_STEP 16
+#define GGML_GATED_DELTA_NET_GATE_EXP(dst, src) _mm512_storeu_ps(dst, ggml_v_expf(_mm512_loadu_ps(src)))
+#elif defined(__AVX2__) && defined(__FMA__)
+#define GGML_GATED_DELTA_NET_GATE_STEP 8
+#define GGML_GATED_DELTA_NET_GATE_EXP(dst, src) _mm256_storeu_ps(dst, ggml_v_expf(_mm256_loadu_ps(src)))
+#else
+#define GGML_GATED_DELTA_NET_GATE_STEP 4
+#define GGML_GATED_DELTA_NET_GATE_EXP(dst, src) _mm_storeu_ps(dst, ggml_v_expf(_mm_loadu_ps(src)))
+#endif
+    for (; i + GGML_GATED_DELTA_NET_GATE_STEP <= n; i += GGML_GATED_DELTA_NET_GATE_STEP) {
+        GGML_GATED_DELTA_NET_GATE_EXP(y + i, x + i);
+    }
+    if (i < n) {
+        float pad[GGML_GATED_DELTA_NET_GATE_STEP] = { 0.0f };
+        memcpy(pad, x + i, (n - i) * sizeof(float));
+        GGML_GATED_DELTA_NET_GATE_EXP(pad, pad);
+        memcpy(y + i, pad, (n - i) * sizeof(float));
+    }
+#undef GGML_GATED_DELTA_NET_GATE_STEP
+#undef GGML_GATED_DELTA_NET_GATE_EXP
+#else
+    for (; i < n; ++i) {
+        y[i] = expf(x[i]);
+    }
+#endif
+}
+
+// One token's update of the state of a head, and the token's output when q_d is given, with the vector functions:
+// for head sizes that are no whole number of vector steps and for builds without the vector macros (the others go
+// through ggml_gated_delta_net_tokens below).
+// The state before the token is read at s_in and the state after it is written at s: the same place, or for the
+// first token of a node the op's input state.
+//
+// The state is stored transposed (s[j*S_v + i] = S[i][j]), so the decay, the delta, the update and the output are
+// all operations on row j alone, and a row is done while it is in L1.
+// The rows from n_rows on are left out (see ggml_gated_delta_net_rows).
+static inline void ggml_gated_delta_net_token(
+        const int64_t S_v,
+        const int64_t n_rows,
+        const float * s_in,
+        float       * s,
+        float       * gate,
+        const bool    kda,
+        const float * g_d,
+        const float * k_d,
+        const float * v_d,
+        const float   beta_val,
+        const float * q_d,
+        const float   scale,
+        float       * attn) {
+    float g0 = 0.0f;
+    if (kda) {
+        // S[i][:] *= exp(g[i]): the same vector in every row
+        ggml_gated_delta_net_gate(S_v, gate, g_d);
+    } else {
+        g0 = expf(g_d[0]);
+    }
+
+    if (s_in != s) {
+        memcpy(s, s_in, n_rows * S_v * sizeof(float));
+    }
+
+    if (kda) {
+        // a pass of its own: the vectors this loop stores are not the ones ggml_vec_dot_f32 loads
+        for (int64_t j = 0; j < n_rows; ++j) {
+            ggml_vec_mul_f32(S_v, &s[j * S_v], &s[j * S_v], gate);
+        }
+    }
+
+    for (int64_t j = 0; j < n_rows; ++j) {
+        float * row = s + j * S_v;
+
+        if (!kda) {
+            ggml_vec_scale_f32(S_v, row, g0);
+        }
+
+        // delta[j] = (v[j] - sum_i S[i][j] * k[i]) * beta
+        float sum = 0.0f;
+        ggml_vec_dot_f32(S_v, &sum, 0, row, 0, k_d, 0, 1);
+        const float delta = (v_d[j] - sum) * beta_val;
+
+        // outer product: S[i][j] += k[i] * delta[j]
+        ggml_vec_mad_f32(S_v, row, k_d, delta);
+
+        if (q_d) {
+            // attn_out[j] = sum_i S[i][j] * q[i]
+            float out = 0.0f;
+            ggml_vec_dot_f32(S_v, &out, 0, row, 0, q_d, 0, 1);
+            attn[j] = out * scale;
+        }
+    }
+}
+
+#if defined(GGML_SIMD) && !defined(__riscv_v)
+#define GGML_GATED_DELTA_NET_BLOCKS
+
+// The vectors of the block form are those of the vector functions, since every element must see their
+// operations in their order.
+#if defined(__ARM_FEATURE_SVE)
+// An SVE build: the vector functions take eight registers of ggml_cpu_get_sve_cnt() bytes a step and add the eight
+// sums of a dot product in adjacent pairs, then the elements of the last sum in pairs. With registers of 16 bytes
+// (the Neoverse N2, V2 and V3) these are eight NEON registers and vaddvq_f32, so the block form is written with
+// NEON for that length and is taken at that length only; at any other length a token at a time, as before.
+#define GGML_GDN_VEC              float32x4_t
+#define GGML_GDN_EPR              4
+#define GGML_GDN_ARR              8
+#define GGML_GDN_STEP             32
+#define GGML_GDN_VEC_ZERO         vdupq_n_f32(0.0f)
+#define GGML_GDN_VEC_SET1(x)      vdupq_n_f32(x)
+#define GGML_GDN_VEC_LOAD(p)      vld1q_f32(p)
+#define GGML_GDN_VEC_STORE(p, r)  vst1q_f32(p, r)
+#define GGML_GDN_VEC_FMA(a, b, c) vfmaq_f32(a, b, c)
+#define GGML_GDN_VEC_MUL(a, b)    vmulq_f32(a, b)
+#define GGML_GDN_VEC_REDUCE(res, x)         \
+{                                           \
+    (x)[0] = vaddq_f32((x)[0], (x)[1]);     \
+    (x)[2] = vaddq_f32((x)[2], (x)[3]);     \
+    (x)[4] = vaddq_f32((x)[4], (x)[5]);     \
+    (x)[6] = vaddq_f32((x)[6], (x)[7]);     \
+    (x)[0] = vaddq_f32((x)[0], (x)[2]);     \
+    (x)[4] = vaddq_f32((x)[4], (x)[6]);     \
+    (x)[0] = vaddq_f32((x)[0], (x)[4]);     \
+    (res) = vaddvq_f32((x)[0]);             \
+}
+#define GGML_GDN_BLOCKS_HERE()    (ggml_cpu_get_sve_cnt() == 16)
+#else
+#define GGML_GDN_VEC              GGML_F32_VEC
+#define GGML_GDN_EPR              GGML_F32_EPR
+#define GGML_GDN_ARR              GGML_F32_ARR
+#define GGML_GDN_STEP             GGML_F32_STEP
+#define GGML_GDN_VEC_ZERO         GGML_F32_VEC_ZERO
+#define GGML_GDN_VEC_SET1         GGML_F32_VEC_SET1
+#define GGML_GDN_VEC_LOAD         GGML_F32_VEC_LOAD
+#define GGML_GDN_VEC_STORE        GGML_F32_VEC_STORE
+#define GGML_GDN_VEC_FMA          GGML_F32_VEC_FMA
+#define GGML_GDN_VEC_MUL          GGML_F32_VEC_MUL
+#define GGML_GDN_VEC_REDUCE       GGML_F32_VEC_REDUCE
+#define GGML_GDN_BLOCKS_HERE()    true
+#endif
+
+// A block of tokens of one head: the inputs of its tokens one token after the other, and their outputs.
+struct ggml_gated_delta_net_block {
+    int64_t       n;    // tokens
+    const float * k;    // [n][S_v]
+    const float * q;    // [n][S_v]; nullptr: no outputs
+    const float * gate; // [n][S_v]: exp(g), with a gate per channel
+    const float * g0;   // [n]:      exp(g), with a gate per head
+    const float * v;    // [n][S_v]
+    const float * beta; // [n]
+    float       * attn; // [n][S_v], with q
+};
+
+// The decay of a row (read at src, written at row) and its delta for the token: (v - sum_i row[i]*k[i]) * beta.
+// The vector operations of ggml_vec_scale_f32 (or ggml_vec_mul_f32) and ggml_vec_dot_f32, in their order.
+template <bool KDA>
+static inline float ggml_gated_delta_net_row_decay(
+        const int64_t S_v,
+        const float * src,
+        float       * row,
+        const float * gate,
+        const float   g0,
+        const float * k,
+        const float   v,
+        const float   beta) {
+    const GGML_GDN_VEC vg = GGML_GDN_VEC_SET1(g0);
+
+    GGML_GDN_VEC ar[GGML_GDN_ARR];
+    GGML_GDN_VEC sum[GGML_GDN_ARR] = { GGML_GDN_VEC_ZERO };
+    for (int64_t i = 0; i < S_v; i += GGML_GDN_STEP) {
+        for (int l = 0; l < GGML_GDN_ARR; l++) {
+            ar[l] = GGML_GDN_VEC_LOAD(src + i + l*GGML_GDN_EPR);
+            if (KDA) {
+                ar[l] = GGML_GDN_VEC_MUL(ar[l], GGML_GDN_VEC_LOAD(gate + i + l*GGML_GDN_EPR));
+            } else {
+                ar[l] = GGML_GDN_VEC_MUL(ar[l], vg);
+            }
+            GGML_GDN_VEC_STORE(row + i + l*GGML_GDN_EPR, ar[l]);
+
+            sum[l] = GGML_GDN_VEC_FMA(sum[l], ar[l], GGML_GDN_VEC_LOAD(k + i + l*GGML_GDN_EPR));
+        }
+    }
+    float sumf = 0.0f;
+    GGML_GDN_VEC_REDUCE(sumf, sum);
+
+    return (v - sumf) * beta;
+}
+
+// The update of a row by a token (read at src, row[i] = src[i] + k[i]*delta) and, with OUT, the token's output:
+// sum_i row[i]*q[i] * scale. The vector operations of ggml_vec_mad_f32 and ggml_vec_dot_f32, in their order.
+template <bool OUT>
+static inline void ggml_gated_delta_net_row_update(
+        const int64_t S_v,
+        const float * src,
+        float       * row,
+        const float * k,
+        const float   delta,
+        const float * q,
+        const float   scale,
+        float       * attn) {
+    const GGML_GDN_VEC vd = GGML_GDN_VEC_SET1(delta);
+
+    GGML_GDN_VEC ar[GGML_GDN_ARR];
+    GGML_GDN_VEC out[GGML_GDN_ARR] = { GGML_GDN_VEC_ZERO };
+    for (int64_t i = 0; i < S_v; i += GGML_GDN_STEP) {
+        for (int l = 0; l < GGML_GDN_ARR; l++) {
+            ar[l] = GGML_GDN_VEC_LOAD(src + i + l*GGML_GDN_EPR);
+            ar[l] = GGML_GDN_VEC_FMA(ar[l], GGML_GDN_VEC_LOAD(k + i + l*GGML_GDN_EPR), vd);
+            GGML_GDN_VEC_STORE(row + i + l*GGML_GDN_EPR, ar[l]);
+
+            if (OUT) {
+                out[l] = GGML_GDN_VEC_FMA(out[l], ar[l], GGML_GDN_VEC_LOAD(q + i + l*GGML_GDN_EPR));
+            }
+        }
+    }
+    if (OUT) {
+        float outf = 0.0f;
+        GGML_GDN_VEC_REDUCE(outf, out);
+
+        *attn = outf * scale;
+    }
+}
+
+// The update of a row by a token (and the token's output), then the decay of the row and its delta for the next
+// token, in one pass over the row: an element is loaded and stored once for the two. The value that the two passes
+// above would store after the update and load again for the decay stays in a register.
+template <bool KDA, bool OUT>
+static inline float ggml_gated_delta_net_row_step(
+        const int64_t S_v,
+        float       * row,
+        const float * k0,
+        const float   delta0,
+        const float * q0,
+        const float   scale,
+        float       * attn0,
+        const float * gate1,
+        const float   g1,
+        const float * k1,
+        const float   v1,
+        const float   beta1) {
+    const GGML_GDN_VEC vd = GGML_GDN_VEC_SET1(delta0);
+    const GGML_GDN_VEC vg = GGML_GDN_VEC_SET1(g1);
+
+    GGML_GDN_VEC ar[GGML_GDN_ARR];
+    GGML_GDN_VEC out[GGML_GDN_ARR] = { GGML_GDN_VEC_ZERO };
+    GGML_GDN_VEC sum[GGML_GDN_ARR] = { GGML_GDN_VEC_ZERO };
+    for (int64_t i = 0; i < S_v; i += GGML_GDN_STEP) {
+        for (int l = 0; l < GGML_GDN_ARR; l++) {
+            ar[l] = GGML_GDN_VEC_LOAD(row + i + l*GGML_GDN_EPR);
+            ar[l] = GGML_GDN_VEC_FMA(ar[l], GGML_GDN_VEC_LOAD(k0 + i + l*GGML_GDN_EPR), vd);
+
+            if (OUT) {
+                out[l] = GGML_GDN_VEC_FMA(out[l], ar[l], GGML_GDN_VEC_LOAD(q0 + i + l*GGML_GDN_EPR));
+            }
+
+            if (KDA) {
+                ar[l] = GGML_GDN_VEC_MUL(ar[l], GGML_GDN_VEC_LOAD(gate1 + i + l*GGML_GDN_EPR));
+            } else {
+                ar[l] = GGML_GDN_VEC_MUL(ar[l], vg);
+            }
+            GGML_GDN_VEC_STORE(row + i + l*GGML_GDN_EPR, ar[l]);
+
+            sum[l] = GGML_GDN_VEC_FMA(sum[l], ar[l], GGML_GDN_VEC_LOAD(k1 + i + l*GGML_GDN_EPR));
+        }
+    }
+    if (OUT) {
+        float outf = 0.0f;
+        GGML_GDN_VEC_REDUCE(outf, out);
+
+        *attn0 = outf * scale;
+    }
+    float sumf = 0.0f;
+    GGML_GDN_VEC_REDUCE(sumf, sum);
+
+    return (v1 - sumf) * beta1;
+}
+
+// A block of tokens through the first n_rows rows of the state of a head, S_v a whole number of vector steps. The state
+// before the block is read at s_in and the state after it is written at s (the same place, or the op's input state for the
+// first block of a node). rows holds GGML_GATED_DELTA_NET_ROWS * S_v floats on a cache line.
+//
+// The state is stored transposed (s[j*S_v + i] = S[i][j]): row j after a token is a function of row j before the
+// token and of the token, and of no other row. A token at a time through the whole state would bring S_v*S_v floats
+// (more than L1 holds) through the cache for every token. Here a few rows at a time go through all the tokens of
+// the block: they are read from the state once, worked on in `rows` (in L1, and on a cache line wherever the state
+// tensors are, so that no vector straddles two lines) and written back once. Between two tokens the update by the
+// first and the decay by the second are one pass over a row. The rows of a group go side by side, a token at a
+// time, so that the delta of a row for its next token (the end of a chain of vector operations and a reduction) is
+// not waited for.
+// Every element sees the operations of the vector functions (see ggml_gated_delta_net_token) in their order: the
+// results have the same bits whatever the split of the tokens into blocks.
+template <bool KDA, bool OUT>
+static void ggml_gated_delta_net_tokens(
+        const int64_t S_v,
+        const int64_t n_rows,
+        const float * s_in,
+        float       * s,
+        const ggml_gated_delta_net_block & b,
+        const float   scale,
+        float       * rows) {
+    const int64_t n = b.n;
+
+    if (n == 1) {
+        // A single token (a generated token, or the last token of a prompt): there is no next token to keep its rows
+        // in L1 for. A row is decayed from s_in into the state and updated there, without the copy through `rows`.
+        for (int64_t j = 0; j < n_rows; ++j) {
+            const float delta = ggml_gated_delta_net_row_decay<KDA>(S_v, s_in + j*S_v, s + j*S_v,
+                    b.gate, KDA ? 0.0f : b.g0[0], b.k, b.v[j], b.beta[0]);
+            ggml_gated_delta_net_row_update<OUT>(S_v, s + j*S_v, s + j*S_v,
+                    b.k, delta, OUT ? b.q : nullptr, scale, OUT ? b.attn + j : nullptr);
+        }
+        return;
+    }
+
+    for (int64_t j0 = 0; j0 < n_rows; j0 += GGML_GATED_DELTA_NET_ROWS) {
+        const int64_t nr = MIN((int64_t) GGML_GATED_DELTA_NET_ROWS, n_rows - j0);
+
+        float delta[GGML_GATED_DELTA_NET_ROWS];
+
+        for (int64_t r = 0; r < nr; ++r) {
+            const int64_t j = j0 + r;
+            delta[r] = ggml_gated_delta_net_row_decay<KDA>(S_v, s_in + j*S_v, rows + r*S_v,
+                    b.gate, KDA ? 0.0f : b.g0[0], b.k, b.v[j], b.beta[0]);
+        }
+        for (int64_t t = 1; t < n; ++t) {
+            for (int64_t r = 0; r < nr; ++r) {
+                const int64_t j = j0 + r;
+                delta[r] = ggml_gated_delta_net_row_step<KDA, OUT>(S_v, rows + r*S_v,
+                        b.k + (t - 1)*S_v, delta[r], OUT ? b.q + (t - 1)*S_v : nullptr, scale, OUT ? b.attn + (t - 1)*S_v + j : nullptr,
+                        b.gate + t*S_v, KDA ? 0.0f : b.g0[t], b.k + t*S_v, b.v[t*S_v + j], b.beta[t]);
+            }
+        }
+        for (int64_t r = 0; r < nr; ++r) {
+            const int64_t j = j0 + r;
+            ggml_gated_delta_net_row_update<OUT>(S_v, rows + r*S_v, s + j*S_v,
+                    b.k + (n - 1)*S_v, delta[r], OUT ? b.q + (n - 1)*S_v : nullptr, scale, OUT ? b.attn + (n - 1)*S_v + j : nullptr);
+        }
+    }
+}
+#endif // GGML_GATED_DELTA_NET_BLOCKS
+
+// Where the tokens of a head are: token t at the pointer plus t times the stride.
+struct ggml_gated_delta_net_src {
+    const char * k;    size_t nbk;
+    const char * q;    size_t nbq;  // nullptr: no outputs (a replay)
+    const char * v;    size_t nbv;
+    const char * g;    size_t nbg;
+    const char * beta; size_t nbb;
+    float      * attn; int64_t na;  // the outputs of token t at attn + t*na, with q
+};
+
+static bool ggml_gated_delta_net_finite(const int64_t n, const float * x) {
+    uint32_t m = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        uint32_t u;
+        memcpy(&u, x + i, sizeof(u));
+        u &= 0x7fffffff;
+        m = MAX(m, u);
+    }
+    return m < 0x7f800000;
+}
+
+// How many rows of the state tokens [t0, t0 + n) of a head have to go through; the rows behind them are zeros and stay zeros.
+// (A model whose value heads are smaller than its key heads fills the values up with zeros, so a part of its state is always 0.)
+// A row of zeros whose value is 0 in every token has the sum 0 and the delta +0 or -0, so x + k*delta is +0 for x = +0, and its
+// outputs are +0: the bits of the computation, for +0 in the state (not -0) and finite inputs (0*inf is NaN).
+// n_state: the rows of s_in from there on are known to be +0.
+static int64_t ggml_gated_delta_net_rows(
+        const int64_t S_v,
+        const int64_t n_state,
+        const ggml_gated_delta_net_src & src,
+        const int64_t t0,
+        const int64_t n,
+        const float * s_in,
+        const bool    kda) {
+    if (n == 1 && n_state == S_v) {
+        // a single token: the look through the state takes the time that the rows would save
+        return S_v;
+    }
+
+    int64_t n_rows = 0;
+    for (int64_t t = t0; t < t0 + n; ++t) {
+        const float * v = (const float *) (src.v + t*src.nbv);
+
+        int64_t j = S_v;
+        while (j > n_rows && v[j - 1] == 0.0f) {
+            --j;
+        }
+        n_rows = j;
+    }
+    for (int64_t j = n_state; j > n_rows; --j) {
+        uint32_t bits = 0;
+        for (int64_t i = 0; i < S_v; ++i) {
+            uint32_t u;
+            memcpy(&u, s_in + (j - 1)*S_v + i, sizeof(u));
+            bits |= u;
+        }
+        if (bits != 0) {
+            n_rows = j;
+        }
+    }
+    if (n_rows == S_v) {
+        return S_v;
+    }
+    for (int64_t t = t0; t < t0 + n; ++t) {
+        const float * g = (const float *) (src.g + t*src.nbg);
+
+        bool finite = ggml_gated_delta_net_finite(1, (const float *) (src.beta + t*src.nbb)) &&
+                      ggml_gated_delta_net_finite(S_v, (const float *) (src.k + t*src.nbk)) &&
+                      (!src.q || ggml_gated_delta_net_finite(S_v, (const float *) (src.q + t*src.nbq)));
+        for (int64_t i = 0; i < (kda ? S_v : 1); ++i) {
+            // exp(g) is finite. (false for a NaN)
+            finite = finite && g[i] <= 88.0f;
+        }
+        if (!finite) {
+            return S_v;
+        }
+    }
+    return n_rows;
+}
+
+// Tokens [t0, t0 + n) of a head, n <= GGML_GATED_DELTA_NET_TOKENS: from the state at s_in to the state at s.
+// gate holds S_v floats and work GGML_GATED_DELTA_NET_WORK(S_v). The rows of the state from n_state on are known to be zeros.
+static void ggml_gated_delta_net_run(
+        const int64_t S_v,
+        int64_t     & n_state,
+        const ggml_gated_delta_net_src & src,
+        const int64_t t0,
+        const int64_t n,
+        const float * s_in,
+        float       * s,
+        const bool    kda,
+        const float   scale,
+        float       * gate,
+        float       * work) {
+    const int64_t n_rows = ggml_gated_delta_net_rows(S_v, n_state, src, t0, n, s_in, kda);
+    n_state = n_rows;
+    if (n_rows < S_v) {
+        if (s != s_in) {
+            memset(s + n_rows*S_v, 0, (S_v - n_rows)*S_v*sizeof(float));
+        }
+        for (int64_t t = t0; t < t0 + n && src.q; ++t) {
+            memset(src.attn + t*src.na + n_rows, 0, (S_v - n_rows)*sizeof(float));
+        }
+    }
+
+#if defined(GGML_GATED_DELTA_NET_BLOCKS)
+    if (S_v % GGML_GDN_STEP == 0 && GGML_GDN_BLOCKS_HERE()) {
+        // The inputs of the block side by side, on a cache line. In the tensors the tokens of a head are a multiple
+        // of a page apart (the same cache sets for every token, where they would not stay in L1 together) and may be
+        // half a cache line off.
+        const int64_t nb = GGML_GATED_DELTA_NET_TOKENS * S_v;
+        float * bk   = (float *) (((uintptr_t) work + 63) & ~(uintptr_t) 63);
+        float * bq   = bk + nb;
+        float * bg   = bq + nb;
+        float * bv   = bg + nb;
+        float * ba   = bv + nb;
+        float * rows = ba + nb;
+        float   g0[GGML_GATED_DELTA_NET_TOKENS];
+        float   beta[GGML_GATED_DELTA_NET_TOKENS];
+
+        for (int64_t t = 0; t < n; ++t) {
+            memcpy(bk + t*S_v, src.k + (t0 + t)*src.nbk, S_v*sizeof(float));
+            if (src.q) {
+                memcpy(bq + t*S_v, src.q + (t0 + t)*src.nbq, S_v*sizeof(float));
+            }
+            if (n > 1) {
+                memcpy(bv + t*S_v, src.v + (t0 + t)*src.nbv, S_v*sizeof(float));
+            }
+
+            const float * g_d = (const float *) (src.g + (t0 + t)*src.nbg);
+            if (kda) {
+                ggml_gated_delta_net_gate(S_v, bg + t*S_v, g_d);
+            } else {
+                g0[t] = expf(g_d[0]);
+            }
+            beta[t] = *(const float *) (src.beta + (t0 + t)*src.nbb);
+        }
+
+        // the values and the outputs of a token are single floats to the rows: a single token's stay where they are
+        const float * v    = n > 1 ? bv : (const float *) (src.v + t0*src.nbv);
+        float       * attn = n > 1 || !src.q ? ba : src.attn + t0*src.na;
+
+        const ggml_gated_delta_net_block b = { n, bk, src.q ? bq : nullptr, bg, g0, v, beta, attn };
+        if (src.q) {
+            if (kda) {
+                ggml_gated_delta_net_tokens<true,  true>(S_v, n_rows, s_in, s, b, scale, rows);
+            } else {
+                ggml_gated_delta_net_tokens<false, true>(S_v, n_rows, s_in, s, b, scale, rows);
+            }
+            for (int64_t t = 0; n > 1 && t < n; ++t) {
+                memcpy(src.attn + (t0 + t)*src.na, ba + t*S_v, n_rows*sizeof(float));
+            }
+        } else {
+            if (kda) {
+                ggml_gated_delta_net_tokens<true,  false>(S_v, n_rows, s_in, s, b, scale, rows);
+            } else {
+                ggml_gated_delta_net_tokens<false, false>(S_v, n_rows, s_in, s, b, scale, rows);
+            }
+        }
+        return;
+    }
+#else
+    GGML_UNUSED(work);
+#endif
+
+    // a token at a time
+    for (int64_t t = t0; t < t0 + n; ++t) {
+        const float * k_d    = (const float *) (src.k + t*src.nbk);
+        const float * v_d    = (const float *) (src.v + t*src.nbv);
+        const float * g_d    = (const float *) (src.g + t*src.nbg);
+        const float beta_val = *(const float *) (src.beta + t*src.nbb);
+
+        ggml_gated_delta_net_token(S_v, n_rows, s_in, s, gate, kda, g_d, k_d, v_d, beta_val,
+                src.q ? (const float *) (src.q + t*src.nbq) : nullptr, scale, src.q ? src.attn + t*src.na : nullptr);
+        s_in = s;
+    }
+}
+
 static void ggml_compute_forward_gated_delta_net_one_chunk(
     const ggml_compute_params * params,
     ggml_tensor * dst,
@@ -11429,11 +13541,14 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
     const int64_t n_pend = src_pk ? ggml_get_op_params_i32(dst, 1) : 0;
     const bool    keep   = src_pk && ggml_get_op_params_i32(dst, 2) != 0;
 
-    const int64_t per_thread = S_v + (K > 1 || keep ? S_v * S_v : 0);
+    // per thread: the gate of a token, the working copy of a state (when one is needed), a block of tokens
+    const int64_t n_state_work = K > 1 || keep ? S_v * S_v : 0;
+    const int64_t per_thread   = S_v + n_state_work + GGML_GATED_DELTA_NET_WORK(S_v);
     const int ith = params->ith;
 
     float * delta       = (float *)params->wdata + ith * per_thread + CACHE_LINE_SIZE_F32;
     float * state_work  = K > 1 || keep ? (delta + S_v) : nullptr;
+    float * block_work  = delta + S_v + n_state_work;
 
     // output layout: [attn_scores | new_states]
     // attn_scores: S_v * H * n_tokens * n_seqs    floats
@@ -11471,10 +13586,13 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             ? state_work
             : state_out_base + (iv3 * H + iv1) * S_v * S_v;
 
-        // copy input state into the working buffer and operate in-place
+        // the first token reads the input state and writes the working buffer, the others work in place
         // state layout [S_v, S_v, H, n_seqs]: seq iv3 starts at iv3 * state_seq_stride.
         const float * s_in = state_in_base + iv3 * state_seq_stride + iv1 * S_v * S_v;
-        memcpy(s_out, s_in, S_v * S_v * sizeof(float));
+        // the state the next token starts from
+        const float * s_cur = s_in;
+        // and how many of its rows may be other than zeros
+        int64_t n_state = S_v;
 
         if (src_pk) {
             const int64_t n_r = ((const int32_t *) src_n_rep->data)[iv3];
@@ -11484,96 +13602,66 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             const char * pv  = (const char *) src_pv->data  + iv3*src_pv->nb[3]  + iv1*src_pv->nb[1];
             const char * pgb = (const char *) src_pgb->data + iv3*src_pgb->nb[3] + iv1*src_pgb->nb[1];
 
-            for (int64_t t = 0; t < n_r; t++) {
-                const float * k_d    = (const float *) (pk  + t*src_pk->nb[2]);
-                const float * v_d    = (const float *) (pv  + t*src_pv->nb[2]);
-                const float * g_d    = (const float *) (pgb + t*src_pgb->nb[2]);
-                const float beta_val = *(const float *) (pgb + (n_pend + t)*src_pgb->nb[2]);
+            // the gates of the pending tokens, then their betas
+            const ggml_gated_delta_net_src pending = {
+                pk,  src_pk->nb[2],
+                nullptr, 0,
+                pv,  src_pv->nb[2],
+                pgb, src_pgb->nb[2],
+                pgb + n_pend*src_pgb->nb[2], src_pgb->nb[2],
+                nullptr, 0,
+            };
 
-                if (kda) {
-                    for (int64_t i = 0; i < S_v; ++i) {
-                        delta[i] = expf(g_d[i]);
-                    }
-                    for (int64_t j = 0; j < S_v; ++j) {
-                        ggml_vec_mul_f32(S_v, &s_out[j * S_v], &s_out[j * S_v], delta);
-                    }
-                } else {
-                    ggml_vec_scale_f32(S_v * S_v, s_out, expf(g_d[0]));
-                }
+            for (int64_t t = 0; t < n_r; ) {
+                const int64_t n = MIN((int64_t) GGML_GATED_DELTA_NET_TOKENS, n_r - t);
 
-                for (int64_t j = 0; j < S_v; ++j) {
-                    float sum = 0.0f;
-                    ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, k_d, 0, 1);
-                    delta[j] = (v_d[j] - sum) * beta_val;
-                }
-
-                for (int64_t j = 0; j < S_v; ++j) {
-                    ggml_vec_mad_f32(S_v, &s_out[j * S_v], k_d, delta[j]);
-                }
+                ggml_gated_delta_net_run(S_v, n_state, pending, t, n, s_cur, s_out, kda, scale, delta, block_work);
+                s_cur = s_out;
+                t += n;
             }
 
             // the committed state, the new tokens go on in the scratch
             if (keep) {
-                memcpy(state_out_base + (iv3 * H + iv1) * S_v * S_v, s_out, S_v * S_v * sizeof(float));
+                memcpy(state_out_base + (iv3 * H + iv1) * S_v * S_v, s_cur, S_v * S_v * sizeof(float));
             }
         }
 
-        // attn output pointer for first token of this (head, seq)
-        float * attn_data = attn_out_base + (iv3 * n_tokens * H + iv1) * S_v;
+        // the tokens of this (head, seq); their outputs are S_v * H floats apart
+        // state is stored transposed: s_out[j*S_v + i] = S[i][j]
+        // so row j of s_out = column j of S (contiguous access)
+        const ggml_gated_delta_net_src tokens = {
+            (const char *)src_k->data    + ik3 * nbk3 + ik1 * nbk1, nbk2,
+            (const char *)src_q->data    + iq3 * nbq3 + iq1 * nbq1, nbq2,
+            (const char *)src_v->data    + iv3 * nbv3 + iv1 * nbv1, nbv2,
+            (const char *)src_g->data    + iv3 * nbg3 + iv1 * nbg1, nbg2,
+            (const char *)src_beta->data + iv3 * nbb3 + iv1 * nbb1, nbb2,
+            attn_out_base + (iv3 * n_tokens * H + iv1) * S_v, S_v * H,
+        };
 
-        for (int64_t t = 0; t < n_tokens; t++) {
-            const float * q_d = (const float *)((const char *)src_q->data + iq3 * nbq3 + t * nbq2 + iq1 * nbq1);
-            const float * k_d = (const float *)((const char *)src_k->data + ik3 * nbk3 + t * nbk2 + ik1 * nbk1);
-            const float * v_d = (const float *)((const char *)src_v->data + iv3 * nbv3 + t * nbv2 + iv1 * nbv1);
+        // the first token after which a snapshot of the state is taken (slot n_tokens - 1 - t is below K)
+        const int64_t t_snap = K > 1 ? MAX(n_tokens - K, (int64_t) 0) : n_tokens;
 
-            const float beta_val = *(const float *)((const char *)src_beta->data + iv3 * nbb3 + t * nbb2 + iv1 * nbb1);
-            const float * g_d    =  (const float *)((const char *)src_g->data    + iv3 * nbg3 + t * nbg2 + iv1 * nbg1);
+        for (int64_t t = 0; t < n_tokens; ) {
+            // a block of tokens; it ends with a token after which a snapshot is taken
+            const int64_t n = MIN(MIN((int64_t) GGML_GATED_DELTA_NET_TOKENS, n_tokens - t), MAX(t_snap, t) + 1 - t);
 
-            // state is stored transposed: s_out[j*S_v + i] = S[i][j]
-            // so row j of s_out = column j of S (contiguous access)
-
-            if (kda) {
-                // precompute exp(g) into delta scratch (reused below)
-                for (int64_t i = 0; i < S_v; ++i) {
-                    delta[i] = expf(g_d[i]);
-                }
-                // S[i][:] *= exp(g[i]) => for each row j of M: M[j][i] *= exp(g[i])
-                for (int64_t j = 0; j < S_v; ++j) {
-                    ggml_vec_mul_f32(S_v, &s_out[j * S_v], &s_out[j * S_v], delta);
-                }
-            } else {
-                ggml_vec_scale_f32(S_v * S_v, s_out, expf(g_d[0]));
-            }
-
-            // delta[j] = sum_i S[i][j] * k[i] = dot(row j of M, k)
-            for (int64_t j = 0; j < S_v; ++j) {
-                float sum = 0.0f;
-                ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, k_d, 0, 1);
-                delta[j] = (v_d[j] - sum) * beta_val;
-            }
-
-            // outer product: S[i][j] += k[i] * delta[j] => M[j][i] += delta[j] * k[i]
-            for (int64_t j = 0; j < S_v; ++j) {
-                ggml_vec_mad_f32(S_v, &s_out[j * S_v], k_d, delta[j]);
-            }
-
-            // attn_out[j] = sum_i S[i][j] * q[i] = dot(row j of M, q)
-            for (int64_t j = 0; j < S_v; ++j) {
-                float sum = 0.0f;
-                ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, q_d, 0, 1);
-                attn_data[j] = sum * scale;
-            }
-
-            attn_data += S_v * H; // advance to next token
+            ggml_gated_delta_net_run(S_v, n_state, tokens, t, n, s_cur, s_out, kda, scale, delta, block_work);
+            s_cur = s_out;
+            t += n;
 
             if (K > 1) {
-                const int64_t target_slot = n_tokens - 1 - t;
+                const int64_t target_slot = n_tokens - t;
                 if (target_slot >= 0 && target_slot < K) {
                     float * curr_state_o = state_out_base + target_slot * state_size_per_snap +
                                      (iv3 * H + iv1) * S_v * S_v;
                     memcpy(curr_state_o, s_out, S_v * S_v * sizeof(float));
                 }
             }
+        }
+
+        // no token ran: the output state is the input state
+        if (s_cur != s_out && K == 1 && !keep) {
+            memcpy(s_out, s_in, S_v * S_v * sizeof(float));
         }
     }
 }
@@ -11826,6 +13914,93 @@ void ggml_compute_forward_concat_gather0(
 
 // ggml_compute_forward_dsv4_hc_pre
 
+// The sums of the hyper-connection ops are taken in stream order, one multiply-add a stream (sum = a*b + sum), by
+// the rule stated in front of SSM_CONV: fused where the build has an instruction for it, the product rounded first
+// where it has none.
+// (DSV4_HC_POST without comb adds the residual to the rounded product x*post on every build.)
+
+// elements of a row that are worked on at a time: their sums and products stay in L1
+#define GGML_DSV4_HC_PIECE 256
+
+// y[i] = x[i]*v, each product rounded to float. A function of its own: a compiler that saw these products next to
+// the adds that follow them could make fused multiply-adds of the two.
+static GGML_MADD_NOINLINE void ggml_dsv4_hc_mul(const int64_t n, float * GGML_RESTRICT y, const float * GGML_RESTRICT x, const float v) {
+    for (int64_t i = 0; i < n; ++i) {
+        y[i] = x[i]*v;
+    }
+}
+
+#if !defined(GGML_MADD_VEC) && !defined(GGML_MADD_FMAF)
+// y[i] = x[i]*w[i], each product rounded to float, in a function of its own as above
+static GGML_MADD_NOINLINE void ggml_dsv4_hc_mul_vec(const int64_t n, float * GGML_RESTRICT y, const float * GGML_RESTRICT x, const float * GGML_RESTRICT w) {
+    for (int64_t i = 0; i < n; ++i) {
+        y[i] = x[i]*w[i];
+    }
+}
+#endif
+
+// n elements at a stride of nb bytes: in place when they are contiguous, else a copy in buf
+static inline const float * ggml_dsv4_hc_row(const void * data, const size_t nb, const int64_t n, float * buf) {
+    if (nb == sizeof(float)) {
+        return (const float *) data;
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        buf[i] = *(const float *) ((const char *) data + i*nb);
+    }
+    return buf;
+}
+
+// sum[i] = x[i]*w[i] + sum[i] for n elements (at most GGML_DSV4_HC_PIECE); with w == NULL, sum[i] = x[i]*v + sum[i].
+// One multiply-add an element, by the rule above.
+static inline void ggml_dsv4_hc_madd(const int64_t n, float * sum, const float * x, const float * w, const float v) {
+#if defined(GGML_MADD_VEC)
+    const GGML_F32_VEC vv = GGML_F32_VEC_SET1(v);
+
+    int64_t i = 0;
+    for (; i + GGML_F32_EPR <= n; i += GGML_F32_EPR) {
+        const GGML_F32_VEC vs = GGML_F32_VEC_LOAD(sum + i);
+        const GGML_F32_VEC vx = GGML_F32_VEC_LOAD(x + i);
+        const GGML_F32_VEC vw = w ? GGML_F32_VEC_LOAD(w + i) : vv;
+        GGML_F32_VEC_STORE(sum + i, GGML_F32_VEC_FMA(vs, vx, vw));
+    }
+    // the last elements go through padded copies: every element sees the same vector operation
+    if (i < n) {
+        float ts[GGML_F32_EPR] = { 0.0f };
+        float tx[GGML_F32_EPR] = { 0.0f };
+        float tw[GGML_F32_EPR] = { 0.0f };
+        for (int64_t l = 0; i + l < n; ++l) {
+            ts[l] = sum[i + l];
+            tx[l] = x[i + l];
+            tw[l] = w ? w[i + l] : v;
+        }
+        GGML_F32_VEC_STORE(ts, GGML_F32_VEC_FMA(GGML_F32_VEC_LOAD(ts), GGML_F32_VEC_LOAD(tx), GGML_F32_VEC_LOAD(tw)));
+        for (int64_t l = 0; i + l < n; ++l) {
+            sum[i + l] = ts[l];
+        }
+    }
+#elif defined(GGML_MADD_FMAF)
+    if (w) {
+        for (int64_t i = 0; i < n; ++i) {
+            sum[i] = fmaf(x[i], w[i], sum[i]);
+        }
+    } else {
+        for (int64_t i = 0; i < n; ++i) {
+            sum[i] = fmaf(x[i], v, sum[i]);
+        }
+    }
+#else
+    float prod[GGML_DSV4_HC_PIECE];
+    if (w) {
+        ggml_dsv4_hc_mul_vec(n, prod, x, w);
+    } else {
+        ggml_dsv4_hc_mul(n, prod, x, v);
+    }
+    for (int64_t i = 0; i < n; ++i) {
+        sum[i] += prod[i];
+    }
+#endif
+}
+
 static void ggml_compute_forward_dsv4_hc_pre_f32(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -11861,29 +14036,47 @@ static void ggml_compute_forward_dsv4_hc_pre_f32(
     const int ith = params->ith;
     const int nth = params->nth;
 
+    GGML_ASSERT(nbd0 == sizeof(float));
+
     const int64_t nr  = n_embd * n_tokens;
     const int64_t dr  = (nr + nth - 1) / nth;
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
-    for (int64_t ir = ir0; ir < ir1; ++ir) {
-        const int64_t i0 = ir % n_embd;
-        const int64_t it = ir / n_embd;
+    float sum [GGML_DSV4_HC_PIECE];
+    float wbuf[GGML_DSV4_HC_PIECE];
+    float xbuf[GGML_DSV4_HC_PIECE];
+    float gbuf[GGML_DSV4_HC_PIECE];
 
-        float sum = 0.0f;
+    // The elements of this thread, in pieces of one token's row. An element is
+    //     sum = 0; for every stream in order: sum = x*w + sum; dst = scale*sum
+    // with w the stream's weight, or in the gated form the gate of the element.
+    for (int64_t ir = ir0; ir < ir1; ) {
+        const int64_t it = ir / n_embd;
+        const int64_t i0 = ir - it*n_embd;
+        const int64_t n  = MIN(MIN(n_embd - i0, ir1 - ir), (int64_t) GGML_DSV4_HC_PIECE);
+
+        for (int64_t i = 0; i < n; ++i) {
+            sum[i] = 0.0f;
+        }
         for (int64_t ih = 0; ih < hc; ++ih) {
-            const float xv = *(const float *) ((const char *) x->data + i0*nbx0 + ih*nbx1 + it*nbx2);
-            float wv;
+            const float * xr = ggml_dsv4_hc_row((const char *) x->data + i0*nbx0 + ih*nbx1 + it*nbx2, nbx0, n, xbuf);
             if (gated) {
-                const float gv = *(const float *) ((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2);
-                wv = 1.0f / (1.0f + expf(-gv));
+                const float * gr = ggml_dsv4_hc_row((const char *) weights->data + i0*nbw0 + ih*nbw1 + it*nbw2, nbw0, n, gbuf);
+                ggml_vec_sigmoid_f32((int) n, wbuf, gr);
+                ggml_dsv4_hc_madd(n, sum, xr, wbuf, 0.0f);
             } else {
-                wv = *(const float *) ((const char *) weights->data + ih*nbw0 + it*nbw1);
+                const float wv = *(const float *) ((const char *) weights->data + ih*nbw0 + it*nbw1);
+                ggml_dsv4_hc_madd(n, sum, xr, NULL, wv);
             }
-            sum += xv * wv;
         }
 
-        *(float *) ((char *) dst->data + i0*nbd0 + it*nbd1) = scale * sum;
+        float * d = (float *) ((char *) dst->data + i0*nbd0 + it*nbd1);
+        for (int64_t i = 0; i < n; ++i) {
+            d[i] = scale * sum[i];
+        }
+
+        ir += n;
     }
 }
 
@@ -11958,26 +14151,46 @@ static void ggml_compute_forward_dsv4_hc_post_f32(
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
-    for (int64_t ir = ir0; ir < ir1; ++ir) {
-        const int64_t i0     = ir % n_embd;
-        const int64_t idst   = (ir / n_embd) % hc;
-        const int64_t it     = ir / (n_embd * hc);
+    GGML_ASSERT(nbd0 == sizeof(float));
 
-        const float xv = *(const float *) ((const char *) x->data    + i0*nbx0 + it*nbx1);
-        const float pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
+    float prod[GGML_DSV4_HC_PIECE];
+    float xbuf[GGML_DSV4_HC_PIECE];
+    float rbuf[GGML_DSV4_HC_PIECE];
 
-        float sum = xv * pv;
+    // The elements of this thread, in pieces of one (stream, token) row. An element of stream d is
+    //     sum = x*post[d]; for every source stream s in order: sum = residual[s]*comb[d][s] + sum
+    // The first product is rounded to float, the others are multiply-adds by the rule of these ops.
+    // Identity mixing (no comb) is dst = x*post[d] + residual[d], the product rounded before the add on every
+    // build: the element loop this replaces gave that with every compiler it was checked with (GCC 8.3, 9.3, 11.4
+    // and 13.3 and clang 16 for x86-64, with and without FMA, and GCC 13.3 for aarch64).
+    for (int64_t ir = ir0; ir < ir1; ) {
+        const int64_t irow = ir / n_embd;
+        const int64_t i0   = ir - irow*n_embd;
+        const int64_t n    = MIN(MIN(n_embd - i0, ir1 - ir), (int64_t) GGML_DSV4_HC_PIECE);
+        const int64_t idst = irow % hc;
+        const int64_t it   = irow / hc;
+
+        const float * xr = ggml_dsv4_hc_row((const char *) x->data + i0*nbx0 + it*nbx1, nbx0, n, xbuf);
+        const float   pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
+        float       * d  = (float *) ((char *) dst->data + i0*nbd0 + idst*nbd1 + it*nbd2);
+
         if (comb) {
+            // the sums are formed in the output (which is never a source: the op is not run in place)
+            ggml_dsv4_hc_mul(n, d, xr, pv);
             for (int64_t isrc = 0; isrc < hc; ++isrc) {
-                const float rv = *(const float *) ((const char *) residual->data + i0*nbr0 + isrc*nbr1 + it*nbr2);
-                const float cv = *(const float *) ((const char *) comb->data     + idst*nbc0 + isrc*nbc1 + it*nbc2);
-                sum += rv * cv;
+                const float * rr = ggml_dsv4_hc_row((const char *) residual->data + i0*nbr0 + isrc*nbr1 + it*nbr2, nbr0, n, rbuf);
+                const float   cv = *(const float *) ((const char *) comb->data + idst*nbc0 + isrc*nbc1 + it*nbc2);
+                ggml_dsv4_hc_madd(n, d, rr, NULL, cv);
             }
         } else {
-            sum += *(const float *) ((const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2);
+            const float * rr = ggml_dsv4_hc_row((const char *) residual->data + i0*nbr0 + idst*nbr1 + it*nbr2, nbr0, n, rbuf);
+            ggml_dsv4_hc_mul(n, prod, xr, pv);
+            for (int64_t i = 0; i < n; ++i) {
+                d[i] = prod[i] + rr[i];
+            }
         }
 
-        *(float *) ((char *) dst->data + i0*nbd0 + idst*nbd1 + it*nbd2) = sum;
+        ir += n;
     }
 }
 
@@ -12750,6 +14963,145 @@ static inline float ggml_fwht_load(const ggml_fp16_t value) {
     return ggml_fp16_to_fp32(value);
 }
 
+// fork: a row's passes with several of them at a time: first those inside a vector, then up to three over whole vectors. Every element goes
+// through the additions of the loops in ggml_compute_forward_fwht_impl() in their order, so the bits are the same
+#if defined(__AVX512F__)
+#define GGML_FWHT_EPR 16
+typedef __m512 ggml_fwht_vec;
+
+static inline ggml_fwht_vec ggml_fwht_vec_load (const float * x)              { return _mm512_loadu_ps(x); }
+static inline ggml_fwht_vec ggml_fwht_vec_load (const ggml_fp16_t * x)        { return _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *) x)); }
+static inline void          ggml_fwht_vec_store(float * x, ggml_fwht_vec a)   { _mm512_storeu_ps(x, a); }
+static inline ggml_fwht_vec ggml_fwht_vec_set1 (float a)                      { return _mm512_set1_ps(a); }
+static inline ggml_fwht_vec ggml_fwht_vec_mul  (ggml_fwht_vec a, ggml_fwht_vec b) { return _mm512_mul_ps(a, b); }
+static inline ggml_fwht_vec ggml_fwht_vec_add  (ggml_fwht_vec a, ggml_fwht_vec b) { return _mm512_add_ps(a, b); }
+static inline ggml_fwht_vec ggml_fwht_vec_sub  (ggml_fwht_vec a, ggml_fwht_vec b) { return _mm512_sub_ps(a, b); }
+
+// the passes of 1, 2, 4 and 8: [u + v, u - v] is [v, u] plus [u, v] times [1, -1], and a product with 1 or -1 is exact
+static inline ggml_fwht_vec ggml_fwht_vec_inner(ggml_fwht_vec a) {
+    a = _mm512_fmadd_ps(a, _mm512_setr_ps(1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1), _mm512_permute_ps(a, 0xb1));
+    a = _mm512_fmadd_ps(a, _mm512_setr_ps(1, 1, -1, -1, 1, 1, -1, -1, 1, 1, -1, -1, 1, 1, -1, -1), _mm512_permute_ps(a, 0x4e));
+    a = _mm512_fmadd_ps(a, _mm512_setr_ps(1, 1, 1, 1, -1, -1, -1, -1, 1, 1, 1, 1, -1, -1, -1, -1), _mm512_shuffle_f32x4(a, a, 0xb1));
+    a = _mm512_fmadd_ps(a, _mm512_setr_ps(1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1, -1), _mm512_shuffle_f32x4(a, a, 0x4e));
+    return a;
+}
+#elif defined(__AVX__) && defined(__F16C__)
+#define GGML_FWHT_EPR 8
+typedef __m256 ggml_fwht_vec;
+
+static inline ggml_fwht_vec ggml_fwht_vec_load (const float * x)              { return _mm256_loadu_ps(x); }
+static inline ggml_fwht_vec ggml_fwht_vec_load (const ggml_fp16_t * x)        { return _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) x)); }
+static inline void          ggml_fwht_vec_store(float * x, ggml_fwht_vec a)   { _mm256_storeu_ps(x, a); }
+static inline ggml_fwht_vec ggml_fwht_vec_set1 (float a)                      { return _mm256_set1_ps(a); }
+static inline ggml_fwht_vec ggml_fwht_vec_mul  (ggml_fwht_vec a, ggml_fwht_vec b) { return _mm256_mul_ps(a, b); }
+static inline ggml_fwht_vec ggml_fwht_vec_add  (ggml_fwht_vec a, ggml_fwht_vec b) { return _mm256_add_ps(a, b); }
+static inline ggml_fwht_vec ggml_fwht_vec_sub  (ggml_fwht_vec a, ggml_fwht_vec b) { return _mm256_sub_ps(a, b); }
+
+// the passes of 1, 2 and 4
+static inline ggml_fwht_vec ggml_fwht_vec_inner(ggml_fwht_vec a) {
+    a = GGML_F32x8_FMA(_mm256_permute_ps(a, 0xb1), a, _mm256_setr_ps(1, -1, 1, -1, 1, -1, 1, -1));
+    a = GGML_F32x8_FMA(_mm256_permute_ps(a, 0x4e), a, _mm256_setr_ps(1, 1, -1, -1, 1, 1, -1, -1));
+    a = GGML_F32x8_FMA(_mm256_permute2f128_ps(a, a, 1), a, _mm256_setr_ps(1, 1, 1, 1, -1, -1, -1, -1));
+    return a;
+}
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+#define GGML_FWHT_EPR 4
+typedef float32x4_t ggml_fwht_vec;
+
+static inline ggml_fwht_vec ggml_fwht_vec_load (const float * x)              { return vld1q_f32(x); }
+static inline ggml_fwht_vec ggml_fwht_vec_load (const ggml_fp16_t * x)        { return vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(x))); }
+static inline void          ggml_fwht_vec_store(float * x, ggml_fwht_vec a)   { vst1q_f32(x, a); }
+static inline ggml_fwht_vec ggml_fwht_vec_set1 (float a)                      { return vdupq_n_f32(a); }
+static inline ggml_fwht_vec ggml_fwht_vec_mul  (ggml_fwht_vec a, ggml_fwht_vec b) { return vmulq_f32(a, b); }
+static inline ggml_fwht_vec ggml_fwht_vec_add  (ggml_fwht_vec a, ggml_fwht_vec b) { return vaddq_f32(a, b); }
+static inline ggml_fwht_vec ggml_fwht_vec_sub  (ggml_fwht_vec a, ggml_fwht_vec b) { return vsubq_f32(a, b); }
+
+// the passes of 1 and 2
+static inline ggml_fwht_vec ggml_fwht_vec_inner(ggml_fwht_vec a) {
+    static const float s1[4] = { 1, -1, 1, -1 };
+    static const float s2[4] = { 1, 1, -1, -1 };
+    a = vfmaq_f32(vrev64q_f32(a), a, vld1q_f32(s1));
+    a = vfmaq_f32(vextq_f32(a, a, 2), a, vld1q_f32(s2));
+    return a;
+}
+#endif
+
+#if defined(GGML_FWHT_EPR)
+static inline void ggml_fwht_pair(ggml_fwht_vec & a, ggml_fwht_vec & b) {
+    const ggml_fwht_vec u = a;
+    a = ggml_fwht_vec_add(u, b);
+    b = ggml_fwht_vec_sub(u, b);
+}
+
+// the passes of len, 2 len and 4 len for G vectors that lie len elements apart (one, two or three passes for G = 2, 4 and 8); the first sweep
+// over a row also loads, scales and does the passes inside the vectors
+template<int G, bool first, typename src_t>
+static inline void ggml_fwht_group(const src_t * x, float * y, int64_t len, ggml_fwht_vec scale) {
+    ggml_fwht_vec v[G];
+    for (int k = 0; k < G; k++) {
+        v[k] = ggml_fwht_vec_load(x + k*len);
+        if (first) {
+            v[k] = ggml_fwht_vec_inner(ggml_fwht_vec_mul(v[k], scale));
+        }
+    }
+    // (constant indices: the compiler keeps the vectors in registers)
+    if constexpr (G >= 2) {
+        for (int k = 0; k < G; k += 2) {
+            ggml_fwht_pair(v[k], v[k + 1]);
+        }
+    }
+    if constexpr (G >= 4) {
+        for (int k = 0; k < G; k += 4) {
+            ggml_fwht_pair(v[k],     v[k + 2]);
+            ggml_fwht_pair(v[k + 1], v[k + 3]);
+        }
+    }
+    if constexpr (G >= 8) {
+        for (int k = 0; k < 4; k++) {
+            ggml_fwht_pair(v[k], v[k + 4]);
+        }
+    }
+    for (int k = 0; k < G; k++) {
+        ggml_fwht_vec_store(y + k*len, v[k]);
+    }
+}
+
+template<int G, bool first, typename src_t>
+static void ggml_fwht_sweep(int64_t n, const src_t * x, float * y, int64_t len, ggml_fwht_vec scale) {
+    for (int64_t i = 0; i < n; i += G*len) {
+        for (int64_t j = i; j < i + len; j += GGML_FWHT_EPR) {
+            ggml_fwht_group<G, first>(x + j, y + j, len, scale);
+        }
+    }
+}
+
+// n: a power of two, GGML_FWHT_EPR or more
+template<typename src_t>
+static void ggml_fwht_row(int64_t n, const src_t * x, float * y, float scale) {
+    const ggml_fwht_vec v_scale = ggml_fwht_vec_set1(scale);
+
+    // the first sweep takes as many passes as leave three at a time to the others
+    int64_t len = GGML_FWHT_EPR;
+    while (len < n) {
+        len *= 8;
+    }
+    int64_t G = 8*n/len;
+    if (n == GGML_FWHT_EPR) {
+        G = 1;
+        ggml_fwht_sweep<1, true>(n, x, y, GGML_FWHT_EPR, v_scale);
+    } else if (G == 2) {
+        ggml_fwht_sweep<2, true>(n, x, y, GGML_FWHT_EPR, v_scale);
+    } else if (G == 4) {
+        ggml_fwht_sweep<4, true>(n, x, y, GGML_FWHT_EPR, v_scale);
+    } else {
+        ggml_fwht_sweep<8, true>(n, x, y, GGML_FWHT_EPR, v_scale);
+    }
+    for (len = G*GGML_FWHT_EPR; len < n; len *= 8) {
+        ggml_fwht_sweep<8, false>(n, y, y, len, v_scale);
+    }
+}
+#endif
+
 template<typename src_t>
 static void ggml_compute_forward_fwht_impl(const ggml_compute_params * params, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
@@ -12784,6 +15136,14 @@ static void ggml_compute_forward_fwht_impl(const ggml_compute_params * params, g
 
         const src_t * src_row = (const src_t *) ((const char *) src1->data + i11 * nb11 + i12 * nb12 + i13 * nb13);
         float * dst_row = (float *) ((char *) dst->data + i11 * nb1 + i12 * nb2 + i13 * nb3);
+
+#if defined(GGML_FWHT_EPR)
+        // fork: several passes at a time
+        if (n >= GGML_FWHT_EPR) {
+            ggml_fwht_row(n, src_row, dst_row, scale);
+            continue;
+        }
+#endif
 
         for (int64_t j = 0; j < n; j++) {
             dst_row[j] = ggml_fwht_load(src_row[j]) * scale;
@@ -12850,6 +15210,539 @@ void ggml_compute_forward_fwht(const ggml_compute_params * params, ggml_tensor *
 
 // ggml_compute_forward_lightning_indexer
 
+// Key lanes. The keys of a chunk are converted and transposed once into groups of GGML_LIGHTNING_INDEXER_LANES keys:
+// row i of a group holds the i-th value of each of its keys. One multiply-add of a head's i-th value with row i is
+// then a step of the dot products of that head with every key of the group, and after the n steps each lane holds a
+// dot product: the sum of its products in the order of the values, one multiply-add a value by the rule stated in
+// front of SSM_CONV. The ReLU, the weight and the sum over the heads go on in the lanes too.
+// A dot product so does not depend on the width of the vectors, on the group it is in or on what is computed beside
+// it: every build with a fused multiply-add gives the same bits. (ggml_vec_dot_f32 adds the products in an order of
+// its own for each vector width.)
+// For the builds with AVX-512, with AVX and for 64-bit Arm with NEON (SVE builds take the NEON form, at every size
+// of the SVE registers); the other builds, and heads of more than GGML_LIGHTNING_INDEXER_LANES_N values, keep one
+// ggml_vec_dot_f32 a head and key.
+#if defined(__AVX512F__)
+#define GGML_LIGHTNING_INDEXER_LANES 16
+typedef __m512 ggml_lix_vec;
+
+static inline ggml_lix_vec ggml_lix_zero(void)                         { return _mm512_setzero_ps(); }
+static inline ggml_lix_vec ggml_lix_load(const float * x)              { return _mm512_loadu_ps(x); }
+static inline void         ggml_lix_store(float * x, ggml_lix_vec a)   { _mm512_storeu_ps(x, a); }
+static inline ggml_lix_vec ggml_lix_set1(const float a)                { return _mm512_set1_ps(a); }
+static inline ggml_lix_vec ggml_lix_add(ggml_lix_vec a, ggml_lix_vec b) { return _mm512_add_ps(a, b); }
+// a*b + sum
+static inline ggml_lix_vec ggml_lix_madd(ggml_lix_vec sum, ggml_lix_vec a, ggml_lix_vec b) { return _mm512_fmadd_ps(a, b, sum); }
+// a > 0 ? a : 0, so +0 for -0 and for NaN (the instruction gives its second operand then)
+static inline ggml_lix_vec ggml_lix_relu(ggml_lix_vec a)               { return _mm512_max_ps(a, _mm512_setzero_ps()); }
+// mask where it is -inf, sum elsewhere
+static inline ggml_lix_vec ggml_lix_hide(ggml_lix_vec mask, ggml_lix_vec sum) {
+    return _mm512_mask_blend_ps(_mm512_cmp_ps_mask(mask, _mm512_set1_ps(-INFINITY), _CMP_EQ_OQ), sum, mask);
+}
+// whether a lane is not -inf
+static inline bool ggml_lix_seen(ggml_lix_vec mask) {
+    return _mm512_cmp_ps_mask(mask, _mm512_set1_ps(-INFINITY), _CMP_NEQ_UQ) != 0;
+}
+#elif defined(__AVX__)
+#define GGML_LIGHTNING_INDEXER_LANES 8
+typedef __m256 ggml_lix_vec;
+
+static inline ggml_lix_vec ggml_lix_zero(void)                         { return _mm256_setzero_ps(); }
+static inline ggml_lix_vec ggml_lix_load(const float * x)              { return _mm256_loadu_ps(x); }
+static inline void         ggml_lix_store(float * x, ggml_lix_vec a)   { _mm256_storeu_ps(x, a); }
+static inline ggml_lix_vec ggml_lix_set1(const float a)                { return _mm256_set1_ps(a); }
+static inline ggml_lix_vec ggml_lix_add(ggml_lix_vec a, ggml_lix_vec b) { return _mm256_add_ps(a, b); }
+// a*b + sum: fused in a build with FMA, the product rounded first in one without
+static inline ggml_lix_vec ggml_lix_madd(ggml_lix_vec sum, ggml_lix_vec a, ggml_lix_vec b) { return GGML_F32x8_FMA(sum, a, b); }
+static inline ggml_lix_vec ggml_lix_relu(ggml_lix_vec a)               { return _mm256_max_ps(a, _mm256_setzero_ps()); }
+static inline ggml_lix_vec ggml_lix_hide(ggml_lix_vec mask, ggml_lix_vec sum) {
+    return _mm256_blendv_ps(sum, mask, _mm256_cmp_ps(mask, _mm256_set1_ps(-INFINITY), _CMP_EQ_OQ));
+}
+static inline bool ggml_lix_seen(ggml_lix_vec mask) {
+    return _mm256_movemask_ps(_mm256_cmp_ps(mask, _mm256_set1_ps(-INFINITY), _CMP_NEQ_UQ)) != 0;
+}
+#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_FMA) && (defined(__aarch64__) || defined(_M_ARM64))
+#define GGML_LIGHTNING_INDEXER_LANES 4
+typedef float32x4_t ggml_lix_vec;
+
+static inline ggml_lix_vec ggml_lix_zero(void)                         { return vdupq_n_f32(0.0f); }
+static inline ggml_lix_vec ggml_lix_load(const float * x)              { return vld1q_f32(x); }
+static inline void         ggml_lix_store(float * x, ggml_lix_vec a)   { vst1q_f32(x, a); }
+static inline ggml_lix_vec ggml_lix_set1(const float a)                { return vdupq_n_f32(a); }
+static inline ggml_lix_vec ggml_lix_add(ggml_lix_vec a, ggml_lix_vec b) { return vaddq_f32(a, b); }
+static inline ggml_lix_vec ggml_lix_madd(ggml_lix_vec sum, ggml_lix_vec a, ggml_lix_vec b) { return vfmaq_f32(sum, a, b); }
+static inline ggml_lix_vec ggml_lix_relu(ggml_lix_vec a) {
+    return vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(a), vcgtzq_f32(a)));
+}
+static inline ggml_lix_vec ggml_lix_hide(ggml_lix_vec mask, ggml_lix_vec sum) {
+    return vbslq_f32(vceqq_f32(mask, vdupq_n_f32(-INFINITY)), mask, sum);
+}
+static inline bool ggml_lix_seen(ggml_lix_vec mask) {
+    return vminvq_u32(vceqq_f32(mask, vdupq_n_f32(-INFINITY))) == 0;
+}
+#else
+#define GGML_LIGHTNING_INDEXER_LANES 1
+#endif
+
+#if GGML_LIGHTNING_INDEXER_LANES > 1
+// The heads that go against two groups of keys at a time: what the registers hold next to the rows of the keys, and
+// enough sums in work that the multiply-adds do not wait for each other. On 64-bit Arm GCC (13 and 15) adds moves
+// between registers to the loop from six heads on, up to a tenth of its instructions, and the ten sums of five heads
+// are enough for the Neoverse cores. clang adds none, and an Apple core needs the sixteen sums of eight heads.
+// GGML_LIGHTNING_INDEXER_HEADS on the compiler's command line gives a build another number, 2 to 8 (to compare them).
+#if !defined(GGML_LIGHTNING_INDEXER_HEADS)
+#if GGML_LIGHTNING_INDEXER_LANES == 8
+#define GGML_LIGHTNING_INDEXER_HEADS 6
+#elif GGML_LIGHTNING_INDEXER_LANES == 4 && defined(__GNUC__) && !defined(__clang__)
+#define GGML_LIGHTNING_INDEXER_HEADS 5
+#else
+#define GGML_LIGHTNING_INDEXER_HEADS 8
+#endif
+#endif
+
+// GCC stores the sums in every step of the main loop unless the loops after it are unrolled early.
+#if defined(__GNUC__) && !defined(__clang__)
+#define GGML_LIGHTNING_INDEXER_UNROLL _Pragma("GCC unroll 8")
+#else
+#define GGML_LIGHTNING_INDEXER_UNROLL
+#endif
+
+// how many of the n heads that are left go next: the last two times share them evenly (a few heads alone would wait
+// for their sums)
+static inline int ggml_lightning_indexer_next(const int n) {
+    const int n_max = GGML_LIGHTNING_INDEXER_HEADS;
+    return n <= n_max ? n : n < 2*n_max ? (n + 1)/2 : n_max;
+}
+
+// kt[i*GGML_LIGHTNING_INDEXER_LANES + j] = rows[j][i]: the keys rows[j] of n values each as n rows of lanes
+static inline void ggml_lightning_indexer_transpose(const int n, const float * const * rows, float * kt) {
+    int i = 0;
+#if GGML_LIGHTNING_INDEXER_LANES == 16
+    for (; i + 16 <= n; i += 16) {
+        __m512 r[16];
+        __m512 t[16];
+        for (int j = 0; j < 16; ++j) {
+            r[j] = _mm512_loadu_ps(rows[j] + i);
+        }
+        for (int j = 0; j < 16; j += 2) {
+            t[j]     = _mm512_unpacklo_ps(r[j], r[j + 1]);
+            t[j + 1] = _mm512_unpackhi_ps(r[j], r[j + 1]);
+        }
+        for (int j = 0; j < 16; j += 4) {
+            r[j]     = _mm512_castpd_ps(_mm512_unpacklo_pd(_mm512_castps_pd(t[j]),     _mm512_castps_pd(t[j + 2])));
+            r[j + 1] = _mm512_castpd_ps(_mm512_unpackhi_pd(_mm512_castps_pd(t[j]),     _mm512_castps_pd(t[j + 2])));
+            r[j + 2] = _mm512_castpd_ps(_mm512_unpacklo_pd(_mm512_castps_pd(t[j + 1]), _mm512_castps_pd(t[j + 3])));
+            r[j + 3] = _mm512_castpd_ps(_mm512_unpackhi_pd(_mm512_castps_pd(t[j + 1]), _mm512_castps_pd(t[j + 3])));
+        }
+        for (int j = 0; j < 4; ++j) {
+            t[j]      = _mm512_shuffle_f32x4(r[j],     r[j + 4],  0x88);
+            t[j + 4]  = _mm512_shuffle_f32x4(r[j],     r[j + 4],  0xdd);
+            t[j + 8]  = _mm512_shuffle_f32x4(r[j + 8], r[j + 12], 0x88);
+            t[j + 12] = _mm512_shuffle_f32x4(r[j + 8], r[j + 12], 0xdd);
+        }
+        for (int j = 0; j < 4; ++j) {
+            r[j]      = _mm512_shuffle_f32x4(t[j],     t[j + 8],  0x88);
+            r[j + 8]  = _mm512_shuffle_f32x4(t[j],     t[j + 8],  0xdd);
+            r[j + 4]  = _mm512_shuffle_f32x4(t[j + 4], t[j + 12], 0x88);
+            r[j + 12] = _mm512_shuffle_f32x4(t[j + 4], t[j + 12], 0xdd);
+        }
+        for (int j = 0; j < 16; ++j) {
+            _mm512_storeu_ps(kt + (size_t) (i + j)*16, r[j]);
+        }
+    }
+#elif GGML_LIGHTNING_INDEXER_LANES == 8
+    for (; i + 8 <= n; i += 8) {
+        __m256 r[8];
+        __m256 t[8];
+        for (int j = 0; j < 8; ++j) {
+            r[j] = _mm256_loadu_ps(rows[j] + i);
+        }
+        for (int j = 0; j < 8; j += 2) {
+            t[j]     = _mm256_unpacklo_ps(r[j], r[j + 1]);
+            t[j + 1] = _mm256_unpackhi_ps(r[j], r[j + 1]);
+        }
+        for (int j = 0; j < 8; j += 4) {
+            r[j]     = _mm256_shuffle_ps(t[j],     t[j + 2], 0x44);
+            r[j + 1] = _mm256_shuffle_ps(t[j],     t[j + 2], 0xee);
+            r[j + 2] = _mm256_shuffle_ps(t[j + 1], t[j + 3], 0x44);
+            r[j + 3] = _mm256_shuffle_ps(t[j + 1], t[j + 3], 0xee);
+        }
+        for (int j = 0; j < 4; ++j) {
+            _mm256_storeu_ps(kt + (size_t) (i + j)*8,     _mm256_permute2f128_ps(r[j], r[j + 4], 0x20));
+            _mm256_storeu_ps(kt + (size_t) (i + j + 4)*8, _mm256_permute2f128_ps(r[j], r[j + 4], 0x31));
+        }
+    }
+#else
+    for (; i + 4 <= n; i += 4) {
+        const float32x4_t r0 = vld1q_f32(rows[0] + i);
+        const float32x4_t r1 = vld1q_f32(rows[1] + i);
+        const float32x4_t r2 = vld1q_f32(rows[2] + i);
+        const float32x4_t r3 = vld1q_f32(rows[3] + i);
+        const float64x2_t t0 = vreinterpretq_f64_f32(vtrn1q_f32(r0, r1));
+        const float64x2_t t1 = vreinterpretq_f64_f32(vtrn2q_f32(r0, r1));
+        const float64x2_t t2 = vreinterpretq_f64_f32(vtrn1q_f32(r2, r3));
+        const float64x2_t t3 = vreinterpretq_f64_f32(vtrn2q_f32(r2, r3));
+        vst1q_f32(kt + (size_t) i*4,       vreinterpretq_f32_f64(vtrn1q_f64(t0, t2)));
+        vst1q_f32(kt + (size_t) (i + 1)*4, vreinterpretq_f32_f64(vtrn1q_f64(t1, t3)));
+        vst1q_f32(kt + (size_t) (i + 2)*4, vreinterpretq_f32_f64(vtrn2q_f64(t0, t2)));
+        vst1q_f32(kt + (size_t) (i + 3)*4, vreinterpretq_f32_f64(vtrn2q_f64(t1, t3)));
+    }
+#endif
+    for (; i < n; ++i) {
+        for (int j = 0; j < GGML_LIGHTNING_INDEXER_LANES; ++j) {
+            kt[(size_t) i*GGML_LIGHTNING_INDEXER_LANES + j] = rows[j][i];
+        }
+    }
+}
+
+// score[g] = max(q[h] . key, 0)*w[h] + score[g] for the heads h = 0 .. H - 1 in order and every key of the G groups
+// at kt (each n rows of lanes, one group after the other)
+template <int H, int G>
+static inline void ggml_lightning_indexer_lanes(const int n, const float * const * q, const float * w, const float * kt,
+        ggml_lix_vec * score) {
+    const size_t group = (size_t) n*GGML_LIGHTNING_INDEXER_LANES;
+    ggml_lix_vec dot[H][G];
+    for (int h = 0; h < H; ++h) {
+        for (int g = 0; g < G; ++g) {
+            dot[h][g] = ggml_lix_zero();
+        }
+    }
+    int i = 0;
+#if GGML_LIGHTNING_INDEXER_LANES == 4
+    // four rows of every group held, and four values of a head in one register, each taken by its place
+    for (; i + 4 <= n; i += 4) {
+        float32x4_t kv[G][4];
+        GGML_LIGHTNING_INDEXER_UNROLL
+        for (int g = 0; g < G; ++g) {
+            for (int j = 0; j < 4; ++j) {
+                kv[g][j] = vld1q_f32(kt + g*group + (size_t) (i + j)*4);
+            }
+        }
+        GGML_LIGHTNING_INDEXER_UNROLL
+        for (int h = 0; h < H; ++h) {
+            const float32x4_t qv = vld1q_f32(q[h] + i);
+            GGML_LIGHTNING_INDEXER_UNROLL
+            for (int g = 0; g < G; ++g) {
+                dot[h][g] = vfmaq_laneq_f32(dot[h][g], kv[g][0], qv, 0);
+                dot[h][g] = vfmaq_laneq_f32(dot[h][g], kv[g][1], qv, 1);
+                dot[h][g] = vfmaq_laneq_f32(dot[h][g], kv[g][2], qv, 2);
+                dot[h][g] = vfmaq_laneq_f32(dot[h][g], kv[g][3], qv, 3);
+            }
+        }
+    }
+#endif
+    for (; i < n; ++i) {
+        ggml_lix_vec kv[G];
+        for (int g = 0; g < G; ++g) {
+            kv[g] = ggml_lix_load(kt + g*group + (size_t) i*GGML_LIGHTNING_INDEXER_LANES);
+        }
+        GGML_LIGHTNING_INDEXER_UNROLL
+        for (int h = 0; h < H; ++h) {
+            const ggml_lix_vec qv = ggml_lix_set1(q[h][i]);
+            GGML_LIGHTNING_INDEXER_UNROLL
+            for (int g = 0; g < G; ++g) {
+                dot[h][g] = ggml_lix_madd(dot[h][g], qv, kv[g]);
+            }
+        }
+    }
+    // ReLU and weights (prescaled)
+    GGML_LIGHTNING_INDEXER_UNROLL
+    for (int h = 0; h < H; ++h) {
+        const ggml_lix_vec wv = ggml_lix_set1(w[h]);
+        GGML_LIGHTNING_INDEXER_UNROLL
+        for (int g = 0; g < G; ++g) {
+            score[g] = ggml_lix_madd(score[g], ggml_lix_relu(dot[h][g]), wv);
+        }
+    }
+}
+
+// the same for n_h heads, 1 to GGML_LIGHTNING_INDEXER_HEADS
+template <int G>
+static inline void ggml_lightning_indexer_lanes_heads(const int n_h, const int n, const float * const * q, const float * w,
+        const float * kt, ggml_lix_vec * score) {
+    switch (n_h) {
+        case 1: ggml_lightning_indexer_lanes<1, G>(n, q, w, kt, score); break;
+        case 2: ggml_lightning_indexer_lanes<2, G>(n, q, w, kt, score); break;
+#if GGML_LIGHTNING_INDEXER_HEADS >= 3
+        case 3: ggml_lightning_indexer_lanes<3, G>(n, q, w, kt, score); break;
+#endif
+#if GGML_LIGHTNING_INDEXER_HEADS >= 4
+        case 4: ggml_lightning_indexer_lanes<4, G>(n, q, w, kt, score); break;
+#endif
+#if GGML_LIGHTNING_INDEXER_HEADS >= 5
+        case 5: ggml_lightning_indexer_lanes<5, G>(n, q, w, kt, score); break;
+#endif
+#if GGML_LIGHTNING_INDEXER_HEADS >= 6
+        case 6: ggml_lightning_indexer_lanes<6, G>(n, q, w, kt, score); break;
+#endif
+#if GGML_LIGHTNING_INDEXER_HEADS >= 7
+        case 7: ggml_lightning_indexer_lanes<7, G>(n, q, w, kt, score); break;
+#endif
+#if GGML_LIGHTNING_INDEXER_HEADS >= 8
+        case 8: ggml_lightning_indexer_lanes<8, G>(n, q, w, kt, score); break;
+#endif
+        default: GGML_ABORT("lightning indexer: heads at a time");
+    }
+}
+
+// the scores of the tokens [t0, t1) against the keys [ik0, ik1) of stream s, in lanes
+static void ggml_compute_forward_lightning_indexer_tile_lanes(
+        const ggml_compute_params * params,
+        ggml_tensor * dst,
+        const int s,
+        const int t0,
+        const int t1,
+        const int ik0,
+        const int ik1) {
+
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * w = dst->src[2]; // weights
+    const ggml_tensor * m = dst->src[3]; // mask
+
+    const size_t nbq1 = q->nb[1], nbq2 = q->nb[2], nbq3 = q->nb[3];
+    const size_t nbk2 = k->nb[2], nbk3 = k->nb[3];
+    const size_t nbw1 = w->nb[1], nbw3 = w->nb[3];
+    const size_t nbm1 = m->nb[1], nbm3 = m->nb[3];
+    const size_t nb1  = dst->nb[1], nb3 = dst->nb[3];
+    const int64_t nem3 = m->ne[3];
+
+    const int n_embd = q->ne[0];
+    const int n_head = q->ne[1];
+    const int ith    = params->ith;
+
+    const int    L     = GGML_LIGHTNING_INDEXER_LANES;
+    const int    n_key = GGML_LIGHTNING_INDEXER_KEYS_LANES(n_embd);
+    const size_t group = (size_t) n_embd*L;
+
+    ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
+    const bool k_is_f32 = k->type == GGML_TYPE_F32;
+
+    // this thread's work memory: the chunk of keys in groups, a group's keys as floats (for the keys of another
+    // type), a key of zeros (for the lanes after the last key), and of the token in work the heads that have a weight
+    float        * k_chunk = (float *) GGML_LIGHTNING_INDEXER_WORK_AT(params->wdata, ith, n_embd, n_head);
+    float        * k_float = k_chunk + (size_t) GGML_LIGHTNING_INDEXER_KEYS(n_embd)*n_embd;
+    float        * k_zero  = k_float + (size_t) GGML_LIGHTNING_INDEXER_LANES_MAX*n_embd;
+    const float ** q_live  = (const float **) (((uintptr_t) (k_zero + n_embd) + 7) & ~(uintptr_t) 7);
+    float        * w_live  = (float *) (q_live + n_head);
+
+    memset(k_zero, 0, (size_t) n_embd*sizeof(float));
+
+    for (int ic = ik0; ic < ik1; ic += n_key) {
+        const int nk = MIN(n_key, ik1 - ic);
+        const int ng = (nk + L - 1)/L;
+        // the groups of this chunk that are converted
+        bool g_done[GGML_LIGHTNING_INDEXER_KEYS_MAX/4];
+        for (int g = 0; g < ng; ++g) {
+            g_done[g] = false;
+        }
+        for (int t = t0; t < t1; ++t) {
+            const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
+            const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
+            float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
+            const char        *   q_tok =                      (char *)   q->data + t*nbq2 +        s*nbq3;
+            // the heads of this token that have a weight
+            int n_live = 0;
+            for (int h = 0; h < n_head; ++h) {
+                if (w_row[h] != 0.0f) {
+                    q_live[n_live] = (const float *) (q_tok + h*nbq1);
+                    w_live[n_live] = w_row[h];
+                    n_live++;
+                }
+            }
+            // the masks of the chunk's cells; the lanes after the last key count as hidden
+            float mask[GGML_LIGHTNING_INDEXER_KEYS_MAX + GGML_LIGHTNING_INDEXER_LANES_MAX];
+            ggml_cpu_fp16_to_fp32(m_row + ic, mask, nk);
+            for (int j = nk; j < ng*L; ++j) {
+                mask[j] = -INFINITY;
+            }
+            for (int g0 = 0; g0 < ng; g0 += 2) {
+                // the groups of this pair with a cell that is not hidden: their keys in lanes, if they are not yet
+                const int g1 = MIN(g0 + 2, ng);
+                bool seen[2] = { false, false };
+                for (int g = g0; g < g1; ++g) {
+                    seen[g - g0] = ggml_lix_seen(ggml_lix_load(mask + g*L));
+                    if (!seen[g - g0] || n_live == 0 || g_done[g]) {
+                        continue;
+                    }
+                    const float * rows[GGML_LIGHTNING_INDEXER_LANES_MAX];
+                    for (int j = 0; j < L; ++j) {
+                        const int ik = ic + g*L + j;
+                        if (ik >= ik1) {
+                            rows[j] = k_zero;
+                            continue;
+                        }
+                        const char * k_row = (const char *) k->data + ik*nbk2 + s*nbk3;
+                        if (k_is_f32) {
+                            rows[j] = (const float *) k_row;
+                            continue;
+                        }
+                        float * k_cnv = k_float + (size_t) j*n_embd;
+                        switch (k->type) {
+                            case GGML_TYPE_F16:  ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) k_row, k_cnv, n_embd); break;
+                            case GGML_TYPE_BF16: ggml_cpu_bf16_to_fp32((const ggml_bf16_t *) k_row, k_cnv, n_embd); break;
+                            default:             k_to_float(k_row, k_cnv, n_embd);                                   break;
+                        }
+                        rows[j] = k_cnv;
+                    }
+                    ggml_lightning_indexer_transpose(n_embd, rows, k_chunk + g*group);
+                    g_done[g] = true;
+                }
+                // the heads against both groups, or against the one that is seen
+                ggml_lix_vec score[2] = { ggml_lix_zero(), ggml_lix_zero() };
+                if (seen[0] || seen[1]) {
+                    const int     g  = seen[0] ? 0 : 1;
+                    const float * kt = k_chunk + (g0 + g)*group;
+                    for (int i = 0, n_h = 0; i < n_live; i += n_h) {
+                        n_h = ggml_lightning_indexer_next(n_live - i);
+                        if (seen[0] && seen[1]) {
+                            ggml_lightning_indexer_lanes_heads<2>(n_h, n_embd, q_live + i, w_live + i, kt, score);
+                        } else {
+                            ggml_lightning_indexer_lanes_heads<1>(n_h, n_embd, q_live + i, w_live + i, kt, score + g);
+                        }
+                    }
+                }
+                // apply mask
+                for (int g = g0; g < g1; ++g) {
+                    const int j0   = g*L;
+                    const int have = MIN(L, nk - j0);
+                    if (!seen[g - g0]) {
+                        for (int j = 0; j < have; ++j) {
+                            dst_row[ic + j0 + j] = mask[j0 + j];
+                        }
+                        continue;
+                    }
+                    const ggml_lix_vec mv  = ggml_lix_load(mask + j0);
+                    const ggml_lix_vec out = ggml_lix_hide(mv, ggml_lix_add(score[g - g0], mv));
+                    if (have == L) {
+                        ggml_lix_store(dst_row + ic + j0, out);
+                    } else {
+                        float tail[GGML_LIGHTNING_INDEXER_LANES_MAX];
+                        ggml_lix_store(tail, out);
+                        for (int j = 0; j < have; ++j) {
+                            dst_row[ic + j0 + j] = tail[j];
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+#endif
+
+// the scores of the tokens [t0, t1) against the keys [ik0, ik1) of stream s
+static void ggml_compute_forward_lightning_indexer_tile(
+        const ggml_compute_params * params,
+        ggml_tensor * dst,
+        const int s,
+        const int t0,
+        const int t1,
+        const int ik0,
+        const int ik1) {
+
+    const ggml_tensor * q = dst->src[0];
+    const ggml_tensor * k = dst->src[1];
+    const ggml_tensor * w = dst->src[2]; // weights
+    const ggml_tensor * m = dst->src[3]; // mask
+
+    GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
+    GGML_TENSOR_LOCALS(size_t,  nbk,  k, nb)
+    GGML_TENSOR_LOCALS(size_t,  nbw,  w, nb)
+    GGML_TENSOR_LOCALS(int64_t, nem,  m, ne)
+    GGML_TENSOR_LOCALS(size_t,  nbm,  m, nb)
+    GGML_TENSOR_LOCALS(size_t,  nb, dst, nb)
+
+    GGML_UNUSED(nbq0);
+    GGML_UNUSED(nbk0);
+    GGML_UNUSED(nbk1);
+    GGML_UNUSED(nbw0);
+    GGML_UNUSED(nbw2);
+    GGML_UNUSED(nem0);
+    GGML_UNUSED(nem1);
+    GGML_UNUSED(nem2);
+    GGML_UNUSED(nbm0);
+    GGML_UNUSED(nbm2);
+    GGML_UNUSED(nb0);
+    GGML_UNUSED(nb2);
+
+    const int n_embd = q->ne[0];
+    const int n_head = q->ne[1];
+    const int ith    = params->ith;
+
+    // A cell that the mask hides (-inf) gets -inf without its dot products, and a head of weight 0 is left out (a
+    // model pads its heads with such heads up to a count that the backends have kernels for). With finite dot
+    // products and weights both give the bits of the full sum: the score starts at +0, adding a zero of either sign
+    // leaves it as it is, and a finite score plus -inf is -inf. (An infinite dot product, or a weight that is not
+    // finite at a hidden cell, gives NaN in the full sum and does not here.)
+    // The sum over the heads is one multiply-add a head in the order of the heads, by the rule stated in front of
+    // SSM_CONV.
+#if GGML_LIGHTNING_INDEXER_LANES > 1
+    if (n_embd <= GGML_LIGHTNING_INDEXER_LANES_N) {
+        ggml_compute_forward_lightning_indexer_tile_lanes(params, dst, s, t0, t1, ik0, ik1);
+        return;
+    }
+#endif
+
+    ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
+
+    // One dot product a head and key. The keys are taken in chunks, every token of the tile through a chunk: a key
+    // is converted to float once a chunk and not once a token (F16 and BF16 keys with the backend's own conversion),
+    // and only if a token sees it. F32 keys are read in place, one chunk for all of them. The chunk is this thread's
+    // work memory.
+    const bool k_is_f32 = k->type == GGML_TYPE_F32;
+    const int  n_chunk  = k_is_f32 ? MAX(1, ik1 - ik0) : GGML_LIGHTNING_INDEXER_KEYS(n_embd);
+    float    * k_chunk  = (float *) GGML_LIGHTNING_INDEXER_WORK_AT(params->wdata, ith, n_embd, n_head);
+
+    for (int ic = ik0; ic < ik1; ic += n_chunk) {
+        const int nk = MIN(n_chunk, ik1 - ic);
+        bool k_done[GGML_LIGHTNING_INDEXER_KEYS_MAX];
+        for (int j = 0; j < GGML_LIGHTNING_INDEXER_KEYS_MAX; ++j) {
+            k_done[j] = false;
+        }
+        for (int t = t0; t < t1; ++t) {
+            const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
+            const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
+            float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
+            const char        *   q_tok =                      (char *)   q->data + t*nbq2 +        s*nbq3;
+            for (int j = 0; j < nk; ++j) {
+                const int ik = ic + j;
+                const float mask = GGML_CPU_FP16_TO_FP32(m_row[ik]);
+                if (mask == -INFINITY) {
+                    dst_row[ik] = mask;
+                    continue;
+                }
+                const char  * k_row = (const char *) k->data + ik*nbk2 + s*nbk3;
+                const float * k_f32 = (const float *) k_row;
+                if (!k_is_f32) {
+                    float * k_cnv = k_chunk + (size_t) j*n_embd;
+                    if (!k_done[j]) {
+                        switch (k->type) {
+                            case GGML_TYPE_F16:  ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) k_row, k_cnv, n_embd); break;
+                            case GGML_TYPE_BF16: ggml_cpu_bf16_to_fp32((const ggml_bf16_t *) k_row, k_cnv, n_embd); break;
+                            default:             k_to_float(k_row, k_cnv, n_embd);                                   break;
+                        }
+                        k_done[j] = true;
+                    }
+                    k_f32 = k_cnv;
+                }
+                float score = 0.0f;
+                for (int h = 0; h < n_head; ++h) {
+                    if (w_row[h] == 0.0f) {
+                        continue;
+                    }
+                    // dot product of q and k for head h
+                    float qk = 0.0f;
+                    const float * q_row = (const float *) (q_tok + h*nbq1);
+                    ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, k_f32, 0, 1);
+                    // ReLU and weights (prescaled)
+                    score = ggml_madd_f32(MAX(qk, 0.0f), w_row[h], score);
+                }
+                // apply mask
+                dst_row[ik] = score + mask;
+            }
+        }
+    }
+}
+
 void ggml_compute_forward_lightning_indexer(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -12864,22 +15757,11 @@ void ggml_compute_forward_lightning_indexer(
     GGML_ASSERT(   w->type == GGML_TYPE_F32);
     GGML_ASSERT(   m->type == GGML_TYPE_F16);
 
-    GGML_TENSOR_LOCALS(int64_t, neq,  q, ne)
-    GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
-    GGML_TENSOR_LOCALS(int64_t, nek,  k, ne)
-    GGML_TENSOR_LOCALS(size_t,  nbk,  k, nb)
-    GGML_TENSOR_LOCALS(int64_t, new,  w, ne)
-    GGML_TENSOR_LOCALS(size_t,  nbw,  w, nb)
-    GGML_TENSOR_LOCALS(int64_t, nem,  m, ne)
-    GGML_TENSOR_LOCALS(size_t,  nbm,  m, nb)
-    GGML_TENSOR_LOCALS(int64_t, ne, dst, ne)
-    GGML_TENSOR_LOCALS(size_t,  nb, dst, nb)
-
-    GGML_ASSERT( nb0 == ggml_type_size(dst->type));
-    GGML_ASSERT(nbq0 == ggml_type_size(  q->type));
-    GGML_ASSERT(nbk0 == ggml_type_size(  k->type));
-    GGML_ASSERT(nbw0 == ggml_type_size(  w->type));
-    GGML_ASSERT(nbm0 == ggml_type_size(  m->type));
+    GGML_ASSERT(dst->nb[0] == ggml_type_size(dst->type));
+    GGML_ASSERT(  q->nb[0] == ggml_type_size(  q->type));
+    GGML_ASSERT(  k->nb[0] == ggml_type_size(  k->type));
+    GGML_ASSERT(  w->nb[0] == ggml_type_size(  w->type));
+    GGML_ASSERT(  m->nb[0] == ggml_type_size(  m->type));
 
     const int n_embd    = q->ne[0];
     const int n_head    = q->ne[1];
@@ -12887,47 +15769,58 @@ void ggml_compute_forward_lightning_indexer(
     const int n_stream  = q->ne[3];
     const int n_kv      = k->ne[2];
 
-    ggml_to_float_t const k_to_float = ggml_get_type_traits(k->type)->to_float;
-    GGML_ASSERT((k->type == GGML_TYPE_F32 || k_to_float) && "lightning indexer: unsupported K-type");
+    GGML_ASSERT((k->type == GGML_TYPE_F32 || ggml_get_type_traits(k->type)->to_float) && "lightning indexer: unsupported K-type");
 
-    const int nr  = n_kv;
     const int ith = params->ith;
     const int nth = params->nth;
 
-    // (temporary) buffer for K converted to float
-    float * k_row_f32 = (float *) params->wdata + ith*(1*n_embd + CACHE_LINE_SIZE_F32);
+    // One token (or a machine with NUMA nodes, as for the other ops that share out chunks): each thread takes its
+    // share of the keys.
+    if (n_tokens == 1 || ggml_is_numa()) {
+        // rows per thread
+        const int dr = (n_kv + nth - 1)/nth;
 
-    // rows per thread
-    const int dr = (nr + nth - 1)/nth;
+        // row range for this thread
+        const int ir0 = dr*ith;
+        const int ir1 = MIN(ir0 + dr, n_kv);
 
-    // row range for this thread
-    const int ir0 = dr*ith;
-    const int ir1 = MIN(ir0 + dr, nr);
-
-    for (int s = 0; s < n_stream; ++s) {
-        for (int t = 0; t < n_tokens; ++t) {
-            const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
-            const ggml_fp16_t *   m_row = (ggml_fp16_t *) ((char *)   m->data + t*nbm1 + (s%nem3)*nbm3);
-            float             * dst_row =       (float *) ((char *) dst->data + t*nb1  +        s*nb3 );
-            for (int ik = ir0; ik < ir1; ++ik) {
-                char * k_row = (char *) k->data + ik*nbk2 + s*nbk3;
-                if (k_to_float) {
-                    k_to_float(k_row, k_row_f32, n_embd);
-                } else {
-                    k_row_f32 = (float *) k_row;
-                }
-                float score = 0.0f;
-                for (int h = 0; h < n_head; ++h) {
-                    // dot product of q and k for head h
-                    float qk = 0.0f;
-                    const float * q_row = (float *) ((char *) q->data + h*nbq1 + t*nbq2 + s*nbq3);
-                    ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, k_row_f32, 0, 1);
-                    // ReLU and weights (prescaled)
-                    score += MAX(qk, 0.0f) * w_row[h];
-                }
-                // apply mask
-                dst_row[ik] = score + GGML_CPU_FP16_TO_FP32(m_row[ik]);
-            }
+        for (int s = 0; s < n_stream; ++s) {
+            ggml_compute_forward_lightning_indexer_tile(params, dst, s, 0, n_tokens, ir0, ir1);
         }
+        return;
+    }
+
+    // Several tokens: tiles of tokens and keys, and a thread takes the next tile when it has finished one. The mask
+    // of a prompt hides a different number of cells from every key (all tokens see the first keys, few see the
+    // last), so equal shares of the keys are unequal shares of the work.
+    // A tile has the tokens whose queries fill 512 KB, and a chunk of keys or fewer, in whole pairs of groups: about
+    // 16 tiles a thread.
+    const int n_tt = MAX(1, MIN(n_tokens, 131072/MAX(1, n_embd*n_head)));
+    const int n_tb = (n_tokens + n_tt - 1)/n_tt;
+    const int n_kc_want = MAX(1, (16*nth + n_tb*n_stream - 1)/MAX(1, n_tb*n_stream));
+    const int n_kt = GGML_PAD(MAX(1, MIN(GGML_LIGHTNING_INDEXER_KEYS(n_embd), (n_kv + n_kc_want - 1)/n_kc_want)),
+            2*GGML_LIGHTNING_INDEXER_LANES);
+    const int n_kc = (n_kv + n_kt - 1)/n_kt;
+    const int n_tiles = n_stream*n_tb*n_kc;
+
+    if (ith == 0) {
+        // the first tiles are the threads' own, by their numbers
+        ggml_threadpool_chunk_set(params->threadpool, nth);
+    }
+
+    ggml_barrier(params->threadpool);
+
+    int tile = ith;
+
+    while (tile < n_tiles) {
+        const int kc = tile%n_kc;
+        const int tb = (tile/n_kc)%n_tb;
+        const int s  = tile/(n_kc*n_tb);
+
+        ggml_compute_forward_lightning_indexer_tile(params, dst, s,
+                tb*n_tt, MIN((tb + 1)*n_tt, n_tokens),
+                kc*n_kt, MIN((kc + 1)*n_kt, n_kv));
+
+        tile = ggml_threadpool_chunk_add(params->threadpool, 1);
     }
 }
