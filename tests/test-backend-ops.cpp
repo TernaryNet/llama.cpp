@@ -17179,7 +17179,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // T3_2 MUL_MAT_ID past MMVQ's batch limit (on Blackwell MMVQ takes up to ggml_cuda_mmvq_mmid_max_tokens tokens in
     // groups of the limit; GGML_CUDA_MMID_MMVQ_TOKENS moves it): the MoE kernel (3 or more blocks a row) and the rows
     // layout (1-2 blocks), uneven groups, an odd row count, skipped slots, a scale per row and expert
-    for (int64_t k : { 5120, 3584, 1536, 1024, 512 }) {
+    for (int64_t k : { 6144, 5120, 3584, 2048, 1536, 1024, 512 }) {
         for (int64_t n : { 9, 16, 17, 24, 33, 64 }) {
             test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_T3_2, GGML_TYPE_F32, 64, 16, false, 96, n, k, 0, false, false, 2));
         }
@@ -17198,6 +17198,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // 256 stacks, top-8, gate / up 2048 x 6144, down 6144 x 2048, from 1 to 128 tokens
+    for (ggml_type t : {GGML_TYPE_T3_2, GGML_TYPE_U9_2}) {
+        for (auto [m, k] : std::vector<std::pair<int64_t, int64_t>>{{2048, 6144}, {6144, 2048}}) {
+            for (int64_t n : {1, 4, 8, 9, 16, 20, 32, 64, 128}) {
+                test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 256, 8, false, m, n, k));
+            }
+        }
+    }
 
     // MUL_MAT_ID at the Inkling-2-Mini expert shapes (128 experts, top-8; gate/up 2304 -> 1152, down 1152 -> 2304) and the
     // 200058-row head, for the row-tail fix; pattern 0 skips about 2/3 of the slots

@@ -359,14 +359,17 @@ int get_mmvq_mmid_max_batch(ggml_type type, int cc) {
     return MMVQ_MAX_BATCH_SIZE;
 }
 
-// fork: T3_2 at 896 experts, top-16, and 9-64 tokens. Most experts see one token there, so MMQ's tiles run mostly
-// empty; MMVQ's MoE kernel reads the rows of each (token, expert) pair on its own, so groups of its batch limit cost no
-// more weight reads than one launch, and the q8_1 form of the tokens is made once. Timed on the RTX PRO 6000: rows of
-// 6-7 T3_2 blocks (3072 x 3584, 3584 x 3072, 896 x top-16) 1.80x at 9 tokens, 1.60-1.64x at 16, 1.06-1.11x at 64
-// against MMQ; rows of 10 blocks (DeepSeek V4.1 Flash's 2304 x 5120, 384 x top-6) 2.54x at 9 tokens, 2.13x at 16,
-// 1.54x at 64; rows of 1 or 4 blocks (512 x 2048, 2048 x 512, 256 x top-8) gained to 24 tokens but lost at 32-64
-// (0.64-0.95x), so they keep the batch limit, and so do the row lengths not timed. GGML_CUDA_MMID_MMVQ_TOKENS sets the
-// T3_2 limit for every row length (0: the batch limit, as for the other types).
+// fork: T3_2 at 9-64 tokens. Most experts see one or two tokens there, so MMQ's tiles run mostly empty; MMVQ's MoE kernel
+// reads the rows of each (token, expert) pair on its own, so groups of its batch limit cost no more weight reads than one
+// launch, and the q8_1 form of the tokens is made once. Timed on the RTX PRO 6000 with uniform random routing, against MMQ:
+//   rows of 6-7 blocks (3072 x 3584, 3584 x 3072, 896 x top-16)    1.80x at 9 tokens, 1.60-1.64x at 16, 1.06-1.11x at 64
+//   rows of 10 blocks (DeepSeek V4.1 Flash's 2304 x 5120, 384 x 6) 2.54x at 9 tokens, 2.13x at 16, 1.54x at 64
+//   rows of 12 blocks (2048 x 6144, 256 x top-8)                  2.19x at 9 tokens, 2.10x at 16, 1.65x at 32, 1.11x at 64
+//   rows of 4 blocks (6144 x 2048, 256 x top-8)                   1.72x at 9 tokens, 1.43x at 16, 1.11x at 32, 0.75x at 64
+//                    (512 x 2048, 256 x 8)                         1.77x at 32, 0.67x at 64
+// Rows of 1 block lost at 32 (0.95x), so they keep the batch limit, and so do the row lengths not timed. U9_2, at the
+// shapes of 256 x top-8, gained 1.18x at 16 tokens and lost at 32, and keeps it too. GGML_CUDA_MMID_MMVQ_TOKENS sets the T3_2 limit for
+// every row length (0: the batch limit, as for the other types).
 int ggml_cuda_mmvq_mmid_max_tokens(ggml_type type, int cc, int64_t ne00) {
     const int batch = get_mmvq_mmid_max_batch(type, cc);
     if (type != GGML_TYPE_T3_2 || cc != GGML_CUDA_CC_BLACKWELL) {
@@ -376,9 +379,21 @@ int ggml_cuda_mmvq_mmid_max_tokens(ggml_type type, int cc, int64_t ne00) {
         const char * e = getenv("GGML_CUDA_MMID_MMVQ_TOKENS");
         return e ? atoi(e) : -1;
     }();
-    const bool timed  = ne00 == 6*QK_T3_2 || ne00 == 7*QK_T3_2 || ne00 == 10*QK_T3_2;
-    const int  tokens = forced >= 0 ? forced : timed ? MMVQ_MMID_MAX_TOKENS : batch;
-    return std::max(batch, std::min(tokens, MMVQ_MMID_MAX_TOKENS));
+    int tokens = batch;
+    switch (ne00/QK_T3_2) {
+        case 4:
+            tokens = 24;
+            break;
+        case 6:
+        case 7:
+        case 10:
+        case 12:
+            tokens = MMVQ_MMID_MAX_TOKENS;
+            break;
+        default:
+            break;
+    }
+    return std::max(batch, std::min(forced >= 0 ? forced : tokens, MMVQ_MMID_MAX_TOKENS));
 }
 
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
