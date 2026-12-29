@@ -175,8 +175,9 @@ static void conv_channels(const conv_args & a, const int64_t c0, const int64_t n
 // the channels c0 .. c1 of thread ith of nth
 static void conv_share(const int64_t n_ch, const int ith, const int nth, int64_t & c0, int64_t & c1) {
     const int64_t n_unit = (n_ch + UNIT - 1)/UNIT;
-    c0 = std::min(n_ch, n_unit*ith/nth*UNIT);
-    c1 = std::min(n_ch, n_unit*(ith + 1)/nth*UNIT);
+    // (rounded up: a single unit is the first thread's, as ggml_cpu_first_thread_alone says of a CONCAT of one row)
+    c0 = std::min(n_ch, (n_unit*ith       + nth - 1)/nth*UNIT);
+    c1 = std::min(n_ch, (n_unit*(ith + 1) + nth - 1)/nth*UNIT);
 }
 
 //
