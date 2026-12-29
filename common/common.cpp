@@ -26,6 +26,9 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -1248,7 +1251,7 @@ struct common_init_result::impl {
 
     common_threadpools threadpools;
 
-    llama_model_ptr   model;
+    std::shared_ptr<llama_model> model; // contexts of one process may share it (LLAMA_SHARE_MODEL)
     llama_context_ptr context;
 
     std::vector<llama_adapter_lora_ptr> lora;
@@ -1860,21 +1863,37 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
 }
 
+// fork: with LLAMA_SHARE_MODEL set, a model that this process has loaded is not loaded again: its contexts share the weights
+static std::mutex common_share_mutex;
+static std::map<std::string, std::weak_ptr<llama_model>> common_share_models;
+
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
     common_moe_cache_fit(params);
 
+    static const bool share = getenv("LLAMA_SHARE_MODEL") != nullptr;
+    std::unique_lock<std::mutex> share_lock(common_share_mutex, std::defer_lock);
+    if (share) {
+        // the contexts are made one after another, too
+        share_lock.lock();
+        pimpl->model = common_share_models[params.model.path].lock();
+    }
+
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
-    common_fit_apply(params, mparams, cparams);
+    if (!pimpl->model) {
+        common_fit_apply(params, mparams, cparams);
+        pimpl->model.reset(common_model_load(params.model.get_paths(), mparams), [](llama_model * m) { if (m) { llama_model_free(m); } });
+        if (share) {
+            common_share_models[params.model.path] = pimpl->model;
+        }
+    }
 
-    llama_model * model = common_model_load(params.model.get_paths(), mparams);
+    llama_model * model = pimpl->model.get();
     if (model == NULL) {
         return;
     }
-
-    pimpl->model.reset(model);
 
     if (model_only) {
         return;
