@@ -98,6 +98,8 @@ class MuseGlimmerVisionModel(MmprojModel):
         self.gguf_writer.add_clip_vision_projector_type(gguf.VisionProjectorType.MUSE_GLIMMER)
         self.gguf_writer.add_vision_attention_layernorm_eps(float(c["layer_norm_eps"]))
         self.gguf_writer.add_vision_spatial_merge_size(int(c["merge_size"]))
+        # 1.5+ samples the position grid with indexing="ij"; 1.0 (no flag) swapped height and width
+        self.gguf_writer.add_bool("clip.vision.muse_glimmer.ij_pos_encoding", bool(c.get("use_ij_pos_encoding", False)))
 
     @classmethod
     def filter_tensors(cls, item):

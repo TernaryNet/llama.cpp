@@ -5336,6 +5336,56 @@ void mtmd_debug_preprocess_image(mtmd_context * ctx, const std::vector<uint8_t> 
     }
 }
 
+bool mtmd_debug_image_embd(mtmd_context * ctx, const std::vector<uint8_t> & rgb_values, int nx, int ny,
+                           std::vector<mtmd_debug_image_entry> & entries,
+                           std::vector<float> & embd, int & n_tokens, int & n_embd) {
+    std::lock_guard<std::mutex> lock(ctx->compute_mutex);
+    if (!ctx->ctx_v || !ctx->image_preproc) {
+        LOG_ERR("%s: model does not support vision input\n", __func__);
+        return false;
+    }
+    if (nx <= 0 || ny <= 0 || rgb_values.size() != (size_t) nx * (size_t) ny * 3) {
+        LOG_ERR("%s: invalid image: nx = %d, ny = %d, %zu bytes\n", __func__, nx, ny, rgb_values.size());
+        return false;
+    }
+    mtmd_image_u8 img_u8;
+    img_u8.set_size({nx, ny}, false);
+    img_u8.cpy_buf(rgb_values);
+    mtmd_image_preproc_out preproc_out = ctx->image_preproc->preprocess(img_u8);
+    // the single-image path of mtmd_tokenize: a tiled image is a sequence of chunks, which this does not mimic
+    if ((preproc_out.grid_x > 0 && preproc_out.grid_y > 0) || preproc_out.has_overview() || preproc_out.entries.empty()) {
+        LOG_ERR("%s: the preprocessor tiled the image or made no entry\n", __func__);
+        return false;
+    }
+
+    mtmd_subcontext * sctx = ctx->ctx_v.get();
+    mtmd_image_f32_batch batch_f32;
+    batch_f32.is_audio = false;
+    size_t n_out = 0;
+    entries.clear();
+    for (auto & entry : preproc_out.entries) {
+        mtmd_debug_image_entry e;
+        e.nx     = entry.nx();
+        e.ny     = entry.ny();
+        e.pixels = entry.get_ro_buf();
+        entries.push_back(std::move(e));
+        // as mtmd_tokenizer::add_media counts the image's tokens
+        if (n_out == 0 || sctx->model.n_temporal_merge() != 2) {
+            n_out += sctx->model.n_output_tokens(&entry);
+        }
+        batch_f32.entries.push_back(std::move(entry));
+    }
+
+    n_embd   = (int) ctx->n_embd_out();
+    n_tokens = (int) n_out;
+    embd.assign((size_t) n_embd * n_out, 0.0f);
+    if (!sctx->encode_batch(ctx->n_threads, &batch_f32, embd)) {
+        LOG_ERR("%s: failed to encode image\n", __func__);
+        return false;
+    }
+    return true;
+}
+
 void mtmd_debug_preprocess_audio(mtmd_context * ctx, const std::vector<float> & samples) {
     std::lock_guard<std::mutex> lock(ctx->compute_mutex);
     if (!ctx->ctx_a || !ctx->audio_preproc) {

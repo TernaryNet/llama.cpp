@@ -216,4 +216,10 @@ if (LLAMA_BUILD_TOOLS)
     set_target_properties(llama-mtmd-debug PROPERTIES OUTPUT_NAME llama-mtmd-debug)
     target_link_libraries(llama-mtmd-debug PRIVATE llama-common mtmd Threads::Threads)
     target_compile_features(llama-mtmd-debug PRIVATE cxx_std_17)
+
+    # mtmd-embd tool: one image's preprocessed pixels and embeddings, for a comparison with another implementation
+    add_executable(llama-mtmd-embd debug/mtmd-embd.cpp)
+    set_target_properties(llama-mtmd-embd PROPERTIES OUTPUT_NAME llama-mtmd-embd)
+    target_link_libraries(llama-mtmd-embd PRIVATE mtmd Threads::Threads)
+    target_compile_features(llama-mtmd-embd PRIVATE cxx_std_17)
 endif()
