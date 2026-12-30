@@ -2427,6 +2427,12 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
             // creation llama_verify_hadamard_graph refuses a graph that reads a listed weight or the table without its
             // transform; it does not see the signs, which test-llama-archs --hadamard checks by the logits
             case LLM_ARCH_MUSE_GLIMMER:
+            // glm-loop and glm-dsa (one graph, models/glm-dsa.cpp): the attention projections (q_a, q_b, kv_a_mqa and
+            // output, on both visits of a loop layer and in the draft layer's graph), the dense FFN, the shared expert
+            // and the routed stacks go through build_lora_mm / build_lora_mm_id (audited); attn_k_b / attn_v_b, the
+            // indexer, the router and the loop gates are not listed kinds
+            case LLM_ARCH_GLM_LOOP:
+            case LLM_ARCH_GLM_DSA:
                 break;
             default:
                 throw std::runtime_error(format(
@@ -2457,6 +2463,9 @@ void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
                 // the projections into and out of a latent MoE's latent: every graph that has them reads them through
                 // build_lora_mm (mistral-large5.cpp, kimi-k31.cpp, hy-v4-flash.cpp)
                 "ffn_routed_down", "ffn_routed_up",
+                // glm-loop / glm-dsa: the joint down projection of the compressed kv and the rope key (q_a, q_b and
+                // attn_output are listed above)
+                "attn_kv_a_mqa",
             };
             if (name == "output.weight") {
                 return true; // the output head is built through build_lora_mm in every arch

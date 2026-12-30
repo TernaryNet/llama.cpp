@@ -57,6 +57,7 @@ struct tensor_data_params {
     size_t seed;
     float  stdev;
     bool   pos_invariant; // remove the dependency on the absolute position where weights allow it
+    std::vector<ggml_tensor *> * tensors = nullptr; // if set, collects the model's tensors, each once
 };
 
 // fills the values of one tensor, the name carries whatever the property needs
@@ -158,6 +159,9 @@ static const struct { const char * match; tensor_filler fill; } TENSOR_FILLERS[]
 
 static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
     const tensor_data_params & params = *(const tensor_data_params *) userdata;
+    if (params.tensors) {
+        params.tensors->push_back(tensor);
+    }
 
     tensor_filler fill = fill_normal;
     for (const auto & filler : TENSOR_FILLERS) {
@@ -2613,9 +2617,11 @@ static std::vector<float> get_file_logits(const std::string & path, const size_t
 }
 
 // the model file src with a draft layer added: blk.<n> a copy of the last layer, block_count n + 1 and
-// nextn_predict_layers 1. An arch that loads a draft layer without its head (nextn_flags) skips that layer. Returns
+// nextn_predict_layers 1. An arch that loads a draft layer without its head (nextn_flags) skips that layer: with_head
+// adds the head's tensors (random projection, norms of ones), so that a draft context can read the layer. Returns
 // false if src already has a draft layer.
-static bool write_draft_layer_gguf(const std::string & src, const std::string & dst, const llm_arch arch) {
+static bool write_draft_layer_gguf(const std::string & src, const std::string & dst, const llm_arch arch, const bool with_head = false,
+        const size_t seed = 0) {
     ggml_context * ctx_src_raw = nullptr;
     gguf_context_ptr gguf_src(gguf_init_from_file(src.c_str(), { /*no_alloc =*/ false, /*ctx =*/ &ctx_src_raw }));
     if (!gguf_src) {
@@ -2641,6 +2647,10 @@ static bool write_draft_layer_gguf(const std::string & src, const std::string & 
         const ggml_tensor * t = ggml_get_tensor(ctx_src.get(), gguf_get_tensor_name(gguf_src.get(), i));
         mem += ggml_nbytes(t) + ggml_tensor_overhead() + GGML_MEM_ALIGN;
     }
+    const int64_t n_embd = ggml_get_tensor(ctx_src.get(), "output_norm.weight")->ne[0];
+    if (with_head) {
+        mem += (2*n_embd*n_embd + 2*n_embd)*sizeof(float) + 3*(ggml_tensor_overhead() + GGML_MEM_ALIGN);
+    }
     ggml_context_ptr ctx_dst(ggml_init({ mem, nullptr, /*no_alloc =*/ false }));
     gguf_context_ptr gguf_dst(gguf_init_empty());
     gguf_set_kv(gguf_dst.get(), gguf_src.get());
@@ -2656,6 +2666,22 @@ static bool write_draft_layer_gguf(const std::string & src, const std::string & 
             ggml_set_name(c, (next + (name + last.size())).c_str());
             memcpy(c->data, t->data, ggml_nbytes(t));
             copies.push_back(c);
+        }
+    }
+    if (with_head) {
+        ggml_tensor * eh_proj = ggml_new_tensor_2d(ctx_dst.get(), GGML_TYPE_F32, 2*n_embd, n_embd);
+        std::mt19937 gen(seed);
+        std::normal_distribution<float> dist(0.0f, 0.1f);
+        for (int64_t i = 0; i < ggml_nelements(eh_proj); i++) {
+            ((float *) eh_proj->data)[i] = dist(gen);
+        }
+        ggml_set_name(eh_proj, (next + "nextn.eh_proj.weight").c_str());
+        copies.push_back(eh_proj);
+        for (const char * name : { "nextn.enorm.weight", "nextn.hnorm.weight" }) {
+            ggml_tensor * norm = ggml_new_tensor_1d(ctx_dst.get(), GGML_TYPE_F32, n_embd);
+            std::fill_n((float *) norm->data, n_embd, 1.0f);
+            ggml_set_name(norm, (next + name).c_str());
+            copies.push_back(norm);
         }
     }
     for (ggml_tensor * c : copies) {
@@ -3269,9 +3295,88 @@ static int write_rotated_gguf(const std::string & src, const std::string & dst, 
     return n_done;
 }
 
+// a model file of a fixture whose architecture llama_model_save_to_file does not support (glm-loop): the fixture's own
+// keys and the tensors that the model creates from them, as a converter would write them
+static void write_fixture_gguf(gguf_context * keys, const std::string & path, const size_t seed, const float stdev) {
+    std::vector<ggml_tensor *> tensors;
+    tensor_data_params tensor_params = { seed, stdev, /*pos_invariant =*/ false, &tensors };
+    llama_model_params model_params = llama_model_default_params();
+    model_params.progress_callback = silent_model_load_progress;
+    model_params.n_gpu_layers = 0;
+    llama_model_ptr model(llama_model_init_from_user(keys, set_tensor_data, &tensor_params, model_params));
+    if (!model) {
+        throw std::runtime_error("failed to create llama model");
+    }
+    gguf_context_ptr out(gguf_init_empty());
+    gguf_set_kv(out.get(), keys);
+    for (const ggml_tensor * t : tensors) {
+        gguf_add_tensor(out.get(), t);
+    }
+    if (!gguf_write_to_file(out.get(), path.c_str(), /*only_meta =*/ false)) {
+        throw std::runtime_error("failed to write " + path);
+    }
+}
+
+static void write_plain_gguf(const llm_arch arch, const bool moe, const std::string & path, const size_t seed, const float stdev) {
+    gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe, 0, moe ? 8 : 0);
+    if (llama_arch_supports_save(arch)) {
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+        llama_model_save_to_file(model.get(), path.c_str());
+    } else {
+        write_fixture_gguf(gguf_ctx.get(), path, seed, stdev);
+    }
+}
+
+// the logits of a model file's draft layer on the CPU: a draft context reads the tokens and a random hidden state each
+static std::vector<float> get_draft_layer_logits(const std::string & path, const std::vector<llama_token> & tokens, const size_t seed) {
+    llama_model_params model_params = llama_model_default_params();
+    model_params.progress_callback = silent_model_load_progress;
+    model_params.n_gpu_layers = 0;
+    model_params.load_mtp = true;
+    llama_model_ptr model(llama_model_load_from_file(path.c_str(), model_params));
+    if (!model) {
+        throw std::runtime_error("failed to load llama model");
+    }
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx = 128;
+    ctx_params.n_ubatch = 64;
+    ctx_params.n_threads = 4;
+    ctx_params.n_threads_batch = 4;
+    ctx_params.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+    llama_context_ptr lctx(llama_init_from_model(model.get(), ctx_params));
+    if (!lctx) {
+        throw std::runtime_error("failed to create the draft context");
+    }
+
+    const int32_t n_tokens = std::min<int32_t>(tokens.size(), 16);
+    const size_t  n_embd   = llama_model_n_embd(model.get());
+    std::vector<float> state(n_tokens*n_embd);
+    std::mt19937 gen(seed);
+    std::normal_distribution<float> dist(0.0f, 1.0f);
+    for (float & x : state) {
+        x = dist(gen);
+    }
+    common_batch batch(lctx.get());
+    for (int32_t i = 0; i < n_tokens; i++) {
+        batch.add(tokens[i], i, 0, true);
+        batch.set_embd_state(i, { state.data() + i*n_embd, 1, n_embd });
+    }
+    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+        throw std::runtime_error("failed to decode with the draft context");
+    }
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+    std::vector<float> logits;
+    for (int32_t i = 0; i < n_tokens; i++) {
+        const float * l = llama_get_logits_ith(lctx.get(), i);
+        logits.insert(logits.end(), l, l + n_vocab);
+    }
+    return logits;
+}
+
 // the archs whose graph is verified to put every folded weight through build_lora_mm / build_lora_mm_id, with the kinds
 // this check folds (all on one file: experts split into tiers with per-stack scales where the arch has expert stacks);
-// then two files the loader must refuse (an arch off its list, a kind outside the foldable kinds)
+// then the draft layer of glm-dsa, which has a graph of its own, and files the loader must refuse (an arch off its list, a
+// kind outside the foldable kinds)
 static int test_hadamard(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
     struct user_data_t {
         struct {
@@ -3321,6 +3426,8 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
         llm_arch                 arch;
         bool                     moe;
         std::vector<std::string> kinds;
+        // how the expert stacks are written: split into tiers, or whole (both with a weight scale on every stack)
+        tier_layout              layout = TIER_LAYOUT_SEPARATE;
     };
     // qwen3moe has no shared expert
     std::vector<std::string> kinds_qwen3moe = { "attn_q", "attn_k", "attn_v", "attn_output" };
@@ -3339,12 +3446,23 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
     // rotated) included; the fixture has a global and a windowed layer, and the tokens run past the window
     const std::vector<std::string> kinds_muse_glimmer = {
         "attn_q", "attn_k", "attn_v", "attn_gate", "attn_output", "ffn_gate", "ffn_up", "ffn_down", "output", "token_embd" };
+    // glm-dsa and glm-loop (one graph; a looped layer reads its weights on two visits): the low-rank attention
+    // projections and the output, the dense lead layer's FFN, the shared expert and the routed stacks, kept whole: the
+    // fixture's router bias (a ramp) sends every token to the same two experts, so a split would leave stacks that no
+    // token reads, whose controls cannot bite (a tiered product is the same build_lora_mm_id, checked on qwen3moe and
+    // deepseek41), the head and the token table (stored rotated)
+    std::vector<std::string> kinds_glm = { "attn_q_a", "attn_q_b", "attn_kv_a_mqa", "attn_output", "ffn_gate", "ffn_up", "ffn_down",
+        "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps" };
+    kinds_glm.insert(kinds_glm.end(), kinds_shexp.begin(), kinds_shexp.end());
+    kinds_glm.insert(kinds_glm.end(), { "output", "token_embd" });
     const std::vector<arch_case> cases = {
         { LLM_ARCH_LLAMA,          false, kinds_dense          },
         { LLM_ARCH_QWEN3MOE,       true,  kinds_qwen3moe       },
         { LLM_ARCH_DEEPSEEK41,     true,  kinds_deepseek41     },
         { LLM_ARCH_MISTRAL_LARGE5, true,  kinds_mistral_large5 },
         { LLM_ARCH_MUSE_GLIMMER,   false, kinds_muse_glimmer   },
+        { LLM_ARCH_GLM_DSA,        true,  kinds_glm,            TIER_LAYOUT_NONE },
+        { LLM_ARCH_GLM_LOOP,       true,  kinds_glm,            TIER_LAYOUT_NONE },
     };
 
     size_t n_tests  = 0;
@@ -3361,11 +3479,7 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
         bool ok = true;
         std::string line;
         try {
-            {
-                gguf_context_ptr gguf_ctx = get_gguf_ctx(c.arch, c.moe, 0, c.moe ? 8 : 0);
-                llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
-                llama_model_save_to_file(model.get(), path_plain.c_str());
-            }
+            write_plain_gguf(c.arch, c.moe, path_plain, seed, stdev);
             // mistral-large5: the fixture keeps the delta rule's decay near 1 at every step (its A is -|N(0, stdev)|,
             // fill_ssm_a) and its decay and beta projections small, so that those two kinds, read without their
             // transform, move the logits by only about 1000x the folded run's rounding, which another CPU's F32 products
@@ -3383,13 +3497,13 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
                     }
                 }
             }
-            // the experts split into tiers with separate maps, every stack with its scale
+            // the experts split into tiers with separate maps (or kept whole), every stack with its scale
             const std::string * base = &path_plain;
             // a router with a bias (mistral-large5) selects by the fixture's ramp of a bias (fill_exp_probs_b): the last
             // two experts for every token. A stack that holds neither is never read, and its control cannot move the
             // logits; there the odd experts are the rich stack, so each stack holds one of the two
             const bool by_parity = c.arch == LLM_ARCH_MISTRAL_LARGE5;
-            if (c.moe && write_tiered_gguf(path_plain, path_base, TIER_LAYOUT_SEPARATE, TIER_FAULT_NONE, seed, true, by_parity) > 0) {
+            if (c.moe && write_tiered_gguf(path_plain, path_base, c.layout, TIER_FAULT_NONE, seed, true, by_parity) > 0) {
                 base = &path_base;
             }
             if (write_rotated_gguf(*base, path_ref, c.kinds, false, "", seed) == 0) {
@@ -3453,6 +3567,51 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
         LOG("%-12s %s %s\n", llama_arch_name(c.arch), ok ? "\033[1;32mOK\033[0m" : "\033[1;31mFAIL\033[0m", line.c_str());
     }
 
+    // the draft layer of glm-dsa (a copy of the last layer, with a head): its graph reads the model's token table and head.
+    // On the CPU only
+    if (devs.empty() && arch_matches(arch_filter, LLM_ARCH_GLM_DSA)) {
+        const std::string path_plain = get_tmp_gguf_path();
+        const std::string path_draft = get_tmp_gguf_path();
+        const std::string path_rot   = get_tmp_gguf_path();
+        // the layer is an expert layer: it has no dense FFN
+        const std::vector<std::string> kinds = { "attn_q_a", "attn_q_b", "attn_kv_a_mqa", "attn_output", "ffn_gate_exps", "ffn_up_exps",
+            "ffn_down_exps", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp", "output", "token_embd" };
+        bool ok = false;
+        std::string line = "draft layer: ";
+        try {
+            write_plain_gguf(LLM_ARCH_GLM_DSA, true, path_plain, seed, stdev);
+            if (!write_draft_layer_gguf(path_plain, path_draft, LLM_ARCH_GLM_DSA, /*with_head =*/ true, seed)) {
+                throw std::runtime_error("the fixture has a draft layer already");
+            }
+            const std::vector<float> logits_ref = get_draft_layer_logits(path_draft, tokens, seed);
+            write_rotated_gguf(path_draft, path_rot, kinds, true, "", seed);
+            const double d = nmse(logits_ref, get_draft_layer_logits(path_rot, tokens, seed));
+            ok = d <= nmse_max;
+            double d_ctrl_min = INFINITY;
+            for (const std::string & kind : kinds) {
+                write_rotated_gguf(path_draft, path_rot, kinds, true, kind, seed);
+                const double dk = nmse(logits_ref, get_draft_layer_logits(path_rot, tokens, seed));
+                d_ctrl_min = std::min(d_ctrl_min, dk);
+                if (!(dk > std::max(1e3*d, 1e-12))) {
+                    ok = false;
+                    line += kind + " unlisted does not change the logits; ";
+                }
+            }
+            char buf[128];
+            snprintf(buf, sizeof(buf), "nmse %.2e; %zu kinds unlisted in turn: nmse >= %.2e", d, kinds.size(), d_ctrl_min);
+            line += buf;
+        } catch (const std::runtime_error & err) {
+            ok = false;
+            line += std::string("error: ") + err.what();
+        }
+        for (const std::string * p : { &path_plain, &path_draft, &path_rot }) {
+            std::filesystem::remove(*p);
+        }
+        n_tests++;
+        n_failed += ok ? 0 : 1;
+        LOG("%-12s %s %s\n", llama_arch_name(LLM_ARCH_GLM_DSA), ok ? "\033[1;32mOK\033[0m" : "\033[1;31mFAIL\033[0m", line.c_str());
+    }
+
     // files the loader must refuse, each with its own message: a folded file of an arch that is not on the loader's
     // list, and a file of a listed arch that lists a kind outside the foldable kinds (a norm)
     struct refusal_case {
@@ -3469,6 +3628,12 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
             "is not on a verified Hadamard-aware matmul path" },
         { LLM_ARCH_MUSE_GLIMMER, false, { "attn_q", "attn_q_norm" },      "attn_q_norm listed",
             "is not on a verified Hadamard-aware matmul path" },
+        { LLM_ARCH_GLM_DSA,      true,  { "attn_kv_a_mqa", "attn_k_b" },  "attn_k_b listed",
+            "is not on a verified Hadamard-aware matmul path" },
+        { LLM_ARCH_GLM_DSA,      true,  { "attn_kv_a_mqa", "indexer.attn_k" }, "indexer.attn_k listed",
+            "is not on a verified Hadamard-aware matmul path" },
+        { LLM_ARCH_GLM_LOOP,     true,  { "attn_kv_a_mqa", "attn_v_b" },  "attn_v_b listed",
+            "is not on a verified Hadamard-aware matmul path" },
     };
     for (const refusal_case & c : refusals) {
         if (!arch_matches(arch_filter, c.arch)) {
@@ -3479,11 +3644,7 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
         bool ok = false;
         std::string line = std::string(c.what) + ": ";
         try {
-            {
-                gguf_context_ptr gguf_ctx = get_gguf_ctx(c.arch, c.moe, 0, c.moe ? 8 : 0);
-                llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
-                llama_model_save_to_file(model.get(), path_plain.c_str());
-            }
+            write_plain_gguf(c.arch, c.moe, path_plain, seed, stdev);
             // the last kind must name a weight of the fixture, else the file checks nothing
             int n_last = 0;
             write_rotated_gguf(path_plain, path_rot, c.kinds, true, c.kinds.back(), seed, &n_last);
