@@ -2647,7 +2647,8 @@ static bool write_draft_layer_gguf(const std::string & src, const std::string & 
         const ggml_tensor * t = ggml_get_tensor(ctx_src.get(), gguf_get_tensor_name(gguf_src.get(), i));
         mem += ggml_nbytes(t) + ggml_tensor_overhead() + GGML_MEM_ALIGN;
     }
-    const int64_t n_embd = ggml_get_tensor(ctx_src.get(), "output_norm.weight")->ne[0];
+    // only read with the head: not every architecture has this tensor
+    const int64_t n_embd = with_head ? ggml_get_tensor(ctx_src.get(), "output_norm.weight")->ne[0] : 0;
     if (with_head) {
         mem += (2*n_embd*n_embd + 2*n_embd)*sizeof(float) + 3*(ggml_tensor_overhead() + GGML_MEM_ALIGN);
     }
