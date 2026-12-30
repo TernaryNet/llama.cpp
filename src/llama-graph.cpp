@@ -3962,7 +3962,8 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
      const llama_ubatch & ubatch,
     const llama_hparams & hparams,
     const llama_cparams & cparams,
-    const llama_kv_cache_context * mctx_cur) {
+    const llama_kv_cache_context * mctx_cur,
+    bool lists = false) {
 
     auto inp = std::make_unique<llm_graph_input_attn_k>(hparams, cparams, mctx_cur);
 
@@ -3971,7 +3972,11 @@ static std::unique_ptr<llm_graph_input_attn_k> build_attn_inp_k_impl(
 
         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
 
-        inp->self_attn_mask.raw = build_attn_inp_kq_mask(ctx0, mctx_cur, ubatch, cparams);
+        if (lists) {
+            inp->self_attn_mask = build_attn_inp_attn_mask(ctx0, mctx_cur, ubatch, cparams);
+        } else {
+            inp->self_attn_mask.raw = build_attn_inp_kq_mask(ctx0, mctx_cur, ubatch, cparams);
+        }
     }
 
     return inp;
@@ -4491,24 +4496,21 @@ llm_graph_input_attn_k_dsa_iswa * llm_graph_context::build_attn_inp_k_dsa_iswa(b
 }
 
 llm_kv_sel llm_graph_context::build_kv_sel(
-        llm_graph_input_attn_k_dsa * inp,
+        ggml_tensor * kv_rows,
         ggml_tensor * score,
         ggml_tensor * top_k,
         ggml_tensor * extra,
             int64_t   n_bank,
                 int   il) const {
-    ggml_tensor * rows = inp->self_attn_mask_lid.rows;
-    GGML_ASSERT(rows);
-
-    const int64_t n_rows   = rows->ne[0];
-    const int64_t n_slices = rows->ne[1];
+    const int64_t n_rows   = kv_rows->ne[0];
+    const int64_t n_slices = kv_rows->ne[1];
     const int64_t n_tps    = n_tokens/n_slices;
 
     // one list a token: the sums of its attention are then the same whatever else is in the batch
     // (a list for four tokens of a prompt was not faster on CUDA)
     const int64_t n_group = 1;
 
-    ggml_tensor * blocks = ggml_reshape_4d(ctx0, rows, 1, n_rows, 1, n_slices);
+    ggml_tensor * blocks = ggml_reshape_4d(ctx0, kv_rows, 1, n_rows, 1, n_slices);
     if (extra) {
         extra = ggml_reshape_4d(ctx0, extra, extra->ne[0], n_tps, 1, n_slices);
     }
@@ -4918,11 +4920,11 @@ llm_graph_input_mem_hybrid * llm_graph_context::build_inp_mem_hybrid() const {
     return (llm_graph_input_mem_hybrid *) res->add_input(std::move(inp));
 }
 
-llm_graph_input_mem_hybrid_k * llm_graph_context::build_inp_mem_hybrid_k() const {
+llm_graph_input_mem_hybrid_k * llm_graph_context::build_inp_mem_hybrid_k(bool lists) const {
     const auto * mctx_cur = static_cast<const llama_memory_hybrid_context *>(mctx);
 
     auto inp_rs   = build_rs_inp_impl     (ctx0, ubatch, hparams, cparams, mctx_cur->get_recr());
-    auto inp_attn = build_attn_inp_k_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn());
+    auto inp_attn = build_attn_inp_k_impl(ctx0, ubatch, hparams, cparams, mctx_cur->get_attn(), lists);
 
     auto inp = std::make_unique<llm_graph_input_mem_hybrid_k>(cparams, std::move(inp_attn), std::move(inp_rs), mctx_cur);
 

@@ -469,7 +469,7 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
                     res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, indexer_score, il});
 
                     prev_score = indexer_score;
-                    prev_sel   = build_kv_sel(inp_attn_dsa, indexer_score, top_k, nullptr, inp_attn_dsa->mctx->get_mla()->get_size(), il);
+                    prev_sel   = build_kv_sel(kv_rows, indexer_score, top_k, nullptr, inp_attn_dsa->mctx->get_mla()->get_size(), il);
                     prev_sel_2 = {};
                 }
             } else {
@@ -485,7 +485,7 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
                 if (kv_rows) {
                     if (!prev_sel_2.rows) {
                         const int64_t n_bank = inp_attn_dsa->mctx->get_mla()->get_k_bank(ctx0, il)->ne[2];
-                        prev_sel_2 = build_kv_sel(inp_attn_dsa, prev_score, top_k, loop_attn->win_rows, n_bank, il);
+                        prev_sel_2 = build_kv_sel(kv_rows, prev_score, top_k, loop_attn->win_rows, n_bank, il);
                     }
                     loop_sel[visit - start] = prev_sel_2;
                 }

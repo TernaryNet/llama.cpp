@@ -1506,9 +1506,9 @@ struct llm_graph_context {
     llm_graph_input_attn_k_dsa_iswa * build_attn_inp_k_dsa_iswa(bool lists = false) const;
 
     // the rows of the K tensor of `n_bank` rows that the tokens attend to: the picks top_k [n_top, n_tps, 1, n_slices] of
-    // the lists of the slices with a score [n_rows, n_tps, 1, n_slices] above -inf, then the rows `extra` [n_extra, n_tokens]
+    // the lists of the slices kv_rows [n_rows, n_slices] with a score [n_rows, n_tps, 1, n_slices] above -inf, then the rows `extra` [n_extra, n_tokens]
     llm_kv_sel build_kv_sel(
-            llm_graph_input_attn_k_dsa * inp,
+            ggml_tensor * kv_rows,
             ggml_tensor * score,
             ggml_tensor * top_k,
             ggml_tensor * extra,
@@ -1663,7 +1663,8 @@ struct llm_graph_context {
     //
 
     llm_graph_input_mem_hybrid * build_inp_mem_hybrid() const;
-    llm_graph_input_mem_hybrid_k * build_inp_mem_hybrid_k() const;
+    // lists: see build_attn_inp_k_dsa
+    llm_graph_input_mem_hybrid_k * build_inp_mem_hybrid_k(bool lists = false) const;
 
     llm_graph_input_mem_hybrid_iswa * build_inp_mem_hybrid_iswa() const;
 
