@@ -1820,11 +1820,21 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--kv-unified-preempt"},
         {"--no-kv-unified-preempt"},
-        string_format("when the unified KV cache is full, pause the newest request and recompute it later instead of failing (default: %s, requires unified KV)", params.kv_unified_preempt ? "enabled" : "disabled"),
+        string_format("when the unified KV cache is full, pause the newest request and go on with it later instead of failing (default: %s, requires unified KV)", params.kv_unified_preempt ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.kv_unified_preempt = value;
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED_PREEMPT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--kv-unified-preempt-ram"}, "N",
+        string_format("host memory in MiB for the KV state of the paused requests, which then go on exactly where they were; the tokens of a request that does not fit are computed again (default: %d, -1 - no limit, 0 - always compute again)", params.kv_preempt_ram_mib),
+        [](common_params & params, int value) {
+            if (value < -1) {
+                throw std::invalid_argument("kv-unified-preempt-ram must be -1, 0 or a size in MiB");
+            }
+            params.kv_preempt_ram_mib = value;
+        }
+    ).set_env("LLAMA_ARG_KV_UNIFIED_PREEMPT_RAM").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--context-shift"},
         {"--no-context-shift"},

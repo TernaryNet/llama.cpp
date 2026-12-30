@@ -429,9 +429,10 @@ struct server_slot {
     // some cells of the sequence may belong to another slot too, they must not be shifted
     // set on both slots by copy_prefix_to(), stays until the sequence is removed
     bool shares_cells = false;
-    // KV preemption: tokens to recompute, the state to go back to and the number of releases seen when it was paused
-    // the checkpoints stay valid, the recompute makes the same tokens
+    // KV preemption: the tokens that were in the cache, the state to go back to and the number of releases seen when it was paused
+    // the checkpoints stay valid, a recompute makes the same tokens
     llama_tokens preempt_tokens;
+    server_prompt_data preempt_data; // the KV state of these tokens, empty: they are computed again
     decltype(server_prompt::checkpoints) preempt_checkpoints;
     slot_state   preempt_state = SLOT_STATE_IDLE;
     uint64_t     preempt_epoch = 0;
@@ -552,6 +553,7 @@ struct server_slot {
         json_schema = json();
 
         preempt_tokens.clear();
+        preempt_data = {};
         preempt_checkpoints.clear();
 
         task_prev = std::move(task);
@@ -4101,10 +4103,19 @@ private:
 
     void pre_decode() {
         start_waiting_slots();
-        // the recomputed tokens of a paused request are decoded by now, it goes on where it was
+
+        // a paused request whose KV state was kept gets it back when there is room
+        iterate(slots, [&](server_slot & slot) {
+            if (slot.state == SLOT_STATE_PREEMPTED && slot.preempt_data.size() > 0 &&
+                    slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release, (int32_t) llama_n_ctx(ctx_tgt))) {
+                preempt_restore(slot);
+            }
+        });
+
+        // the tokens of a paused request are in the cache by now, it goes on where it was
         iterate(slots, [&](server_slot & slot) {
             if (slot.state == SLOT_STATE_PREEMPTED && slot.prompt.n_tokens() == (int32_t) slot.preempt_tokens.size()) {
-                SLT_INF(slot, "recomputed %d tokens, resuming the request\n", slot.prompt.n_tokens());
+                SLT_INF(slot, "%d tokens are in the KV cache again, resuming the request\n", slot.prompt.n_tokens());
                 slot.state = slot.preempt_state;
                 slot.preempt_tokens.clear();
                 slot.prompt.checkpoints = std::move(slot.preempt_checkpoints);
@@ -4368,6 +4379,10 @@ private:
 
                 // paused because the KV cache was full: recompute the tokens it had, then go on where it was
                 if (slot.state == SLOT_STATE_PREEMPTED) {
+                    if (slot.preempt_data.size() > 0) {
+                        return; // its state was kept, see pre_decode()
+                    }
+
                     if (!slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release, (int32_t) llama_n_ctx(ctx_tgt))) {
                         return;
                     }
@@ -5031,6 +5046,83 @@ private:
         return true;
     }
 
+    // keep the KV state of a request that is about to be paused in host memory
+    void preempt_save(server_slot & slot) {
+        if (params_base.kv_preempt_ram_mib == 0) {
+            return;
+        }
+
+        const int64_t t_start = ggml_time_us();
+
+        const size_t size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+
+        if (params_base.kv_preempt_ram_mib > 0) {
+            size_t size = size_tgt + size_dft;
+            for (const auto & other : slots) {
+                size += other.preempt_data.size();
+            }
+            if (size > size_t(params_base.kv_preempt_ram_mib)*1024*1024) {
+                SLT_WRN(slot, "no room for the state in host memory (%.1f MiB with the other paused requests), its tokens will be computed again\n", size/1024.0/1024.0);
+                return;
+            }
+        }
+
+        auto & data = slot.preempt_data;
+
+        try {
+            data.main.resize(size_tgt);
+            data.drft.resize(size_dft);
+        } catch (const std::bad_alloc &) {
+            SLT_WRN(slot, "no host memory for the state (%.1f MiB), its tokens will be computed again\n", (size_tgt + size_dft)/1024.0/1024.0);
+            data = {};
+            return;
+        }
+
+        if ((          llama_state_seq_get_data_ext(ctx_tgt, data.main.data(), size_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != size_tgt) ||
+            (ctx_dft && llama_state_seq_get_data_ext(ctx_dft, data.drft.data(), size_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != size_dft)) {
+            SLT_ERR(slot, "%s", "failed to save the state, its tokens will be computed again\n");
+            data = {};
+            return;
+        }
+
+        SLT_INF(slot, "kept the state of the request, %.1f MiB in %.0f ms\n", data.size()/1024.0/1024.0, (ggml_time_us() - t_start)/1000.0);
+    }
+
+    // put the KV state of a paused request back, its tokens are computed again if that fails
+    void preempt_restore(server_slot & slot) {
+        const int64_t t_start = ggml_time_us();
+
+        const auto & data = slot.preempt_data;
+
+        // idle slots keep their cells until somebody needs them
+        const auto n_cached = [&]() {
+            int64_t n = 0;
+            for (const auto & other : slots) {
+                n += other.prompt.n_tokens() + (other.is_processing() ? 1 : 0);
+            }
+            return n;
+        };
+        while (n_cached() + (int64_t) slot.preempt_tokens.size() > (int64_t) llama_n_ctx(ctx_tgt) && try_clear_idle_slots()) {
+        }
+
+        const bool ok = llama_state_seq_set_data_ext(ctx_tgt, data.main.data(), data.main.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) == data.main.size() &&
+            (!ctx_dft || llama_state_seq_set_data_ext(ctx_dft, data.drft.data(), data.drft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) == data.drft.size());
+
+        if (ok) {
+            slot.prompt.tokens.clear();
+            slot.prompt.tokens.insert(slot.preempt_tokens);
+
+            SLT_INF(slot, "restored the state of the request, %.1f MiB in %.0f ms\n", data.size()/1024.0/1024.0, (ggml_time_us() - t_start)/1000.0);
+        } else {
+            SLT_WRN(slot, "%s", "failed to restore the state of the request, its tokens are computed again\n");
+
+            slot.prompt_clear();
+        }
+
+        slot.preempt_data = {};
+    }
+
     // the KV cache is full: pause the request that the scheduler picks so that the others can go on
     // the batch entries from `off` on are not decoded yet, the ones of the paused request are dropped
     // returns false when no request can be paused to make room
@@ -5086,10 +5178,14 @@ private:
             victim->preempt_tokens = victim->prompt.tokens.get_text_tokens();
             victim->preempt_checkpoints = std::move(victim->prompt.checkpoints);
             victim->preempt_state  = victim->state == SLOT_STATE_GENERATING ? SLOT_STATE_GENERATING : SLOT_STATE_PROCESSING_PROMPT;
+
+            preempt_save(*victim);
         }
 
         metrics.n_kv_preempted++;
-        metrics.n_kv_preempted_tokens += victim->prompt.n_tokens();
+        if (victim->preempt_data.size() == 0) {
+            metrics.n_kv_preempted_tokens += victim->prompt.n_tokens();
+        }
 
         // cells shared with another slot (see copy_prefix_to) stay with it, only the cells of this request are freed
         // prompt_clear() ends the sharing, the recompute fills cells of its own
@@ -5144,12 +5240,9 @@ private:
         });
 
         if (ret != 0) {
-            // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
-            // get a cell and no smaller batch can fit: make room by pausing a request.
-            // A smaller batch splits the drafts of a slot, which is not supported, so with speculative decoding
-            // a request is paused at the first failure
-            // TODO: should a request be paused before n_batch is halved down to 1?
-            if (ret == 1 && params_base.kv_unified_preempt && params_base.kv_unified && (n_batch == 1 || spec)) {
+            // no room for this batch: pause a request, the others would run into the same wall one step later. Halves of the
+            // batch are tried only when there is no request to pause (a step for each half, and drafts cannot be split)
+            if (ret == 1 && params_base.kv_unified_preempt && params_base.kv_unified) {
                 // idle slots keep their cells until the next task, free them before pausing a running request
                 if (try_clear_idle_slots() || preempt_slot(off)) {
                     return false; // retry, cells were freed
