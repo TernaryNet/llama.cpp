@@ -822,12 +822,18 @@ static int server_run_instance(common_params & params, server_role & role, commo
     };
 
     // set before the model loads: a stop request during loading makes start_loop() return at once
-    shutdown_handler = [&](int) {
+    const std::function<void(int)> on_shutdown = [&](int) {
         sse_stopping.store(true);
         mcp_mgr.shutdown();
         // this will unblock start_loop()
         ctx_server.terminate();
     };
+    {
+        // several servers of a process start at once (LLAMA_SERVER_CONTEXTS)
+        static std::mutex mutex;
+        std::lock_guard<std::mutex> lock(mutex);
+        shutdown_handler = on_shutdown;
+    }
 
     // start the HTTP server before downloading and loading the model to be able to serve /health and /models/sse requests
     if (!ctx_http.start()) {
@@ -937,7 +943,7 @@ static int server_run_instance(common_params & params, server_role & role, commo
     // optionally, notify router server that this instance is ready
     std::thread monitor_thread;
     if (managed) {
-        monitor_thread = role.setup(shutdown_handler);
+        monitor_thread = role.setup(on_shutdown);
         // the router tracks device memory from these reports
         if (!memory.is_null()) {
             info["memory"] = memory;
