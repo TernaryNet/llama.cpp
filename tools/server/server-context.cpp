@@ -5204,6 +5204,7 @@ private:
         state.prompt.tokens        = server_tokens(slot.preempt_tokens, slot.prompt.tokens.has_mtmd);
         state.prompt.checkpoints   = std::move(slot.preempt_checkpoints);
         state.prompt.lora          = slot.prompt.lora;
+        // of the new request if it waited with a cached prompt, they only tell which checkpoints are dropped first
         state.prompt.n_system      = slot.prompt.n_system;
         state.prompt.last_user_pos = slot.prompt.last_user_pos;
         state.data                 = std::move(slot.preempt_data);

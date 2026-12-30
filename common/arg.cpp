@@ -1838,7 +1838,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_KV_UNIFIED_PREEMPT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--kv-unified-preempt-ram"}, "N",
-        string_format("host memory in MiB for the KV state of the paused requests, which then go on exactly where they were (default: %d, 0 - none, compute their tokens again, -1 - no limit)\n"
+        string_format("host memory in MiB for the KV state of the paused requests, which then go on exactly where they were (default: %d, 0 - none, compute their tokens again, -1 - no limit), without their context checkpoints\n"
             "with it a request is paused as soon as a batch does not fit, idle slots are saved to the prompt cache before their cells are freed and a cached prompt waits for free cells", params.kv_preempt_ram_mib),
         [](common_params & params, int value) {
             if (value < -1) {
