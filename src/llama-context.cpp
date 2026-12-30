@@ -3465,8 +3465,18 @@ ggml_cgraph * llama_context::graph_reserve(
     auto * gf = model.build_graph(gparams);
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
-    if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
-        llama_verify_hadamard_graph(gf, model.hdmd.rot, model.hdmd.inv, moe_cache.get());
+    if (!hadamard_verified && gf) {
+        llama_hadamard_rotations rot = model.hdmd.rot;
+        llama_hadamard_rotations inv = model.hdmd.inv;
+        // a drafter can read the target's token table and head, which need the target's transforms
+        if (cparams.ctx_other) {
+            const auto & hdmd_other = llama_get_model(cparams.ctx_other)->hdmd;
+            rot.insert(hdmd_other.rot.begin(), hdmd_other.rot.end());
+            inv.insert(hdmd_other.inv.begin(), hdmd_other.inv.end());
+        }
+        if (!rot.empty() || !inv.empty()) {
+            llama_verify_hadamard_graph(gf, rot, inv, moe_cache.get());
+        }
         hadamard_verified = true;
     }
 

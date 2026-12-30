@@ -2710,24 +2710,46 @@ static bool write_draft_layer_gguf(const std::string & src, const std::string & 
         const ggml_tensor * t = ggml_get_tensor(ctx_src.get(), gguf_get_tensor_name(gguf_src.get(), i));
         mem += ggml_nbytes(t) + ggml_tensor_overhead() + GGML_MEM_ALIGN;
     }
-    // only read with the head: not every architecture has this tensor
-    const int64_t n_embd = with_head ? ggml_get_tensor(ctx_src.get(), "output_norm.weight")->ne[0] : 0;
+    const int64_t n_embd = ggml_get_tensor(ctx_src.get(), "token_embd.weight")->ne[0];
+    // with hyper-connections the draft layer reads the wide state and has a mixer of its own before the head
+    const ggml_tensor * hc_down = ggml_get_tensor(ctx_src.get(), "output_hc_down.weight");
+    const int64_t n_state = hc_down ? hc_down->ne[0] : n_embd;
     if (with_head) {
-        mem += (2*n_embd*n_embd + 2*n_embd)*sizeof(float) + 3*(ggml_tensor_overhead() + GGML_MEM_ALIGN);
+        mem += (2*n_embd*n_embd + n_embd + n_state)*sizeof(float) + 3*(ggml_tensor_overhead() + GGML_MEM_ALIGN);
     }
     ggml_context_ptr ctx_dst(ggml_init({ mem, nullptr, /*no_alloc =*/ false }));
     gguf_context_ptr gguf_dst(gguf_init_empty());
     gguf_set_kv(gguf_dst.get(), gguf_src.get());
     gguf_set_val_u32(gguf_dst.get(), (a + ".block_count").c_str(), n_layer + 1);
     gguf_set_val_u32(gguf_dst.get(), (a + ".nextn_predict_layers").c_str(), 1);
+    // the lists with one entry per layer: the added layer's entry is the last layer's
+    for (int64_t i = 0; with_head && i < gguf_get_n_kv(gguf_src.get()); i++) {
+        if (gguf_get_kv_type(gguf_src.get(), i) != GGUF_TYPE_ARRAY || gguf_get_arr_type(gguf_src.get(), i) == GGUF_TYPE_STRING ||
+                gguf_get_arr_n(gguf_src.get(), i) != n_layer) {
+            continue;
+        }
+        const char *    key  = gguf_get_key(gguf_src.get(), i);
+        const gguf_type type = gguf_get_arr_type(gguf_src.get(), i);
+        const size_t    size = type == GGUF_TYPE_BOOL ? 1 : 4;
+        if (strncmp(key, a.c_str(), a.size()) != 0 ||
+                (type != GGUF_TYPE_BOOL && type != GGUF_TYPE_UINT32 && type != GGUF_TYPE_INT32 && type != GGUF_TYPE_FLOAT32)) {
+            continue;
+        }
+        const uint8_t * data = (const uint8_t *) gguf_get_arr_data(gguf_src.get(), i);
+        std::vector<uint8_t> list(data, data + n_layer*size);
+        list.insert(list.end(), data + (n_layer - 1)*size, data + n_layer*size);
+        gguf_set_arr_data(gguf_dst.get(), key, type, list.data(), n_layer + 1);
+    }
     std::vector<ggml_tensor *> copies;
     for (int64_t i = 0; i < n_tensors; i++) {
         const char * name = gguf_get_tensor_name(gguf_src.get(), i);
         ggml_tensor * t = ggml_get_tensor(ctx_src.get(), name);
         gguf_add_tensor(gguf_dst.get(), t);
-        if (strncmp(name, last.c_str(), last.size()) == 0) {
+        const bool is_layer = strncmp(name, last.c_str(), last.size()) == 0;
+        const bool is_mixer = with_head && strncmp(name, "output_hc_", 10) == 0;
+        if (is_layer || is_mixer) {
             ggml_tensor * c = ggml_dup_tensor(ctx_dst.get(), t);
-            ggml_set_name(c, (next + (name + last.size())).c_str());
+            ggml_set_name(c, (next + (is_layer ? std::string(name + last.size()) : "nextn.hc_head_" + std::string(name + 10))).c_str());
             memcpy(c->data, t->data, ggml_nbytes(t));
             copies.push_back(c);
         }
@@ -2741,9 +2763,9 @@ static bool write_draft_layer_gguf(const std::string & src, const std::string & 
         }
         ggml_set_name(eh_proj, (next + "nextn.eh_proj.weight").c_str());
         copies.push_back(eh_proj);
-        for (const char * name : { "nextn.enorm.weight", "nextn.hnorm.weight" }) {
-            ggml_tensor * norm = ggml_new_tensor_1d(ctx_dst.get(), GGML_TYPE_F32, n_embd);
-            std::fill_n((float *) norm->data, n_embd, 1.0f);
+        for (const auto & [name, n] : { std::pair("nextn.enorm.weight", n_embd), std::pair("nextn.hnorm.weight", n_state) }) {
+            ggml_tensor * norm = ggml_new_tensor_1d(ctx_dst.get(), GGML_TYPE_F32, n);
+            std::fill_n((float *) norm->data, n, 1.0f);
             ggml_set_name(norm, (next + name).c_str());
             copies.push_back(norm);
         }
@@ -3413,7 +3435,7 @@ static std::vector<float> get_draft_layer_logits(const std::string & path, const
     }
 
     const int32_t n_tokens = std::min<int32_t>(tokens.size(), 16);
-    const size_t  n_embd   = llama_model_n_embd(model.get());
+    const size_t  n_embd   = llama_model_n_embd_nextn(model.get());
     std::vector<float> state(n_tokens*n_embd);
     std::mt19937 gen(seed);
     std::normal_distribution<float> dist(0.0f, 1.0f);
@@ -3631,20 +3653,33 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
         LOG("%-12s %s %s\n", llama_arch_name(c.arch), ok ? "\033[1;32mOK\033[0m" : "\033[1;31mFAIL\033[0m", line.c_str());
     }
 
-    // the draft layer of glm-dsa (a copy of the last layer, with a head): its graph reads the model's token table and head.
+    // draft layers (a copy of the last layer, with a head): these graphs read the model's token table and head themselves.
     // On the CPU only
-    if (devs.empty() && arch_matches(arch_filter, LLM_ARCH_GLM_DSA)) {
+    struct draft_case {
+        llm_arch                 arch;
+        std::vector<std::string> kinds;
+    };
+    const std::vector<draft_case> drafts = {
+        // the layer is an expert layer: it has no dense FFN
+        { LLM_ARCH_GLM_DSA,   { "attn_q_a", "attn_q_b", "attn_kv_a_mqa", "attn_output", "ffn_gate_exps", "ffn_up_exps",
+            "ffn_down_exps", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp", "output", "token_embd" } },
+        { LLM_ARCH_QWEN35MOE, { "attn_output", "ffn_down_exps", "output", "token_embd" } },
+        { LLM_ARCH_QWEN3NEXT, { "attn_output", "ffn_down_exps", "output", "token_embd" } },
+        { LLM_ARCH_QWEN4EXP,  { "ffn_down_exps", "output", "token_embd" } },
+    };
+    for (const draft_case & c : drafts) {
+        if (!devs.empty() || !arch_matches(arch_filter, c.arch)) {
+            continue;
+        }
         const std::string path_plain = get_tmp_gguf_path();
         const std::string path_draft = get_tmp_gguf_path();
         const std::string path_rot   = get_tmp_gguf_path();
-        // the layer is an expert layer: it has no dense FFN
-        const std::vector<std::string> kinds = { "attn_q_a", "attn_q_b", "attn_kv_a_mqa", "attn_output", "ffn_gate_exps", "ffn_up_exps",
-            "ffn_down_exps", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp", "output", "token_embd" };
+        const std::vector<std::string> & kinds = c.kinds;
         bool ok = false;
         std::string line = "draft layer: ";
         try {
-            write_plain_gguf(LLM_ARCH_GLM_DSA, true, path_plain, seed, stdev);
-            if (!write_draft_layer_gguf(path_plain, path_draft, LLM_ARCH_GLM_DSA, /*with_head =*/ true, seed)) {
+            write_plain_gguf(c.arch, true, path_plain, seed, stdev);
+            if (!write_draft_layer_gguf(path_plain, path_draft, c.arch, /*with_head =*/ true, seed)) {
                 throw std::runtime_error("the fixture has a draft layer already");
             }
             const std::vector<float> logits_ref = get_draft_layer_logits(path_draft, tokens, seed);
@@ -3673,7 +3708,7 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
         }
         n_tests++;
         n_failed += ok ? 0 : 1;
-        LOG("%-12s %s %s\n", llama_arch_name(LLM_ARCH_GLM_DSA), ok ? "\033[1;32mOK\033[0m" : "\033[1;31mFAIL\033[0m", line.c_str());
+        LOG("%-12s %s %s\n", llama_arch_name(c.arch), ok ? "\033[1;32mOK\033[0m" : "\033[1;31mFAIL\033[0m", line.c_str());
     }
 
     // files the loader must refuse, each with its own message: a folded file of an arch that is not on the loader's
