@@ -4,6 +4,7 @@
 #include "server-task.h"
 
 #include <filesystem>
+#include <functional>
 #include <list>
 #include <memory>
 #include <optional>
@@ -203,8 +204,10 @@ struct server_prompt_cache {
     // n_ctx_slot: longer prompts are not loaded from the disk
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot);
 
-    // take the best match for `tokens_new` out of the RAM, nullptr if it shares fewer than n_min tokens with them
-    std::unique_ptr<server_prompt_cache_state> take(const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_min);
+    // take the best match for `tokens_new` out of the RAM
+    // nullptr if it shares fewer than n_min tokens with them or is not accepted, it stays in the cache then
+    std::unique_ptr<server_prompt_cache_state> take(const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_min,
+            const std::function<bool(const server_prompt_cache_state &)> & accept);
 
     void update();
 

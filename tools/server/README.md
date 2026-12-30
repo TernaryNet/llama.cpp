@@ -175,7 +175,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
 | `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
 | `--kv-unified-preempt, --no-kv-unified-preempt` | when the unified KV cache is full, pause the newest request and go on with it later instead of failing (default: enabled, requires unified KV)<br/>(env: LLAMA_ARG_KV_UNIFIED_PREEMPT) |
-| `--kv-unified-preempt-ram N` | host memory in MiB for the KV state of the paused requests, which then go on exactly where they were; the tokens of a request that does not fit are computed again (default: -1, -1 - no limit, 0 - always compute again)<br/>(env: LLAMA_ARG_KV_UNIFIED_PREEMPT_RAM) |
+| `--kv-unified-preempt-ram N` | host memory in MiB for the KV state of the paused requests, which then go on exactly where they were (default: 0, 0 - none, compute their tokens again, -1 - no limit)<br/>with it a request is paused as soon as a batch does not fit, idle slots are saved to the prompt cache before their cells are freed and a cached prompt waits for free cells<br/>(env: LLAMA_ARG_KV_UNIFIED_PREEMPT_RAM) |
 | `--context-shift, --no-context-shift` | whether to use context shift on infinite text generation (default: disabled)<br/>(env: LLAMA_ARG_CONTEXT_SHIFT) |
 | `-r, --reverse-prompt PROMPT` | halt generation at PROMPT, return control in interactive mode |
 | `-sp, --special` | special tokens output enabled (default: false) |

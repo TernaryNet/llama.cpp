@@ -911,12 +911,13 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
     return true;
 }
 
-std::unique_ptr<server_prompt_cache_state> server_prompt_cache::take(const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_min) {
+std::unique_ptr<server_prompt_cache_state> server_prompt_cache::take(const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_min,
+        const std::function<bool(const server_prompt_cache_state &)> & accept) {
     int lcp = 0;
     float f_keep = -1.0f;
 
     const auto it_found = find_better({}, tokens_new, lora_new, lcp, f_keep);
-    if (it_found == states.cend() || lcp < n_min) {
+    if (it_found == states.cend() || lcp < n_min || !accept(*it_found)) {
         return nullptr;
     }
 

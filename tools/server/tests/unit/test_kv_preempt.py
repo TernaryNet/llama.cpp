@@ -80,7 +80,7 @@ def test_kv_preempt_off_fails():
         ([80, 40, 80, 80], False),  # the short request ends in time, the pool is enough
     ],
 )
-@pytest.mark.parametrize("preempt_ram", [None, 0])
+@pytest.mark.parametrize("preempt_ram", [None, 64])
 def test_kv_preempt_completes_all(n_predict_vals, expect_preempt, preempt_ram):
     server.kv_unified_preempt_ram = preempt_ram
     server.start()
@@ -91,12 +91,12 @@ def test_kv_preempt_completes_all(n_predict_vals, expect_preempt, preempt_ram):
         assert len(res.body["content"]) > 0
     metrics = get_preempt_metrics()
     assert (metrics["kv_preemptions_total"] > 0) == expect_preempt
-    # the state of a paused request is kept in host memory, unless there is none for it: only then are its tokens computed again
-    assert (metrics["kv_preempted_tokens_total"] > 0) == (expect_preempt and preempt_ram == 0)
+    # the tokens of a paused request are computed again, unless there is host memory for its state
+    assert (metrics["kv_preempted_tokens_total"] > 0) == (expect_preempt and preempt_ram is None)
 
 
 # an answer goes on as if it had not been paused
-@pytest.mark.parametrize("preempt_ram", [None, 0])
+@pytest.mark.parametrize("preempt_ram", [None, 64])
 def test_kv_preempt_same_answer(preempt_ram):
     server.n_ctx = 4 * N_CTX
     server.start()

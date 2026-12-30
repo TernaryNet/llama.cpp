@@ -2124,9 +2124,26 @@ private:
         }
     }
 
+    // are the KV states of paused requests kept in host memory? (--kv-unified-preempt-ram)
+    // a pause is cheap then, everything that relies on this is off without it
+    bool keeps_paused_states() const {
+        return params_base.kv_unified && params_base.kv_unified_preempt && params_base.kv_preempt_ram_mib != 0;
+    }
+
+    // is there host memory left for one more state of a paused request?
+    bool has_preempt_ram(size_t size) const {
+        if (params_base.kv_preempt_ram_mib < 0) {
+            return true;
+        }
+        for (const auto & slot : slots) {
+            size += slot.preempt_data.size();
+        }
+        return size <= size_t(params_base.kv_preempt_ram_mib)*1024*1024;
+    }
+
     // can the request start as a paused one, with a cached prompt that waits for room in the KV cache?
     bool can_wait_for_cells(const server_task & task) const {
-        return params_base.kv_unified && params_base.kv_unified_preempt &&
+        return keeps_paused_states() &&
             task.type == SERVER_TASK_TYPE_COMPLETION && !task.is_parent() && !task.is_child() && task.n_tokens_shared == 0;
     }
 
@@ -2161,11 +2178,9 @@ private:
             // running requests hold the cells: the cached prompt waits for them like a paused request, that is faster than to compute it
             // again (which would need as many cells)
             if (slot.prompt.tokens.empty() && can_wait_for_cells(task)) {
-                waiting = prompt_cache->take(task.tokens, lora, 256);
-
-                if (waiting && (waiting->prompt.tokens.n_media() > 0 || waiting->data.drft.empty() != (ctx_dft == nullptr))) {
-                    waiting.reset();
-                }
+                waiting = prompt_cache->take(task.tokens, lora, 256, [&](const server_prompt_cache_state & state) {
+                    return state.prompt.tokens.n_media() == 0 && state.data.drft.empty() == (ctx_dft == nullptr) && has_preempt_ram(state.data.size());
+                });
             }
         }
 
@@ -2197,7 +2212,7 @@ private:
                 SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
 
                 // the conversation may go on, a state in host memory is loaded faster than its tokens are computed again
-                if (prompt_cache && slot.prompt_save(*prompt_cache)) {
+                if (keeps_paused_states() && prompt_cache && slot.prompt_save(*prompt_cache)) {
                     prompt_cache->update();
                 }
 
@@ -5121,7 +5136,7 @@ private:
 
     // keep the KV state of a request that is about to be paused in host memory
     void preempt_save(server_slot & slot) {
-        if (params_base.kv_preempt_ram_mib == 0) {
+        if (!keeps_paused_states()) {
             return;
         }
 
@@ -5130,15 +5145,9 @@ private:
         const size_t size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
 
-        if (params_base.kv_preempt_ram_mib > 0) {
-            size_t size = size_tgt + size_dft;
-            for (const auto & other : slots) {
-                size += other.preempt_data.size();
-            }
-            if (size > size_t(params_base.kv_preempt_ram_mib)*1024*1024) {
-                SLT_WRN(slot, "no room for the state in host memory (%.1f MiB with the other paused requests), its tokens will be computed again\n", size/1024.0/1024.0);
-                return;
-            }
+        if (!has_preempt_ram(size_tgt + size_dft)) {
+            SLT_WRN(slot, "no room for the state (%.1f MiB) in --kv-unified-preempt-ram, its tokens will be computed again\n", (size_tgt + size_dft)/1024.0/1024.0);
+            return;
         }
 
         auto & data = slot.preempt_data;
@@ -5327,9 +5336,12 @@ private:
         });
 
         if (ret != 0) {
-            // no room for this batch: pause a request, the others would run into the same wall one step later. Halves of the
-            // batch are tried only when there is no request to pause (a step for each half, and drafts cannot be split)
-            if (ret == 1 && params_base.kv_unified_preempt && params_base.kv_unified) {
+            // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
+            // get a cell and no smaller batch can fit: make room by pausing a request.
+            // A smaller batch splits the drafts of a slot, which is not supported, so with speculative decoding
+            // a request is paused at the first failure. The same if its state is kept in host memory: each half costs a step, and
+            // the others would run into the same wall one step later
+            if (ret == 1 && params_base.kv_unified_preempt && params_base.kv_unified && (n_batch == 1 || spec || keeps_paused_states())) {
                 // idle slots keep their cells until the next task, free them before pausing a running request
                 if (try_clear_idle_slots() || preempt_slot(off)) {
                     return false; // retry, cells were freed
