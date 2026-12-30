@@ -47,7 +47,8 @@ static const fork_type k_types[] = {
     { GGML_TYPE_T3_7,  {  0,  2,  4,  6,  8, 10, 12, 14, 16, 18 } },
 };
 
-static const std::vector<int64_t> k_lengths = { 64, 512, 768, 1536, 1856, 2304, 2688, 4096, 5120, 7168 };
+// 4096, 6656 and 19968: the input widths of Muse Glimmer 1.5 30B's packed matrices
+static const std::vector<int64_t> k_lengths = { 64, 512, 768, 1536, 1856, 2304, 2688, 4096, 5120, 6656, 7168, 19968 };
 static const std::vector<int64_t> k_lengths_640 = { 640, 2560, 5120, 7680 };
 
 // random Q8_0 blocks: d in [2^-10, 2^-4), qs over the whole int8 range; ext = true makes every qs -128 or 127

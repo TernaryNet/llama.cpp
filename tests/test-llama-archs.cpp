@@ -3335,11 +3335,16 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
         "attn_q", "attn_k", "attn_v", "attn_gate", "attn_output", "ssm_alpha", "ssm_beta", "ffn_up", "ffn_down",
         "ffn_routed_down", "ffn_routed_up", "ffn_up_exps", "ffn_down_exps", "ffn_up_exps_hi", "ffn_down_exps_hi",
         "ffn_up_shexp", "ffn_down_shexp" };
+    // muse-glimmer: every matrix of the text model, the attention's output gate, the head and the token table (stored
+    // rotated) included; the fixture has a global and a windowed layer, and the tokens run past the window
+    const std::vector<std::string> kinds_muse_glimmer = {
+        "attn_q", "attn_k", "attn_v", "attn_gate", "attn_output", "ffn_gate", "ffn_up", "ffn_down", "output", "token_embd" };
     const std::vector<arch_case> cases = {
         { LLM_ARCH_LLAMA,          false, kinds_dense          },
         { LLM_ARCH_QWEN3MOE,       true,  kinds_qwen3moe       },
         { LLM_ARCH_DEEPSEEK41,     true,  kinds_deepseek41     },
         { LLM_ARCH_MISTRAL_LARGE5, true,  kinds_mistral_large5 },
+        { LLM_ARCH_MUSE_GLIMMER,   false, kinds_muse_glimmer   },
     };
 
     size_t n_tests  = 0;
@@ -3461,6 +3466,8 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
         { LLM_ARCH_MUSE_SPARK,   true,  { "attn_q", "attn_k", "attn_v" }, "an arch not on the list",
             "is not verified to apply the activation transform" },
         { LLM_ARCH_MISTRAL_LARGE5, true, { "attn_q", "indexer.attn_k" },   "indexer.attn_k listed",
+            "is not on a verified Hadamard-aware matmul path" },
+        { LLM_ARCH_MUSE_GLIMMER, false, { "attn_q", "attn_q_norm" },      "attn_q_norm listed",
             "is not on a verified Hadamard-aware matmul path" },
     };
     for (const refusal_case & c : refusals) {

@@ -5289,6 +5289,13 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_falcon(1));
     test_cases.emplace_back(new test_falcon(2));
 #endif
+
+    // fork: GET_ROWS of U27_1 at Muse Glimmer 1.5 30B's hidden width (its token table)
+    for (int be1 : {1, 7}) {
+        for (bool v : {false, true}) {
+            test_cases.emplace_back(new test_get_rows(GGML_TYPE_U27_1, 6656, 37, 19, be1, 1, v, false));
+        }
+    }
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
