@@ -293,6 +293,14 @@ llama_test(
 # takes for an error. The test compares results
 set_tests_properties(test-llama-archs-swa-unified PROPERTIES ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=0")
 
+# a unified KV cache read through lists of cells (GLM DSA, GLM loop, Kimi K3.1) against masks over the whole cache
+llama_test(
+    test-llama-archs
+    NAME test-llama-archs-kv-rows
+    LABEL "main behavior backend"
+    ARGS --kv-rows -s 1
+)
+
 # Target model for test-speculative-rejection-sampling
 set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
 file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")
