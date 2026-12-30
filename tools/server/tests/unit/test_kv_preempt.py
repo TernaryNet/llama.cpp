@@ -80,7 +80,9 @@ def test_kv_preempt_off_fails():
         ([80, 40, 80, 80], False),  # the short request ends in time, the pool is enough
     ],
 )
-def test_kv_preempt_completes_all(n_predict_vals, expect_preempt):
+@pytest.mark.parametrize("preempt_ram", [None, 0])
+def test_kv_preempt_completes_all(n_predict_vals, expect_preempt, preempt_ram):
+    server.kv_unified_preempt_ram = preempt_ram
     server.start()
     results = run_completions(n_predict_vals)
     for res, n_predict in zip(results, n_predict_vals):
@@ -89,7 +91,27 @@ def test_kv_preempt_completes_all(n_predict_vals, expect_preempt):
         assert len(res.body["content"]) > 0
     metrics = get_preempt_metrics()
     assert (metrics["kv_preemptions_total"] > 0) == expect_preempt
-    assert (metrics["kv_preempted_tokens_total"] > 0) == expect_preempt
+    # the state of a paused request is kept in host memory, unless there is none for it: only then are its tokens computed again
+    assert (metrics["kv_preempted_tokens_total"] > 0) == (expect_preempt and preempt_ram == 0)
+
+
+# an answer goes on as if it had not been paused
+@pytest.mark.parametrize("preempt_ram", [None, 0])
+def test_kv_preempt_same_answer(preempt_ram):
+    server.n_ctx = 4 * N_CTX
+    server.start()
+    data = {"n_predict": 90, "temperature": 1.0, "seed": 42, "return_tokens": True}
+    prompts = [f"{word} day" for word in ("One", "Two", "Three", "Four")]
+    expected = [server.make_request("POST", "/completion", {"prompt": prompt, **data}).body["tokens"] for prompt in prompts]
+    assert get_preempt_metrics()["kv_preemptions_total"] == 0
+    server.stop()
+
+    server.n_ctx = N_CTX
+    server.kv_unified_preempt_ram = preempt_ram
+    server.start()
+    results = parallel_function_calls([(server.make_request, ("POST", "/completion", {"prompt": prompt, **data})) for prompt in prompts])
+    assert get_preempt_metrics()["kv_preemptions_total"] > 0
+    assert [res.body["tokens"] for res in results] == expected
 
 
 def test_kv_preempt_streams_without_errors():
