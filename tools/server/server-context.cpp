@@ -3489,6 +3489,9 @@ private:
                         }
                     } else if (!launch_slot_with_task(*slot, std::move(task))) {
                         SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
+                        if (waiting) {
+                            prompt_cache->put(std::move(*waiting));
+                        }
                         break; // drop the task
                     }
 
