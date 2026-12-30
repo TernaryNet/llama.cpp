@@ -1,5 +1,6 @@
 #include "common.h"
 
+#include <tuple>
 #include <algorithm>
 #include <bitset>
 #include <cstring>
@@ -2749,6 +2750,19 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             }
         }
     }
+
+    // T3_2 MUL_MAT_ID past MMVQ's batch limit (on Blackwell MMVQ takes up to ggml_cuda_mmvq_mmid_max_tokens tokens in
+    // groups of the limit; GGML_CUDA_MMID_MMVQ_TOKENS moves it): the MoE kernel (3 or more blocks a row) and the rows
+    // layout (1-2 blocks), uneven groups, an odd row count, skipped slots, a scale per row and expert
+    for (int64_t k : { 6144, 5120, 3584, 2048, 1536, 1024, 512 }) {
+        for (int64_t n : { 9, 16, 17, 24, 33, 64 }) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_T3_2, GGML_TYPE_F32, 64, 16, false, 96, n, k, 0, false, false, 2));
+        }
+    }
+    test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_T3_2, GGML_TYPE_F32, 64, 16, false, 97, 13, 3584, 0, false, false, 2));
+    for (int64_t n : { 12, 16 }) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_T3_2, GGML_TYPE_F32, 64, 16, false, 96, n, 3584, 0, false, true, 2));
+    }
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
@@ -2948,6 +2962,15 @@ void add_perf_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
             for (ggml_type type_b : {GGML_TYPE_F32}) {
                 test_cases.emplace_back(new test_mul_mat_id(type_a, type_b, 32, 4, false, 2880, bs, 2880));
             }
+        }
+    }
+
+    // T3_2 experts across MMVQ's batch limit: 896 stacks, top-16 (gate / up 3072 x 3584, down 3584 x 3072), 384 stacks,
+    // top-6 (2304 x 5120), 256 stacks, top-8 (2048 x 6144, 6144 x 2048), a scale per row and expert
+    for (auto [mats, used, m, k] : std::vector<std::tuple<int, int, int64_t, int64_t>>{
+            {896, 16, 3072, 3584}, {896, 16, 3584, 3072}, {384, 6, 2304, 5120}, {256, 8, 2048, 6144}, {256, 8, 6144, 2048}}) {
+        for (int64_t n : {1, 4, 8, 9, 16, 24, 32, 64, 128}) {
+            test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_T3_2, GGML_TYPE_F32, mats, used, false, m, n, k, 0, false, false, 2));
         }
     }
 }
