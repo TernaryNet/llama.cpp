@@ -131,7 +131,7 @@ static llm_attn_mask build_attn_inp_attn_mask(
     return attn_mask;
 }
 
-// a mask over the cells, or over the lists of rows if the input was built with them
+// for the inputs that may be built with a mask over the cells although the ubatch could use lists of rows
 static bool can_reuse_mask(
         const llm_attn_mask & attn_mask,
         const llama_kv_cache_context * mctx,
@@ -816,7 +816,7 @@ bool llm_graph_input_attn_kv::can_reuse(const llm_graph_params & params) {
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
   //res &= self_v_idxs->ne[0] == params.ubatch.n_tokens; // TODO: need to move this to the unified cache and check there
 
-    res &= can_reuse_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
+    res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
 
     return res;
 }
@@ -838,7 +838,7 @@ bool llm_graph_input_attn_k::can_reuse_impl(const llm_graph_params & params) {
 
     res &= self_k_idxs->ne[0] == params.ubatch.n_tokens;
 
-    res &= can_reuse_attn_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
+    res &= can_reuse_mask(self_attn_mask, mctx, params.ubatch, params.cparams);
 
     return res;
 }
