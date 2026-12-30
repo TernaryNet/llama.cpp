@@ -230,7 +230,8 @@ public:
     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
 
     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
-    void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
+    // trial: the cells of `sinfo` are put back afterwards, so nothing else may change
+    void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch, bool trial = false);
 
     //
     // input API
