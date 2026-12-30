@@ -255,12 +255,16 @@ llama_memory_i * llama_model_glm_dsa::create_memory(const llama_memory_params & 
     llama_kv_cache::layer_filter_cb filter_lid = [&](uint32_t il) { return il < hparams.n_layer() && hparams.is_indexer_full(il); };
 
     if (arch == LLM_ARCH_GLM_LOOP) {
+        // with a unified cache the window of a repeated layer goes to the end of the tensor of its first visit, whose cells it attends to as well
+        const llama_kv_cache::layer_reuse_cb bank_of = [&](int32_t il) { return il < (int32_t) n_phys ? -1 : (int32_t) layer_reuse[il - n_phys]; };
+
         return new llama_kv_cache_dsa_iswa(
                 *this, params.no_alloc, params.type_k, params.type_v, !cparams.flash_attn,
                 cparams.offload_kqv, params.swa_full, cparams.kv_unified,
                 cparams.n_ctx_seq, cparams.n_seq_max, cparams.n_ubatch,
                 filter_mla, filter_lid, nullptr,
-                cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str());
+                cparams.kv_offload_dir.empty() ? nullptr : cparams.kv_offload_dir.c_str(), nullptr,
+                cparams.kv_offload_dir.empty() ? bank_of : nullptr);
     }
 
     return new llama_kv_cache_dsa(
@@ -348,12 +352,20 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_pos = build_inp_pos();
 
     const auto & glm = static_cast<const llama_model_glm_dsa &>(model);
-    auto * loop_attn = glm.loop_end ? build_attn_inp_k_dsa_iswa() : nullptr;
-    auto * inp_attn_dsa = loop_attn ? loop_attn->get_dsa() : build_attn_inp_k_dsa();
+    auto * loop_attn = glm.loop_end ? build_attn_inp_k_dsa_iswa(true) : nullptr;
+    auto * inp_attn_dsa = loop_attn ? loop_attn->get_dsa() : build_attn_inp_k_dsa(true);
     const int start = glm.loop_start;
     const int end   = glm.loop_end;
     const int width = end - start;
     std::vector<ggml_tensor *> loop_indices(width);
+
+    // unified cache: each sequence scores its own cells through a list, and a token attends to the rows that it picked only
+    ggml_tensor * kv_rows = inp_attn_dsa->self_attn_mask_lid.rows;
+    ggml_tensor * prev_score = nullptr;
+    llm_kv_sel prev_sel;    // the picks of the last full indexer layer
+    llm_kv_sel prev_sel_2;  // the same picks and the window of the second cycle
+    std::vector<llm_kv_sel> loop_sel(width);
+
     ggml_tensor * cycle_input = nullptr;
     ggml_tensor * beta = nullptr;
 
@@ -430,10 +442,10 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
                 cb(indexer_weights, "indexer_weights", il);
 
                 // get cached indexer keys
-                indexer_k = mctx_lid->get_k(ctx0, il);
+                indexer_k = kv_rows ? mctx_lid->get_k_bank(ctx0, il) : mctx_lid->get_k(ctx0, il);
 
                 // split the batch into streams if needed
-                const auto n_stream = indexer_k->ne[3];
+                const auto n_stream = kv_rows ? kv_rows->ne[1] : indexer_k->ne[3];
                 indexer_q = ggml_view_4d(ctx0, indexer_q, indexer_q->ne[0], indexer_q->ne[1], indexer_q->ne[2]/n_stream, n_stream, indexer_q->nb[1], indexer_q->nb[2], indexer_q->nb[3]/n_stream, 0);
                 indexer_weights = ggml_view_4d(ctx0, indexer_weights, indexer_weights->ne[0], indexer_weights->ne[1]/n_stream, indexer_weights->ne[2], n_stream, indexer_weights->nb[1], indexer_weights->nb[2]/n_stream, indexer_weights->nb[3]/n_stream, 0);
 
@@ -441,7 +453,9 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
                 indexer_weights = ggml_scale(ctx0, indexer_weights, 1.0f / sqrtf(float(n_embd_indexer_head * n_indexer_head)));
                 cb(indexer_weights, "indexer_weights", il);
 
-                ggml_tensor * indexer_score = ggml_lightning_indexer(ctx0, indexer_q, indexer_k, indexer_weights, inp_attn_dsa->self_attn_mask_lid.raw);
+                ggml_tensor * indexer_score = kv_rows
+                    ? ggml_lightning_indexer_rows(ctx0, indexer_q, indexer_k, indexer_weights, inp_attn_dsa->self_attn_mask_lid.raw, kv_rows)
+                    : ggml_lightning_indexer     (ctx0, indexer_q, indexer_k, indexer_weights, inp_attn_dsa->self_attn_mask_lid.raw);
                 cb(indexer_score, "indexer_score", il);
 
                 // get indices of top k indexer scores
@@ -449,6 +463,15 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
                 top_k = ggml_cont(ctx0, ggml_top_k(ctx0, indexer_score, n_top_k));
                 prev_top_k = top_k;
                 cb(top_k, "top_k", il);
+
+                if (kv_rows) {
+                    // a backend without the indexer over lists keeps the masks over the cells
+                    res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, indexer_score, il});
+
+                    prev_score = indexer_score;
+                    prev_sel   = build_kv_sel(inp_attn_dsa, indexer_score, top_k, nullptr, inp_attn_dsa->mctx->get_mla()->get_size(), il);
+                    prev_sel_2 = {};
+                }
             } else {
                 // "shared" indexer layer - reuse top-k from a previous full layer
                 GGML_ASSERT(prev_top_k != nullptr && "shared indexer layer must follow a previous full indexer layer");
@@ -458,6 +481,14 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
 
             if (visit >= start && visit < end) {
                 loop_indices[visit - start] = top_k;
+
+                if (kv_rows) {
+                    if (!prev_sel_2.rows) {
+                        const int64_t n_bank = inp_attn_dsa->mctx->get_mla()->get_k_bank(ctx0, il)->ne[2];
+                        prev_sel_2 = build_kv_sel(inp_attn_dsa, prev_score, top_k, loop_attn->win_rows, n_bank, il);
+                    }
+                    loop_sel[visit - start] = prev_sel_2;
+                }
             }
 
             ggml_tensor * q = build_lora_mm(model.layers[il].wq_b, qr);
@@ -537,16 +568,28 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
 
                     // One softmax over the indexed first pass and the second pass window.
                     // A position in both banks contributes twice with different keys and values.
-                    ggml_tensor * base = inp_attn_dsa->mctx->get_mla()->get_k(ctx0, visit - width);
-                    ggml_tensor * window = swa->mctx->get_k(ctx0, il);
-                    ggml_tensor * k = ggml_concat(ctx0, base, window, 2);
-                    ggml_tensor * v = ggml_view_4d(ctx0, k, kv_lora_rank, k->ne[1], k->ne[2], k->ne[3],
-                            k->nb[1], k->nb[2], k->nb[3], 0);
-                    ggml_tensor * mask = build_top_k_mask(inp_attn_dsa->self_attn_mask_mla.raw, top_k, il);
-                    mask = ggml_concat(ctx0, mask, swa->self_attn_mask.raw, 0);
-                    cur = build_attn_mha(Qcur, k, v, mask, nullptr, nullptr, nullptr, nullptr,
-                            model.layers[il].wv_b, 0, kq_scale, il);
-                    cur = build_lora_mm(model.layers[il].wo, cur);
+                    if (kv_rows) {
+                        // the window is at the end of the first pass's tensor, one list names the rows of both
+                        cur = build_attn_sel(inp_attn_dsa->mctx->get_mla()->get_k_bank(ctx0, visit - width), loop_sel[visit - end],
+                                model.layers[il].wo, Qcur, model.layers[il].wv_b, kq_scale, il);
+                    } else {
+                        ggml_tensor * base = inp_attn_dsa->mctx->get_mla()->get_k(ctx0, visit - width);
+                        ggml_tensor * window = swa->mctx->get_k(ctx0, il);
+                        ggml_tensor * k = ggml_concat(ctx0, base, window, 2);
+                        ggml_tensor * v = ggml_view_4d(ctx0, k, kv_lora_rank, k->ne[1], k->ne[2], k->ne[3],
+                                k->nb[1], k->nb[2], k->nb[3], 0);
+                        ggml_tensor * mask = build_top_k_mask(inp_attn_dsa->self_attn_mask_mla.raw, top_k, il);
+                        mask = ggml_concat(ctx0, mask, swa->self_attn_mask.raw, 0);
+                        cur = build_attn_mha(Qcur, k, v, mask, nullptr, nullptr, nullptr, nullptr,
+                                model.layers[il].wv_b, 0, kq_scale, il);
+                        cur = build_lora_mm(model.layers[il].wo, cur);
+                    }
+                } else if (kv_rows) {
+                    ggml_build_forward_expand(gf, Qcur);
+                    ggml_build_forward_expand(gf, inp_attn_dsa->mctx->get_mla()->cpy_k(ctx0, Kcur, inp_attn_dsa->get_k_idxs_mla(), il));
+
+                    cur = build_attn_sel(inp_attn_dsa->mctx->get_mla()->get_k_bank(ctx0, il), prev_sel,
+                            model.layers[il].wo, Qcur, model.layers[il].wv_b, kq_scale, il);
                 } else {
                     cur = build_attn(inp_attn_dsa,
                             model.layers[il].wo, NULL,

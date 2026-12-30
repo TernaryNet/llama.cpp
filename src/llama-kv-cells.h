@@ -452,6 +452,16 @@ public:
         return std::distance(sp.lower_bound({ p_min, 0 }), sp.end());
     }
 
+    // f(position, cell) for the cells of seq_id at the positions p0 to p1 (inclusive), in the order of (position, cell)
+    template <typename F>
+    void for_each_seq_cell(llama_seq_id seq_id, llama_pos p0, llama_pos p1, const F & f) const {
+        const auto & sp = seq_pos[seq_id];
+
+        for (auto it = sp.lower_bound({ p0, 0 }); it != sp.end() && it->first <= p1; ++it) {
+            f(it->first, it->second);
+        }
+    }
+
     // list cells in position order for a single sequence, in cell order for a union of sequences
     // one list of max `n_per_seq` for each slice, padded with -1
     // the cells of slice s at a position below slices[s].p_min are skipped

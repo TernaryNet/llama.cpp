@@ -28,7 +28,8 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
     const layer_filter_cb & filter_lid,
     const  layer_reuse_cb & reuse,
                const char * mmap_dir,
-    const layer_filter_cb & filter_mmap) :
+    const layer_filter_cb & filter_mmap,
+    const llama_kv_cache::layer_tail_cb & tail_mla) :
     hparams_lid(model.hparams), n_stream(unified ? 1 : n_seq_max) {
 
     LLAMA_LOG_INFO("%s: creating main KV cache, size = %u cells\n", __func__, kv_size);
@@ -37,7 +38,7 @@ llama_kv_cache_dsa::llama_kv_cache_dsa(
             model, no_alloc, model.hparams, type_k, type_v,
             v_trans, offload, unified, kv_size, n_seq_max,
             n_swa, swa_type, nullptr, filter_mla, reuse, nullptr,
-            "", false, mmap_dir, filter_mmap);
+            "", false, mmap_dir, filter_mmap, tail_mla);
 
     // we use llama_kv_cache for caching indexer keys
     // by hand-tweaking some hparams we fool it to create

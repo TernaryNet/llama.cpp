@@ -30,7 +30,9 @@ public:
         const layer_filter_cb & filter_lid,
         const  layer_reuse_cb & reuse,
                  const char *   mmap_dir = nullptr,
-        const layer_filter_cb & filter_mmap = nullptr);
+        const layer_filter_cb & filter_mmap = nullptr,
+        // see llama_kv_cache: rows past the cells in the MLA cache
+        const llama_kv_cache::layer_tail_cb & tail_mla = nullptr);
 
     ~llama_kv_cache_dsa() = default;
 

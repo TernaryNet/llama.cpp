@@ -516,6 +516,7 @@ public:
     ggml_tensor * self_k_idxs_mla = nullptr; // I64 [n_batch]
     ggml_tensor * self_k_idxs_lid = nullptr; // I64 [n_batch]
 
+    // with the lists of rows of a unified cache (self_attn_mask_lid.rows) there is no mask over the cells: self_attn_mask_mla is empty
     llm_attn_mask self_attn_mask_mla;
     llm_attn_mask self_attn_mask_lid;
 
@@ -525,6 +526,12 @@ public:
     const llama_cparams cparams;
 
     const llama_kv_cache_dsa_context * mctx;
+};
+
+// rows of a K tensor for ggml_flash_attn_ext_rows, one list for every group of tokens
+struct llm_kv_sel {
+    ggml_tensor * rows = nullptr; // I32 [n_sel, n_batch/n_group]
+    ggml_tensor * mask = nullptr; // F16 [n_sel, n_group, 1, n_batch/n_group]
 };
 
 // DSA input (full-attention layers + indexer) with K-only input for the SWA layers
@@ -549,6 +556,10 @@ public:
 
     std::unique_ptr<llm_graph_input_attn_k_dsa> inp_dsa;
     std::unique_ptr<llm_graph_input_attn_k>     inp_swa;
+
+    // with the lists of rows, for the layers whose window is at the end of the tensor of a full-attention layer:
+    // I32 [n_win, n_batch], the rows of each token's window in that tensor; the mask of the window is not used then
+    ggml_tensor * win_rows = nullptr;
 
     const llama_kv_cache_dsa_iswa_context * mctx;
 };
@@ -1135,6 +1146,28 @@ struct llm_graph_amax_src1 {
     ggml_tensor * scale_s; // scale to undo on the matmul result, or nullptr
 };
 
+// the cells that ggml_top_k_mask keeps, as one list per group of n_group rows for ggml_flash_attn_ext_rows
+// internal op "ggml_internal_top_k_rows", see ggml_compute_forward_top_k_rows in ggml-cpu/ops.cpp
+//
+// top_k, score, blocks, extra: as in ggml_top_k_mask; blocks: one map for all, or [n_blk, n_pick, 1, ne3] with one a slice
+// type I32: [n_res, ceil(ne1/n_group), ne2, ne3] the cells of the picks that are live in any row of the group, in pick
+//           order, then the extra cells of each row of the group, then padding. dead picks, cells out of [0, n_kv)
+//           and the padding are -1
+// F16, F32: [n_res, ceil(ne1/n_group)*n_group, ne2, ne3] the mask of each row over its group's list: 0 where the entry
+//           is a cell of a live pick of the row or one of its own extra cells, else -inf. the rows past ne1 that
+//           complete the last group are -inf
+// a cell that is listed twice is attended twice, the picks and the extra cells of a row must not overlap
+ggml_tensor * llm_build_top_k_rows(
+        ggml_context * ctx,
+         ggml_tensor * top_k,
+         ggml_tensor * score,
+         ggml_tensor * blocks,
+         ggml_tensor * extra, // optional
+             int64_t   n_kv,
+             int64_t   n_res,
+             int64_t   n_group,
+           ggml_type   type);
+
 struct llm_graph_context {
     const llama_model & model;
 
@@ -1466,9 +1499,31 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il) const;
 
-    llm_graph_input_attn_k_dsa * build_attn_inp_k_dsa() const;
+    // lists: in a unified cache, score and attend through a list of the cells of each sequence (the graph uses
+    // build_kv_sel and build_attn_sel then, inp->self_attn_mask_lid.rows tells)
+    llm_graph_input_attn_k_dsa * build_attn_inp_k_dsa(bool lists = false) const;
 
-    llm_graph_input_attn_k_dsa_iswa * build_attn_inp_k_dsa_iswa() const;
+    llm_graph_input_attn_k_dsa_iswa * build_attn_inp_k_dsa_iswa(bool lists = false) const;
+
+    // the rows of the K tensor of `n_bank` rows that the tokens attend to: the picks top_k [n_top, n_tps, 1, n_slices] of
+    // the lists of the slices with a score [n_rows, n_tps, 1, n_slices] above -inf, then the rows `extra` [n_extra, n_tokens]
+    llm_kv_sel build_kv_sel(
+            llm_graph_input_attn_k_dsa * inp,
+            ggml_tensor * score,
+            ggml_tensor * top_k,
+            ggml_tensor * extra,
+                int64_t   n_bank,
+                    int   il) const;
+
+    // MLA attention over selected rows, k_bank: all rows of the layer's K tensor
+    ggml_tensor * build_attn_sel(
+            ggml_tensor * k_bank,
+            const llm_kv_sel & sel,
+            ggml_tensor * wo,
+            ggml_tensor * q_cur, // [n_embd_head_q, n_head_q, n_tokens]
+            ggml_tensor * v_mla, // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
+                  float   kq_scale,
+                    int   il) const;
 
     llm_graph_input_attn_kv_msa * build_attn_inp_kv_msa(bool msa_enabled) const;
 
