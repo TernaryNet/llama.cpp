@@ -198,7 +198,8 @@ bool ggml_sycl_internal_top_k_rows_supported(const ggml_tensor * op) {
     if (op->src[1] != nullptr && op->src[1]->type != GGML_TYPE_F32) {
         return false;
     }
-    if (op->src[2] != nullptr && op->src[2]->type != GGML_TYPE_I32) {
+    // one map of the picks for all slices only
+    if (op->src[2] != nullptr && (op->src[2]->type != GGML_TYPE_I32 || op->src[2]->ne[3] != 1)) {
         return false;
     }
     if (op->src[3] != nullptr && op->src[3]->type != GGML_TYPE_I32) {
