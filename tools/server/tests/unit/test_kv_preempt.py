@@ -4,6 +4,7 @@ import os
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 import pytest
 from utils import *
 
@@ -41,20 +42,30 @@ def run_completions(n_predict_vals):
             results.append(result)
         return results
 
-    lengths = sorted(set(n_predict_vals))
-    results = dict(zip(lengths, parallel_function_calls([(run, (n_predict,)) for n_predict in lengths])))
+    # the shortest ones run before the others start: if they came late, they would still need their cells when the others are long
+    with ThreadPoolExecutor() as executor:
+        futures = {}
+        for n_predict in sorted(set(n_predict_vals)):
+            futures[n_predict] = executor.submit(run, n_predict)
+            while not futures[n_predict].done() and get_metrics("requests_processing")["requests_processing"] == 0:
+                time.sleep(0.001)
+        results = {n_predict: future.result() for n_predict, future in futures.items()}
     return [results[n_predict].pop() for n_predict in n_predict_vals]
 
 
-def get_preempt_metrics():
+def get_metrics(*names):
     res = server.make_request("GET", "/metrics")
     assert res.status_code == 200
     values = {}
     for line in res.body.splitlines():
-        for name in ("kv_preemptions_total", "kv_preempted_tokens_total"):
+        for name in names:
             if line.startswith(f"llamacpp:{name} "):
                 values[name] = float(line.split(" ", 1)[1])
     return values
+
+
+def get_preempt_metrics():
+    return get_metrics("kv_preemptions_total", "kv_preempted_tokens_total")
 
 
 def stream_completion(n_predict):
@@ -164,6 +175,7 @@ def test_kv_preempt_with_speculative_decoding(spec_type, n_predict_vals):
     server.n_slots = N_SLOTS
     server.n_ctx = N_CTX
     server.kv_unified = True
+    server.server_metrics = True
     server.fa = "off"
     server.temperature = 0.0
     server.spec_type = spec_type
