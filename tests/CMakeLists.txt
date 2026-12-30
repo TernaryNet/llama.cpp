@@ -289,6 +289,9 @@ llama_test(
     LABEL "main behavior backend"
     ARGS --swa-unified -s 1
 )
+# micro-batches of many sizes: with more than one backend (BLAS) the scheduler plans the same buffers again, which this check
+# takes for an error. The test compares results
+set_tests_properties(test-llama-archs-swa-unified PROPERTIES ENVIRONMENT "GGML_SCHED_DEBUG_REALLOC=0")
 
 # Target model for test-speculative-rejection-sampling
 set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
