@@ -4504,11 +4504,9 @@ llm_kv_sel llm_graph_context::build_kv_sel(
     const int64_t n_slices = rows->ne[1];
     const int64_t n_tps    = n_tokens/n_slices;
 
-    // one list a token: the sums of its attention are then the same whatever else is in the batch.
-    // LLAMA_KV_SEL_GROUP=4: tokens next to each other in a prompt, which pick mostly the same cells, share a list and its
-    // reads of K; the padding between the picks of a token then depends on its neighbours, and with it the rounding of the sums
-    static const int64_t n_group_env = getenv("LLAMA_KV_SEL_GROUP") ? std::clamp(atoi(getenv("LLAMA_KV_SEL_GROUP")), 1, 32) : 1;
-    const int64_t n_group = n_tps % n_group_env == 0 ? n_group_env : 1;
+    // one list a token: the sums of its attention are then the same whatever else is in the batch
+    // (a list for four tokens of a prompt was not faster on CUDA)
+    const int64_t n_group = 1;
 
     ggml_tensor * blocks = ggml_reshape_4d(ctx0, rows, 1, n_rows, 1, n_slices);
     if (extra) {
