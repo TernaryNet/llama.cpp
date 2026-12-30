@@ -1383,6 +1383,11 @@ int main(int argc, char ** argv) {
         { GGML_TYPE_P5_4, 2560 }, { GGML_TYPE_P5_4, 640 },
         { GGML_TYPE_Q5_0, 1536 }, { GGML_TYPE_Q5_0, 320 }, { GGML_TYPE_Q5_0, 128 },
         { GGML_TYPE_Q8_0, 10240 }, { GGML_TYPE_Q8_0, 1536 }, { GGML_TYPE_Q8_0, 320 }, { GGML_TYPE_Q8_0, 128 },
+        // the input widths of Muse Glimmer 1.5 30B's packed matrices
+        { GGML_TYPE_T3_2, 6656 }, { GGML_TYPE_T3_2, 19968 },
+        { GGML_TYPE_U9_2, 6656 }, { GGML_TYPE_U9_2, 19968 }, { GGML_TYPE_U9_2, 4096 },
+        { GGML_TYPE_P5_1, 6656 }, { GGML_TYPE_P5_1, 19968 }, { GGML_TYPE_P5_1, 4096 },
+        { GGML_TYPE_U27_1, 4096 }, { GGML_TYPE_U27_1, 6656 }, { GGML_TYPE_U27_1, 19968 },
     };
     int fails = 0, cases = 0, skips = 0;
     const bool fork_repack = has_fork_repack(repack_buft);
