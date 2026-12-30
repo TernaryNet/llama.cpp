@@ -65,6 +65,8 @@ struct llama_cparams {
     size_t moe_cache_size;
     float  moe_cache_cpu_share;
 
+    uint32_t n_seq_len_max = 0; // unified KV cache: the longest sequence that graphs are reserved for, 0 = the whole cache
+
     std::string kv_offload_dir; // K/V of the sparse attention layers in a mapped file in this dir, empty = off
 
     std::vector<bool> embeddings_layer_inp; // [n_layer()] extract input embeddings for layer

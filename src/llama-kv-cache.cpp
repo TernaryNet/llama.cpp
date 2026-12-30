@@ -1573,6 +1573,10 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & 
     return res;
 }
 
+uint32_t llama_kv_cache::get_n_kv_rows_max() const {
+    return n_seq_len_max == 0 ? get_size() : std::min(GGML_PAD(n_seq_len_max, 256), get_size());
+}
+
 uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
     if (n_stream != 1) {
         return 0;
@@ -3381,7 +3385,7 @@ llama_kv_cache_context::llama_kv_cache_context(
     n_kv = kv->get_size();
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
-    n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
+    n_kv_rows = kv->get_n_stream() == 1 ? kv->get_n_kv_rows_max() : 0;
     n_win_rows = kv->get_n_win_rows({});
 
     const uint32_t n_stream = kv->get_n_stream();

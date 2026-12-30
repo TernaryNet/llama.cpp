@@ -168,6 +168,11 @@ public:
 
     uint32_t n_layers_in_file() const override;
 
+    void reserve_seq_len(uint32_t n) override { n_seq_len_max = n; }
+
+    // unified only: rows of the longest list in a worst-case graph
+    uint32_t get_n_kv_rows_max() const;
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
@@ -330,6 +335,9 @@ private:
 
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
+
+    // see reserve_seq_len()
+    uint32_t n_seq_len_max = 0;
 
     // SWA
     const uint32_t n_swa = 0;
