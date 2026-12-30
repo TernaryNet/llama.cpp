@@ -44,9 +44,7 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
 
             SRV_TRC("checking checkpoint with [%d, %d] against %d...\n", cur.pos_min, cur.pos_max, pos_eval);
 
-            const llama_pos pos_first = std::max(cur.pos_min, cur.pos_max - n_swa + 1);
-
-            return pos_resume(cur) >= cur.pos_max && pos_first <= std::max(0, pos_resume(cur) - n_swa + 1);
+            return pos_resume(cur) >= cur.pos_max && cur.pos_min <= std::max(0, pos_resume(cur) - n_swa + 1);
         });
 
         if (it == checkpoints.rend()) {
