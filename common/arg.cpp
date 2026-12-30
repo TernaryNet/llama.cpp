@@ -1756,6 +1756,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--checkpoint-answer-step"}, "N",
+        string_format("make a context checkpoint every N tokens of an answer too, so that a next prompt that repeats the answer up to some point (another whitespace after the thinking) is computed again from there, "
+            "not from the start of the answer (default: %d, 0 = none)", params.checkpoint_answer_step),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("checkpoint-answer-step must be non-negative");
+            }
+            params.checkpoint_answer_step = value;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_ANSWER_STEP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),

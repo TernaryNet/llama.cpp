@@ -686,6 +686,7 @@ struct common_params {
     int32_t n_ctx_checkpoints   = 32;    // max number of context checkpoints per slot
     int32_t kv_unified_per_slot = 0;     // max context per parallel slot; 0 = unset
     int32_t checkpoint_min_step = 8192;  // minimum spacing between context checkpoints
+    int32_t checkpoint_answer_step = 0;  // spacing of context checkpoints while an answer is written, 0 = none
     int32_t cache_ram_mib       = 8192;  // -1 = no limit, 0 - disable, 1 = 1 MiB, etc.
     bool    cache_ram_explicit  = false; // set by --cache-ram, decision models disable the cache otherwise
     std::string cache_disk_path;             // directory of the disk prompt cache, empty = disabled
@@ -1415,6 +1416,9 @@ struct common_prompt_checkpoint {
 
     // (optional) id of the task that created the checkpoint
     int id_task = -1;
+
+    // made while an answer was written, not at a place where prompts are known to part
+    bool in_answer = false;
 
     llama_pos pos_min;
     llama_pos pos_max;
