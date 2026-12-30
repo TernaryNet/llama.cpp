@@ -352,7 +352,8 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_pos = build_inp_pos();
 
     const auto & glm = static_cast<const llama_model_glm_dsa &>(model);
-    auto * loop_attn = glm.loop_end ? build_attn_inp_k_dsa_iswa(true) : nullptr;
+    // the lists of the second cycle need the windows in the tensors of the first, see create_memory()
+    auto * loop_attn = glm.loop_end ? build_attn_inp_k_dsa_iswa(cparams.kv_offload_dir.empty()) : nullptr;
     auto * inp_attn_dsa = loop_attn ? loop_attn->get_dsa() : build_attn_inp_k_dsa(true);
     const int start = glm.loop_start;
     const int end   = glm.loop_end;
