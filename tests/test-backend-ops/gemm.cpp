@@ -2738,6 +2738,17 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         test_cases.emplace_back(new test_out_prod(GGML_TYPE_F32, GGML_TYPE_F32,
                                                   256, 16, 16, {1, 1}, {nr2, 1}));
     }
+
+    // fork: the widths of Muse Glimmer 1.5 30B's packed matrices: MUL_MAT of P5_1, T3_2, U9_2 and U27_1 at K = 6656 (the
+    // hidden width, 13 blocks of 512), 19968 (the MLP's, 39 x 512) and 4096 (the attention's), at MMVQ and MMQ batch
+    // sizes and a row count that leaves a tail in every MMVQ block
+    for (ggml_type type_a : {GGML_TYPE_P5_1, GGML_TYPE_T3_2, GGML_TYPE_U9_2, GGML_TYPE_U27_1}) {
+        for (int64_t k : {6656, 19968, 4096}) {
+            for (int n : {1, 2, 8, 9, 64, 129}) {
+                test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 33, n, k, {1, 1}, {1, 1}));
+            }
+        }
+    }
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)

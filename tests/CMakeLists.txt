@@ -273,7 +273,8 @@ llama_test(
     ARGS --tiers -s 1
 )
 
-# models with Hadamard-folded weights (prism.hadamard), experts tiered with scales, against the unfolded model
+# models with Hadamard-folded weights (prism.hadamard), experts tiered with scales, against the unfolded model; a
+# folded file of an arch off the loader's list and one that lists a kind outside the foldable kinds refused
 llama_test(
     test-llama-archs
     NAME test-llama-archs-hadamard

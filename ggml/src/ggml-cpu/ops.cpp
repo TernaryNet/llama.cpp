@@ -11194,7 +11194,7 @@ struct ggml_fa_grouped {
         }
         for (int64_t ra = r0, rb; ra < r1; ra = rb) {
             rb = MIN((ra/n_group + 1)*n_group, r1);
-            add_words(ra/n_group, rows + ra - r0, (int) (rb - ra), i0, i1, mask_zero, mem);
+            add_words(ra/n_group, rows + (ra - r0), (int) (rb - ra), i0, i1, mask_zero, mem);
         }
     }
 
