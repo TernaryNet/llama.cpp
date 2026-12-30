@@ -3883,7 +3883,6 @@ int main(int argc, char ** argv) {
         if (hadamard) {
             return test_hadamard(arch_filter, seed, stdev, verbosity, target_backend);
         }
-        return test_backends(arch_filter, seed, stdev, verbosity, target_backend);
         const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {
             return test_llama4_rope_pattern(seed, stdev, verbosity);
