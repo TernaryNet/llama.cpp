@@ -209,12 +209,19 @@ struct server_prompt_cache {
     std::unique_ptr<server_prompt_cache_state> take(const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_min,
             const std::function<bool(const server_prompt_cache_state &)> & accept);
 
+    // put a state into the RAM, dropped if a cached prompt has all of its tokens or it is over the size limit
+    void put(server_prompt_cache_state && state);
+
     void update();
 
     // saves all the states to disk, they stay in the RAM
     void flush_to_disk();
 
 private:
+    // make room for a state of this size (in bytes, with the checkpoints) and remove the prompts that it makes obsolete
+    // returns false if it should not be added
+    bool prepare_add(const server_prompt & prompt, size_t state_size);
+
     void save_to_disk(const server_prompt_cache_state & state);
 
     void pop_oldest();

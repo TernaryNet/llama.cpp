@@ -1,3 +1,7 @@
+import http.client
+import json
+import os
+import tempfile
 import threading
 import time
 import pytest
@@ -226,3 +230,47 @@ def test_kv_preempt_timings():
             assert float(line.split(" ", 1)[1]) == n_prompt
 
 
+# a request whose cached prompt waits for cells is cancelled: the cached prompt is there for the next one
+def test_kv_preempt_cancelled_wait_keeps_cached_prompt():
+    server.n_slots = 2
+    server.n_ctx = 16384
+    server.override_kv = "llama.context_length=int:16384" # a slot gets no more than the training context
+    server.cache_ram = 100
+    server.kv_unified_preempt_ram = 64
+    fd, server.log_path = tempfile.mkstemp(suffix=".log")
+    os.close(fd)
+    server.start()
+
+    def wait_for_log(text):
+        t_end = time.time() + 30
+        while time.time() < t_end:
+            with open(server.log_path, encoding="utf-8", errors="replace") as f:
+                if text in f.read():
+                    return
+            time.sleep(0.01)
+        raise AssertionError(f"not in the log: {text}")
+
+    prompt = [100 + i % 300 for i in range(6000)]
+    data = {"prompt": prompt, "n_predict": 1}
+    assert server.make_request("POST", "/completion", data).body["timings"]["prompt_n"] == len(prompt)
+
+    def post(data):
+        conn = http.client.HTTPConnection(server.server_host, server.server_port, timeout=30)
+        conn.request("POST", "/completion", json.dumps(data), {"Content-Type": "application/json"})
+        return conn
+
+    # holds the cells that the first prompt needs
+    conn_other = post({"prompt": [400 - i % 300 for i in range(10500)], "n_predict": 5000, "ignore_eos": True, "stream": True})
+    res_other = conn_other.getresponse()
+    assert res_other.readline().startswith(b"data")
+
+    conn = post(data)
+    wait_for_log("waits for room")
+    conn.close()
+    wait_for_log("go to the prompt cache")
+    res_other.close()
+    conn_other.close()
+
+    res = server.make_request("POST", "/completion", data)
+    assert res.status_code == 200
+    assert res.body["timings"]["cache_n"] == len(prompt) - 1

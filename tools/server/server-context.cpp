@@ -519,7 +519,7 @@ struct server_slot {
     std::vector<uint64_t> n_accepted_per_pos;
 
     std::function<void(int /* id_slot */)>   callback_on_release;
-    std::function<void(const server_slot &)> callback_on_reset; // called before reset()
+    std::function<void(server_slot &)>       callback_on_reset; // called before reset()
 
     // this is for printing timings with slot progress, not part of metrics
     int64_t t_print_last = 0;
@@ -1256,6 +1256,7 @@ private:
             if (!slot.is_processing()) {
                 slot.prompt_save(*prompt_cache);
             }
+            preempt_to_cache(slot);
         }
 
         prompt_cache->flush_to_disk();
@@ -1731,11 +1732,14 @@ private:
                 queue_tasks.pop_deferred_tasks(id_slot);
             };
 
-            slot.callback_on_reset = [this](const server_slot & slot) {
+            slot.callback_on_reset = [this](server_slot & slot) {
                 // flush the generated token stats before reset()
                 if (slot.stats.n_gen > 0) {
                     metrics_on_prediction(slot);
                 }
+
+                // cancelled while it was paused
+                preempt_to_cache(slot);
             };
 
             slot.reset();
@@ -5183,6 +5187,27 @@ private:
         slot.preempt_state       = slot.state;
         slot.preempt_epoch       = n_slot_release;
         slot.state               = SLOT_STATE_PREEMPTED;
+    }
+
+    // the request ends while it is paused: its state goes to the prompt cache (a cached prompt that waited goes back there)
+    void preempt_to_cache(server_slot & slot) {
+        if (!prompt_cache || slot.preempt_data.size() == 0) {
+            return;
+        }
+
+        SLT_INF(slot, "the request ends while it is paused, its %zu tokens go to the prompt cache\n", slot.preempt_tokens.size());
+
+        server_prompt_cache_state state;
+        state.prompt.tokens        = server_tokens(slot.preempt_tokens, slot.prompt.tokens.has_mtmd);
+        state.prompt.checkpoints   = std::move(slot.preempt_checkpoints);
+        state.prompt.lora          = slot.prompt.lora;
+        state.prompt.n_system      = slot.prompt.n_system;
+        state.prompt.last_user_pos = slot.prompt.last_user_pos;
+        state.data                 = std::move(slot.preempt_data);
+        slot.preempt_data = {};
+
+        prompt_cache->put(std::move(state));
+        prompt_cache->update();
     }
 
     // put the KV state of a paused request back, its tokens are computed again if that fails

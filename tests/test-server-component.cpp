@@ -238,6 +238,49 @@ static server_prompt_cache_state make_cache_state(size_t n_tokens, llama_token l
     return res;
 }
 
+// a cached prompt that waits for cells is taken out of the cache, and put back if its request is cancelled
+static void test_server_prompt_cache_take_put(testing & t) {
+    const size_t n_tok = 138;
+
+    server_prompt_cache cache(-1, 0);
+    cache.put(make_cache_state(n_tok, 1, 1000));
+    t.assert_equal("put", (size_t) 1, cache.states.size());
+
+    const auto tokens = make_cache_state(n_tok + 50, 2, 10).prompt.tokens.clone(); // shares n_tok - 1 tokens
+    const auto accept = [](const server_prompt_cache_state &) { return true; };
+    const size_t size = cache.size();
+
+    t.assert_true("too few shared", cache.take(tokens, {}, n_tok, accept) == nullptr);
+    t.assert_true("not accepted", cache.take(tokens, {}, 1, [](const server_prompt_cache_state &) { return false; }) == nullptr);
+    t.assert_equal("stays in the cache", (size_t) 1, cache.states.size());
+
+    auto state = cache.take(tokens, {}, n_tok - 1, accept);
+    t.assert_true("take", state != nullptr);
+    t.assert_equal("empty", (size_t) 0, cache.states.size());
+
+    cache.put(std::move(*state));
+    t.assert_equal("back", size, cache.size());
+    t.assert_true("found again", cache.has_better({}, tokens, {}, (int32_t) tokens.size()));
+
+    // a longer prompt replaces it, a shorter one adds nothing
+    auto state_long = make_cache_state(n_tok + 1, 3, 1000);
+    llama_tokens toks = cache.states.front().prompt.tokens.get_text_tokens();
+    toks.push_back(3);
+    state_long.prompt.tokens = server_tokens(toks, false);
+    cache.put(std::move(state_long));
+    cache.put(make_cache_state(n_tok, 1, 1000));
+    t.assert_equal("longer prompt only", (size_t) 1, cache.states.size());
+    t.assert_equal("longer prompt only, n_tokens", n_tok + 1, cache.n_tokens());
+
+    // over the limit: the oldest one goes, a state that never fits is not added
+    cache.limit_size = 1500;
+    cache.put(make_cache_state(n_tok, 4, 1000));
+    t.assert_equal("oldest removed", (size_t) 1, cache.states.size());
+    t.assert_equal("oldest removed, n_tokens", n_tok, cache.n_tokens());
+    cache.put(make_cache_state(n_tok, 5, 2000));
+    t.assert_equal("too big, n_tokens", (llama_token) 4, cache.states.front().prompt.tokens.get_text_tokens().back());
+}
+
 static void test_server_prompt_cache_disk(testing & t) {
     namespace fs = std::filesystem;
 
@@ -1906,6 +1949,7 @@ int main(int argc, char ** argv) {
 
     t.test("server_tokens",                   test_server_tokens);
     t.test("server_slot_sched",               test_server_slot_sched);
+    t.test("server_prompt_cache_take_put",    test_server_prompt_cache_take_put);
     t.test("server_prompt_cache_disk",        test_server_prompt_cache_disk);
     t.test("utf8",                            test_utf8);
     t.test("sse",                             test_sse);
