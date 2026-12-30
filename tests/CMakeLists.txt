@@ -282,6 +282,14 @@ llama_test(
     ARGS --hadamard -s 1
 )
 
+# sliding windows in a unified KV cache, the cells in another order than the tokens
+llama_test(
+    test-llama-archs
+    NAME test-llama-archs-swa-unified
+    LABEL "main behavior backend"
+    ARGS --swa-unified -s 1
+)
+
 # Target model for test-speculative-rejection-sampling
 set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
 file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")
