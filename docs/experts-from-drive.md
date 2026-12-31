@@ -38,11 +38,13 @@ answers from the newer kernels for weights that are not packed, without any of t
 | Part | Files | State |
 |---|---|---|
 | The memory of the experts | `ggml/src/ggml-cpu/expert-memory.*`, `repack-fork.cpp`, `ggml-cpu.h` | `test-cpu-experts` passes on x86 with AVX-512, AVX2 and SSE4.2 and on emulated Arm; no report from the thread and address sanitizers |
-| The loader | `src/llama-experts.*`, `llama-model-loader.*`, `llama-model.cpp`, option `--experts-ram` | compiles with GCC on Linux; its reads from several threads and its decision about the memory were checked by themselves. No model has been loaded with it yet: this is the first thing to do |
+| The loader | `src/llama-experts.*`, `llama-model-loader.*`, `llama-model.cpp`, option `--experts-ram` | works with small generated models on Linux: experts in one stack or in two, of the types in T-DeepSeek and T-Qwen3.8, with and without scales, give the same bits as with all experts in RAM. No released model has been loaded with it yet: this is the first thing to do |
 
-Known gaps of the loader: `llama-bench` has no option for it yet, so there the default (-1) decides; the reserve for the context, the
+Known gaps of the loader: `llama-bench` has no option for it yet, so there the default (-1) decides; no program prints the counters of
+`ggml_backend_cpu_experts_get_stats` yet; no test in the repository loads a model this way; `--check-tensors` passes over the experts that
+stay in the file; the reserve for the context, the
 compute buffers and other programs is a guess (2 GiB, or a sixteenth of the free memory if that is more); with a graphics card a long prompt is
-computed by the processor when the experts stay in the file; nobody has compiled it on Windows or macOS.
+computed by the processor when the experts stay in the file; on Windows and macOS it compiles, but nobody has loaded a model with it there.
 
 What the merge with upstream changed:
 

@@ -4,6 +4,7 @@
 #include "ggml-cpu.h"
 #include "ggml.h"
 #include "gguf.h"
+#include "llama-experts.h"
 #include "llama-hparams.h"
 #include "llama.h"
 
@@ -1476,7 +1477,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
 
         // whether they stay in the file is decided when all tensors are known
-        if (experts.ram_mib != 0 && op == GGML_OP_MUL_MAT_ID && !files.empty() && !no_alloc && !file_bufs && !scale_meta) {
+        if (experts.ram_mib != 0 && op == GGML_OP_MUL_MAT_ID && !files.empty() && !no_alloc && !file_bufs) {
             auto * cpu_dev  = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
             auto * cpu_reg  = cpu_dev ? ggml_backend_dev_backend_reg(cpu_dev) : nullptr;
             auto * get_buft = cpu_reg ? (decltype(ggml_backend_cpu_experts_buffer_type) *) ggml_backend_reg_get_proc_address(cpu_reg, "ggml_backend_cpu_experts_buffer_type") : nullptr;
@@ -1924,6 +1925,12 @@ bool llama_model_loader::load_all_data(
         }
 
         size_t n_size = ggml_nbytes(cur);
+
+        if (cur->buffer != nullptr && llama_experts_in_file(ggml_backend_buffer_get_type(cur->buffer))) {
+            // fork: no data, the experts are read from the file when they are needed
+            size_done += n_size;
+            continue;
+        }
 
         if (file_bufs) {
             if (lazy.has(cur)) {
