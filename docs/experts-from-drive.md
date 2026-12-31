@@ -50,6 +50,10 @@ stay in the file only where the kernels pack them (on x86 with `vpdpbusd`): else
 `llama-server` shows the loader's lines about the experts only with `-lv 4`. Without it, the lines "experts read" after each request tell that
 the experts are in the file: there are none if everything is in RAM.
 
+To compare the text with the mapped file's while a card is in use, give both sides `--no-op-offload`. Without it the card computes the
+experts' products of a long prompt from the mapped file, as it can take unpacked weights, and rounds differently from the processor. With it
+Nano gives the same text from the mapped file, with all experts in RAM and with a part of them.
+
 What the merge with upstream changed:
 
 - The free memory comes from `llama_get_memory_available`. Ours is gone.
