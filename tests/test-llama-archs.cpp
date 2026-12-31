@@ -199,6 +199,7 @@ static void usage(char ** argv) {
     LOG("  --rpc <endpoints>        Add RPC servers (comma-separated host:port), must precede -b\n");
     LOG("  --kv-shift               Check K-shift against a decode at the shifted positions (CPU only)\n");
     LOG("  --tiers                  Check MoE models with their expert stacks split into plain and rich stacks\n");
+    LOG("  --swa-unified            Check sliding windows in a unified KV cache (CPU only)\n");
     LOG("  --hadamard               Check models with Hadamard-folded weights (prism.hadamard) against the unfolded model\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
@@ -2058,6 +2059,68 @@ static std::vector<float> get_logits_kv_shift(
     return ret;
 }
 
+// a sliding window in a unified cache: batches of random length for one of four sequences, of one and of several
+// ubatches, so that the order of the cells is not the order of the tokens. The window's cache in its small size against
+// one of full size
+static int test_swa_unified(const std::string & arch_filter, const size_t seed, const float stdev) {
+    size_t n_tests  = 0;
+    size_t n_failed = 0;
+    for (const llm_arch arch : { LLM_ARCH_MUSE_GLIMMER, LLM_ARCH_GEMMA3, LLM_ARCH_GLM_LOOP, LLM_ARCH_INKLING2, LLM_ARCH_INKLING2_LOOP }) {
+        if (!arch_matches(arch_filter, arch)) {
+            continue;
+        }
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, /*moe =*/ moe_mandatory(arch));
+        llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+        const std::vector<llama_token> tokens = get_tokens(2048, 128, seed);
+
+        const auto decode = [&](const bool swa_full) {
+            llama_context_params params = llama_context_default_params();
+            params.n_ctx = 8192;
+            params.n_batch = 1024;
+            params.n_ubatch = 64;
+            params.n_seq_max = 4;
+            params.kv_unified = true;
+            params.n_threads = 4;
+            params.n_threads_batch = 4;
+            params.swa_full = swa_full;
+            llama_context_ptr lctx(llama_init_from_model(model.get(), params));
+            if (!lctx) {
+                throw std::runtime_error("failed to create llama context");
+            }
+            std::vector<float> logits;
+            llama_pos pos[4] = { 0, 0, 0, 0 };
+            size_t i_tok = 0;
+            const auto run = [&](const std::vector<llama_seq_id> & seqs) {
+                common_batch batch(lctx.get());
+                for (const llama_seq_id seq : seqs) {
+                    batch.add(tokens[i_tok++ % tokens.size()], pos[seq]++, seq, true);
+                }
+                if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+                    throw std::runtime_error("failed to decode");
+                }
+                for (size_t i = 0; i < seqs.size(); i++) {
+                    const float * l = llama_get_logits_ith(lctx.get(), i);
+                    logits.insert(logits.end(), l, l + n_vocab);
+                }
+            };
+            std::mt19937 gen(seed);
+            for (int i = 0; i < 60; i++) {
+                const llama_seq_id seq = gen() % 4;
+                run(std::vector<llama_seq_id>(gen() % 3 == 0 ? 64 + gen() % 150 : 1 + gen() % 20, seq));
+            }
+            return logits;
+        };
+        const double d = nmse(decode(true), decode(false));
+        const bool ok = d <= 1e-9;
+        n_tests++;
+        n_failed += ok ? 0 : 1;
+        LOG("%-12s %s sliding window in a unified cache: nmse %.2e\n", llama_arch_name(arch), ok ? "\033[1;32mOK\033[0m" : "\033[1;31mFAIL\033[0m", d);
+    }
+    LOG("%zu of %zu window tests passed\n", n_tests - n_failed, n_tests);
+    return n_failed == 0 ? 0 : 1;
+}
+
 // a K-shift is correct if decoding at [d, d+n) and shifting by -d gives the same probe logits as decoding at [0, n)
 static int test_kv_shift(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity) {
     struct user_data_t {
@@ -3704,6 +3767,7 @@ int main(int argc, char ** argv) {
     bool kv_shift = false;
     bool tiers = false;
     bool hadamard = false;
+    bool swa_unified = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -3785,6 +3849,8 @@ int main(int argc, char ** argv) {
             kv_shift = true;
         } else if (strcmp(argv[i], "--tiers") == 0) {
             tiers = true;
+        } else if (strcmp(argv[i], "--swa-unified") == 0) {
+            swa_unified = true;
         } else if (strcmp(argv[i], "--hadamard") == 0) {
             hadamard = true;
         } else {
@@ -3810,6 +3876,9 @@ int main(int argc, char ** argv) {
         }
         if (tiers) {
             return test_tiers(arch_filter, seed, stdev, verbosity, target_backend);
+        }
+        if (swa_unified) {
+            return test_swa_unified(arch_filter, seed, stdev);
         }
         if (hadamard) {
             return test_hadamard(arch_filter, seed, stdev, verbosity, target_backend);

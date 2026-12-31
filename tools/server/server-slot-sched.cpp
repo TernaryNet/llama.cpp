@@ -33,6 +33,35 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
         return res;
     }
 
+    if (n_swa > 0) {
+        // a checkpoint holds the positions that the token at its pos_max sees: pos_max - n_swa + 1 on, or fewer if the memory had fewer.
+        // evaluation goes on right after it, or at pos_max when no other token is left to evaluate. going back to pos_max always
+        // would lose a position each time: the next checkpoint, made there, holds one less and the window of its pos_max has a gap
+        const auto pos_resume = [&](const common_prompt_checkpoint & cur) { return std::min(pos_eval, cur.pos_max + 1); };
+
+        const auto it = std::find_if(checkpoints.rbegin(), checkpoints.rend(), [&](const auto & ckpt) {
+            const auto & cur = *ckpt;
+
+            SRV_TRC("checking checkpoint with [%d, %d] against %d...\n", cur.pos_min, cur.pos_max, pos_eval);
+
+            const llama_pos pos_first = std::max(cur.pos_min, cur.pos_max - n_swa + 1);
+
+            return pos_resume(cur) >= cur.pos_max && pos_first <= std::max(0, pos_resume(cur) - n_swa + 1);
+        });
+
+        if (it == checkpoints.rend()) {
+            res.n_past   = 0;
+            res.pos_next = 0;
+            return res;
+        }
+
+        res.pos_next = pos_resume(**it);
+        res.n_past   = std::min(tokens.size_up_to_pos(res.pos_next), (size_t) (*it)->n_tokens);
+        res.ckpt     = *it;
+
+        return res;
+    }
+
     // search for a context checkpoint
     const auto it = std::find_if(
         checkpoints.rbegin(),
