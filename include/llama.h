@@ -687,6 +687,16 @@ extern "C" {
     // Returns the total number of parameters in the model
     LLAMA_API uint64_t llama_model_n_params(const struct llama_model * model);
 
+    // fork: the experts that stay in the model file (experts_ram_mib), counted since the model was loaded. All 0: there are none
+    struct llama_experts_stats {
+        uint64_t n_used;    // experts of products
+        uint64_t n_read;    // of these, the ones that were read from the file
+        uint64_t n_bytes;   // of the reads
+        int64_t  t_wait_us; // that threads had nothing to do but to wait for them, the sum over the threads
+    };
+
+    LLAMA_API struct llama_experts_stats llama_model_get_experts_stats(const struct llama_model * model);
+
     // Returns true if the model contains an encoder that requires llama_encode() call
     LLAMA_API bool llama_model_has_encoder(const struct llama_model * model);
 

@@ -524,6 +524,10 @@ struct server_slot {
     int64_t t_print_last = 0;
     int32_t n_gen_last = 0;
 
+    // fork: the counters of the experts that stay in the file, when the prompt began and at the first token of the answer
+    llama_experts_stats experts_prompt = {};
+    llama_experts_stats experts_gen    = {};
+
     void reset() {
         SLT_DBG(*this, "%s", "\n");
 
@@ -912,6 +916,18 @@ struct server_slot {
         SLT_INF(*this,
                 "  graph reallocs = %10d    / %5d        (same size) / (changed size)\n",
                 llama_perf_context(ctx_tgt).n_reallocs_same, llama_perf_context(ctx_tgt).n_reallocs_diff);
+
+        // fork: of all slots together
+        const auto experts = llama_model_get_experts_stats(llama_get_model(ctx_tgt));
+        if (experts.n_used > 0 && stats.n_gen > 0) {
+            const auto print_experts = [&](const char * what, const llama_experts_stats & from, const llama_experts_stats & to, int n) {
+                SLT_INF(*this, "%s: experts read = %" PRIu64 " of %" PRIu64 ", %.2f GiB, %.2f MiB per token, the threads waited %.2f ms in sum\n", what,
+                        to.n_read - from.n_read, to.n_used - from.n_used, (to.n_bytes - from.n_bytes)/1073741824.0,
+                        (to.n_bytes - from.n_bytes)/1048576.0/std::max(n, 1), 1e-3*(to.t_wait_us - from.t_wait_us));
+            };
+            print_experts("prompt", experts_prompt, experts_gen, (int) stats.n_prompt_processed);
+            print_experts("answer", experts_gen,    experts,     (int) stats.n_gen - 1);
+        }
 
         const int32_t n_draft_total       = stats.n_draft_tokens;
         const int32_t n_draft_accepted    = stats.n_draft_accepted;
@@ -2364,6 +2380,8 @@ private:
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
         slot.task = std::make_unique<const server_task>(std::move(task));
+
+        slot.experts_prompt = slot.experts_gen = llama_model_get_experts_stats(model_tgt);
 
         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
             slot.state = SLOT_STATE_PROCESSING_PROMPT;
@@ -5348,6 +5366,7 @@ private:
                 slot.stats.update_prompt_last();
                 slot.t_print_last = t_now;
                 slot.n_gen_last = 0;
+                slot.experts_gen = llama_model_get_experts_stats(llama_get_model(slot.ctx_tgt));
             }
 
             slot.stats.update_gen_last();

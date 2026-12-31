@@ -365,6 +365,7 @@ struct cmd_params {
     std::vector<bool>                no_op_offload;
     std::vector<bool>                no_host;
     std::vector<bool>                repack;
+    std::vector<int>                 experts_ram;
     std::vector<size_t>              fit_params_target;
     std::vector<uint32_t>            fit_params_min_ctx;
     ggml_numa_strategy               numa;
@@ -412,6 +413,7 @@ static const cmd_params cmd_params_defaults = {
     /* no_op_offload        */ { false },
     /* no_host              */ { false },
     /* repack               */ { llama_model_default_params().use_extra_bufts },
+    /* experts_ram          */ { llama_model_default_params().experts_ram_mib },
     /* fit_params_target    */ { 0 },
     /* fit_params_min_ctx   */ { 0 },
     /* numa                 */ GGML_NUMA_STRATEGY_DISABLED,
@@ -489,6 +491,7 @@ static void print_usage(int /* argc */, char ** argv) {
     printf("  -nopo, --no-op-offload <0|1>                      (default: 0)\n");
     printf("  --no-host <0|1>                                   (default: %s)\n", join(cmd_params_defaults.no_host, ",").c_str());
     printf("  --repack <0|1>                                    (default: %s)\n", join(cmd_params_defaults.repack, ",").c_str());
+    printf("  --experts-ram <MiB>                               (default: %s)\n", join(cmd_params_defaults.experts_ram, ",").c_str());
     printf("\n");
     printf(
         "Multiple values can be given for each parameter by separating them with ','\n"
@@ -890,6 +893,17 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
                 }
                 auto p = string_split<bool>(argv[i], split_delim);
                 params.repack.insert(params.repack.end(), p.begin(), p.end());
+            } else if (arg == "--experts-ram") {
+                if (++i >= argc) {
+                    invalid_param = true;
+                    break;
+                }
+                auto p = string_split<int>(argv[i], split_delim);
+                if (std::any_of(p.begin(), p.end(), [](int v) { return v < -1; })) {
+                    invalid_param = true;
+                    break;
+                }
+                params.experts_ram.insert(params.experts_ram.end(), p.begin(), p.end());
             } else if (arg == "-ts" || arg == "--tensor-split") {
                 if (++i >= argc) {
                     invalid_param = true;
@@ -1168,6 +1182,9 @@ static cmd_params parse_cmd_params(int argc, char ** argv) {
     if (params.repack.empty()) {
         params.repack = cmd_params_defaults.repack;
     }
+    if (params.experts_ram.empty()) {
+        params.experts_ram = cmd_params_defaults.experts_ram;
+    }
     if (params.n_threads.empty()) {
         params.n_threads = cmd_params_defaults.n_threads;
     }
@@ -1218,6 +1235,7 @@ struct cmd_params_instance {
     bool               no_op_offload;
     bool               no_host;
     bool               repack;
+    int                experts_ram;
     size_t             fit_target;
     uint32_t           fit_min_ctx;
 
@@ -1235,6 +1253,7 @@ struct cmd_params_instance {
         mparams.tensor_split  = tensor_split.data();
         mparams.no_host       = no_host;
         mparams.use_extra_bufts = repack;
+        mparams.experts_ram_mib = experts_ram;
 
         if (n_cpu_moe <= 0) {
             if (tensor_buft_overrides.empty()) {
@@ -1281,6 +1300,7 @@ struct cmd_params_instance {
                main_gpu == other.main_gpu && tensor_split == other.tensor_split &&
                load_mode == other.load_mode && lazy_mode == other.lazy_mode &&
                devices == other.devices && no_host == other.no_host && repack == other.repack &&
+               experts_ram == other.experts_ram &&
                vec_tensor_buft_override_equal(tensor_buft_overrides, other.tensor_buft_overrides);
     }
 
@@ -1321,6 +1341,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
     for (const auto & ot : params.tensor_buft_overrides)
     for (const auto & noh : params.no_host)
     for (const auto & rpk : params.repack)
+    for (const auto & exr : params.experts_ram)
     for (const auto & embd : params.embeddings)
     for (const auto & nopo : params.no_op_offload)
     for (const auto & nb : params.n_batch)
@@ -1366,6 +1387,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .no_op_offload         = */ nopo,
                 /* .no_host               = */ noh,
                 /* .repack                = */ rpk,
+                /* .experts_ram           = */ exr,
                 /* .fit_target            = */ fpt,
                 /* .fit_min_ctx           = */ fpc,
             };
@@ -1404,6 +1426,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .no_op_offload         = */ nopo,
                 /* .no_host               = */ noh,
                 /* .repack                = */ rpk,
+                /* .experts_ram           = */ exr,
                 /* .fit_target            = */ fpt,
                 /* .fit_min_ctx           = */ fpc,
             };
@@ -1442,6 +1465,7 @@ static std::vector<cmd_params_instance> get_cmd_params_instances(const cmd_param
                 /* .no_op_offload         = */ nopo,
                 /* .no_host               = */ noh,
                 /* .repack                = */ rpk,
+                /* .experts_ram           = */ exr,
                 /* .fit_target            = */ fpt,
                 /* .fit_min_ctx           = */ fpc,
             };
@@ -1485,6 +1509,7 @@ struct test {
     bool                     no_op_offload;
     bool                     no_host;
     bool                     repack;
+    int                      experts_ram;
     size_t                   fit_target;
     uint32_t                 fit_min_ctx;
     int                      n_prompt;
@@ -1492,6 +1517,7 @@ struct test {
     int                      n_depth;
     std::string              test_time;
     std::vector<uint64_t>    samples_ns;
+    llama_experts_stats      experts = {}; // of all samples, without the warmup and the depth runs
 
     test(const cmd_params_instance & inst, const llama_model * lmodel, const llama_context * ctx) :
         cpu_info(get_cpu_info()),
@@ -1526,6 +1552,7 @@ struct test {
         no_op_offload  = inst.no_op_offload;
         no_host        = inst.no_host;
         repack         = inst.repack;
+        experts_ram    = inst.experts_ram;
         fit_target     = inst.fit_target;
         fit_min_ctx    = inst.fit_min_ctx;
         n_prompt       = inst.n_prompt;
@@ -1554,6 +1581,21 @@ struct test {
     double avg_ts() const { return ::avg(get_ts()); }
 
     double stdev_ts() const { return ::stdev(get_ts()); }
+
+    void add_experts(const llama_experts_stats & from, const llama_experts_stats & to) {
+        experts.n_used    += to.n_used    - from.n_used;
+        experts.n_read    += to.n_read    - from.n_read;
+        experts.n_bytes   += to.n_bytes   - from.n_bytes;
+        experts.t_wait_us += to.t_wait_us - from.t_wait_us;
+    }
+
+    // of the experts that stay in the file, for a sample
+    uint64_t per_sample(uint64_t sum) const { return samples_ns.empty() ? 0 : sum/samples_ns.size(); }
+
+    double experts_mib_per_token() const { return per_sample(experts.n_bytes)/1048576.0/(n_prompt + n_gen); }
+
+    // the part of the threads' time that they waited for reads
+    double experts_wait_share() const { return avg_ns() == 0 ? 0.0 : 1e3*per_sample(experts.t_wait_us)/((double) avg_ns()*n_threads); }
 
     static std::string get_backend() {
         std::vector<std::string> backends;
@@ -1586,9 +1628,10 @@ struct test {
             "main_gpu",       "no_kv_offload",  "flash_attn",    "devices",        "tensor_split",
             "tensor_buft_overrides",            "load_mode",     "lazy_mode",
             "embeddings",
-            "no_op_offload",  "no_host",        "repack",        "fit_target",    "fit_min_ctx",
+            "no_op_offload",  "no_host",        "repack",        "experts_ram",   "fit_target",    "fit_min_ctx",
             "n_prompt",       "n_gen",          "n_depth",
-            "test_time",      "avg_ns",         "stddev_ns",     "avg_ts",         "stddev_ts"
+            "test_time",      "avg_ns",         "stddev_ns",     "avg_ts",         "stddev_ts",
+            "experts_used",   "experts_read",   "experts_read_bytes",             "experts_wait_us"
         };
         return fields;
     }
@@ -1600,7 +1643,8 @@ struct test {
             field == "poll" || field == "model_size" || field == "model_n_params" || field == "n_gpu_layers" ||
             field == "main_gpu" || field == "n_prompt" || field == "n_gen" || field == "n_depth" || field == "avg_ns" ||
             field == "stddev_ns" || field == "no_op_offload" || field == "n_cpu_moe" ||
-            field == "fit_target" || field == "fit_min_ctx" || field == "flash_attn") {
+            field == "fit_target" || field == "fit_min_ctx" || field == "flash_attn" || field == "experts_ram" ||
+            field == "experts_used" || field == "experts_read" || field == "experts_read_bytes" || field == "experts_wait_us") {
             return INT;
         }
         if (field == "f16_kv" || field == "no_kv_offload" || field == "cpu_strict" ||
@@ -1685,6 +1729,7 @@ struct test {
                                             std::to_string(no_op_offload),
                                             std::to_string(no_host),
                                             std::to_string(repack),
+                                            std::to_string(experts_ram),
                                             std::to_string(fit_target),
                                             std::to_string(fit_min_ctx),
                                             std::to_string(n_prompt),
@@ -1694,7 +1739,11 @@ struct test {
                                             std::to_string(avg_ns()),
                                             std::to_string(stdev_ns()),
                                             std::to_string(avg_ts()),
-                                            std::to_string(stdev_ts()) };
+                                            std::to_string(stdev_ts()),
+                                            std::to_string(per_sample(experts.n_used)),
+                                            std::to_string(per_sample(experts.n_read)),
+                                            std::to_string(per_sample(experts.n_bytes)),
+                                            std::to_string(per_sample(experts.t_wait_us)) };
         return values;
     }
 
@@ -1921,6 +1970,9 @@ struct markdown_printer : public printer {
         if (field == "repack") {
             return "rpk";
         }
+        if (field == "experts_ram") {
+            return "exram";
+        }
         if (field == "devices") {
             return "dev";
         }
@@ -2023,8 +2075,16 @@ struct markdown_printer : public printer {
         if (params.fit_params_min_ctx.size() > 1 || params.fit_params_min_ctx != cmd_params_defaults.fit_params_min_ctx) {
             fields.emplace_back("fit_min_ctx");
         }
+        const bool experts = params.experts_ram.size() > 1 || params.experts_ram != cmd_params_defaults.experts_ram;
+        if (experts) {
+            fields.emplace_back("experts_ram");
+        }
         fields.emplace_back("test");
         fields.emplace_back("t/s");
+        if (experts) {
+            fields.emplace_back("read MiB/t");
+            fields.emplace_back("waiting");
+        }
 
         fprintf(fout, "|");
         for (const auto & field : fields) {
@@ -2079,6 +2139,12 @@ struct markdown_printer : public printer {
                 value = buf;
             } else if (field == "t/s") {
                 snprintf(buf, sizeof(buf), "%.2f ± %.2f", t.avg_ts(), t.stdev_ts());
+                value = buf;
+            } else if (field == "read MiB/t") {
+                snprintf(buf, sizeof(buf), "%.2f", t.experts_mib_per_token());
+                value = buf;
+            } else if (field == "waiting") {
+                snprintf(buf, sizeof(buf), "%.1f %%", 100.0*t.experts_wait_share());
                 value = buf;
             } else if (vmap.find(field) != vmap.end()) {
                 value = vmap.at(field);
@@ -2487,6 +2553,8 @@ int llama_bench(int argc, char ** argv) {
                 }
             }
 
+            const llama_experts_stats experts_start = llama_model_get_experts_stats(lmodel);
+
             uint64_t t_start = get_time_ns();
 
             if (t.n_prompt > 0) {
@@ -2518,6 +2586,7 @@ int llama_bench(int argc, char ** argv) {
 
             uint64_t t_ns = get_time_ns() - t_start;
             t.samples_ns.push_back(t_ns);
+            t.add_experts(experts_start, llama_model_get_experts_stats(lmodel));
         }
 
         if (p) {

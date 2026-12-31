@@ -3086,6 +3086,27 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_model::memory_breakdown() con
     return ret;
 }
 
+llama_experts_stats llama_model::experts_stats() const {
+    llama_experts_stats res = {};
+    for (const auto & [_, bufs] : pimpl->ctxs_bufs) {
+        for (const auto & buf : bufs) {
+            if (!llama_experts_in_file(ggml_backend_buffer_get_type(buf.get()))) {
+                continue;
+            }
+            auto * reg       = ggml_backend_dev_backend_reg(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU));
+            auto * get_stats = (decltype(ggml_backend_cpu_experts_get_stats) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_experts_get_stats");
+            GGML_ASSERT(get_stats != nullptr);
+            ggml_cpu_experts_stats s = {};
+            get_stats(buf.get(), &s);
+            res.n_used    += s.n_used;
+            res.n_read    += s.n_read;
+            res.n_bytes   += s.n_bytes;
+            res.t_wait_us += s.t_wait_us;
+        }
+    }
+    return res;
+}
+
 size_t llama_model::lazy_size() const {
     return pimpl->lazy_size;
 }
@@ -4149,6 +4170,10 @@ const char * llama_model_chat_template(const llama_model * model, const char * n
     }
 
     return it->second.c_str();
+}
+
+llama_experts_stats llama_model_get_experts_stats(const llama_model * model) {
+    return model->experts_stats();
 }
 
 uint64_t llama_model_n_params(const llama_model * model) {

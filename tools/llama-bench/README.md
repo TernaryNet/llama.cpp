@@ -77,11 +77,14 @@ test parameters:
   -nopo, --no-op-offload <0|1>              (default: 0)
   --no-host <0|1>                           (default: 0)
   --repack <0|1>                            (default: 1)
+  --experts-ram <MiB>                       (default: -1)
 
 Multiple values can be given for each parameter by separating them with ','
 or by specifying the parameter multiple times. Ranges can be given as
 'first-last' or 'first-last+step' or 'first-last*mult'.
 ```
+
+`--experts-ram` is the option of the same name of the other programs: MiB of RAM for the experts that the processor computes, the others stay in the model file. When it is given, the table shows the MiB that were read for a token and the part of the threads' time that they waited for these reads. The other formats always have the counters, for one repetition: `experts_used`, `experts_read`, `experts_read_bytes` and `experts_wait_us` (the sum over the threads). They are 0 if all experts are in RAM.
 
 llama-bench can perform three types of tests:
 

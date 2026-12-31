@@ -5678,6 +5678,13 @@ void llama_perf_context_print(const llama_context * ctx) {
     LLAMA_LOG_INFO("%s:       total time = %10.2f ms / %5d tokens\n", __func__, (t_end_ms - data.t_start_ms), (data.n_p_eval + data.n_eval));
     LLAMA_LOG_INFO("%s:    graphs reused = %10d\n", __func__, data.n_reused);
     LLAMA_LOG_INFO("%s:   graph reallocs = %10d    / %5d        (same size) / (changed size)\n", __func__, data.n_reallocs_same, data.n_reallocs_diff);
+
+    // fork: since the model was loaded, of all its contexts
+    const auto experts = llama_model_get_experts_stats(llama_get_model(ctx));
+    if (experts.n_used > 0) {
+        LLAMA_LOG_INFO("%s:    experts read = %10" PRIu64 " / %5" PRIu64 " used, %.2f GiB, the threads waited %.2f ms in sum\n", __func__,
+                experts.n_read, experts.n_used, experts.n_bytes/1073741824.0, 1e-3*experts.t_wait_us);
+    }
 }
 
 void llama_perf_context_reset(llama_context * ctx) {
