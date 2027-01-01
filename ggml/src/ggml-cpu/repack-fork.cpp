@@ -6847,6 +6847,7 @@ class expert_block {
     static constexpr int     MAX_USED  = 32;          // experts of a token
     static constexpr int     READ_COST = 8;           // to read and decode a group costs as much as so many columns of it
     static constexpr int64_t ROUND     = 8*1024*1024; // bytes of the outputs of a round
+    static constexpr int64_t DOWN      = 48;          // groups of down a round, at least: each round reads the activations of all slots again
 
     // the product with a stack of experts, or with two whose outputs are added
     struct product {
@@ -7227,9 +7228,9 @@ class expert_block {
         // a round has a unit at least, and the groups that the kernels take at a time
         const int64_t row = n_front*F*sizeof(float), col = ns*ROWS*sizeof(float), ng = D/ROWS;
         // and whole pieces of experts that come from a drive
-        const int64_t block = std::max<int64_t>(GROUP_BLOCK, piece(ng));
+        const int64_t block = std::max<int64_t>(GROUP_BLOCK, piece(ng)), least = (DOWN + block - 1)/block*block;
         m.slots    = std::min<int64_t>(ns, std::max<int64_t>(UNIT, ROUND/row));
-        m.groups   = std::min<int64_t>(ng, std::max<int64_t>(block, ROUND/col/block*block));
+        m.groups   = std::min<int64_t>(ng, std::max<int64_t>(least, ROUND/col/block*block));
         m.out_size = std::max(m.slots*row, m.groups*col);
         // the other nodes use it as their work buffer
         for (int i = 0; i < n_other; i++) {

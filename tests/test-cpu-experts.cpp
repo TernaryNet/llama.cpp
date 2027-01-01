@@ -920,6 +920,8 @@ int main() {
         c.U = 5;
         c.L = 2;
         test_model(t, c, 0.1, { 1, 300, 1, 1 }, { 8 });
+        // so many slots that a round has the fewest groups of down that it may have
+        test_model(t, c, 0.1, { 900, 1 }, { 8 });
         // 520 groups of rows: the pieces have 16 of them, the last one 8
         c         = moe_params();
         c.F       = 128*65;
