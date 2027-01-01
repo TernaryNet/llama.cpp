@@ -9135,6 +9135,20 @@ static void test_template_generation_prompt() {
 
     {
         auto tmpls = read_templates("models/templates/mistralai-Ministral-3-14B-Reasoning-2512.jinja");
+
+        // fork: the server needs to know where user turns and tool results start
+        {
+            common_chat_templates_inputs inputs;
+            inputs.messages = { system_msg, message_user };
+            bool has_user = false, has_tool = false;
+            for (const auto & d : common_chat_templates_apply(tmpls.get(), inputs).message_delimiters.delimiters) {
+                has_user |= d.role == COMMON_CHAT_ROLE_USER && d.delimiter == "[INST]";
+                has_tool |= d.role == COMMON_CHAT_ROLE_TOOL && d.delimiter == "[TOOL_RESULTS]";
+            }
+            assert_equals(true, has_user);
+            assert_equals(true, has_tool);
+        }
+
         check(tmpls, basic(),                  "");
         check(tmpls, continuation_content(),   "[THINK]I'm thinking[/THINK]Hello, ");
         check(tmpls, continuation_reasoning(), "[THINK]I'm");
