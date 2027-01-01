@@ -4,6 +4,7 @@
 #include "server-task.h"
 
 #include <filesystem>
+#include <functional>
 #include <list>
 #include <memory>
 #include <optional>
@@ -203,12 +204,24 @@ struct server_prompt_cache {
     // n_ctx_slot: longer prompts are not loaded from the disk
     bool load(server_prompt & prompt, const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot, int32_t n_ctx_slot);
 
+    // take the best match for `tokens_new` out of the RAM
+    // nullptr if it shares fewer than n_min tokens with them or is not accepted, it stays in the cache then
+    std::unique_ptr<server_prompt_cache_state> take(const server_tokens & tokens_new, const std::vector<common_adapter_lora_info> & lora_new, int32_t n_min,
+            const std::function<bool(const server_prompt_cache_state &)> & accept);
+
+    // put a state into the RAM, dropped if a cached prompt has all of its tokens or it is over the size limit
+    void put(server_prompt_cache_state && state);
+
     void update();
 
     // saves all the states to disk, they stay in the RAM
     void flush_to_disk();
 
 private:
+    // make room for a state of this size (in bytes, with the checkpoints) and remove the prompts that it makes obsolete
+    // returns false if it should not be added
+    bool prepare_add(const server_prompt & prompt, size_t state_size);
+
     void save_to_disk(const server_prompt_cache_state & state);
 
     void pop_oldest();

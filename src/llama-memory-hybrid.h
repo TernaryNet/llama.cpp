@@ -77,6 +77,8 @@ public:
 
     uint32_t n_layers_in_file() const override;
 
+    void reserve_seq_len(uint32_t n) override { mem_attn->reserve_seq_len(n); }
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;

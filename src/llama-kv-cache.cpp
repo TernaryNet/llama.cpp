@@ -88,7 +88,9 @@ llama_kv_cache::llama_kv_cache(
                const char * name_tag,
                      bool   is_indexer,
                const char * mmap_dir,
-    const layer_filter_cb & filter_mmap) :
+    const layer_filter_cb & filter_mmap,
+    const  layer_tail_cb & tail,
+    const  layer_bank_cb & bank) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -238,8 +240,23 @@ llama_kv_cache::llama_kv_cache(
         const bool in_file = file_dir != nullptr && !is_indexer && name_tag[0] == '\0' &&
                              (filter_mmap == nullptr || filter_mmap(il));
 
+        ggml_tensor * k_bank = bank ? bank(il) : nullptr;
+
+        const uint32_t n_tail = tail ? tail(il) : 0;
+        GGML_ASSERT((n_stream == 1 && is_mla) || (n_tail == 0 && k_bank == nullptr));
+
         ggml_context * ctx = nullptr;
-        if (in_file) {
+        if (k_bank) {
+            if (!ctx_bank) {
+                ggml_init_params params = {
+                    /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
+                    /*.mem_buffer =*/ NULL,
+                    /*.no_alloc   =*/ true,
+                };
+                ctx_bank.reset(ggml_init(params));
+            }
+            ctx = ctx_bank.get();
+        } else if (in_file) {
             if (!ctx_file) {
                 ggml_init_params params = {
                     /*.mem_size   =*/ size_t(2u*(1 + n_stream)*n_layer*ggml_tensor_overhead()),
@@ -260,7 +277,13 @@ llama_kv_cache::llama_kv_cache(
         const bool has_k = true;
         const bool has_v = !is_mla;
 
-        ggml_tensor * k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size, n_stream) : nullptr;
+        ggml_tensor * k = nullptr;
+        if (k_bank) {
+            GGML_ASSERT(k_bank->type == type_k && k_bank->ne[0] == n_embd_k_gqa && k_bank->ne[1] >= kv_size);
+            k = ggml_view_3d(ctx, k_bank, n_embd_k_gqa, kv_size, 1, k_bank->nb[1], kv_size*k_bank->nb[1], (k_bank->ne[1] - kv_size)*k_bank->nb[1]);
+        } else {
+            k = has_k ? ggml_new_tensor_3d(ctx, type_k, n_embd_k_gqa, kv_size + n_tail, n_stream) : nullptr;
+        }
         ggml_tensor * v = has_v ? ggml_new_tensor_3d(ctx, type_v, n_embd_v_gqa, kv_size, n_stream) : nullptr;
 
         has_k && ggml_format_name(k, "cache_%sk_l%d", name_tag, il);
@@ -300,6 +323,17 @@ llama_kv_cache::llama_kv_cache(
             map_layer_ids[il] = map_layer_ids[il_reuse];
 
             LLAMA_LOG_DEBUG("%s: - layer %3d: reuse layer %d, is_swa = %d\n", __func__, il, il_reuse, hparams.is_swa(il));
+        }
+    }
+
+    if (ctx_bank) {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx_bank.get()); t; t = ggml_get_next_tensor(ctx_bank.get(), t)) {
+            if (t->view_src->data) {
+                ggml_backend_view_init(t);
+            } else {
+                // no-alloc
+                t->buffer = t->view_src->buffer;
+            }
         }
     }
 
@@ -1438,6 +1472,16 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     return layers[ikv].k;
 }
 
+ggml_tensor * llama_kv_cache::get_k_bank(ggml_context * ctx, int32_t il) const {
+    GGML_ASSERT(n_stream == 1);
+
+    ggml_tensor * k = get_k_storage(il);
+
+    const int64_t n_embd_head = hparams.n_embd_head_k(il);
+
+    return ggml_view_4d(ctx, k, n_embd_head, hparams.n_head_kv(il), k->ne[1], 1, ggml_row_size(k->type, n_embd_head), k->nb[1], k->nb[1]*k->ne[1], 0);
+}
+
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
@@ -1529,6 +1573,10 @@ static std::vector<llama_kv_rows_slice> get_kv_rows_slices(const llama_ubatch & 
     return res;
 }
 
+uint32_t llama_kv_cache::get_n_kv_rows_max() const {
+    return n_seq_len_max == 0 ? get_size() : std::min(GGML_PAD(n_seq_len_max, 256), get_size());
+}
+
 uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
     if (n_stream != 1) {
         return 0;
@@ -1557,6 +1605,64 @@ uint32_t llama_kv_cache::get_n_kv_rows(const llama_ubatch & ubatch) const {
     // pad like n_kv so that the graph can be reused
     // never 0, it means that kv_rows are not used (f.ex. the sequences have no cells yet in a cache that shares the cells of another one)
     return std::min(std::max(n_pad_cur, GGML_PAD(n_max, n_pad_cur)), get_size());
+}
+
+// the cells of a sequence that its token at position p sees through the window, in the order of their positions
+template <typename F>
+static void for_each_win_cell(const llama_kv_cells & cells, const llama_ubatch & ubatch, uint32_t i, uint32_t n_swa, llama_swa_type swa_type, const F & f) {
+    const llama_pos p = ubatch.pos[i];
+
+    // STANDARD keeps the positions from p - n_swa + 1 on, the other types not fewer than those from p - 2*n_swa on
+    const llama_pos p0 = swa_type == LLAMA_SWA_TYPE_STANDARD ? p - (llama_pos) n_swa + 1 : p - 2*(llama_pos) n_swa;
+
+    cells.for_each_seq_cell(ubatch.seq_id[i][0], p0, p, [&](llama_pos pos, uint32_t j) {
+        if (llama_hparams::is_masked_swa(n_swa, swa_type, pos, p)) {
+            return;
+        }
+        // M-RoPE: the cells of an image share a position
+        if (pos == p && ubatch.is_pos_2d() && cells.ext_get(j).is_2d_gt(ubatch.pos[i + ubatch.n_tokens*2], ubatch.pos[i + ubatch.n_tokens])) {
+            return;
+        }
+        f(j);
+    });
+}
+
+uint32_t llama_kv_cache::get_n_win_rows(const llama_ubatch & ubatch) const {
+    if (n_stream != 1 || n_swa == 0 || swa_type == LLAMA_SWA_TYPE_NONE) {
+        return 0;
+    }
+
+    uint32_t n_max = n_swa;
+
+    // only images put more cells in a window than it has positions
+    if (ubatch.is_pos_2d() && v_cells[0].size() > n_swa) {
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            uint32_t n = 0;
+            for_each_win_cell(v_cells[0], ubatch, i, n_swa, swa_type, [&](uint32_t) { n++; });
+            n_max = std::max(n_max, n);
+        }
+    }
+
+    return GGML_PAD(n_max, 128);
+}
+
+void llama_kv_cache::set_input_win_rows(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t offs) const {
+    GGML_ASSERT(n_stream == 1);
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+    GGML_ASSERT(dst->type == GGML_TYPE_I32 && dst->ne[1] == ubatch->n_tokens);
+
+    const int64_t n_win = dst->ne[0];
+
+    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+        int32_t * data = (int32_t *) dst->data + i*n_win;
+
+        int64_t n = 0;
+        for_each_win_cell(v_cells[0], *ubatch, i, n_swa, swa_type, [&](uint32_t j) {
+            GGML_ASSERT(n < n_win);
+            data[n++] = offs + j;
+        });
+        std::fill(data + n, data + n_win, -1);
+    }
 }
 
 ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const {
@@ -2387,7 +2493,8 @@ size_t llama_kv_cache::size_k_bytes() const {
     size_t size_k_bytes = 0;
 
     for (const auto & layer : layers) {
-        size_k_bytes += ggml_nbytes(layer.k);
+        // the rows of a bank are counted by the cache that owns it
+        size_k_bytes += layer.k->view_src ? 0 : ggml_nbytes(layer.k);
     }
 
     return size_k_bytes;
@@ -3278,7 +3385,8 @@ llama_kv_cache_context::llama_kv_cache_context(
     n_kv = kv->get_size();
 
     // worst case for graph reservation, only a unified cache splits into per-sequence lists
-    n_kv_rows = kv->get_n_stream() == 1 ? n_kv : 0;
+    n_kv_rows = kv->get_n_stream() == 1 ? kv->get_n_kv_rows_max() : 0;
+    n_win_rows = kv->get_n_win_rows({});
 
     const uint32_t n_stream = kv->get_n_stream();
 
@@ -3334,6 +3442,7 @@ bool llama_kv_cache_context::apply() {
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+    n_win_rows = kv->get_n_win_rows(ubatches[i_cur]);
 
     return true;
 }
@@ -3354,6 +3463,22 @@ uint32_t llama_kv_cache_context::get_n_kv() const {
 
 uint32_t llama_kv_cache_context::get_n_kv_rows() const {
     return n_kv_rows;
+}
+
+uint32_t llama_kv_cache_context::get_n_win_rows() const {
+    return n_win_rows;
+}
+
+uint32_t llama_kv_cache_context::get_size() const {
+    return kv->get_size();
+}
+
+ggml_tensor * llama_kv_cache_context::get_k_bank(ggml_context * ctx, int32_t il) const {
+    return kv->get_k_bank(ctx, il);
+}
+
+void llama_kv_cache_context::set_input_win_rows(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t offs) const {
+    kv->set_input_win_rows(dst, ubatch, offs);
 }
 
 ggml_type llama_kv_cache_context::type_k() const {

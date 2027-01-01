@@ -15294,6 +15294,9 @@ static void ggml_compute_forward_top_k_rows_grouped(
     const int64_t n_pick  = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
     const int64_t n_extra = extra ? extra->ne[0] : 0;
     const bool    is_list = dst->type == GGML_TYPE_I32;
+    // one map of the picks for all, or one a slice of dim 3
+    const size_t  nb_blk3 = blocks && blocks->ne[3] > 1 ? blocks->nb[3] : 0;
+    GGML_ASSERT(!nb_blk3 || blocks->ne[3] == ne3);
 
     // bit j: the pick is live in row j of the group
     std::vector<uint32_t> rows_of(n_pick);
@@ -15352,7 +15355,7 @@ static void ggml_compute_forward_top_k_rows_grouped(
                 continue;
             }
             for (int64_t i = 0; i < n_blk; ++i) {
-                const int32_t c = blocks ? *(const int32_t *) ((const char *) blocks->data + i*blocks->nb[0] + p*blocks->nb[1]) : (int32_t) p;
+                const int32_t c = blocks ? *(const int32_t *) ((const char *) blocks->data + i*blocks->nb[0] + p*blocks->nb[1] + i3*nb_blk3) : (int32_t) p;
                 emit(e++, c, rows_of[p]);
             }
         }
@@ -15395,6 +15398,9 @@ static void ggml_compute_forward_top_k_rows(
     const int64_t n_blk   = blocks ? blocks->ne[0] : 1;
     const int64_t n_pick  = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
     const int64_t n_extra = extra ? extra->ne[0] : 0;
+    // one map of the picks for all, or one a slice of dim 3
+    const size_t  nb_blk3 = blocks && blocks->ne[3] > 1 ? blocks->nb[3] : 0;
+    GGML_ASSERT(!nb_blk3 || blocks->ne[3] == top_k->ne[3]);
 
     const int ith = params->ith;
     const int nth = params->nth;
@@ -15427,7 +15433,7 @@ static void ggml_compute_forward_top_k_rows(
                     live = s > -INFINITY;
                 }
                 if (live) {
-                    c = blocks ? *(const int32_t *) ((const char *) blocks->data + (e % n_blk)*blocks->nb[0] + p*blocks->nb[1]) : p;
+                    c = blocks ? *(const int32_t *) ((const char *) blocks->data + (e % n_blk)*blocks->nb[0] + p*blocks->nb[1] + i3*nb_blk3) : p;
                 }
             } else if (e < n_top*n_blk + n_extra) {
                 c = *(const int32_t *) (extra_row + (e - n_top*n_blk)*extra->nb[0]);
@@ -16443,6 +16449,18 @@ static inline bool ggml_lix_seen(ggml_lix_vec mask) {
 #define GGML_LIGHTNING_INDEXER_LANES 1
 #endif
 
+// the key of column ik of slice s: with a list of rows (src[4]) the slices share the keys, and the padding of a list is masked
+static inline const char * ggml_lightning_indexer_key(const ggml_tensor * dst, const int ik, const int s) {
+    const ggml_tensor * k    = dst->src[1];
+    const ggml_tensor * rows = dst->src[4];
+    if (rows) {
+        const int32_t row = ((const int32_t *) rows->data)[(int64_t) s*rows->ne[0] + ik];
+        GGML_ASSERT(row < k->ne[2]);
+        return (const char *) k->data + MAX(row, 0)*k->nb[2];
+    }
+    return (const char *) k->data + ik*k->nb[2] + s*k->nb[3];
+}
+
 #if GGML_LIGHTNING_INDEXER_LANES > 1
 // The heads that go against two groups of keys at a time: what the registers hold next to the rows of the keys, and
 // enough sums in work that the multiply-adds do not wait for each other. On 64-bit Arm GCC (13 and 15) adds moves
@@ -16660,7 +16678,6 @@ static void ggml_compute_forward_lightning_indexer_tile_lanes(
     const ggml_tensor * m = dst->src[3]; // mask
 
     const size_t nbq1 = q->nb[1], nbq2 = q->nb[2], nbq3 = q->nb[3];
-    const size_t nbk2 = k->nb[2], nbk3 = k->nb[3];
     const size_t nbw1 = w->nb[1], nbw3 = w->nb[3];
     const size_t nbm1 = m->nb[1], nbm3 = m->nb[3];
     const size_t nb1  = dst->nb[1], nb3 = dst->nb[3];
@@ -16731,7 +16748,7 @@ static void ggml_compute_forward_lightning_indexer_tile_lanes(
                             rows[j] = k_zero;
                             continue;
                         }
-                        const char * k_row = (const char *) k->data + ik*nbk2 + s*nbk3;
+                        const char * k_row = ggml_lightning_indexer_key(dst, ik, s);
                         if (k_is_f32) {
                             rows[j] = (const float *) k_row;
                             continue;
@@ -16805,15 +16822,12 @@ static void ggml_compute_forward_lightning_indexer_tile(
     const ggml_tensor * m = dst->src[3]; // mask
 
     GGML_TENSOR_LOCALS(size_t,  nbq,  q, nb)
-    GGML_TENSOR_LOCALS(size_t,  nbk,  k, nb)
     GGML_TENSOR_LOCALS(size_t,  nbw,  w, nb)
     GGML_TENSOR_LOCALS(int64_t, nem,  m, ne)
     GGML_TENSOR_LOCALS(size_t,  nbm,  m, nb)
     GGML_TENSOR_LOCALS(size_t,  nb, dst, nb)
 
     GGML_UNUSED(nbq0);
-    GGML_UNUSED(nbk0);
-    GGML_UNUSED(nbk1);
     GGML_UNUSED(nbw0);
     GGML_UNUSED(nbw2);
     GGML_UNUSED(nem0);
@@ -16870,7 +16884,7 @@ static void ggml_compute_forward_lightning_indexer_tile(
                     dst_row[ik] = mask;
                     continue;
                 }
-                const char  * k_row = (const char *) k->data + ik*nbk2 + s*nbk3;
+                const char  * k_row = ggml_lightning_indexer_key(dst, ik, s);
                 const float * k_f32 = (const float *) k_row;
                 if (!k_is_f32) {
                     float * k_cnv = k_chunk + (size_t) j*n_embd;
@@ -16927,7 +16941,7 @@ void ggml_compute_forward_lightning_indexer(
     const int n_head    = q->ne[1];
     const int n_tokens  = q->ne[2];
     const int n_stream  = q->ne[3];
-    const int n_kv      = k->ne[2];
+    const int n_kv      = m->ne[0];
 
     GGML_ASSERT((k->type == GGML_TYPE_F32 || ggml_get_type_traits(k->type)->to_float) && "lightning indexer: unsupported K-type");
 

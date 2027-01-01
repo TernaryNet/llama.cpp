@@ -21,6 +21,9 @@ struct llama_context;
 
 class llama_kv_cache : public llama_memory_i {
 public:
+    using layer_tail_cb = std::function<uint32_t(int32_t il)>;
+    using layer_bank_cb = std::function<ggml_tensor *(int32_t il)>;
+
     struct stream_copy_info {
         bool empty() const {
             assert(ssrc.size() == sdst.size());
@@ -121,7 +124,11 @@ public:
                        bool   is_indexer = false,
         // keep the K/V of the filtered layers (all if filter_mmap is null) in a file in this dir, mapped to host memory
                  const char *   mmap_dir = nullptr,
-        const layer_filter_cb & filter_mmap = nullptr);
+        const layer_filter_cb & filter_mmap = nullptr,
+        // unified only: rows past the cells in the K tensor of layer il, for the cache that gets the tensor through its `bank`
+        const  layer_tail_cb & tail = nullptr,
+        // the K of layer il are the last rows of this tensor of another cache (nullptr: a tensor of its own)
+        const  layer_bank_cb & bank = nullptr);
 
     ~llama_kv_cache() = default;
 
@@ -161,6 +168,11 @@ public:
 
     uint32_t n_layers_in_file() const override;
 
+    void reserve_seq_len(uint32_t n) override { n_seq_len_max = n; }
+
+    // unified only: rows of the longest list in a worst-case graph
+    uint32_t get_n_kv_rows_max() const;
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
@@ -181,6 +193,9 @@ public:
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
+
+    // unified only: every row of the K tensor of layer il, the tail included, for attention through a list of rows
+    ggml_tensor * get_k_bank(ggml_context * ctx, int32_t il) const;
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
@@ -215,6 +230,9 @@ public:
 
     // padded length of the longest cell list of the slices; 0 if kv_rows are not used (multiple streams)
     uint32_t get_n_kv_rows(const llama_ubatch & ubatch) const;
+
+    // unified SWA cache: padded length of the longest list of cells that a token of the ubatch sees, see set_input_win_rows
+    uint32_t get_n_win_rows(const llama_ubatch & ubatch) const;
 
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
@@ -263,6 +281,9 @@ public:
 
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+
+    // unified SWA cache: [n_win, n_tokens] I32, the cells that each token sees in the order of their positions, plus `offs`, padded with -1
+    void set_input_win_rows(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t offs) const;
 
     // pools of kpool consecutive tokens of a sequence, in the order of their positions, for a pooled indexer (hy_v4_flash)
     // the pools are rebuilt from the cells for every ubatch, so no sequence edit can leave them stale
@@ -315,6 +336,9 @@ private:
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;
 
+    // see reserve_seq_len()
+    uint32_t n_seq_len_max = 0;
+
     // SWA
     const uint32_t n_swa = 0;
 
@@ -354,6 +378,9 @@ private:
     std::set<int32_t>            kv_file_layers;
 
     // ggml contexts for the KV cache along with the allocated backend buffers:
+    // the views into the tensors of another cache (see layer_bank_cb)
+    ggml_context_ptr ctx_bank;
+
     llama_memory_bufs ctxs_bufs;
 
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
@@ -455,6 +482,7 @@ public:
 
     uint32_t get_n_kv() const;
     uint32_t get_n_kv_rows() const;
+    uint32_t get_n_win_rows() const;
 
     ggml_type type_k() const;
     ggml_type type_v() const;
@@ -462,6 +490,12 @@ public:
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il) const;
     ggml_tensor * get_v(ggml_context * ctx, int32_t il) const;
+
+    // see llama_kv_cache::get_k_bank
+    ggml_tensor * get_k_bank(ggml_context * ctx, int32_t il) const;
+
+    // number of cells of a stream
+    uint32_t get_size() const;
 
     ggml_tensor * get_k_scale(int32_t il) const;
     ggml_tensor * get_v_scale(int32_t il) const;
@@ -490,6 +524,7 @@ public:
     void set_input_k_shift   (ggml_tensor * dst) const;
     void set_input_attn_mask (const llm_attn_mask & attn_mask, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_pos_bucket(ggml_tensor * dst, const llama_ubatch * ubatch) const;
+    void set_input_win_rows  (ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t offs) const;
     void set_input_kpool(ggml_tensor * pool_idxs, ggml_tensor * pool_pos, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
             const llama_ubatch * ubatch, uint32_t kpool) const;
     void set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const;
@@ -532,4 +567,7 @@ private:
 
     // see llama_kv_cache::get_n_kv_rows
     uint32_t n_kv_rows = 0;
+
+    // see llama_kv_cache::get_n_win_rows
+    uint32_t n_win_rows = 0;
 };

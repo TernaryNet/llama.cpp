@@ -10,6 +10,7 @@
 #include "../src/llama-ext.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <cmath>
 #include <cstddef>
@@ -201,6 +202,7 @@ static void usage(char ** argv) {
     LOG("  --tiers                  Check MoE models with their expert stacks split into plain and rich stacks\n");
     LOG("  --swa-unified            Check sliding windows in a unified KV cache (CPU only)\n");
     LOG("  --hadamard               Check models with Hadamard-folded weights (prism.hadamard) against the unfolded model\n");
+    LOG("  --kv-rows                Check the models that read a unified KV cache through lists of cells against masks over the whole cache\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -2391,6 +2393,176 @@ static int test_llama4_rope_pattern(const size_t seed, const float stdev, const 
     return n_failed == 0 ? 0 : 1;
 }
 
+// counts the ops that read the KV cache through lists of cells
+static bool count_kv_rows_cb(struct ggml_tensor * t, bool ask, void * user_data) {
+    if (ask && ((t->op == GGML_OP_FLASH_ATTN_EXT && t->src[5]) || (t->op == GGML_OP_LIGHTNING_INDEXER && t->src[4]))) {
+        ++*(size_t *) user_data;
+    }
+    return false;
+}
+
+// logits of three sequences whose cells are scattered over one unified KV cache
+static std::vector<float> get_logits_scattered(llama_model * model, const std::vector<llama_token> & tokens, const bool rows, size_t & n_rows_ops) {
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx             = 512;
+    ctx_params.n_ubatch          = 32;
+    ctx_params.n_seq_max         = 3;
+    ctx_params.kv_unified        = true;
+    ctx_params.n_threads         = 4;
+    ctx_params.n_threads_batch   = 4;
+    ctx_params.cb_eval           = count_kv_rows_cb;
+    ctx_params.cb_eval_user_data = &n_rows_ops;
+
+    // read when the context is created
+#ifdef _WIN32
+    _putenv_s("LLAMA_KV_ROWS_DISABLE", rows ? "" : "1"); // an empty value removes it
+#else
+    rows ? unsetenv("LLAMA_KV_ROWS_DISABLE") : setenv("LLAMA_KV_ROWS_DISABLE", "1", 1);
+#endif
+    llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+    if (!lctx) {
+        throw std::runtime_error("failed to create llama context");
+    }
+    n_rows_ops = 0;
+
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    llama_pos n_past[3] = { 0, 0, 0 };
+    size_t i_token = 0;
+    std::vector<float> ret;
+
+    // one batch with n[s] tokens of each sequence, taken in turn
+    const auto decode = [&](std::array<int, 3> n) {
+        common_batch batch(lctx.get());
+        while (n[0] + n[1] + n[2] > 0) {
+            for (int seq = 0; seq < 3; ++seq) {
+                if (n[seq] > 0) {
+                    batch.add(tokens[i_token++ % tokens.size()], n_past[seq]++, seq, true);
+                    --n[seq];
+                }
+            }
+        }
+        if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+            throw std::runtime_error("failed to decode batch");
+        }
+        for (int32_t i = 0; i < batch.size(); ++i) {
+            const float * logits_ith = llama_get_logits_ith(lctx.get(), i);
+            ret.insert(ret.end(), logits_ith, logits_ith + n_vocab);
+        }
+    };
+
+    // longer than a sliding window (32), whose cache of 256 cells is full before the end: cells out of the window are taken again
+    for (int i = 0; i < 12; ++i) {
+        decode({ 9, 0, 0 });
+        decode({ 0, 5, 0 });
+        decode({ 0, 0, 3 });
+    }
+    // sequence 1 starts again: its new tokens fill the holes that it left, and go on behind the others
+    llama_memory_seq_rm(llama_get_memory(lctx.get()), 1, -1, -1);
+    n_past[1] = 0;
+    decode({ 0, 75, 0 });
+    // batches of all three, also of different lengths and longer than a ubatch
+    decode({ 6, 6, 6 });
+    decode({ 2, 21, 13 });
+    for (int i = 0; i < 4; ++i) {
+        decode({ 1, 1, 1 });
+    }
+
+    return ret;
+}
+
+// a unified KV cache read through lists of the cells of each sequence must give what masks over the whole cache give
+static int test_kv_rows(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
+    struct user_data_t {
+        struct {
+            ggml_log_callback callback;
+            void * user_data;
+        } log_old;
+
+        int verbosity;
+
+        user_data_t(int verbosity) : verbosity(verbosity) {
+            llama_log_get(&log_old.callback, &log_old.user_data);
+        }
+    };
+    user_data_t ud(verbosity);
+
+    llama_log_set([](ggml_log_level level, const char * text, void * user_data) {
+        const user_data_t * ud = (const user_data_t *) user_data;
+        int verbosity = common_log_get_verbosity(level);
+        if (verbosity <= ud->verbosity) {
+            ud->log_old.callback(level, text, ud->log_old.user_data);
+        }
+    }, &ud);
+
+    std::vector<ggml_backend_dev_t> devs;
+    if (target_backend != nullptr) {
+        devs.push_back(ggml_backend_dev_by_name(target_backend));
+    }
+    const std::vector<llama_token> tokens = get_tokens(199, 128, seed);
+
+    const std::string template_row = "|%16s|%9s|%9s|%12s|%s\n";
+
+    size_t n_tests  = 0;
+    size_t n_failed = 0;
+    common_log_flush(common_log_main());
+    LOG(template_row.c_str(), "Model arch.", "Top-k", "List ops", "NMSE", "Status");
+
+    for (const llm_arch arch : { LLM_ARCH_GLM_DSA, LLM_ARCH_GLM_LOOP, LLM_ARCH_KIMI_K31 }) {
+        if (!arch_matches(arch_filter, arch)) {
+            continue;
+        }
+        // cells that the indexer picks for a token: all, or a part of them (only on the CPU, see get_gguf_ctx)
+        const bool has_top_k = arch != LLM_ARCH_KIMI_K31;
+        for (const uint32_t top_k : { 131072, 16 }) {
+            if (top_k == 16 && (!has_top_k || !devs.empty())) {
+                continue;
+            }
+            gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, 4);
+            if (has_top_k) {
+                gguf_set_val_u32(gguf_ctx.get(), llama_arch_kv_name(arch, LLM_KV_ATTENTION_INDEXER_TOP_K).c_str(), top_k);
+            }
+            const std::string top_k_str = !has_top_k ? "" : top_k == 16 ? "16" : "all";
+
+            n_tests++;
+            size_t n_ops_rows = 0;
+            size_t n_ops_mask = 0;
+            char nmse_str[16] = "";
+            std::string status;
+            try {
+                llama_model_ptr model = get_model(gguf_ctx.get(), nullptr, seed, stdev, devs);
+                const std::vector<float> logits_mask = get_logits_scattered(model.get(), tokens, false, n_ops_mask);
+                const std::vector<float> logits_rows = get_logits_scattered(model.get(), tokens, true,  n_ops_rows);
+                const double nmse_val = nmse(logits_mask, logits_rows);
+                snprintf(nmse_str, sizeof(nmse_str), "%.2e", nmse_val);
+                if (n_ops_rows == 0 && !devs.empty()) {
+                    status = "\033[1;33mSKIP\033[0m (no lists on this device)";
+                } else if (n_ops_rows == 0 || n_ops_mask != 0) {
+                    status = "\033[1;31mFAIL\033[0m (the lists were not switched)";
+                } else if (!(nmse_val <= 1e-6)) {
+                    status = "\033[1;31mFAIL\033[0m";
+                } else {
+                    status = "\033[1;32mOK\033[0m";
+                }
+            } catch (const std::exception & err) {
+                status = std::string("\033[1;31mERROR\033[0m (") + err.what() + ")";
+            }
+            n_failed += status.find("31m") != std::string::npos;
+            LOG(template_row.c_str(), llama_arch_name(arch), top_k_str.c_str(), std::to_string(n_ops_rows).c_str(), nmse_str, status.c_str());
+        }
+    }
+
+    if (n_tests == 0) {
+        LOG("Summary: no tests executed\n");
+    } else if (n_failed == 0) {
+        LOG("Summary: all %zu test(s) passed\n", n_tests);
+    } else {
+        LOG("Summary: %zu test(s) executed, %zu failed\n", n_tests, n_failed);
+    }
+
+    llama_log_set(ud.log_old.callback, ud.log_old.user_data);
+    return n_failed == 0 ? 0 : 1;
+}
+
 static bool add_rpc_devices(const std::string & endpoints) {
     ggml_backend_reg_t rpc_reg = ggml_backend_reg_by_name("RPC");
     if (rpc_reg == nullptr) {
@@ -3803,6 +3975,7 @@ int main(int argc, char ** argv) {
     bool tiers = false;
     bool hadamard = false;
     bool swa_unified = false;
+    bool kv_rows = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -3888,6 +4061,8 @@ int main(int argc, char ** argv) {
             swa_unified = true;
         } else if (strcmp(argv[i], "--hadamard") == 0) {
             hadamard = true;
+        } else if (strcmp(argv[i], "--kv-rows") == 0) {
+            kv_rows = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -3917,6 +4092,9 @@ int main(int argc, char ** argv) {
         }
         if (hadamard) {
             return test_hadamard(arch_filter, seed, stdev, verbosity, target_backend);
+        }
+        if (kv_rows) {
+            return test_kv_rows(arch_filter, seed, stdev, verbosity, target_backend);
         }
         const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {

@@ -3597,15 +3597,21 @@ struct llama_model_kimi_k31 : public llama_model_base {
                                       int64_t d_conv, int64_t head_dim, int64_t n_head_kda,
                                       int64_t d_inner, int64_t n_seq_tokens, int64_t n_seqs, int il);
 
+        // what the tokens attend to: a mask over the cells, or rows of the K tensor (unified cache)
+        struct dsa_sel {
+            ggml_tensor * mask = nullptr;
+            llm_kv_sel    rows;
+        };
+
         struct dsa_out {
             ggml_tensor * out;
-            ggml_tensor * sel;
+            dsa_sel       sel;
         };
 
         dsa_out build_dsa_layer(ggml_tensor * cur, const llama_layer & layer,
                                 const llama_kv_cache_context * mctx_idx,
                                 llm_graph_input_attn_k * inp_attn,
-                                ggml_tensor * prev_sel,
+                                const dsa_sel & prev_sel,
                                 int64_t n_embd_head_k_mla, int64_t kv_lora_rank,
                                 int64_t n_embd_head_qk_rope,
                                 int64_t n_embd_head_qk_nope, float kq_scale, int il);

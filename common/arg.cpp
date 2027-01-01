@@ -1756,6 +1756,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CHECKPOINT_MIN_SPACING_NT").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--checkpoint-answer-step"}, "N",
+        string_format("make a context checkpoint every N tokens of an answer too, so that a next prompt that repeats the answer up to some point (another whitespace after the thinking) is computed again from there, "
+            "not from the start of the answer (default: %d, 0 = none)", params.checkpoint_answer_step),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("checkpoint-answer-step must be non-negative");
+            }
+            params.checkpoint_answer_step = value;
+        }
+    ).set_env("LLAMA_ARG_CHECKPOINT_ANSWER_STEP").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"-cram", "--cache-ram"}, "N",
         string_format("set the maximum cache size in MiB (default: %d, 0 for decision models, -1 - no limit, 0 - disable)"
             "[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)", params.cache_ram_mib),
@@ -1820,11 +1831,22 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     add_opt(common_arg(
         {"--kv-unified-preempt"},
         {"--no-kv-unified-preempt"},
-        string_format("when the unified KV cache is full, pause the newest request and recompute it later instead of failing (default: %s, requires unified KV)", params.kv_unified_preempt ? "enabled" : "disabled"),
+        string_format("when the unified KV cache is full, pause the newest request and go on with it later instead of failing (default: %s, requires unified KV)", params.kv_unified_preempt ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.kv_unified_preempt = value;
         }
     ).set_env("LLAMA_ARG_KV_UNIFIED_PREEMPT").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--kv-unified-preempt-ram"}, "N",
+        string_format("host memory in MiB for the KV state of the paused requests, which then go on exactly where they were (default: %d, 0 - none, compute their tokens again, -1 - no limit), without their context checkpoints\n"
+            "with it a request is paused as soon as a batch does not fit, idle slots are saved to the prompt cache before their cells are freed and a cached prompt waits for free cells", params.kv_preempt_ram_mib),
+        [](common_params & params, int value) {
+            if (value < -1) {
+                throw std::invalid_argument("kv-unified-preempt-ram must be -1, 0 or a size in MiB");
+            }
+            params.kv_preempt_ram_mib = value;
+        }
+    ).set_env("LLAMA_ARG_KV_UNIFIED_PREEMPT_RAM").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--context-shift"},
         {"--no-context-shift"},

@@ -429,9 +429,10 @@ struct server_slot {
     // some cells of the sequence may belong to another slot too, they must not be shifted
     // set on both slots by copy_prefix_to(), stays until the sequence is removed
     bool shares_cells = false;
-    // KV preemption: tokens to recompute, the state to go back to and the number of releases seen when it was paused
-    // the checkpoints stay valid, the recompute makes the same tokens
+    // KV preemption: the tokens that were in the cache, the state to go back to and the number of releases seen when it was paused
+    // the checkpoints stay valid, a recompute makes the same tokens
     llama_tokens preempt_tokens;
+    server_prompt_data preempt_data; // the KV state of these tokens, empty: they are computed again
     decltype(server_prompt::checkpoints) preempt_checkpoints;
     slot_state   preempt_state = SLOT_STATE_IDLE;
     uint64_t     preempt_epoch = 0;
@@ -518,7 +519,7 @@ struct server_slot {
     std::vector<uint64_t> n_accepted_per_pos;
 
     std::function<void(int /* id_slot */)>   callback_on_release;
-    std::function<void(const server_slot &)> callback_on_reset; // called before reset()
+    std::function<void(server_slot &)>       callback_on_reset; // called before reset()
 
     // this is for printing timings with slot progress, not part of metrics
     int64_t t_print_last = 0;
@@ -552,6 +553,7 @@ struct server_slot {
         json_schema = json();
 
         preempt_tokens.clear();
+        preempt_data = {};
         preempt_checkpoints.clear();
 
         task_prev = std::move(task);
@@ -1254,6 +1256,7 @@ private:
             if (!slot.is_processing()) {
                 slot.prompt_save(*prompt_cache);
             }
+            preempt_to_cache(slot);
         }
 
         prompt_cache->flush_to_disk();
@@ -1729,11 +1732,14 @@ private:
                 queue_tasks.pop_deferred_tasks(id_slot);
             };
 
-            slot.callback_on_reset = [this](const server_slot & slot) {
+            slot.callback_on_reset = [this](server_slot & slot) {
                 // flush the generated token stats before reset()
                 if (slot.stats.n_gen > 0) {
                     metrics_on_prediction(slot);
                 }
+
+                // cancelled while it was paused
+                preempt_to_cache(slot);
             };
 
             slot.reset();
@@ -2122,8 +2128,34 @@ private:
         }
     }
 
+    // are the KV states of paused requests kept in host memory? (--kv-unified-preempt-ram)
+    // a pause is cheap then, everything that relies on this is off without it
+    bool keeps_paused_states() const {
+        return params_base.kv_unified && params_base.kv_unified_preempt && params_base.kv_preempt_ram_mib != 0;
+    }
+
+    // is there host memory left for one more state of a paused request?
+    bool has_preempt_ram(size_t size) const {
+        if (params_base.kv_preempt_ram_mib < 0) {
+            return true;
+        }
+        for (const auto & slot : slots) {
+            size += slot.preempt_data.size();
+        }
+        return size <= size_t(params_base.kv_preempt_ram_mib)*1024*1024;
+    }
+
+    // can the request start as a paused one, with a cached prompt that waits for room in the KV cache?
+    bool can_wait_for_cells(const server_task & task) const {
+        return keeps_paused_states() &&
+            task.type == SERVER_TASK_TYPE_COMPLETION && !task.is_parent() && !task.is_child() && task.n_tokens_shared == 0;
+    }
+
     // call only when the task is sure to launch on the slot
-    void update_prompt_cache(server_slot & slot, const server_task & task) {
+    // returns the cached prompt that matches the task if there is no room for it in the KV cache now, see preempt_wait()
+    std::unique_ptr<server_prompt_cache_state> update_prompt_cache(server_slot & slot, const server_task & task) {
+        std::unique_ptr<server_prompt_cache_state> waiting;
+
         SRV_TRC("%s", "updating prompt cache\n");
 
         const int64_t t_start = ggml_time_us();
@@ -2146,11 +2178,21 @@ private:
                     slot.prompt_clear();
                 }
             }
+
+            // running requests hold the cells: the cached prompt waits for them like a paused request, that is faster than to compute it
+            // again (which would need as many cells)
+            if (slot.prompt.tokens.empty() && can_wait_for_cells(task)) {
+                waiting = prompt_cache->take(task.tokens, lora, 256, [&](const server_prompt_cache_state & state) {
+                    return state.prompt.tokens.n_media() == 0 && state.data.drft.empty() == (ctx_dft == nullptr) && has_preempt_ram(state.data.size());
+                });
+            }
         }
 
         prompt_cache->update();
 
         SRV_TRC("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+
+        return waiting;
     }
 
     // return true if at least one slot has been cleared
@@ -2172,6 +2214,11 @@ private:
 
             if (slot.prompt.n_tokens() > 0) {
                 SRV_WRN("purging slot %d with %zu tokens\n", slot.id, slot.prompt.tokens.size());
+
+                // the conversation may go on, a state in host memory is loaded faster than its tokens are computed again
+                if (keeps_paused_states() && prompt_cache && slot.prompt_save(*prompt_cache)) {
+                    prompt_cache->update();
+                }
 
                 slot.prompt_clear();
 
@@ -3023,7 +3070,40 @@ private:
     }
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
-    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+    // is there a part of the memory that cannot be rolled back? then a prompt that parts from the cached tokens needs a checkpoint:
+    // - the model does not support partial sequence removal
+    // - the model uses SWA (and we are not using `swa_full`)
+    // - the model supports partial sequence removal but only up to a fixed bound
+    bool use_checkpoints(const server_slot & slot) const {
+        // make checkpoints only for completion tasks
+        return params_base.n_ctx_checkpoints > 0 && slot.task->type == SERVER_TASK_TYPE_COMPLETION && (
+                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
+                n_swa > 0);
+    }
+
+    // a checkpoint every so many tokens of an answer, call when all tokens of the prompt so far are decoded
+    void create_answer_checkpoint(server_slot & slot) {
+        const int32_t step = params_base.checkpoint_answer_step;
+
+        if (step == 0 || !use_checkpoints(slot)) {
+            return;
+        }
+
+        const int64_t n_last = slot.prompt.checkpoints.empty() ? 0 : slot.prompt.checkpoints.back()->n_tokens;
+        if (slot.prompt.n_tokens() < n_last + step) {
+            return;
+        }
+
+        const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+        const auto pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+
+        if (pos_min >= 0) {
+            create_checkpoint(slot, 0, pos_min, pos_max, true);
+        }
+    }
+
+    void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max, bool in_answer = false) {
         const int id_task = slot.task->id;
 
         // the checkpoints of the current task, of the last min-step tokens and the oldest one are kept
@@ -3056,12 +3136,23 @@ private:
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
             // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
+            // the ones inside of answers go first: a prompt whose thinking was left out parts where the answer began
+            auto it = std::find_if(slot.prompt.checkpoints.begin(), slot.prompt.checkpoints.end(), [](const auto & ckpt) { return ckpt->in_answer; });
+            if (it == slot.prompt.checkpoints.end()) {
+                it = slot.prompt.checkpoints.begin();
+            }
 
-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+            const auto & cur = **it;
 
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            // no warning for the ones that come every few tokens
+            if (cur.in_answer) {
+                SLT_TRC(slot, "erasing old context checkpoint (n_tokens = %" PRId64 ")\n", cur.n_tokens);
+            } else {
+                SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                        cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+            }
+
+            slot.prompt.checkpoints.erase(it);
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate
@@ -3080,7 +3171,8 @@ private:
         auto ckpt = std::make_shared<common_prompt_checkpoint>();
         auto & cur = *ckpt;
 
-        cur.id_task = id_task;
+        cur.id_task   = id_task;
+        cur.in_answer = in_answer;
 
         // [TAG_CHECKPOINTS_FIX_POS_MIN]
         // TODO: here we incorrectly deterimne that the saved checkpoint data covers the [pos_min, pos_max] range
@@ -3383,11 +3475,12 @@ private:
                     }
 
                     // the task is not deferred past this point
+                    std::unique_ptr<server_prompt_cache_state> waiting;
                     if (plan.update_cache && prompt_cache) {
-                        update_prompt_cache(*slot, task);
+                        waiting = update_prompt_cache(*slot, task);
                     }
 
-                    const auto donor = find_donor(*slot, task);
+                    const auto donor = waiting ? server_slot_donor{} : find_donor(*slot, task);
 
                     if (task.is_parent()) {
                         if (!launch_slots_with_parent_task(*slot, child_slots, std::move(task))) {
@@ -3396,7 +3489,14 @@ private:
                         }
                     } else if (!launch_slot_with_task(*slot, std::move(task))) {
                         SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
+                        if (waiting) {
+                            prompt_cache->put(std::move(*waiting));
+                        }
                         break; // drop the task
+                    }
+
+                    if (waiting) {
+                        preempt_wait(*slot, std::move(*waiting));
                     }
 
                     if (donor.id_slot != -1) {
@@ -4101,10 +4201,28 @@ private:
 
     void pre_decode() {
         start_waiting_slots();
-        // the recomputed tokens of a paused request are decoded by now, it goes on where it was
+
+        // paused requests whose KV state was kept get it back when there is room, the oldest first
+        {
+            std::vector<server_slot *> paused;
+            for (auto & slot : slots) {
+                if (slot.state == SLOT_STATE_PREEMPTED && slot.preempt_data.size() > 0) {
+                    paused.push_back(&slot);
+                }
+            }
+            std::sort(paused.begin(), paused.end(), [](const auto * a, const auto * b) { return a->task->id < b->task->id; });
+
+            for (auto * slot : paused) {
+                if (slot_sched.can_resume(get_slot_infos(), slot->id, n_slot_release, (int32_t) llama_n_ctx(ctx_tgt))) {
+                    preempt_restore(*slot);
+                }
+            }
+        }
+
+        // the tokens of a paused request are in the cache by now, it goes on where it was
         iterate(slots, [&](server_slot & slot) {
             if (slot.state == SLOT_STATE_PREEMPTED && slot.prompt.n_tokens() == (int32_t) slot.preempt_tokens.size()) {
-                SLT_INF(slot, "recomputed %d tokens, resuming the request\n", slot.prompt.n_tokens());
+                SLT_INF(slot, "%d tokens are in the KV cache again, resuming the request\n", slot.prompt.n_tokens());
                 slot.state = slot.preempt_state;
                 slot.preempt_tokens.clear();
                 slot.prompt.checkpoints = std::move(slot.preempt_checkpoints);
@@ -4324,6 +4442,7 @@ private:
 
         // update the batch with the sampled/drafted tokens
         iterate(generating, [&](server_slot & slot) {
+            create_answer_checkpoint(slot);
             slot.handle_last_sampled_token(batch);
         });
 
@@ -4368,6 +4487,10 @@ private:
 
                 // paused because the KV cache was full: recompute the tokens it had, then go on where it was
                 if (slot.state == SLOT_STATE_PREEMPTED) {
+                    if (slot.preempt_data.size() > 0) {
+                        return; // its state was kept, see pre_decode()
+                    }
+
                     if (!slot_sched.can_resume(get_slot_infos(), slot.id, n_slot_release, (int32_t) llama_n_ctx(ctx_tgt))) {
                         return;
                     }
@@ -4754,20 +4877,7 @@ private:
                         alora_disabled_id = enabled_loras[0];
                     }
 
-                    bool do_checkpoint = params_base.n_ctx_checkpoints > 0;
-
-                    // make checkpoints only for completion tasks
-                    do_checkpoint = do_checkpoint && slot.task->type == SERVER_TASK_TYPE_COMPLETION;
-
-                    // make a checkpoint of the parts of the memory that cannot be rolled back.
-                    // checkpoints are created only if:
-                    // - the model does not support partial sequence removal
-                    // - the model uses SWA (and we are not using `swa_full`)
-                    // - the model supports partial sequence removal but only up to a fixed bound
-                    do_checkpoint = do_checkpoint && (
-                            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
-                            ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS ||
-                            n_swa > 0);
+                    bool do_checkpoint = use_checkpoints(slot);
 
                     // TODO: do the same for all models, then remove process_mtmd_chunk()
                     if (use_mixed_batch() && !slot.can_split() && input_tokens.has_mtmd) {
@@ -5031,6 +5141,113 @@ private:
         return true;
     }
 
+    // keep the KV state of a request that is about to be paused in host memory
+    void preempt_save(server_slot & slot) {
+        if (!keeps_paused_states()) {
+            return;
+        }
+
+        const int64_t t_start = ggml_time_us();
+
+        const size_t size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE);
+        const size_t size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
+
+        if (!has_preempt_ram(size_tgt + size_dft)) {
+            SLT_WRN(slot, "no room for the state (%.1f MiB) in --kv-unified-preempt-ram, its tokens will be computed again\n", (size_tgt + size_dft)/1024.0/1024.0);
+            return;
+        }
+
+        auto & data = slot.preempt_data;
+
+        try {
+            data.main.resize(size_tgt);
+            data.drft.resize(size_dft);
+        } catch (const std::bad_alloc &) {
+            SLT_WRN(slot, "no host memory for the state (%.1f MiB), its tokens will be computed again\n", (size_tgt + size_dft)/1024.0/1024.0);
+            data = {};
+            return;
+        }
+
+        if ((          llama_state_seq_get_data_ext(ctx_tgt, data.main.data(), size_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != size_tgt) ||
+            (ctx_dft && llama_state_seq_get_data_ext(ctx_dft, data.drft.data(), size_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) != size_dft)) {
+            SLT_ERR(slot, "%s", "failed to save the state, its tokens will be computed again\n");
+            data = {};
+            return;
+        }
+
+        SLT_INF(slot, "kept the state of the request, %.1f MiB in %.0f ms\n", data.size()/1024.0/1024.0, (ggml_time_us() - t_start)/1000.0);
+    }
+
+    // a request that was just launched starts as a paused one that has a cached prompt
+    void preempt_wait(server_slot & slot, server_prompt_cache_state && cached) {
+        GGML_ASSERT(slot.state == SLOT_STATE_STARTED);
+
+        SLT_INF(slot, "the KV cache is full, the cached prompt of %d tokens waits for room\n", cached.prompt.n_tokens());
+
+        slot.preempt_tokens      = cached.prompt.tokens.get_text_tokens();
+        slot.preempt_data        = std::move(cached.data);
+        slot.preempt_checkpoints = std::move(cached.prompt.checkpoints);
+        slot.preempt_state       = slot.state;
+        slot.preempt_epoch       = n_slot_release;
+        slot.state               = SLOT_STATE_PREEMPTED;
+    }
+
+    // the request ends while it is paused: its state goes to the prompt cache (a cached prompt that waited goes back there)
+    void preempt_to_cache(server_slot & slot) {
+        if (!prompt_cache || slot.preempt_data.size() == 0) {
+            return;
+        }
+
+        SLT_INF(slot, "the request ends while it is paused, its %zu tokens go to the prompt cache\n", slot.preempt_tokens.size());
+
+        server_prompt_cache_state state;
+        state.prompt.tokens        = server_tokens(slot.preempt_tokens, slot.prompt.tokens.has_mtmd);
+        state.prompt.checkpoints   = std::move(slot.preempt_checkpoints);
+        state.prompt.lora          = slot.prompt.lora;
+        // of the new request if it waited with a cached prompt, they only tell which checkpoints are dropped first
+        state.prompt.n_system      = slot.prompt.n_system;
+        state.prompt.last_user_pos = slot.prompt.last_user_pos;
+        state.data                 = std::move(slot.preempt_data);
+        slot.preempt_data = {};
+
+        prompt_cache->put(std::move(state));
+        prompt_cache->update();
+    }
+
+    // put the KV state of a paused request back, its tokens are computed again if that fails
+    void preempt_restore(server_slot & slot) {
+        const int64_t t_start = ggml_time_us();
+
+        const auto & data = slot.preempt_data;
+
+        // idle slots keep their cells until somebody needs them
+        const auto n_cached = [&]() {
+            int64_t n = 0;
+            for (const auto & other : slots) {
+                n += other.prompt.n_tokens() + (other.is_processing() ? 1 : 0);
+            }
+            return n;
+        };
+        while (n_cached() + (int64_t) slot.preempt_tokens.size() > (int64_t) llama_n_ctx(ctx_tgt) && try_clear_idle_slots()) {
+        }
+
+        const bool ok = llama_state_seq_set_data_ext(ctx_tgt, data.main.data(), data.main.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) == data.main.size() &&
+            (!ctx_dft || llama_state_seq_set_data_ext(ctx_dft, data.drft.data(), data.drft.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_NONE) == data.drft.size());
+
+        if (ok) {
+            slot.prompt.tokens.clear();
+            slot.prompt.tokens.insert(slot.preempt_tokens);
+
+            SLT_INF(slot, "restored the state of the request, %.1f MiB in %.0f ms\n", data.size()/1024.0/1024.0, (ggml_time_us() - t_start)/1000.0);
+        } else {
+            SLT_WRN(slot, "%s", "failed to restore the state of the request, its tokens are computed again\n");
+
+            slot.prompt_clear();
+        }
+
+        slot.preempt_data = {};
+    }
+
     // the KV cache is full: pause the request that the scheduler picks so that the others can go on
     // the batch entries from `off` on are not decoded yet, the ones of the paused request are dropped
     // returns false when no request can be paused to make room
@@ -5086,10 +5303,14 @@ private:
             victim->preempt_tokens = victim->prompt.tokens.get_text_tokens();
             victim->preempt_checkpoints = std::move(victim->prompt.checkpoints);
             victim->preempt_state  = victim->state == SLOT_STATE_GENERATING ? SLOT_STATE_GENERATING : SLOT_STATE_PROCESSING_PROMPT;
+
+            preempt_save(*victim);
         }
 
         metrics.n_kv_preempted++;
-        metrics.n_kv_preempted_tokens += victim->prompt.n_tokens();
+        if (victim->preempt_data.size() == 0) {
+            metrics.n_kv_preempted_tokens += victim->prompt.n_tokens();
+        }
 
         // cells shared with another slot (see copy_prefix_to) stay with it, only the cells of this request are freed
         // prompt_clear() ends the sharing, the recompute fills cells of its own
@@ -5147,9 +5368,9 @@ private:
             // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
             // get a cell and no smaller batch can fit: make room by pausing a request.
             // A smaller batch splits the drafts of a slot, which is not supported, so with speculative decoding
-            // a request is paused at the first failure
-            // TODO: should a request be paused before n_batch is halved down to 1?
-            if (ret == 1 && params_base.kv_unified_preempt && params_base.kv_unified && (n_batch == 1 || spec)) {
+            // a request is paused at the first failure. The same if its state is kept in host memory: each half costs a step, and
+            // the others would run into the same wall one step later
+            if (ret == 1 && params_base.kv_unified_preempt && params_base.kv_unified && (n_batch == 1 || spec || keeps_paused_states())) {
                 // idle slots keep their cells until the next task, free them before pausing a running request
                 if (try_clear_idle_slots() || preempt_slot(off)) {
                     return false; // retry, cells were freed

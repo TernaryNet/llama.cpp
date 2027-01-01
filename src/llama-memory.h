@@ -153,6 +153,10 @@ struct llama_memory_i {
     // number of layers whose K/V are in the --kv-offload-dir file
     virtual uint32_t n_layers_in_file() const { return 0; }
 
+    // the longest sequence that the worst-case graphs are built for (see init_full), 0 = as long as the memory can hold
+    // only a memory that reads its cells through lists of the cells of each sequence can use it, a longer sequence grows the compute buffers
+    virtual void reserve_seq_len(uint32_t /*n*/) {}
+
     //
     // state write/read
     //

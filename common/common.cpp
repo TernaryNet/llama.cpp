@@ -26,6 +26,9 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -1248,7 +1251,7 @@ struct common_init_result::impl {
 
     common_threadpools threadpools;
 
-    llama_model_ptr   model;
+    std::shared_ptr<llama_model> model; // contexts of one process may share it (LLAMA_SHARE_MODEL)
     llama_context_ptr context;
 
     std::vector<llama_adapter_lora_ptr> lora;
@@ -1860,21 +1863,75 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR);
 }
 
+// fork: with LLAMA_SHARE_MODEL set, a model that this process has loaded is not loaded again: its contexts share the weights
+static std::mutex common_share_mutex;
+static std::map<std::string, std::weak_ptr<llama_model>> common_share_models;
+
+// the files and all options that a loaded model depends on: only contexts that ask for the same model share it
+static std::string common_share_key(const std::vector<std::string> & paths, const llama_model_params & mparams) {
+    std::ostringstream key;
+    for (const auto & path : paths) {
+        key << path << '\n';
+    }
+    key << mparams.n_gpu_layers << ' ' << mparams.split_mode << ' ' << mparams.main_gpu << ' ' << mparams.load_mode << ' ' << mparams.lazy_mode << ' '
+        << mparams.vocab_only << mparams.check_tensors << mparams.use_extra_bufts << mparams.no_host << mparams.no_alloc << mparams.load_mtp << '\n';
+    for (size_t i = 0; mparams.tensor_split != nullptr && i < llama_max_devices(); ++i) {
+        key << mparams.tensor_split[i] << ' ';
+    }
+    for (auto * dev = mparams.devices; dev != nullptr && *dev != nullptr; ++dev) {
+        key << '\n' << ggml_backend_dev_name(*dev);
+    }
+    for (auto * ov = mparams.tensor_buft_overrides; ov != nullptr && ov->pattern != nullptr; ++ov) {
+        key << '\n' << ov->pattern << '=' << ggml_backend_buft_name(ov->buft);
+    }
+    for (auto * ov = mparams.kv_overrides; ov != nullptr && ov->key[0] != 0; ++ov) {
+        key << '\n' << ov->key << '=' << ov->tag << ':';
+        switch (ov->tag) {
+            case LLAMA_KV_OVERRIDE_TYPE_INT:   key << ov->val_i64;  break;
+            case LLAMA_KV_OVERRIDE_TYPE_FLOAT: key << ov->val_f64;  break;
+            case LLAMA_KV_OVERRIDE_TYPE_BOOL:  key << ov->val_bool; break;
+            case LLAMA_KV_OVERRIDE_TYPE_STR:   key << ov->val_str;  break;
+        }
+    }
+    return key.str();
+}
+
 common_init_result::common_init_result(common_params & params, bool model_only) :
     pimpl(new impl{}) {
+    static const bool share = getenv("LLAMA_SHARE_MODEL") != nullptr;
+    if (share && (params.fit_params || params.moe_cache_fit)) {
+        // they measure the memory of one context, and what they choose for the first one would not reach the others
+        LOG_INF("%s: the contexts share the model: --fit and --moe-cache-fit are off, the options are taken as given\n", __func__);
+        params.fit_params    = false;
+        params.moe_cache_fit = false;
+    }
+
     common_moe_cache_fit(params);
 
     auto mparams = common_model_params_to_llama(params);
     auto cparams = common_context_params_to_llama(params);
 
-    common_fit_apply(params, mparams, cparams);
+    std::unique_lock<std::mutex> share_lock(common_share_mutex, std::defer_lock);
+    std::string share_key;
+    if (share) {
+        // the contexts are made one after another, too
+        share_lock.lock();
+        share_key = common_share_key(params.model.get_paths(), mparams);
+        pimpl->model = common_share_models[share_key].lock();
+    }
 
-    llama_model * model = common_model_load(params.model.get_paths(), mparams);
+    if (!pimpl->model) {
+        common_fit_apply(params, mparams, cparams);
+        pimpl->model.reset(common_model_load(params.model.get_paths(), mparams), [](llama_model * m) { if (m) { llama_model_free(m); } });
+        if (share) {
+            common_share_models[share_key] = pimpl->model;
+        }
+    }
+
+    llama_model * model = pimpl->model.get();
     if (model == NULL) {
         return;
     }
-
-    pimpl->model.reset(model);
 
     if (model_only) {
         return;
@@ -2362,6 +2419,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.op_offload        = !params.no_op_offload;
     cparams.swa_full          = params.swa_full;
     cparams.kv_unified        = params.kv_unified;
+    cparams.n_seq_len_max     = params.kv_unified ? std::max(0, params.kv_unified_per_slot) : 0;
 
     cparams.type_k = params.cache_type_k;
     cparams.type_v = params.cache_type_v;
