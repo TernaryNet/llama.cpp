@@ -764,10 +764,12 @@ def parts_of(path):
     return [path[: m.start()] + "-%05d-of-%s.gguf" % (i + 1, m[1]) for i in range(int(m[1]))] if m else [path]
 
 
-def standard(path, name, tag, table, vram, short=False, cache_in_ram=False):
+def standard(path, name, tag, table, vram, short=False, cache_in_ram=False, in_file=False, ram=0, users=False):
     """The corners every new model gets: speed with the experts on the card and in RAM, both sets of processor kernels,
     batch sizes, cache types, a long context, several users, and the use of the experts. About 40 minutes for 30 GB.
-    `short` is for a computer that is new and a model that is not: the figures that say how fast the computer is."""
+    `short` is for a computer that is new and a model that is not: the figures that say how fast the computer is.
+    `in_file`: the build can leave experts in the model file (--experts-ram). These corners do not want that, so they switch it
+    off; with packed experts that needs room for all of them in `ram` bytes, and without it those corners are left out."""
     tensors = [t for p in parts_of(path) for t in header(p)[1]]
     layer = collections.Counter()
     lookup = 0
@@ -788,7 +790,8 @@ def standard(path, name, tag, table, vram, short=False, cache_in_ram=False):
             break
         there.append(b)
     rest = "" if not apart else ";per_layer_token_embd=CPU"
-    what = "ffn_.*_(exps|map)" if maps else "ffn_.*_exps"
+    # (a build with --experts-ram computes the small tables beside the experts where it computes the experts, wherever they lie)
+    what = "ffn_.*_(exps|map)" if maps and not in_file else "ffn_.*_exps"
     in_ram = '-ot "%s=CPU%s"' % (what, rest)
     left = [b for b in sorted(layer) if b not in there]
     split = "" if not left else '-ot "blk\\.(%s)\\.%s=CPU%s"' % ("|".join(map(str, left)), what, rest)
@@ -798,10 +801,21 @@ def standard(path, name, tag, table, vram, short=False, cache_in_ram=False):
     pack = " --no-host 1 -t {threads}" if left else ""
     out = []
 
+    fits = not in_file or not ram or sum(layer.values()) * 1.03 + (dense if not vram else 0) + 5e9 < ram
+
     def add(kind, args, row=None, tool="llama-bench", **more):
+        packed = (row or {}).get("kernels") == "packed"
+        if in_file and tool == "llama-bench" and layer and (packed or (row or {}).get("kernels")):
+            if packed and not fits:
+                return
+            args += " --experts-ram 0"
         out.append(dict({"id": "%s-%s" % (name, kind), "model": name, "tag": tag, "tool": tool, "args": args, "row": row or {}}, **more))
 
     alone = "-m {model}%s -ngl 0 -dev none" % (" --ple {table}" if table else "")
+    if short and users:  # several chats at once, with all of the model on the card
+        if vram and not left and not table:
+            add("users", "%s %s -c 20480 -npp 512 -ntg 64 -npl 1,4,8,16 --output-format jsonl" % (base, lone), {}, "llama-batched-bench")
+        return out
     if short:
         if vram:
             speed = "%s %s%s -fa 1 -p 512 -n 64 -d 0,8192,32768 -r 3 -o jsonl" % (base, lone, pack)
@@ -882,6 +896,8 @@ def main():
     ap.add_argument("--source", default="own run")
     ap.add_argument("--short", action="store_true")
     ap.add_argument("--cache-in-ram", action="store_true", help="with --short: the build has the cache in system memory that the card reads in place")
+    ap.add_argument("--in-file", action="store_true", help="the build has --experts-ram: switch it off here, and leave out what does not fit into the RAM")
+    ap.add_argument("--users", action="store_true", help="with --short: only several chats at once on the card")
     ap.add_argument("--list", action="store_true")
     o = ap.parse_args()
     if bool(o.corners) == bool(o.new):
@@ -903,7 +919,10 @@ def main():
     found = cards()
     if o.new:
         models = {o.id: {"file": os.path.abspath(o.new), "table": o.table and os.path.abspath(o.table)}}
-        todo = standard(models[o.id]["file"], o.id, o.tag, models[o.id]["table"], sum(c["MiB"] for c in found), o.short, o.cache_in_ram)
+        ram = int((re.search(r"MemTotal:\s*(\d+)", text_of("/proc/meminfo")) or [0, 0])[1]) * 1024
+        limit = text_of("/sys/fs/cgroup/memory.max").strip()
+        ram = min(ram, int(limit)) if limit.isdigit() else ram
+        todo = standard(models[o.id]["file"], o.id, o.tag, models[o.id]["table"], sum(c["MiB"] for c in found), o.short, o.cache_in_ram, o.in_file, ram, o.users)
     else:
         with open(o.corners, encoding="utf-8") as f:
             spec = json.load(f)

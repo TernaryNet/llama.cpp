@@ -11,6 +11,13 @@ bash tests/scripts/speed-tests/home_pc.sh work                                  
 bash tests/scripts/speed-tests/home_pc.sh work inkling nano                       # other models, one after the other
 ```
 
+A home PC again, for any commit of this repository and with experts on the drive (`docs/experts-from-drive.md` there), 1 to 4 hours:
+
+```bash
+git clone --depth 1 -b speed-tests https://github.com/TernaryNet/llama.cpp tests
+bash tests/scripts/speed-tests/survey.sh work COMMIT test qwen4 drive:nano:16000,8000
+```
+
 A Mac with an M4, one day:
 
 ```bash
@@ -22,6 +29,8 @@ cd .. && bash tests/scripts/speed-tests/mac_host.sh work                        
 | file | what it does |
 |---|---|
 | `home_pc.sh` | builds a release with CUDA, downloads its model and runs the short list of `run_corners.py`: the card, experts in system memory, the processor alone |
+| `survey.sh` | one PC from nothing to a packed result, for a commit of this repository: the short list of `run_corners.py` for models that fit, `experts_drive.py` for those that do not, several users, the build's own tests of the experts |
+| `experts_drive.py` | answers and long prompts with `--experts-ram` of several sizes, all experts in RAM or the mapped file: speed, experts and MiB read for each token, the time that the threads waited, the card's clocks. A run in which no expert came from the file is marked and not counted |
 | `compare_upstream.sh` | our branch, upstream and an open pull request of upstream on one card with the same stock file: the K/V cache on the card and in system memory, 16, 8 and 4 bits; with a second argument also a branch that holds both |
 | `page_commands.py` | starts the calculator's own commands (`page_commands.json`) word for word on a PC that ran `home_pc.sh`: whether the server starts, its memory and its speeds |
 | `drive_pc.sh` | experts on the drive on one home PC, everything one after the other: the drive by itself, the switches of the branch `experts-tier-trial`, the release beside them, a change of topic, two passengers with T-Qwen4 |
