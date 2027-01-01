@@ -2972,11 +2972,13 @@ void llama_model_base::tier_maps_to_cpu() {
     auto on_cpu = [](const ggml_tensor * w) { return llama_only_on_cpu(w) || (w->buffer != nullptr && ggml_backend_buffer_is_host(w->buffer)); };
     for (auto & [lo, tier] : tiers.map) {
         if (on_cpu(lo) && on_cpu(tier.hi)) {
-            for (const auto & [m, copy] : { std::make_pair(tier.map_lo, &tier.map_lo_cpu), std::make_pair(tier.map_hi, &tier.map_hi_cpu) }) {
+            auto add = [&](const ggml_tensor * m, ggml_tensor ** copy) {
                 if (m->buffer != nullptr && !ggml_backend_buffer_is_host(m->buffer)) {
                     maps.emplace_back(m, copy);
                 }
-            }
+            };
+            add(tier.map_lo, &tier.map_lo_cpu);
+            add(tier.map_hi, &tier.map_hi_cpu);
         }
     }
     if (maps.empty()) {

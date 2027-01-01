@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 struct model_kind {
@@ -249,6 +250,10 @@ int main() {
     ggml_backend_load_all();
     llama_backend_init();
 
+    setvbuf(stdout, nullptr, _IONBF, 0); // the results so far show if the time runs out
+    // a thread without a core of its own makes every step of a graph slow. One core is left for the threads that read
+    const int many = std::max(2, std::min(4, (int) std::thread::hardware_concurrency() - 1));
+
     int  n_run = 0, n_fail = 0;
     auto check = [&](const std::string & what, bool ok, const std::string & detail) {
         n_run++;
@@ -277,7 +282,7 @@ int main() {
             }
             const std::string where = n_gpu_layers > 0 ? "with a card, " : "";
             result ref, again;
-            if (!run(path, n_gpu_layers, 0, 4, ref) || !run(path, n_gpu_layers, 0, 4, again)) {
+            if (!run(path, n_gpu_layers, 0, many, ref) || !run(path, n_gpu_layers, 0, many, again)) {
                 check(where + "all experts in RAM", false, "no result");
                 continue;
             }
@@ -292,11 +297,11 @@ int main() {
             uint64_t n_read_small = 0;
             for (const test_case & c : {
                     test_case { "little memory, 1 thread",   k.mib_small, 1, true  },
-                    test_case { "little memory, 4 threads",  k.mib_small, 4, true  },
-                    test_case { "more memory, 4 threads",    k.mib_large, 4, true  },
-                    test_case { "too little for a layer",    1,           4, false },
-                    test_case { "enough for all",            1 << 20,     4, false },
-                    test_case { "decided by the free RAM",   -1,          4, false } }) {
+                    test_case { "little memory, threads",    k.mib_small, many, true  },
+                    test_case { "more memory, threads",      k.mib_large, many, true  },
+                    test_case { "too little for a layer",    1,           many, false },
+                    test_case { "enough for all",            1 << 20,     many, false },
+                    test_case { "decided by the free RAM",   -1,          many, false } }) {
                 result res;
                 if (!run(path, n_gpu_layers, c.mib, c.n_threads, res)) {
                     check(where + c.name, false, "no result");
