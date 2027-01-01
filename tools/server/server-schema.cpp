@@ -96,6 +96,10 @@ std::vector<std::unique_ptr<field>> make_llama_cmpl_schema(const common_params &
         ->set_limits(0.0f, 1.0f)
         ->set_desc("Limit the next token selection to a subset of tokens with cumulative probability above threshold P (1.0 = disabled)"));
 
+    add((new field_num("loopcd", params.loopcd))
+        ->set_hard_limits(0.0f, std::numeric_limits<float>::max())
+        ->set_desc("LoopCD's weight for this request, 0 = off (default: the server's --loopcd). Only on a server that was started with --loopcd"));
+
     add((new field_num("min_p", params.sampling.min_p))
         ->set_limits(0.0f, 1.0f)
         ->set_desc("The minimum probability for a token to be considered, relative to the probability of the most likely token (0 = disabled)"));

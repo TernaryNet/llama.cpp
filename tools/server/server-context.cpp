@@ -1330,6 +1330,85 @@ private:
         return true;
     }
 
+    // the context of a model with LoopCD could not be made: says what LoopCD needs, and which context would fit
+    void loopcd_room() {
+        uint32_t n_layers = 0;
+        if (!llama_model_loopcd(model_tgt, nullptr, &n_layers)) {
+            return;
+        }
+        SRV_ERR("LoopCD keeps a second KV cache for the last %u layers, which needs room on top of the context\n", n_layers);
+
+        // what fits is measured without the weights that are loaded now
+        model_tgt = nullptr;
+        llama_init.reset();
+        const auto largest_ctx = [&](const bool loopcd) -> uint32_t {
+            common_params params = params_base;
+            if (!loopcd) {
+                params.kv_overrides.erase(std::remove_if(params.kv_overrides.begin(), params.kv_overrides.end(), [](const llama_model_kv_override & ov) {
+                    return strstr(ov.key, "loopcd.") != nullptr;
+                }), params.kv_overrides.end());
+            }
+            // each device by itself, with the layers where this command line puts them: --fit would count the devices together
+            std::vector<ggml_backend_dev_t> devs;
+            const auto measure = [&](const uint32_t n_ctx) {
+                params.n_ctx = n_ctx;
+                const auto mparams = common_model_params_to_llama(params);
+                const auto cparams = common_context_params_to_llama(params);
+                uint32_t ngl, skip, n_ctx_train, n_expert;
+                return common_get_device_memory_data(params.model.get_paths(), &mparams, &cparams, devs, ngl, skip, n_ctx_train, n_expert, nullptr, GGML_LOG_LEVEL_ERROR);
+            };
+            const auto room = [&](const common_device_memory_data & d, const size_t id) {
+                return d.free - (int64_t) params.fit_params_target[std::min(id, params.fit_params_target.size() - 1)] - (int64_t) (d.model + d.context + d.compute);
+            };
+            try {
+                const uint32_t n_small = 1024*std::max(1, params.n_parallel);
+                const uint32_t n_large = params_base.n_ctx;
+                if (n_large <= n_small) {
+                    return 0;
+                }
+                const auto small = measure(n_small);
+                const auto large = measure(n_large);
+                if (devs.empty()) {
+                    return 0;
+                }
+                uint32_t res = n_large;
+                for (size_t id = 0; id < devs.size(); ++id) {
+                    const int64_t room_small = room(small[id], id);
+                    const int64_t room_large = room(large[id], id);
+                    if (room_small < 0) {
+                        return 0;
+                    }
+                    if (room_large < 0) {
+                        // the memory grows with the context in a straight line, nearly: checked below
+                        res = std::min<uint32_t>(res, n_small + (uint64_t) (n_large - n_small)*room_small/(room_small - room_large));
+                    }
+                }
+                for (int i = 0; i < 8; ++i) {
+                    res -= res % 1024;
+                    const auto at = measure(res);
+                    bool fits = true;
+                    for (size_t id = 0; id < devs.size(); ++id) {
+                        fits = fits && room(at[id], id) >= 0;
+                    }
+                    if (fits) {
+                        return res;
+                    }
+                    res -= std::min<uint32_t>(res, res/32 + 1024);
+                }
+            } catch (const std::exception & e) {
+                SRV_DBG("%s\n", e.what());
+            }
+            return 0;
+        };
+        const uint32_t n_with    = largest_ctx(true);
+        const uint32_t n_without = largest_ctx(false);
+        if (n_with > 0) {
+            SRV_ERR("with LoopCD a context of at least %u tokens fits here (-c %u), without it of at least %u\n", n_with, n_with, std::max(n_with, n_without));
+        } else {
+            SRV_ERR("%s", "use a smaller context (-c), or leave out --loopcd\n");
+        }
+    }
+
     // load the model and initialize llama_context
     // this may also be called to resume from sleeping state
     bool load_model(common_params & params) {
@@ -1449,6 +1528,7 @@ private:
 
         if (ctx_tgt == nullptr) {
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
+            loopcd_room();
             return false;
         }
 
@@ -1622,6 +1702,14 @@ private:
         }
 
         // setup slots
+        {
+            float    w        = 0.0f;
+            uint32_t n_layers = 0;
+            if (llama_model_loopcd(model_tgt, &w, &n_layers)) {
+                SRV_INF("LoopCD is on, w = %g, with a second KV cache for the last %u layers; a request can set its own weight with \"loopcd\", 0 = off\n", w, n_layers);
+            }
+        }
+
         SRV_INF("initializing, n_slots = %d, n_ctx_slot = %d, kv_unified = '%s'\n",
                 params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
 
@@ -2364,6 +2452,20 @@ private:
                 for (const auto & b : mtmd_helper::audio_stream_logit_bias(mctx, model_tgt)) {
                     task.params.sampling.logit_bias.push_back(b);
                 }
+            }
+        }
+
+        // LoopCD: the weight of the request, or the model's
+        {
+            float w_model = 0.0f;
+            float & w = task.params.loopcd;
+            if (llama_model_loopcd(model_tgt, &w_model, nullptr)) {
+                w = std::isfinite(w) ? w : w_model;
+                llama_set_loopcd_w(ctx_tgt, slot.id, w);
+                SLT_INF(slot, "LoopCD, w = %g\n", w);
+            } else if (std::isfinite(w) && w != 0.0f) {
+                send_error(task, "loopcd: this server runs without LoopCD, start it with --loopcd 0.3 (models with a loop only)", ERROR_TYPE_INVALID_REQUEST);
+                return false;
             }
         }
 
@@ -5913,7 +6015,7 @@ server_context_meta server_context::get_meta() const {
         }
     }
 
-    return server_context_meta {
+    server_context_meta res {
         /* build_info              */ std::string(llama_build_info()),
         /* model_name              */ impl->model_name,
         /* model_aliases           */ impl->model_aliases,
@@ -5955,6 +6057,9 @@ server_context_meta server_context::get_meta() const {
         /* model_size              */ llama_model_size(impl->model_tgt),
         /* model_ftype             */ ftype_name,
     };
+    res.loopcd_on = llama_model_loopcd(impl->model_tgt, &res.loopcd_w, &res.loopcd_n_layers);
+
+    return res;
 }
 
 // generator-like API for HTTP response generation
@@ -6406,6 +6511,13 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "is_sleeping",                 is_sleeping },
         { "cors_proxy_enabled",          params.ui_mcp_proxy },
     };
+
+    if (meta.loopcd_on) {
+        props["loopcd"] = json {
+            { "w",        meta.loopcd_w },
+            { "n_layers", meta.loopcd_n_layers },
+        };
+    }
 
     if (!params.server_connect_code.empty()) {
         props["connect_code"] = params.server_connect_code;

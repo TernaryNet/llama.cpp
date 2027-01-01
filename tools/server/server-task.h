@@ -3,6 +3,7 @@
 #include "common.h"
 #include "llama.h"
 
+#include <limits>
 #include <string>
 #include <unordered_set>
 #include <list>
@@ -85,6 +86,8 @@ struct task_params {
     bool return_progress = false;
 
     int32_t sse_ping_interval = 30; // seconds between SSE comment pings while the stream stays silent, -1 disables
+
+    float loopcd = std::numeric_limits<float>::quiet_NaN(); // LoopCD's weight for this request, 0: off, NaN: the server's
 
     int32_t n_keep    =  0; // number of tokens to keep from initial prompt
     int32_t n_discard =  0; // number of tokens after n_keep that may be discarded when shifting context, 0 defaults to half
