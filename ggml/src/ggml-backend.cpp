@@ -2412,6 +2412,14 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         bool host_read_pending = false;
         ggml_backend_t wait_for = NULL;
+        // fork: only results of the device that may still read are queued behind its reads, a copy from elsewhere could overwrite what it reads
+        for (int input_id = 0; reads_host != NULL && input_id < split->n_inputs; input_id++) {
+            if (ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id]) &&
+                    ggml_backend_sched_get_tensor_backend(sched, split->inputs[input_id].tensor) != reads_host) {
+                ggml_backend_synchronize(reads_host);
+                reads_host = NULL;
+            }
+        }
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
