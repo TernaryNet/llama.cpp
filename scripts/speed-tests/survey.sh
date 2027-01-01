@@ -8,6 +8,7 @@
 #            alone:MODEL:MIB[,MIB...]   the same without the card
 #            same:MODEL:MIB,mapped      are the answers the same as from the mapped file? Two questions and a long text
 #            users:MODEL  several chats at once on the card
+#            agent:MODEL  agent_tasks.py: a few everyday jobs with tools, written down step by step, with the model on the card
 #            test         the tests of the experts and of the card's products that come with the build
 #
 # MODEL is a name from `about` below, or REPOSITORY/FIRST-FILE for one that is not there. Models are fetched one after the other,
@@ -15,7 +16,7 @@
 # Wants Linux and CUDA's compiler, for example the image nvidia/cuda:13.2.1-devel-ubuntu24.04. It goes on after a failure, and the
 # same line again goes on where it stopped. WORK/results.tar.gz is written anew after each part; the last line says PC_DONE.
 set -uo pipefail
-[ $# -ge 3 ] || { sed -n '2,16p' "$0" >&2; exit 2; }
+[ $# -ge 3 ] || { sed -n '2,17p' "$0" >&2; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd); W=$1; COMMIT=$2; shift 2
 [[ $COMMIT =~ ^[0-9a-f]{40}$ ]] || { echo "COMMIT has 40 digits" >&2; exit 2; }
 mkdir -p "$W/out/logs" "$W/models" "$W/src" && cd "$W" || exit 2
@@ -39,7 +40,7 @@ about() {
     *)        return 1 ;;
   esac
 }
-model_of() { case $1 in test) ;; drive:* | alone:* | same:* | users:*) local x=${1#*:}; echo "${x%%:*}" ;; *) echo "$1" ;; esac; }
+model_of() { case $1 in test) ;; drive:* | alone:* | same:* | users:* | agent:*) local x=${1#*:}; echo "${x%%:*}" ;; *) echo "$1" ;; esac; }
 for p; do m=$(model_of "$p"); [ -z "$m" ] || about "$m" > /dev/null || { echo "unknown model in $p" >&2; exit 2; }; done
 
 command -v nvcc > /dev/null || [ -x /usr/local/cuda/bin/nvcc ] || { echo "no CUDA compiler: choose a -devel image" >&2; exit 3; }
@@ -103,6 +104,11 @@ measure() {  # measure PART
       [ -e "$L/drive_$tree-$name.txt" ] || { ./drive_test -t 4 -p 256 -c 256 -r 1,4,8,12,16 -m dq "$d"/*.gguf > "$L/drive_$tree-$name.txt" 2>&1; cp "$L/drive_$tree-$name.txt" "out/drive_$name.txt"; say "drive: $(grep 'mode d, 12' "out/drive_$name.txt" | tr -s ' ')"; }
       python3 "$HERE/experts_drive.py" out "$name" --server "$bin/llama-server" --model "$d/$first" --ram "$size" --tag "$tag" "${more[@]}" > "$L/$(echo "$p" | tr ':/,' '___').txt" 2>&1 || bad "$p"
       while IFS= read -r l; do say "$l"; done < <(grep -v '^Traceback' "$L/$(echo "$p" | tr ':/,' '___').txt" | tail -n 12) ;;
+    agent:*)
+      command -v node > /dev/null || { $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs; } > $L/apt_node.txt 2>&1 || bad "node"
+      [ "$table" = - ] || more+=(--ple "$d/$table")
+      python3 "$HERE/agent_tasks.py" out --server "$bin/llama-server" --model "$d/$first" --name "$name" --tag "$tag" --flags "-ngl 999 -fit off -fa on$([ "$rest" = table ] || [ "$table" != - ] && echo ' -ot per_layer_token_embd=CPU')" "${more[@]}" > "$L/agent_$name.txt" 2>&1 || bad "$p: not every job passed"
+      while IFS= read -r l; do say "agent, $l"; done < <(grep -v '^Traceback' "$L/agent_$name.txt" | tail -n 8) ;;
     users:*)
       python3 "$HERE/run_corners.py" out --new "$d/$first" --id "$name" --tag "$tag" --tools "$bin" --short --users --source "rented home PC" || bad "$p" ;;
     *)
