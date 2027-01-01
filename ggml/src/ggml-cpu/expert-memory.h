@@ -17,6 +17,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -70,6 +71,8 @@ class memory {
     memory(const memory &) = delete;
     memory & operator=(const memory &) = delete;
     ~memory();
+    // no reads from now on, and no threads
+    void end();
 
     void add(stack * st);
 
@@ -210,6 +213,7 @@ class memory {
     int32_t                     head    = -1;      // the expert used last
     int32_t                     tail    = -1;
     int32_t                     scan    = -1;      // where the search for room goes on
+    bool                        full    = false;   // an expert had to go
     uint64_t                    n_step  = 0;
 
     // the reads of a step
@@ -234,6 +238,20 @@ class memory {
     size_t                      n_jobs      = 0;
     size_t                      next_job    = 0;
     std::atomic<int>            n_active    { 0 };  // threads between a read's start and its end
+
+    // Long prompts: a layer needs mostly the experts that it needed for the tokens before. Between two steps the threads that read bring
+    // those of the next step that are away, and pack them. What they have not brought when it begins is asked for as always
+    struct long_step {
+        std::vector<int32_t> experts;       // that it needed, the most used first
+        int32_t              next = -1;     // the step that came behind it
+    };
+    bool                         read_ahead = false;
+    uint64_t                     n_ahead    = 0;
+    std::map<int32_t, long_step> long_steps;            // by the first expert of their first stack
+    int32_t                      last_step  = -1;       // of them, -1: the last one was no long prompt's
+    std::vector<int32_t>         ahead;                 // experts to read, all of them COMING
+    size_t                       next_ahead = 0;
+    std::atomic<bool>            no_more_ahead { false };
     bool                        stop        = false;
 
     alignas(128) std::atomic<int>     n_full    { 0 }; // buffers that have been read and wait for their packing
@@ -257,6 +275,11 @@ class memory {
     void reader();
     void take_room(int32_t id, bool scan_like);
     void keep_most_used(double room);
+    void drop(int32_t id);
+    void remember(int32_t key);
+    void begin_ahead();
+    void end_ahead();
+    void read_expert(int32_t id, uint8_t * buffer);
     void unlink(int32_t id);
     void to_front(int32_t id);
     void to_back(int32_t id);

@@ -164,6 +164,7 @@ extern "C" {
         int    n_readers;  // threads that read
         int    n_threads;  // threads that take the memory at the start
         int    n_buffers;  // for reads that are not packed yet, a part of the memory. 0: as many as pay
+        bool   read_ahead; // long prompts: read experts of the next layer while the drive has nothing else to do
     };
 
     // false: the size is too small, or there is no such memory. It can be called again with another size then
@@ -174,6 +175,7 @@ extern "C" {
         uint64_t n_read;     // of these, the ones that were read
         uint64_t n_bytes;    // of the reads
         int64_t  t_wait_us;  // that threads had nothing to do but to wait for them, the sum over the threads
+        uint64_t n_ahead;    // of n_read, the ones that were read before a step asked for them (read_ahead); it may not need all of them
     };
 
     GGML_BACKEND_API void ggml_backend_cpu_experts_get_stats(ggml_backend_buffer_t buffer, struct ggml_cpu_experts_stats * stats);

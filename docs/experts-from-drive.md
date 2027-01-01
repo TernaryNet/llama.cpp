@@ -54,8 +54,12 @@ Where only the CPU can read the experts (packed in RAM, or in the file), all of 
 the lookup of their rows to the weighted sum. From the mapped file the weighted sum is the card's, and without `--no-op-offload` so are
 the products of a long prompt. The two round differently: to compare texts, both sides need the same place for the sum, and the option.
 
-For speed: `-b 2048 -ub 2048` reads each expert less often for a long prompt. The card has little to do between the experts of two layers
+For speed: with `-b` and `-ub` of 2048 or more, as the card's memory allows, each expert is read less often for a long prompt. The card has little to do between the experts of two layers
 and may fall to low clocks: look at them during an answer, and lock them if they do.
+
+Tried without success, with T-DeepSeek V4.1 Flash: to guess the experts of the next layers for single tokens (of the missing ones too few are
+guessed), other orders than that of last use (a few percent at most), and to compute down's products of the experts that are there during the
+reads of up and gate (no gain on a real model).
 
 What the merge with upstream changed:
 
@@ -83,8 +87,11 @@ What the merge with upstream changed:
 4. All missing experts of a layer are asked for before its first product.
 5. A long prompt touches nearly every expert. What it reads goes to the back of the order, so that it does not push out what answers need.
    Only the experts that most of its tokens need count as used last, for 3/4 of the room: the answer needs many of them again. A short
-   prompt, whose experts would all have room, counts like any other text.
-6. The loader decides once, at the start, and says so in the log: if the experts, the rest of the model and a reserve fit into the free
+   prompt, whose experts would need less than 3/5 of the room, counts like any other text.
+6. A long prompt needs in a layer mostly the experts that it needed there for the tokens before. While the card works between two layers,
+   the threads that read bring those of the next layer that are away, and pack them (`read_ahead`). When its step begins, what is not there
+   yet is asked for as always.
+7. The loader decides once, at the start, and says so in the log: if the experts, the rest of the model and a reserve fit into the free
    RAM, nothing changes.
 
 The interface between the two halves is five functions in `ggml-cpu.h`, also reachable by name for a backend that is loaded as a

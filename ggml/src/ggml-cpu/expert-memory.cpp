@@ -90,7 +90,8 @@ static uint64_t bits(int p0, int p1) {
     return (p1 - p0 >= 64 ? ~(uint64_t) 0 : ((uint64_t) 1 << (p1 - p0)) - 1) << p0;
 }
 
-memory::~memory() {
+void memory::end() {
+    no_more_ahead.store(true, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(m);
         stop = true;
@@ -99,6 +100,11 @@ memory::~memory() {
     for (std::thread & t : readers) {
         t.join();
     }
+    readers.clear();
+}
+
+memory::~memory() {
+    end();
     free_memory(base, (size_t) n_block*block);
     free_memory(buffers, n_buffers*buffer_size + alignment);
 }
@@ -144,6 +150,7 @@ bool memory::start(const ggml_cpu_experts_params & params) {
     }
     alignment = params.alignment;
     n_readers = std::max(1, params.n_readers);
+    read_ahead = params.read_ahead;
 
     // the pieces, and what one read brings: some pieces, about READ_SIZE bytes
     size_t   size = 0; // of all experts
@@ -251,6 +258,9 @@ void memory::enter() {
 void memory::leave(int nth) {
     if (n_left.fetch_add(1, std::memory_order_acq_rel) + 1 == nth) {
         n_left.store(0, std::memory_order_relaxed);
+        if (last_step >= 0) {
+            begin_ahead();
+        }
         {
             std::lock_guard<std::mutex> lock(enter_m);
             busy = false;
@@ -279,11 +289,30 @@ void memory::to_back(int32_t id) {
     tail = id;
 }
 
+// gives the room of an expert back
+void memory::drop(int32_t v) {
+    // Whoever copies an expert says so before it looks at the state; here it is the other way round (all four sequentially consistent):
+    // so either the copy finds that the expert is away, or it is waited for
+    experts[v].state.store(AWAY);
+    while (experts[v].copies.load() > 0) {
+        relax();
+    }
+    stack & sv = *stacks[experts[v].stack];
+    for (int64_t k = sv.n_blocks - 1; k >= 0; k--) {
+        int32_t & b = sv.blocks[(v - sv.first)*sv.n_blocks + k];
+        free.push_back(b);
+        b = -1;
+    }
+    unlink(v);
+}
+
 // room for an expert that is away: what this step needs stays
 void memory::take_room(int32_t id, bool scan_like) {
     expert & x = experts[id];
     stack & st = *stacks[x.stack];
-    const bool back = scan_like && (int64_t) free.size() < st.n_blocks;
+    // (reads ahead that were not needed give room back, which does not make the memory one that is not full yet)
+    full = full || (int64_t) free.size() < st.n_blocks;
+    const bool back = scan_like && full;
     while ((int64_t) free.size() < st.n_blocks) {
         while (scan >= 0 && experts[scan].step == n_step) {
             scan = experts[scan].prev;
@@ -291,19 +320,7 @@ void memory::take_room(int32_t id, bool scan_like) {
         GGML_ASSERT(scan >= 0 && "the experts' memory is too small for one step");
         const int32_t v = scan;
         scan = experts[v].prev;
-        // Whoever copies an expert says so before it looks at the state; here it is the other way round (all four sequentially consistent):
-        // so either the copy finds that the expert is away, or it is waited for
-        experts[v].state.store(AWAY);
-        while (experts[v].copies.load() > 0) {
-            relax();
-        }
-        stack & sv = *stacks[experts[v].stack];
-        for (int64_t k = sv.n_blocks - 1; k >= 0; k--) {
-            int32_t & b = sv.blocks[(v - sv.first)*sv.n_blocks + k];
-            free.push_back(b);
-            b = -1;
-        }
-        unlink(v);
+        drop(v);
     }
     for (int64_t k = 0; k < st.n_blocks; k++) {
         st.blocks[(id - st.first)*st.n_blocks + k] = free.back();
@@ -324,6 +341,7 @@ void memory::take_room(int32_t id, bool scan_like) {
 }
 
 void memory::begin(bool prompt) {
+    end_ahead();
     // the threads that read are in the last lines of what the last step has asked for: it has packed all of it
     while (n_active.load(std::memory_order_acquire) > 0) {
         relax();
@@ -363,9 +381,12 @@ void memory::begin(bool prompt) {
             missing.push_back(id);
         }
     }
-    // A prompt that needs more than there is room for, if the other layers are like this one: its experts would push out each other and
-    // what the answers need. A short one is a part of the text like any other
-    const bool scan_like = prompt && (double) used*n_blocks_all > 1.25*of*n_block;
+    // A prompt that needs much of the room or more than all of it, if the other layers are like this one: its experts would push out each
+    // other and what the answers need. A short one is a part of the text like any other
+    const bool scan_like = prompt && (double) used*n_blocks_all > 0.6*of*n_block;
+    if (!scan_like) {
+        last_step = -1;
+    }
     if (!scan_like) {
         for (int32_t id : needed) {
             if (experts[id].state.load(std::memory_order_relaxed) == THERE) {
@@ -378,6 +399,7 @@ void memory::begin(bool prompt) {
     if (missing.empty()) {
         if (scan_like) {
             keep_most_used(0.75*n_block*of/n_blocks_all);
+            remember(uses[0].st->first);
         }
         return;
     }
@@ -392,6 +414,7 @@ void memory::begin(bool prompt) {
     }
     if (scan_like) {
         keep_most_used(0.75*n_block*of/n_blocks_all);
+        remember(uses[0].st->first);
     }
     max_done = std::max(max_done, n_landings);
     if (max_done > had) {
@@ -445,13 +468,112 @@ void memory::keep_most_used(double room) {
     }
 }
 
+// needed: of a step of a long prompt, the most used first
+void memory::remember(int32_t key) {
+    if (last_step >= 0) {
+        long_steps[last_step].next = key;
+    }
+    long_steps[key].experts = needed;
+    last_step = key;
+}
+
+// Behind a step of a long prompt: the threads that read go on with the experts of the next one
+void memory::begin_ahead() {
+    const auto it = long_steps.find(long_steps[last_step].next);
+    if (!read_ahead || it == long_steps.end()) {
+        return;
+    }
+    // the experts of the step that has ended may go, those of the next one stay
+    n_step++;
+    scan       = tail;
+    n_landings = 0;
+    std::vector<int32_t> ids;
+    for (int32_t id : it->second.experts) {
+        experts[id].step = n_step;
+        if (experts[id].state.load(std::memory_order_relaxed) == AWAY) {
+            ids.push_back(id);
+        }
+    }
+    for (int32_t id : ids) {
+        take_room(id, true);
+    }
+    {
+        std::lock_guard<std::mutex> lock(m);
+        ahead.swap(ids);
+        next_ahead = 0;
+        no_more_ahead.store(false, std::memory_order_relaxed);
+    }
+    wake.notify_all();
+}
+
+// The next step begins: what has been brought is there, and the rest gives its room back
+void memory::end_ahead() {
+    if (ahead.empty()) {
+        return;
+    }
+    no_more_ahead.store(true, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(m);
+        next_ahead = ahead.size();
+    }
+    while (n_active.load(std::memory_order_acquire) > 0) {
+        relax();
+    }
+    for (int32_t id : ahead) {
+        if (experts[id].state.load(std::memory_order_relaxed) == THERE) {
+            const stack & st = *stacks[experts[id].stack];
+            n_ahead += 1;
+            n_read  += 1;
+            n_bytes += st.groups*st.file_group;
+        } else {
+            drop(id);
+        }
+    }
+    std::lock_guard<std::mutex> lock(m);
+    ahead.clear();
+    next_ahead = 0;
+}
+
+// all of an expert, and packs it
+void memory::read_expert(int32_t id, uint8_t * buffer) {
+    expert &      x  = experts[id];
+    const stack & st = *stacks[x.stack];
+    const int64_t e  = id - st.first;
+    for (int r = 0; r < st.n_reads; r++) {
+        if (no_more_ahead.load(std::memory_order_relaxed)) {
+            return;
+        }
+        const int64_t  g0   = (int64_t) r*st.per_read*st.step, g1 = std::min<int64_t>(st.groups, g0 + st.per_read*st.step);
+        const uint64_t beg  = st.offs + (uint64_t) (e*st.groups + g0)*st.file_group, from = beg/alignment*alignment;
+        if (!st.read(st.file, from, GGML_PAD(beg + (g1 - g0)*st.file_group - from, alignment), buffer)) {
+            GGML_ABORT("cannot read the experts of %s from the model file", st.name.c_str());
+        }
+        for (int64_t g = g0; g < g1; g++) {
+            st.pack(buffer + (beg - from) + (g - g0)*st.file_group, place(st, e, g));
+        }
+    }
+    x.state.store(THERE, std::memory_order_release);
+}
+
 // a thread that only reads
 void memory::reader() {
     std::unique_lock<std::mutex> lock(m);
     for (;;) {
-        wake.wait(lock, [&] { return stop || (next_job < n_jobs && !empty.empty()); });
+        wake.wait(lock, [&] { return stop || ((next_job < n_jobs || next_ahead < ahead.size()) && !empty.empty()); });
         if (stop) {
             return;
+        }
+        if (next_job >= n_jobs) {
+            const int32_t id = ahead[next_ahead++];
+            const int32_t b  = empty.back();
+            empty.pop_back();
+            n_active.fetch_add(1, std::memory_order_relaxed);
+            lock.unlock();
+            read_expert(id, (uint8_t *) GGML_PAD((uintptr_t) buffers, alignment) + b*buffer_size);
+            lock.lock();
+            empty.push_back(b);
+            n_active.fetch_sub(1, std::memory_order_release);
+            continue;
         }
         const int32_t i = (int32_t) next_job++;
         const job     j = jobs[i];
@@ -598,6 +720,7 @@ ggml_cpu_experts_stats memory::stats() const {
     s.n_read    = n_read;
     s.n_bytes   = n_bytes;
     s.t_wait_us = waited.load(std::memory_order_relaxed);
+    s.n_ahead   = n_ahead;
     return s;
 }
 
@@ -607,6 +730,9 @@ ggml_cpu_experts_stats memory::stats() const {
 // the buffer type
 
 struct ggml_backend_cpu_experts_buffer_context {
+    // the threads that read ahead use the stacks
+    ~ggml_backend_cpu_experts_buffer_context() { mem.end(); }
+
     ggml::cpu::experts::memory mem;
     // of its tensors: their traits, and the stacks in them
     std::vector<std::pair<std::unique_ptr<ggml::cpu::tensor_traits>, ggml::cpu::experts::stack *>> tensors;

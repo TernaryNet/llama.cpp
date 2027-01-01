@@ -299,8 +299,11 @@ struct moe_model {
         ggml_free(ctx_map);
     }
 
+    bool read_ahead = true;
+
     bool start(size_t size, int n_readers, int n_threads, int n_buffers = 0) {
         ggml_cpu_experts_params params;
+        params.read_ahead = read_ahead;
         params.size      = size;
         params.alignment = file.alignment;
         params.n_readers = n_readers;
@@ -511,7 +514,7 @@ static void test_model(tester & t, const moe_params & c, double more, const std:
                                       form == ONE_STEP && y.in_one_step() == 0                         ? "not one step" :
                                       form == ALL_NODES && y.in_one_step() == 1                        ? "one step" :
                                       after.n_used - before.n_used > (uint64_t) n_all                  ? "more experts used than there are" :
-                                      after.n_read - before.n_read > after.n_used - before.n_used      ? "more experts read than used" :
+                                      after.n_read - after.n_ahead - (before.n_read - before.n_ahead) > after.n_used - before.n_used ? "more experts read than used" :
                                       m.file.bad                                                       ? "a read at a wrong place" : "";
             t.record(what + ", " + form_names[form], error);
         }
@@ -537,7 +540,7 @@ static void test_model(tester & t, const moe_params & c, double more, const std:
 }
 
 // The rule of the memory for experts that are all of one size, in the order of their last use. A step needs distinct experts of one stack,
-// in the order of their numbers. If a prompt needs so many that those of all stacks would be more than 5/4 of the room, those that are there
+// in the order of their numbers. If a prompt needs so many that those of all stacks would be more than 3/5 of the room, those that are there
 // keep their places, and those that it reads into a full memory are the first to go, but for the ones that the most outputs need, for 3/4 of
 // the stack's part of the room: these are the last ones used. n_out: the outputs by expert
 struct order_of_use {
@@ -546,7 +549,7 @@ struct order_of_use {
     std::vector<int32_t> in; // the last one used first
 
     size_t step(const std::vector<int32_t> & need, const std::vector<int32_t> & n_out, bool prompt) {
-        prompt = prompt && 4*need.size()*n_stack > 5*room;
+        prompt = prompt && 5*need.size()*n_stack > 3*room;
         std::vector<int32_t> missing;
         for (int32_t e : need) {
             const auto it = std::find(in.begin(), in.end(), e);
@@ -590,6 +593,7 @@ static void test_order(tester & t, size_t more) {
     c.gate    = false;
     c.n_stack = 1;
     moe_model all(t, c);
+    all.read_ahead = false;
     const size_t size = all.start_least(more, 3, 1);
     ggml_backend_cpu_set_n_threads(t.backend, 2);
 
@@ -632,6 +636,7 @@ static void test_order(tester & t, size_t more) {
     size_t n_wrong = 0, n_read = 0, n_steps = 0, n_short = 0, n_long = 0;
     for (int start = 0; start < 25; start++) {
         moe_model some(t, c);
+        some.read_ahead = false;
         GGML_ASSERT(some.start(size, 3, 1));
         o.in.clear();
         for (int i = 0; i < (start == 0 ? 800 : 80); i++) {
@@ -653,7 +658,7 @@ static void test_order(tester & t, size_t more) {
                     n_out.push_back((int32_t) std::count(ids.begin(), ids.end(), e));
                 }
             }
-            (prompt && 4*need.size()*n_stack <= 5*o.room ? n_short : n_long) += prompt;
+            (prompt && 5*need.size()*n_stack <= 3*o.room ? n_short : n_long) += prompt;
             const size_t want = o.step(need, n_out, prompt), have = reads(some, a, ids, T);
             n_wrong += want != have;
             n_read  += have;
@@ -661,7 +666,25 @@ static void test_order(tester & t, size_t more) {
         }
     }
     t.record(name + ", " + std::to_string(n_steps) + " steps", n_wrong ? std::to_string(n_wrong) + " of them with other reads than the order of last use has" :
-             n_read == 0 ? "nothing was read" : n_short == 0 || n_long == 0 ? "no prompts of both kinds" : "");
+             n_read == 0 ? "nothing was read" : (n_short == 0 && (size_t) 5*n_stack <= 3*o.room) || n_long == 0 ? "no prompts of both kinds" : "");
+}
+
+// A long prompt in several parts with pauses between them, then single tokens: experts are read before their step asks for them, all of what it
+// needs or a part, and it is the same as without
+static void test_ahead(tester & t, moe_params c, int most_us, int pause_us) {
+    moe_model m(t, c);
+    m.file.most_us = most_us;
+    m.start_least(0, 6, 1);
+    ggml_backend_cpu_set_n_threads(t.backend, 4);
+    const std::string name = c.name() + ", ahead, reads of up to " + std::to_string(most_us) + " us, pauses of " + std::to_string(pause_us) + " us";
+    for (int i = 0; i < 12; i++) {
+        const batch b(c, i % 6 == 5 ? 1 : 60, t.rng);
+        const computed ref(t.backend, m, b, IN_REPACK, ALL_NODES), y(t.backend, m, b, FROM_FILE, i < 9 ? ONE_STEP : ALL_NODES);
+        t.record(name + ", part " + std::to_string(i), y.outputs() != ref.outputs() ? "the output differs" : m.file.bad ? "a read at a wrong place" : "");
+        std::this_thread::sleep_for(std::chrono::microseconds(pause_us));
+    }
+    const ggml_cpu_experts_stats s = m.stats();
+    t.record(name, pause_us > 20*most_us && s.n_ahead == 0 ? "nothing was read ahead" : s.n_ahead > s.n_read ? "more read ahead than read" : "");
 }
 
 // graphs that are stopped between two nodes; the next one is right all the same
@@ -921,6 +944,7 @@ int main() {
         c.L = 2;
         test_model(t, c, 0.1, { 1, 300, 1, 1 }, { 8 });
         // so many slots that a round has the fewest groups of down that it may have
+        c.F = 512;
         test_model(t, c, 0.1, { 900, 1 }, { 8 });
         // 520 groups of rows: the pieces have 16 of them, the last one 8
         c         = moe_params();
@@ -942,8 +966,18 @@ int main() {
         c.L       = 2;
         test_model(t, c, 0.0, { 300, 1, 300 }, { 4, 7 });
     }
-    for (size_t more : { 0, 1 << 20, 3 << 19 }) {
+    for (size_t more : { 0, 1 << 20, 3 << 20 }) {
         test_order(t, more);
+    }
+    for (int most_us : { 0, 100, 1000 }) {
+        for (int pause_us : { 0, 1000, 40000 }) {
+            for (int n_stack : { 1, 2 }) {
+                moe_params c;
+                c.n_stack = n_stack;
+                c.scaled  = n_stack == 2;
+                test_ahead(t, c, most_us, pause_us);
+            }
+        }
     }
     test_stopped(t, moe_params());
     test_two_graphs(t, moe_params());

@@ -1527,6 +1527,7 @@ static ggml_backend_buffer_t start_experts(llama_model_loader & ml, ggml_context
     params.alignment = 1;
     params.n_readers = 12; // on a fast drive 8 are 8 % slower, 16 are as fast
     params.n_threads = std::max(1, std::min(8, (int) std::thread::hardware_concurrency()));
+    params.read_ahead = true;
 
     bool   direct = true;
     size_t bytes  = 0;
