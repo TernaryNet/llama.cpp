@@ -8,7 +8,7 @@
 #            alone:MODEL:MIB[,MIB...]   the same without the card
 #            same:MODEL:MIB,mapped      are the answers the same as from the mapped file? Two questions and a long text
 #            users:MODEL  several chats at once on the card
-#            agent:MODEL  agent_tasks.py: a few everyday jobs with tools, written down step by step, with the model on the card
+#            agent:MODEL:EFFORT[,EFFORT]   agent_tasks.py: a few everyday jobs with tools, written down step by step, with the model on the card
 #            test         the tests of the experts and of the card's products that come with the build
 #
 # MODEL is a name from `about` below, or REPOSITORY/FIRST-FILE for one that is not there. Models are fetched one after the other,
@@ -109,8 +109,8 @@ measure() {  # measure PART
     agent:*)
       command -v node > /dev/null || { $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nodejs; } > $L/apt_node.txt 2>&1 || bad "node"
       [ "$table" = - ] || more+=(--ple "$d/$table")
-      python3 "$HERE/agent_tasks.py" out --server "$bin/llama-server" --model "$d/$first" --name "$name" --tag "$tag" --flags "-ngl 999 -fit off -fa on$([ "$rest" = table ] || [ "$table" != - ] && echo ' -ot per_layer_token_embd=CPU')" "${more[@]}" > "$L/agent_$name.txt" 2>&1 || bad "$p: not every job passed"
-      while IFS= read -r l; do say "agent, $l"; done < <(grep -v '^Traceback' "$L/agent_$name.txt" | tail -n 8) ;;
+      python3 "$HERE/agent_tasks.py" out --server "$bin/llama-server" --model "$d/$first" --name "$name" --tag "$tag" --effort "${p##*:}" --flags "-ngl 999 -fit off -fa on$([ "$rest" = table ] || [ "$table" != - ] && echo ' -ot per_layer_token_embd=CPU')" "${more[@]}" > "$L/agent_$name.txt" 2>&1 || bad "$p: not every job passed"
+      while IFS= read -r l; do say "agent, $l"; done < <(grep -v '^Traceback' "$L/agent_$name.txt" | tail -n 14) ;;
     users:*)
       python3 "$HERE/run_corners.py" out --new "$d/$first" --id "$name" --tag "$tag" --tools "$bin" --short --users --source "rented home PC" || bad "$p" ;;
     *)

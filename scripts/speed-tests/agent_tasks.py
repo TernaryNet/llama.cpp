@@ -4,11 +4,11 @@
 Each job starts with a folder of files and one request. The model works in a loop: it thinks, calls a tool (list, read, write, edit,
 search, run), sees the result, and goes on until it answers without a call. For each step the record holds what the server counted
 (tokens read anew, tokens already known, tokens written) and how long the tools took. With that, the time of the same job can be
-worked out for any computer whose speeds are known, and the whole conversation can be shown. OUT/agent/JOB.json holds the record,
-OUT/agent/JOB/ the files as the model left them.
+worked out for any computer whose speeds are known, and the whole conversation can be shown. OUT/agent/EFFORT/JOB.json holds the
+record, OUT/agent/EFFORT/JOB/ the files as the model left them.
 
   --jobs LIST    bug, game, sales, guide, notes (default: all)     --ple FILE     a table in a file of its own
-  --flags "..."  more for the server                               --effort WORD  reasoning effort, written down (default medium)
+  --flags "..."  more for the server                               --effort LIST  reasoning efforts that the model knows, all jobs for each (default low)
   --steps N      most steps of a job (default 80)                  --minutes N    most minutes of a job (default 30)
   --tag TEXT     what was built, for the record                    --name TEXT    the model's name, for the record
 
@@ -30,6 +30,7 @@ import signal
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -382,22 +383,25 @@ def use(folder, name, a):
 
 def ask(path, body=None, timeout=3600):
     request = urllib.request.Request("http://127.0.0.1:" + PORT + path, data=None if body is None else json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=timeout) as r:
-        return json.loads(r.read())
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        raise ValueError(f"{e.code}: {e.read().decode('utf-8', 'replace')[:300]}") from None
 
 
-def job(o, name):
+def job(o, name, effort):
     title, request, make, check = JOBS[name]
-    folder = os.path.realpath(os.path.join(o.out, "agent", name))
+    folder = os.path.realpath(os.path.join(o.out, "agent", effort, name))
     shutil.rmtree(folder, ignore_errors=True)
     os.makedirs(folder)
     make(folder)
     before, hide = marks(folder), lambda s: s.replace(folder, "~/project")
     messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": request}]
-    record = {"job": name, "title": title, "request": request, "model": o.name, "build": o.tag, "effort": o.effort, "steps": []}
+    record = {"job": name, "title": title, "request": request, "model": o.name, "build": o.tag, "effort": effort, "steps": []}
     t0, answer = time.time(), None
     while answer is None and len(record["steps"]) < o.steps and time.time() - t0 < 60 * o.minutes:
-        r = ask("/v1/chat/completions", {"messages": messages, "tools": TOOLS, "max_tokens": 24000, "temperature": o.temp, "top_p": o.top_p, "top_k": o.top_k, "seed": 7, "cache_prompt": True, "reasoning_effort": o.effort})
+        r = ask("/v1/chat/completions", {"messages": messages, "tools": TOOLS, "max_tokens": 24000, "temperature": o.temp, "top_p": o.top_p, "top_k": o.top_k, "seed": 7, "cache_prompt": True, "reasoning_effort": effort})
         m, t = r["choices"][0]["message"], r["timings"]
         step = {k: t.get(k) for k in ("cache_n", "prompt_n", "prompt_ms", "predicted_n", "predicted_ms")}
         step.update(thinking=hide(m.get("reasoning_content") or ""), text=hide(m.get("content") or ""), calls=[])
@@ -422,10 +426,10 @@ def job(o, name):
         record["passed"] = bool(check(folder, before))
     except (OSError, ValueError, subprocess.TimeoutExpired) as e:
         record["passed"], record["why"] = False, str(e)[:200]
-    with open(os.path.join(o.out, "agent", name + ".json"), "w", encoding="utf-8") as f:
+    with open(os.path.join(o.out, "agent", effort, name + ".json"), "w", encoding="utf-8") as f:
         json.dump(record, f, indent=1, ensure_ascii=False)
     s = record["steps"]
-    print(f"{name}: {'passed' if record['passed'] else 'NOT PASSED'}{'' if answer is not None else ', not finished'}, {len(s)} steps, {sum(len(x['calls']) for x in s)} calls, read {sum(x['prompt_n'] or 0 for x in s)}, known {sum(x['cache_n'] or 0 for x in s)}, "
+    print(f"{effort}, {name}: {'passed' if record['passed'] else 'NOT PASSED'}{'' if answer is not None else ', not finished'}, {len(s)} steps, {sum(len(x['calls']) for x in s)} calls, read {sum(x['prompt_n'] or 0 for x in s)}, known {sum(x['cache_n'] or 0 for x in s)}, "
           f"wrote {sum(x['predicted_n'] or 0 for x in s)} tokens, tools {sum(c['seconds'] for x in s for c in x['calls']):.0f} s, {record['seconds']:.0f} s in all", flush=True)
     return record["passed"]
 
@@ -438,7 +442,7 @@ def main():
     ap.add_argument("--ple")
     ap.add_argument("--jobs", default=",".join(JOBS))
     ap.add_argument("--flags", default="")
-    ap.add_argument("--effort", default="medium")
+    ap.add_argument("--effort", default="low")
     ap.add_argument("--steps", type=int, default=80)
     ap.add_argument("--minutes", type=float, default=30)
     ap.add_argument("--tag", default="")
@@ -470,11 +474,11 @@ def main():
                     print("the server ended with", server.returncode)
                     return 1
             good = []
-            for name in o.jobs.split(","):
+            for effort, name in ((e, n) for e in o.effort.split(",") for n in o.jobs.split(",")):
                 try:
-                    good.append(job(o, name))
+                    good.append(job(o, name, effort))
                 except (OSError, ValueError, KeyError) as e:
-                    print(f"{name}: !! {type(e).__name__}: {str(e)[:200]}", flush=True)
+                    print(f"{effort}, {name}: !! {type(e).__name__}: {str(e)[:200]}", flush=True)
                     good.append(False)
             return 0 if all(good) else 1
         finally:
