@@ -262,6 +262,10 @@ ggml_tensor * llama_model_mistral_large5::graph::wres_write(ggml_tensor * stream
 // the dumps (llama-readback --dump) name the streams as [n_embd, R, n_tokens], the reference's layout: a view in the
 // graph, no copy
 void llama_model_mistral_large5::graph::cb_streams(ggml_tensor * streams, const char * name, int il) {
+    // nothing reads the view, so the streams of each layer would keep their memory to the end of the graph
+    if (cparams.cb_eval == nullptr) {
+        return;
+    }
     ggml_tensor * view = ggml_reshape_3d(ctx0, streams, streams->ne[0], n_embd, streams->ne[1] / n_embd);
     view = ggml_permute(ctx0, view, 1, 0, 2, 3);
     cb(view, name, il);
@@ -348,10 +352,13 @@ ggml_tensor * llama_model_mistral_large5::graph::build_gdp(ggml_tensor * x, cons
     qc = build_gdn_l2_norm(ctx0, qc, 1e-6f);
     kc = build_gdn_l2_norm(ctx0, kc, 1e-6f);
     cb(qc, "gdp_q", il);
-    // the dump names the keys as [d_k, step, head, token], the reference's layout: a view, no copy
-    ggml_tensor * k_dump = ggml_permute(ctx0, kc, 0, 2, 1, 3);
-    cb(k_dump, "gdp_k", il);
-    ggml_build_forward_expand(gf, k_dump);
+    // the dump names the keys as [d_k, step, head, token], the reference's layout: a view, no copy. Only for a dump: nothing reads it,
+    // so the keys would keep their memory to the end of the graph
+    if (cparams.cb_eval != nullptr) {
+        ggml_tensor * k_dump = ggml_permute(ctx0, kc, 0, 2, 1, 3);
+        cb(k_dump, "gdp_k", il);
+        ggml_build_forward_expand(gf, k_dump);
+    }
 
     // the value head zero-padded to the key head
     vc = ggml_pad(ctx0, vc, d_k - d_v, 0, 0, 0);
