@@ -1,6 +1,6 @@
 // Experts in two stacks (ffn_up_exps and ffn_up_exps_hi, ...) come with maps that give the row of an expert in its stack. Where the
-// experts lie in system memory (-cmoe, -ncmoe, --fit), the maps have to lie there too: on the graphics card every lookup cuts the graph
-// of the layer once more, and at every cut the processor and the card wait for each other.
+// experts lie in system memory (-cmoe, -ncmoe, --fit), the maps have to lie there too, or to have a copy there: on the graphics card every
+// lookup cuts the graph of the layer once more, and at every cut the processor and the card wait for each other.
 //
 // The same toy model is written with one stack and with two, and both run with several placements. The graphics card is played by the
 // processor behind a buffer type of its own. It counts the graphs that it computes: the pieces between two cuts.
@@ -409,9 +409,9 @@ int main() {
             const result b = run("no maps in the file, pattern with them",    path, cmoe);
             CHECK(a.on_card == b.on_card && a.token == b.token && a.prompt == b.prompt);
         }
-        // the control: maps that stay on the card cut the layers more often
+        // maps that stay on the card have a copy in system memory: no more cuts than with the maps there
         const result r = run("two stacks, pattern without the maps", two, no_maps);
-        CHECK(r.token == two_card.token + 2*N_LAYER && r.prompt == two_card.prompt + 2*N_LAYER);
+        CHECK(r.token == two_card.token + N_LAYER && r.prompt == two_card.prompt + N_LAYER);
         CHECK(r.logits == two_card.logits);
     }
 

@@ -39,6 +39,14 @@ void llama_prefetch_rows(const ggml_tensor * tensor, const int32_t * rows, size_
     llama_prefetch(std::move(mr));
 }
 
+bool llama_only_on_cpu(const ggml_tensor * w) {
+    if (w->buffer == nullptr || ggml_backend_buffer_is_host(w->buffer)) {
+        return false;
+    }
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));
+    return dev != nullptr && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU;
+}
+
 time_meas::time_meas(int64_t & t_acc, bool disable) : t_start_us(disable ? -1 : ggml_time_us()), t_acc(t_acc) {}
 
 time_meas::~time_meas() {

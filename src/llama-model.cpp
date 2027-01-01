@@ -2272,6 +2272,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
     validate_tier_maps();
+    tier_maps_to_cpu();
 
     return true;
 }
@@ -2843,6 +2844,48 @@ void llama_model_base::validate_tier_maps() const {
             }
         }
     }
+}
+
+// fork: the lookup of an expert's row goes where its product is. On another device it would cut the experts of a layer into several parts.
+// So maps of experts in host memory that are on a device get a copy for the steps that the CPU computes
+void llama_model_base::tier_maps_to_cpu() {
+    std::vector<std::pair<const ggml_tensor *, ggml_tensor **>> maps;
+    auto on_cpu = [](const ggml_tensor * w) { return llama_only_on_cpu(w) || (w->buffer != nullptr && ggml_backend_buffer_is_host(w->buffer)); };
+    for (auto & [lo, tier] : tiers.map) {
+        if (on_cpu(lo) && on_cpu(tier.hi)) {
+            auto add = [&](const ggml_tensor * m, ggml_tensor ** copy) {
+                if (m->buffer != nullptr && !ggml_backend_buffer_is_host(m->buffer)) {
+                    maps.emplace_back(m, copy);
+                }
+            };
+            add(tier.map_lo, &tier.map_lo_cpu);
+            add(tier.map_hi, &tier.map_hi_cpu);
+        }
+    }
+    if (maps.empty()) {
+        return;
+    }
+    ggml_init_params params = { maps.size()*ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(params));
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> copies;
+    for (const auto & [m, copy] : maps) {
+        if (copies.count(m) == 0) {
+            copies[m] = ggml_dup_tensor(ctx.get(), m);
+            ggml_set_name(copies[m], m->name);
+        }
+        *copy = copies[m];
+    }
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type());
+    if (buf == nullptr) {
+        throw std::runtime_error("unable to allocate a buffer for the maps of the experts");
+    }
+    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    for (const auto & [from, to] : copies) {
+        ggml_backend_tensor_get(from, to->data, 0, ggml_nbytes(to));
+    }
+    std::vector<ggml_backend_buffer_ptr> bufs;
+    bufs.emplace_back(buf);
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
 }
 
 ggml_tensor * llama_model_base::create_tensor_one(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {

@@ -820,6 +820,9 @@ struct llama_tier_stack {
     ggml_tensor * hi     = nullptr;
     ggml_tensor * map_lo = nullptr;
     ggml_tensor * map_hi = nullptr;
+    // fork: copies in host memory, for steps whose products the CPU computes. null: the maps are there
+    ggml_tensor * map_lo_cpu = nullptr;
+    ggml_tensor * map_hi_cpu = nullptr;
 };
 struct llama_tier_stacks {
     std::unordered_map<const ggml_tensor *, llama_tier_stack> map;
@@ -1265,6 +1268,7 @@ struct llama_model_base : public llama_model {
     void load_tensors_hadamard();
     // after the data is loaded: the tier maps name each expert once, inside its stack
     void validate_tier_maps() const;
+    void tier_maps_to_cpu();
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);
