@@ -98,13 +98,20 @@ static inline float op_trunc(float x) {
     return truncf(x);
 }
 
+// fork: the ops with a vector form. GCC 11 and older take no comparison of op with a function for a constant expression
+template <float (*op)(float)> inline constexpr bool is_op_tanh    = false;
+template <float (*op)(float)> inline constexpr bool is_op_sigmoid = false;
+
+template <> inline constexpr bool is_op_tanh<op_tanh>       = true;
+template <> inline constexpr bool is_op_sigmoid<op_sigmoid> = true;
+
 template <float (*op)(float), typename src0_t, typename dst_t>
 static inline void vec_unary_op(int64_t n, dst_t * y, const src0_t * x) {
     constexpr bool is_f32 = std::is_same_v<src0_t, float> && std::is_same_v<dst_t, float>;
 
-    if constexpr (is_f32 && op == op_tanh) { // fork: the vector forms, where the build has them
+    if constexpr (is_f32 && is_op_tanh<op>) { // fork: the vector forms, where the build has them
         ggml_vec_tanh_f32(n, y, x);
-    } else if constexpr (is_f32 && op == op_sigmoid) {
+    } else if constexpr (is_f32 && is_op_sigmoid<op>) {
         ggml_vec_sigmoid_f32(n, y, x);
     } else {
         constexpr auto src0_to_f32 = type_conversion_table<src0_t>::to_f32;
