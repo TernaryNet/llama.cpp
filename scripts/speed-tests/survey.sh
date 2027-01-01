@@ -12,7 +12,7 @@
 #            test         the tests of the experts and of the card's products that come with the build
 #
 # MODEL is a name from `about` below, or REPOSITORY/FIRST-FILE for one that is not there. Models are fetched one after the other,
-# each while the one before is measured, and removed when no later part needs them. With BUDGET=MINUTES nothing new starts after that.
+# beside the build but never beside a test, and removed when no later part needs them. With BUDGET=MINUTES nothing new starts after that.
 # Wants Linux and CUDA's compiler, for example the image nvidia/cuda:13.2.1-devel-ubuntu24.04. It goes on after a failure, and the
 # same line again goes on where it stopped. WORK/results.tar.gz is written anew after each part; the last line says PC_DONE.
 set -uo pipefail
@@ -93,7 +93,7 @@ fetch() {  # fetch MODEL: waits for room, then tries three times, the last time 
   case $files in *"*"*) set_of=(--include "$files") ;; *) IFS=, read -ra set_of <<< "$files" ;; esac
   for i in 1 2 3; do
     [ "$i" -lt 3 ] || export HF_HUB_DISABLE_XET=1
-    hf download "TernaryNet/$repo" "${set_of[@]}" --local-dir "$d" >> "$L/fetch_${m//\//_}.txt" 2>&1 && touch "$d/done" && return 0
+    flock models/line hf download "TernaryNet/$repo" "${set_of[@]}" --local-dir "$d" >> "$L/fetch_${m//\//_}.txt" 2>&1 && touch "$d/done" && return 0
     sleep 20
   done
   return 1
@@ -125,12 +125,12 @@ measure() {  # measure PART
   esac
 }
 
-# what is needed, in order; the next model comes while this one is measured
+# what is needed, in order
 rm -f models/configured; tree main "$COMMIT" & BUILD=$!
 PARTS=("$@"); ORDER=(); for p in "${PARTS[@]}"; do m=$(model_of "$p"); [ -z "$m" ] || [[ " ${ORDER[*]} " == *" $m "* ]] || ORDER+=("$m"); done
 # the models take the whole line, so they wait until the build has what it needs
 ( for i in $(seq 60); do [ ! -e models/configured ] || break; sleep 5; done; for m in "${ORDER[@]}"; do fetch "$m" && echo "$m" >> models/here || echo "$m" >> models/failed; done ) & FETCHER=$!
-touch models/here models/failed
+touch models/here models/failed; exec 9> models/line
 wait $BUILD || { [ "${#ORDER[@]}" -gt 1 ] || { kill $FETCHER; pack; say "PC_DONE, $BAD problems, nothing was built"; exit 1; }; }
 for i in "${!PARTS[@]}"; do
   p=${PARTS[$i]}
@@ -143,7 +143,8 @@ for i in "${!PARTS[@]}"; do
   [ -x "src/$t/build/bin/llama-server" ] || tree "$t" "$ref" || continue
   while ! grep -qxF "$m" models/here && ! grep -qxF "$m" models/failed; do sleep 5; done
   grep -qxF "$m" models/here || { bad "$p: no model"; continue; }
-  say "$p starts"; measure "$p"
+  # a download takes cores, memory and the drive: it and a test take turns
+  flock 9; say "$p starts"; measure "$p"; flock -u 9
   later=0; for q in "${PARTS[@]:$((i + 1))}"; do [ "$(model_of "$q")" != "$m" ] || later=1; done
   [ $later = 1 ] || rm -rf "models/${m//\//_}"
   pack
