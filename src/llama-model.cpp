@@ -2223,6 +2223,21 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ggml_backend_buffer_t experts_buf = nullptr;
         if (ctx_key.experts && ml.experts.size > 0) {
             experts_buf = start_experts(ml, ctx, pimpl->expert_files);
+            if (experts_buf == nullptr) {
+                for (const auto & [idx, ranges] : ml.experts.ranges) {
+                    for (const auto & range : ranges) {
+                        if (idx < ml.mappings.size()) {
+                            ml.mappings[idx]->read_ahead(range.first, range.second);
+                        }
+                    }
+                }
+            }
+            if (experts_buf == nullptr && ml.use_mmap && !is_default_buft && ggml_backend_alloc_ctx_tensors_from_buft_size(ctx, buft) > llama_get_memory_available()) {
+                // packed, they need more than there is: mapped as they are
+                LLAMA_LOG_WARN("%s: the experts are mapped and not packed\n", __func__);
+                buft = ggml_backend_dev_buffer_type(dev);
+                is_default_buft = true;
+            }
         }
 
         if (experts_buf != nullptr) {

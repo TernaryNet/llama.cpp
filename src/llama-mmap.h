@@ -67,6 +67,9 @@ struct llama_mmap {
 
     void unmap_fragment(size_t first, size_t last);
 
+    // fork: the system reads ahead in this range again, which was one of those that are read at random places
+    void read_ahead(size_t first, size_t last);
+
     static const bool SUPPORTED;
 
 private:

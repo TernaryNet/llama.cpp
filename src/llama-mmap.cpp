@@ -913,6 +913,20 @@ void * llama_mmap::addr() const { return pimpl->addr; }
 
 void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
 
+void llama_mmap::read_ahead(size_t first, size_t last) {
+#ifdef _POSIX_MAPPED_FILES
+    const size_t page_size = sysconf(_SC_PAGESIZE);
+    first = first & ~(page_size - 1);
+    last  = std::min(last, size());
+    if (first < last && posix_madvise((char *) addr() + first, last - first, POSIX_MADV_NORMAL)) {
+        LLAMA_LOG_WARN("warning: posix_madvise(.., POSIX_MADV_NORMAL) failed: %s\n", strerror(errno));
+    }
+#else
+    GGML_UNUSED(first);
+    GGML_UNUSED(last);
+#endif
+}
+
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;
 #else
