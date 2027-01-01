@@ -70,8 +70,13 @@ tree() {  # tree NAME REF: fetched and built; REF is a commit, a branch or a tag
   [ -e "$d/tests/test-cpu-experts.cpp" ] || { t=OFF; tests=(); }
   # for this card only: all generations take three times as long
   local cc; cc=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n 1 | tr -d '. ')
-  { cmake -S "$d" -B "$d/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON ${cc:+-DCMAKE_CUDA_ARCHITECTURES=$cc} -DGGML_CUDA_CCCL_VERSION=v3.4.3 -DLLAMA_BUILD_TESTS=$t -DLLAMA_BUILD_EXAMPLES=OFF &&
-      ninja -C "$d/build" llama-bench llama-batched-bench llama-server "${tests[@]}"; } > "$L/build_$1.txt" 2>&1 &&
+  # (this step fetches a library from GitHub, which a busy line or a lost name server can break)
+  for i in 1 2 3; do
+    cmake -S "$d" -B "$d/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON ${cc:+-DCMAKE_CUDA_ARCHITECTURES=$cc} -DGGML_CUDA_CCCL_VERSION=v3.4.3 -DLLAMA_BUILD_TESTS=$t -DLLAMA_BUILD_EXAMPLES=OFF > "$L/build_$1.txt" 2>&1 && break
+    rm -rf "$d/build"; sleep $((20 * i))
+  done
+  touch models/configured
+  [ -e "$d/build/build.ninja" ] && ninja -C "$d/build" llama-bench llama-batched-bench llama-server "${tests[@]}" >> "$L/build_$1.txt" 2>&1 &&
     say "built $1 at $(git -C "$d" rev-parse --short=9 HEAD)" || { bad "build of $1: $(grep -m 1 -iE 'error|failed' "$L/build_$1.txt" | cut -c1-150)"; return 1; }
 }
 tree_of() { local r repo files first table gb ref rest; r=$(set -f; about "$1"); read -r repo files first table gb ref rest <<< "$r"; [ "$ref" = - ] && echo "main $COMMIT" || echo "$1 $ref"; }
@@ -121,9 +126,10 @@ measure() {  # measure PART
 }
 
 # what is needed, in order; the next model comes while this one is measured
-tree main "$COMMIT" & BUILD=$!
+rm -f models/configured; tree main "$COMMIT" & BUILD=$!
 PARTS=("$@"); ORDER=(); for p in "${PARTS[@]}"; do m=$(model_of "$p"); [ -z "$m" ] || [[ " ${ORDER[*]} " == *" $m "* ]] || ORDER+=("$m"); done
-( for m in "${ORDER[@]}"; do fetch "$m" && echo "$m" >> models/here || echo "$m" >> models/failed; done ) & FETCHER=$!
+# the models take the whole line, so they wait until the build has what it needs
+( for i in $(seq 60); do [ ! -e models/configured ] || break; sleep 5; done; for m in "${ORDER[@]}"; do fetch "$m" && echo "$m" >> models/here || echo "$m" >> models/failed; done ) & FETCHER=$!
 touch models/here models/failed
 wait $BUILD || { [ "${#ORDER[@]}" -gt 1 ] || { kill $FETCHER; pack; say "PC_DONE, $BAD problems, nothing was built"; exit 1; }; }
 for i in "${!PARTS[@]}"; do
