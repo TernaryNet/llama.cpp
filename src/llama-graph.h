@@ -947,6 +947,9 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    // LoopCD: the weights of the sequences that do not take the model's (llama_set_loopcd_w), read when the inputs are set
+    const std::map<llama_seq_id, float> * loopcd_w = nullptr;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {

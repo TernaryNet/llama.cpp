@@ -97,12 +97,53 @@ void llama_model_glm_dsa::load_arch_hparams(llama_model_loader & ml) {
             hparams.is_swa_impl[slot]       = true;
             hparams.is_indexer_full_impl[slot] = false;
         }
+
+        load_loopcd(ml);
     }
 
     switch (n_phys - hparams.n_layer_nextn) {
         case 78: type = LLM_TYPE_744B_A40B; break;
         default: type = LLM_TYPE_UNKNOWN;
     }
+}
+
+// LoopCD, off unless it is asked for: the logits of both cycles against those of the first cycle alone. The layers after the loop see another
+// state then, so each of them gets a second, full cache slot, behind the slots of the loop
+void llama_model_glm_dsa::load_loopcd(llama_model_loader & ml) {
+    // the keys of the architecture, or the ones that fit any looped model (--loopcd)
+    std::string mode;
+    if (!ml.get_key(LLM_KV_LOOPCD_MODE, mode, false)) {
+        ml.get_key("loopcd.mode", mode, false);
+    }
+    if (mode.empty() || mode == "off") {
+        return;
+    }
+    if (mode != "logits") {
+        throw std::runtime_error(format("LoopCD: the mode is 'logits' or 'off', not '%s'", mode.c_str()));
+    }
+    loopcd_w = 0.3f;
+    if (!ml.get_key(LLM_KV_LOOPCD_W, loopcd_w, false)) {
+        ml.get_key("loopcd.w", loopcd_w, false);
+    }
+
+    loopcd_n_coda = n_phys - loop_end;
+    if (!std::isfinite(loopcd_w) || hparams.n_layer_all + loopcd_n_coda > LLAMA_MAX_LAYERS) {
+        throw std::runtime_error(format("LoopCD: a weight of %g, %u layers after the loop", loopcd_w, loopcd_n_coda));
+    }
+
+    for (uint32_t il = loop_end; il < n_phys; ++il) {
+        const uint32_t slot = hparams.n_layer_all++;
+        layer_reuse.push_back(il);
+        hparams.n_head_arr[slot]           = hparams.n_head_arr[il];
+        hparams.n_head_kv_arr[slot]        = hparams.n_head_kv_arr[il];
+        hparams.n_ff_arr[slot]             = hparams.n_ff_arr[il];
+        hparams.n_ff_exp_arr[slot]         = hparams.n_ff_exp_arr[il];
+        hparams.n_expert_used_arr[slot]    = hparams.n_expert_used_arr[il];
+        hparams.is_swa_impl[slot]          = false;
+        hparams.is_indexer_full_impl[slot] = hparams.is_indexer_full_impl[il];
+    }
+
+    LLAMA_LOG_INFO("%s: LoopCD, w = %g: a second KV cache for the %u layers after the loop\n", __func__, loopcd_w, loopcd_n_coda);
 }
 
 void llama_model_glm_dsa::load_arch_tensors(llama_model_loader & ml) {
@@ -308,6 +349,41 @@ std::unique_ptr<llm_graph_context> llama_model_glm_dsa::build_arch_graph(const l
     return std::make_unique<graph>(params);
 }
 
+// LoopCD: the weight of each output
+class llm_graph_input_loopcd : public llm_graph_input_i {
+public:
+    llm_graph_input_loopcd(const std::map<llama_seq_id, float> * w_seq, float w_model, int64_t n_outputs) : w_seq(w_seq), w_model(w_model), n_outputs(n_outputs) {}
+
+    void set_input(const llama_ubatch * ubatch) override {
+        if (!w->buffer) {
+            return;
+        }
+        std::vector<float> data;
+        data.reserve(w->ne[1]);
+        for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
+            // all tokens are outputs, or those that are marked
+            if (w->ne[1] != ubatch->n_tokens && !(ubatch->output && ubatch->output[i])) {
+                continue;
+            }
+            const auto it = w_seq ? w_seq->find(ubatch->seq_id[i][0]) : std::map<llama_seq_id, float>::const_iterator{};
+            data.push_back(w_seq && it != w_seq->end() ? it->second : w_model);
+        }
+        GGML_ASSERT((int64_t) data.size() == w->ne[1]);
+        ggml_backend_tensor_set(w, data.data(), 0, data.size()*sizeof(float));
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        return params.n_outputs == n_outputs && params.loopcd_w == w_seq;
+    }
+
+    ggml_tensor * w = nullptr; // F32 [1, n_outputs]
+
+private:
+    const std::map<llama_seq_id, float> * w_seq;
+    const float   w_model;
+    const int64_t n_outputs;
+};
+
 llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
     llm_graph_context(params) {
     const bool is_mla = hparams.is_mla();
@@ -375,9 +451,24 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
     // Difference vs Deepseek 3.2: shared indexer layers reuse the top_k from the previous full indexer layers
     // See https://huggingface.co/zai-org/GLM-5.2/blob/main/config.json#L30
     ggml_tensor * prev_top_k = nullptr;
+
+    // LoopCD: after the visits of the model, the layers after the loop once more, on the state of the first cycle
+    const bool loopcd = glm.loopcd_n_coda > 0;
+    const int n_visit = n_layer - (int) glm.loopcd_n_coda;
+    ggml_tensor * both  = nullptr; // the state after the last layer
+    ggml_tensor * first = nullptr; // the state after the first cycle, and the picks that the next layer may take
+    ggml_tensor * first_top_k = nullptr;
+    llm_kv_sel    first_sel;
+
     for (int visit = 0; visit < n_layer; ++visit) {
+        if (visit == n_visit) {
+            both       = inpL;
+            inpL       = first;
+            prev_top_k = first_top_k;
+            prev_sel   = first_sel;
+        }
         const bool second = visit >= end && visit < end + width;
-        const int il = second ? (int) glm.n_phys + visit - end : visit < end ? visit : visit - width;
+        const int il = second ? (int) glm.n_phys + visit - end : visit < end || visit >= n_visit ? visit : visit - width;
         if (loop_attn && (visit == start || visit == end)) {
             const int cycle = second ? 1 : 0;
             cycle_input = inpL;
@@ -600,7 +691,7 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
         }
         // when unmasked nextn embeddings are requested, t_h_nextn must keep all rows,
         // so the early output masking has to be skipped (it is applied after the final norm instead)
-        if (visit == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
+        if ((visit == n_visit - 1 || visit == n_layer - 1) && crop_before_nextn(inp_out_ids)) {
             cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -659,8 +750,18 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
 
         // input for next layer
         inpL = cur;
+
+        if (loopcd && visit + 1 == end) {
+            first       = cur;
+            first_top_k = prev_top_k;
+            first_sel   = prev_sel;
+        }
     }
     cur = inpL;
+    if (loopcd) {
+        first = inpL;
+        cur   = both;
+    }
 
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
 
@@ -677,6 +778,28 @@ llama_model_glm_dsa::graph::graph(const llm_graph_params & params) :
 
     // lm_head
     cur = build_lora_mm(model.output, cur);
+
+    if (loopcd) {
+        // z3: both cycles, as without LoopCD; z1: the first one alone
+        ggml_tensor * z3 = cur;
+        cb(z3, "result_output_z3", -1);
+
+        first = build_norm(first, model.output_norm, NULL, LLM_NORM_RMS, -1);
+        if (crop_after_nextn(inp_out_ids)) {
+            first = ggml_get_rows(ctx0, first, inp_out_ids);
+        }
+        ggml_tensor * z1 = build_lora_mm(model.output, first);
+        cb(z1, "result_output_z1", -1);
+
+        // z' = z3 + w (z3 - z1), a weight for each output: a sequence may have one of its own
+        auto inp = std::make_unique<llm_graph_input_loopcd>(params.loopcd_w, glm.loopcd_w, n_outputs);
+        inp->w = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, z3->ne[1]);
+        ggml_set_input(inp->w);
+        cb(inp->w, "inp_loopcd_w", -1);
+
+        cur = ggml_add(ctx0, z3, ggml_mul(ctx0, ggml_sub(ctx0, z3, z1), inp->w));
+        res->add_input(std::move(inp));
+    }
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;

@@ -59,6 +59,7 @@ struct tensor_data_params {
     float  stdev;
     bool   pos_invariant; // remove the dependency on the absolute position where weights allow it
     std::vector<ggml_tensor *> * tensors = nullptr; // if set, collects the model's tensors, each once
+    bool loop_gate_shut = false; // the second cycle of a looped model leaves the state as it is
 };
 
 // fills the values of one tensor, the name carries whatever the property needs
@@ -174,6 +175,9 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 
     std::vector<float> tmp(ggml_nelements(tensor));
     fill(tmp, tensor->name, params);
+    if (params.loop_gate_shut && strstr(tensor->name, "loop_gate_1") != nullptr) {
+        std::fill(tmp.begin(), tmp.end(), strstr(tensor->name, "bias") != nullptr ? -1e9f : 0.0f);
+    }
 
     if (tensor->type == GGML_TYPE_F32) {
         ggml_backend_tensor_set(tensor, tmp.data(), 0, ggml_nbytes(tensor));
@@ -203,6 +207,7 @@ static void usage(char ** argv) {
     LOG("  --swa-unified            Check sliding windows in a unified KV cache (CPU only)\n");
     LOG("  --hadamard               Check models with Hadamard-folded weights (prism.hadamard) against the unfolded model\n");
     LOG("  --kv-rows                Check the models that read a unified KV cache through lists of cells against masks over the whole cache\n");
+    LOG("  --loopcd                 Check LoopCD: off, its formula, a weight a sequence, and that other models refuse it\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
     LOG("  %s\n", argv[0]);
@@ -2470,6 +2475,136 @@ static std::vector<float> get_logits_scattered(llama_model * model, const std::v
     return ret;
 }
 
+struct loopcd_run {
+    std::vector<float> logits;  // of three sequences in one batch, [n_seq*n_tokens*n_vocab], a token of each in turn
+    size_t n_nodes    = 0;      // of the graph
+    size_t state_size = 0;      // of the KV cache of sequence 0
+};
+
+// three sequences with the same tokens in one unified KV cache, each with its own LoopCD weight (NaN: the model's)
+static loopcd_run run_loopcd(llama_model * model, const std::vector<llama_token> & tokens, const std::array<float, 3> & w) {
+    loopcd_run res;
+    llama_context_params ctx_params = llama_context_default_params();
+    ctx_params.n_ctx             = 512;
+    ctx_params.n_ubatch          = 48;
+    ctx_params.n_seq_max         = 3;
+    ctx_params.kv_unified        = true;
+    ctx_params.n_threads         = 4;
+    ctx_params.n_threads_batch   = 4;
+    ctx_params.cb_eval           = [](ggml_tensor * /*t*/, bool ask, void * user_data) { *(size_t *) user_data += ask; return false; };
+    ctx_params.cb_eval_user_data = &res.n_nodes;
+    llama_context_ptr lctx(llama_init_from_model(model, ctx_params));
+    if (!lctx) {
+        throw std::runtime_error("failed to create llama context");
+    }
+    res.n_nodes = 0;
+    common_batch batch(lctx.get());
+    for (int seq = 0; seq < 3; ++seq) {
+        llama_set_loopcd_w(lctx.get(), seq, w[seq]);
+    }
+    for (size_t i = 0; i < tokens.size(); ++i) {
+        for (int seq = 0; seq < 3; ++seq) {
+            batch.add(tokens[i], i, seq, true);
+        }
+    }
+    if (llama_process(lctx.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get())) {
+        throw std::runtime_error("failed to decode batch");
+    }
+    const uint32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
+    for (int32_t i = 0; i < batch.size(); ++i) {
+        const float * logits_ith = llama_get_logits_ith(lctx.get(), i);
+        res.logits.insert(res.logits.end(), logits_ith, logits_ith + n_vocab);
+    }
+    res.state_size = llama_state_seq_get_size(lctx.get(), 0);
+    return res;
+}
+
+// LoopCD: z' = z + w (z - z1), where z1 is what the model says after the first cycle of its loop
+static int test_loopcd(const size_t seed, const float stdev) {
+    // the refusals are wanted, and would read like errors of the test
+    llama_log_set([](ggml_log_level /*level*/, const char * /*text*/, void * /*user_data*/) {}, nullptr);
+    const auto make = [&](const llm_arch arch, const char * key_mode, const char * mode, const bool gate_shut = false) {
+        gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, true, 4);
+        llama_model_params model_params = llama_model_default_params();
+        // as --loopcd and --override-kv give it
+        llama_model_kv_override overrides[2] = {};
+        if (mode != nullptr) {
+            overrides[0].tag = LLAMA_KV_OVERRIDE_TYPE_STR;
+            snprintf(overrides[0].key,     sizeof(overrides[0].key),     "%s", key_mode);
+            snprintf(overrides[0].val_str, sizeof(overrides[0].val_str), "%s", mode);
+            model_params.kv_overrides = overrides;
+        }
+        model_params.progress_callback = silent_model_load_progress;
+        ggml_backend_dev_t no_devs[] = { nullptr };
+        model_params.devices = no_devs;
+        tensor_data_params tensor_params = { seed, stdev, false };
+        tensor_params.loop_gate_shut = gate_shut;
+        return llama_model_ptr(llama_model_init_from_user(gguf_ctx.get(), set_tensor_data, &tensor_params, model_params));
+    };
+    size_t n_tests = 0, n_failed = 0;
+    const auto check = [&](const char * what, const bool ok) {
+        n_tests++;
+        n_failed += !ok;
+        LOG("|%-78s|%s\n", what, ok ? "\033[1;32mOK\033[0m" : "\033[1;31mFAIL\033[0m");
+    };
+    common_log_flush(common_log_main());
+
+    const std::vector<llama_token> tokens = get_tokens(40, 128, seed);
+    const float own = std::numeric_limits<float>::quiet_NaN();
+    const char * key = "glm-loop.loopcd.mode";
+
+    llama_model_ptr m_plain = make(LLM_ARCH_GLM_LOOP, key, nullptr);
+    llama_model_ptr m_off   = make(LLM_ARCH_GLM_LOOP, key, "off");
+    llama_model_ptr m_on    = make(LLM_ARCH_GLM_LOOP, key, "logits");
+    llama_model_ptr m_any   = make(LLM_ARCH_GLM_LOOP, "loopcd.mode", "logits");
+    llama_model_ptr m_first = make(LLM_ARCH_GLM_LOOP, key, nullptr, true);
+    GGML_ASSERT(m_plain && m_off && m_on && m_any && m_first);
+
+    float    w = 0.0f;
+    uint32_t n = 0;
+    check("without the key and with 'off' it is off", !llama_model_loopcd(m_plain.get(), nullptr, nullptr) && !llama_model_loopcd(m_off.get(), nullptr, nullptr));
+    check("on: the weight is 0.3, the layers are those after the loop", llama_model_loopcd(m_on.get(), &w, &n) && w == 0.3f && n == 1);
+    check("on: the model's layer count is the one without it", llama_model_n_layer(m_on.get()) == llama_model_n_layer(m_plain.get()));
+
+    const loopcd_run plain = run_loopcd(m_plain.get(), tokens, { own, own, own });
+    const loopcd_run off   = run_loopcd(m_off.get(),   tokens, { own, own, own });
+    const loopcd_run first = run_loopcd(m_first.get(), tokens, { own, own, own });
+    const loopcd_run on    = run_loopcd(m_on.get(),    tokens, { own, own, own });
+    const loopcd_run any   = run_loopcd(m_any.get(),   tokens, { own, own, own });
+    const loopcd_run zero  = run_loopcd(m_on.get(),    tokens, { 0.0f, 0.0f, 0.0f });
+    const loopcd_run mixed = run_loopcd(m_on.get(),    tokens, { 0.0f, own, 0.0f });
+    const loopcd_run minus = run_loopcd(m_on.get(),    tokens, { -1.0f, -1.0f, -1.0f });
+
+    check("off: the same logits, graph and cache as without the key", off.logits == plain.logits && off.n_nodes == plain.n_nodes && off.state_size == plain.state_size);
+    check("on: a larger graph, and a larger cache that is saved with the sequence", on.n_nodes > plain.n_nodes && on.state_size > plain.state_size);
+    check("weight 0: the logits of the model without LoopCD, bit for bit", zero.logits == plain.logits);
+    check("weight -1: the logits of a model whose second cycle does nothing", nmse(first.logits, minus.logits) <= 1e-10 && nmse(first.logits, plain.logits) > 1e-3);
+
+    std::vector<float> formula(plain.logits.size());
+    for (size_t i = 0; i < formula.size(); ++i) {
+        formula[i] = plain.logits[i] + 0.3f*(plain.logits[i] - first.logits[i]);
+    }
+    check("weight 0.3: z + 0.3 (z - z1), with both from other models", nmse(formula, on.logits) <= 1e-10 && nmse(plain.logits, on.logits) > 1e-4);
+    check("the key for any looped model gives the same", any.logits == on.logits);
+
+    bool each = true;
+    const size_t n_vocab = plain.logits.size()/(3*tokens.size());
+    for (size_t i = 0; i < 3*tokens.size(); ++i) {
+        const auto & want = i % 3 == 1 ? on.logits : plain.logits;
+        each = each && std::equal(mixed.logits.begin() + i*n_vocab, mixed.logits.begin() + (i + 1)*n_vocab, want.begin() + i*n_vocab);
+    }
+    check("one batch, a weight a sequence: each as if all had its weight", each);
+
+    check("an unknown mode is refused", !make(LLM_ARCH_GLM_LOOP, key, "other"));
+    for (const llm_arch arch : { LLM_ARCH_LLAMA, LLM_ARCH_GLM_DSA, LLM_ARCH_INKLING2_LOOP }) {
+        const std::string name = llama_arch_name(arch);
+        check((name + ": loads without, refuses LoopCD").c_str(), make(arch, key, nullptr) && !make(arch, "loopcd.mode", "logits") && !make(arch, (name + ".loopcd.mode").c_str(), "logits"));
+    }
+
+    LOG(n_failed == 0 ? "Summary: all %zu test(s) passed\n" : "Summary: %zu test(s) executed, %zu failed\n", n_tests, n_failed);
+    return n_failed == 0 ? 0 : 1;
+}
+
 // a unified KV cache read through lists of the cells of each sequence must give what masks over the whole cache give
 static int test_kv_rows(const std::string & arch_filter, const size_t seed, const float stdev, const int verbosity, const char * target_backend) {
     struct user_data_t {
@@ -3979,6 +4114,7 @@ int main(int argc, char ** argv) {
     bool hadamard = false;
     bool swa_unified = false;
     bool kv_rows = false;
+    bool loopcd = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
@@ -4066,6 +4202,8 @@ int main(int argc, char ** argv) {
             hadamard = true;
         } else if (strcmp(argv[i], "--kv-rows") == 0) {
             kv_rows = true;
+        } else if (strcmp(argv[i], "--loopcd") == 0) {
+            loopcd = true;
         } else {
             LOG_ERR("%s: unknown argument: %s\n", __func__, argv[i]);
             usage(argv);
@@ -4098,6 +4236,9 @@ int main(int argc, char ** argv) {
         }
         if (kv_rows) {
             return test_kv_rows(arch_filter, seed, stdev, verbosity, target_backend);
+        }
+        if (loopcd) {
+            return test_loopcd(seed, stdev);
         }
         const int ret = test_backends(arch_filter, seed, stdev, verbosity, target_backend);
         if (ret == 0 && arch_matches(arch_filter, LLM_ARCH_LLAMA4) && target_backend == nullptr) {

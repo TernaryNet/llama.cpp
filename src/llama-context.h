@@ -298,6 +298,7 @@ public:
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
+    void set_loopcd_w(llama_seq_id seq_id, float w);
 
 private:
     llm_graph_result * get_gf_res_prev();
@@ -443,6 +444,9 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+
+    // LoopCD: the sequences with a weight of their own
+    std::map<llama_seq_id, float> loopcd_w;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved

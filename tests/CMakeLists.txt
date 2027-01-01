@@ -301,6 +301,14 @@ llama_test(
     ARGS --kv-rows -s 1
 )
 
+# LoopCD: a looped model's logits against those after the first cycle of its loop
+llama_test(
+    test-llama-archs
+    NAME test-llama-archs-loopcd
+    LABEL "main behavior backend"
+    ARGS --loopcd -s 1
+)
+
 # Target model for test-speculative-rejection-sampling
 set(SPEC_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-speculative-models/target")
 file(MAKE_DIRECTORY "${SPEC_TARGET_DIR}")

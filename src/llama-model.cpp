@@ -1839,6 +1839,17 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
     // per-arch hparams
     load_arch_hparams(ml);
 
+    // LoopCD was asked for: no model that does not have it is loaded without a word
+    static const std::string loopcd_mode = "loopcd.mode";
+    for (const auto & [key, value] : ml.kv_overrides) {
+        float    w;
+        uint32_t n_layers;
+        if (key.size() >= loopcd_mode.size() && key.compare(key.size() - loopcd_mode.size(), std::string::npos, loopcd_mode) == 0 && value.tag == LLAMA_KV_OVERRIDE_TYPE_STR && strcmp(value.val_str, "off") != 0 &&
+                !get_loopcd(w, n_layers)) {
+            throw std::runtime_error(format("LoopCD needs a model with a loop that supports it (glm-loop), this one is '%s': leave out --loopcd", arch_name().c_str()));
+        }
+    }
+
     pimpl->n_bytes = ml.n_bytes;
 
     pimpl->desc_str = arch_name() + " " + type_name() + " " + ml.ftype_name();
@@ -3625,11 +3636,28 @@ int32_t llama_model_n_embd_nextn(const llama_model * model) {
 }
 
 int32_t llama_model_n_layer(const llama_model * model) {
-    return model->hparams.n_layer();
+    // the cache slots of LoopCD are no layers of the model: a draft model's taps and control vectors go by this count
+    float    w;
+    uint32_t n_loopcd = 0;
+    model->get_loopcd(w, n_loopcd);
+    return model->hparams.n_layer() - n_loopcd;
 }
 
 uint32_t llama_model_n_layer_offload(const llama_model * model) {
     return model->hparams.n_layer_all - model->layer_reuse.size();
+}
+
+bool llama_model_loopcd(const llama_model * model, float * w, uint32_t * n_layers) {
+    float    w_model = 0.0f;
+    uint32_t n_model = 0;
+    const bool res = model->get_loopcd(w_model, n_model);
+    if (w) {
+        *w = w_model;
+    }
+    if (n_layers) {
+        *n_layers = n_model;
+    }
+    return res;
 }
 
 int32_t llama_model_n_layer_nextn(const llama_model * model) {

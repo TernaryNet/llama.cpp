@@ -250,3 +250,10 @@ LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
 // each sequence is paired with an unconditional one at n_seq_max / 2 + seq_id, in a unified KV cache
 LLAMA_API bool llama_model_classifier_free_guidance(const struct llama_model * model);
+
+// LoopCD (a looped model's logits of all cycles against those of the first one, z' = z + w (z - z1)): is it on for this model, with which
+// weight, and how many layers after the loop run on the first cycle too, with a second KV cache. Both may be NULL
+LLAMA_API bool llama_model_loopcd(const struct llama_model * model, float * w, uint32_t * n_layers);
+
+// the weight of one sequence in place of the model's, 0: the plain logits; not finite: the model's again. No effect where LoopCD is off
+LLAMA_API void llama_set_loopcd_w(struct llama_context * ctx, llama_seq_id seq_id, float w);
