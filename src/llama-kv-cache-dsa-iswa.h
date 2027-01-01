@@ -28,7 +28,10 @@ public:
         const layer_filter_cb & filter_lid,
         const  layer_reuse_cb & reuse,
                  const char *   mmap_dir = nullptr,
-        const layer_filter_cb & filter_mmap = nullptr);
+        const layer_filter_cb & filter_mmap = nullptr,
+        // unified only: SWA layer il keeps its window in the last rows of the K tensor of this full-attention layer, so that one
+        // list of rows covers both (a layer that attends to the cells of an earlier one and to a window of its own)
+        const  layer_reuse_cb & bank_of = nullptr);
 
     ~llama_kv_cache_dsa_iswa() = default;
 
@@ -62,6 +65,8 @@ public:
 
     uint32_t n_layers_in_file() const override;
 
+    void reserve_seq_len(uint32_t n) override { kv_dsa->reserve_seq_len(n); }
+
     // state write/load
 
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
@@ -74,8 +79,12 @@ public:
     llama_kv_cache_dsa * get_dsa() const;
     llama_kv_cache     * get_swa() const;
 
+    // the windows are in the tensors of the full-attention layers
+    bool has_bank() const { return banked; }
+
 private:
     const bool unified;
+    const bool banked;
 
     std::unique_ptr<llama_kv_cache_dsa> kv_dsa;
     std::unique_ptr<llama_kv_cache>     kv_swa;

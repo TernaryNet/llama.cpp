@@ -591,7 +591,8 @@ int32_t llama_split_prefix(
 }
 
 const char * llama_print_system_info(void) {
-    static std::string s;
+    // one a thread: several servers of a process ask at once (LLAMA_SERVER_CONTEXTS)
+    static thread_local std::string s;
     s.clear(); // Clear the string, since it's static, otherwise it will accumulate data from previous calls.
 
     for (size_t i = 0; i < ggml_backend_reg_count(); i++) {

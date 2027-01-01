@@ -281,7 +281,7 @@ llama_model_kimi_k31::graph::graph(const llm_graph_params & params) :
 
     // K3.1 MLA is nope-only, so there is no position input
 
-    auto * inp_k    = build_inp_mem_hybrid_k();
+    auto * inp_k    = build_inp_mem_hybrid_k(true);
     auto * inp_rs   = inp_k->get_recr();
     auto * inp_attn = inp_k->get_attn();
 
@@ -316,7 +316,7 @@ llama_model_kimi_k31::graph::graph(const llm_graph_params & params) :
     const bool     use_attn_res  = res_bs > 0;
     const int64_t  n_embd_latent = hparams.n_expert_latent > 0 ? hparams.n_expert_latent : n_embd;
 
-    ggml_tensor * prev_sel = nullptr;
+    dsa_sel prev_sel;
 
     for (int il = 0; il < n_layer; ++il) {
         const auto & layer = model.layers[il];
@@ -520,7 +520,7 @@ llama_model_kimi_k31::graph::dsa_out
 llama_model_kimi_k31::graph::build_dsa_layer(
         ggml_tensor * cur, const llama_layer & layer,
         const llama_kv_cache_context * mctx_idx, llm_graph_input_attn_k * inp_attn,
-        ggml_tensor * prev_sel,
+        const dsa_sel & prev_sel,
         int64_t n_embd_head_k_mla, int64_t kv_lora_rank,
         int64_t n_embd_head_qk_rope, int64_t n_embd_head_qk_nope, float kq_scale, int il) {
 
@@ -570,7 +570,10 @@ llama_model_kimi_k31::graph::build_dsa_layer(
     ggml_tensor * K = ggml_concat(ctx0, kv_cmpr_3d, k_pe, 0);
 
     // --- DSA: keep only the top-k cells of this layer ---
-    ggml_tensor * sel = prev_sel;
+    // unified cache: each sequence scores its own cells through a list, and a token attends to the rows that it picked only
+    ggml_tensor * kv_rows = inp_attn->self_attn_mask.rows;
+
+    dsa_sel sel = prev_sel;
     if (hparams.is_indexer_full(il) && layer.indexer_attn_q_b) {
         GGML_ASSERT(mctx_idx != nullptr);
 
@@ -589,10 +592,10 @@ llama_model_kimi_k31::graph::build_dsa_layer(
         // pre-scale so the huge score tensor is not scaled afterwards
         iw = ggml_scale(ctx0, iw, 1.0f / sqrtf(float(n_idx_dim * n_idx_head)));
 
-        ik = mctx_idx->get_k(ctx0, il);
+        ik = kv_rows ? mctx_idx->get_k_bank(ctx0, il) : mctx_idx->get_k(ctx0, il);
 
         // split the ubatch into its streams, k carries one row per stream
-        const int64_t n_stream = ik->ne[3];
+        const int64_t n_stream = kv_rows ? kv_rows->ne[1] : ik->ne[3];
         iq = ggml_view_4d(ctx0, iq, n_idx_dim, n_idx_head, n_tokens/n_stream, n_stream,
                 iq->nb[1], iq->nb[2], iq->nb[3]/n_stream, 0);
         iw = ggml_view_4d(ctx0, iw, n_idx_head, n_tokens/n_stream, 1, n_stream,
@@ -603,17 +606,24 @@ llama_model_kimi_k31::graph::build_dsa_layer(
             kq_mask_lid = ggml_cast(ctx0, kq_mask_lid, GGML_TYPE_F16);
         }
 
-        ggml_tensor * score = ggml_lightning_indexer(ctx0, iq, ik, iw, kq_mask_lid);
+        ggml_tensor * score = kv_rows ? ggml_lightning_indexer_rows(ctx0, iq, ik, iw, kq_mask_lid, kv_rows) : ggml_lightning_indexer(ctx0, iq, ik, iw, kq_mask_lid);
         cb(score, "indexer_score", il);
 
         const int64_t n_top_k = std::min<int64_t>(score->ne[0], hparams.indexer_top_k);
         ggml_tensor * top_k = ggml_cont(ctx0, ggml_top_k(ctx0, score, n_top_k));
         cb(top_k, "indexer_top_k", il);
 
-        sel = build_top_k_mask(inp_attn->self_attn_mask.raw, top_k, il);
-        cb(sel, "kq_mask_dsa", il);
+        if (kv_rows) {
+            // a backend without the indexer over lists keeps the masks over the cells
+            res->add_fused_node({LLM_FUSED_OP_FLASH_ATTN_KV_ROWS, score, il});
+
+            sel.rows = build_kv_sel(kv_rows, score, top_k, nullptr, mctx_mla->get_size(), il);
+        } else {
+            sel.mask = build_top_k_mask(inp_attn->self_attn_mask.raw, top_k, il);
+            cb(sel.mask, "kq_mask_dsa", il);
+        }
     } else {
-        GGML_ASSERT(sel != nullptr && "shared indexer layer must follow a full indexer layer");
+        GGML_ASSERT((sel.mask != nullptr || sel.rows.rows != nullptr) && "shared indexer layer must follow a full indexer layer");
     }
 
     ggml_build_forward_expand(gf, Q);
@@ -629,8 +639,14 @@ llama_model_kimi_k31::graph::build_dsa_layer(
     // the cache holds at least 4096 cells. on the dense fallbacks the mask keeps the result correct
     // but the kq and kqv products still run over the whole cache, and the indexer is pure overhead
     const int64_t n_sel = std::min<int64_t>(mctx_mla->get_n_kv(), hparams.indexer_top_k);
-    ggml_tensor * out = build_attn_mha(Q, k, v, sel, nullptr, nullptr, nullptr, nullptr, layer.wv_b,
-                                       n_sel, kq_scale, il);
+    ggml_tensor * out;
+    if (kv_rows) {
+        k   = mctx_mla->get_k_bank(ctx0, il);
+        v   = ggml_view_4d(ctx0, k, kv_lora_rank, k->ne[1], k->ne[2], k->ne[3], k->nb[1], k->nb[2], k->nb[3], 0);
+        out = build_attn_mha(Q, k, v, sel.rows.mask, sel.rows.rows, nullptr, nullptr, nullptr, layer.wv_b, 0, kq_scale, il);
+    } else {
+        out = build_attn_mha(Q, k, v, sel.mask, nullptr, nullptr, nullptr, nullptr, layer.wv_b, n_sel, kq_scale, il);
+    }
     cb(out, "kqv_out", il);
 
     // K3.1: attn_output *= sigmoid(g_proj(x)), then o_proj

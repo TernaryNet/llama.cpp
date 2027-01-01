@@ -21293,7 +21293,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
 
                 // the q/w/m types and the shape relationships between q, k, w, m and dst
                 // are already asserted in ggml_lightning_indexer()
-                if (!ggml_vk_lightning_indexer_k_type_supported(k->type) || !ggml_vk_lightning_indexer_shmem_support(device)) {
+                // no list of rows (src[4])
+                if (op->src[4] || !ggml_vk_lightning_indexer_k_type_supported(k->type) || !ggml_vk_lightning_indexer_shmem_support(device)) {
                     return false;
                 }
 
@@ -21329,7 +21330,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 // contiguous rows everywhere, and contiguous blocks
                 if (!ggml_is_contiguous_rows(op) || !ggml_is_contiguous_rows(top_k) ||
                     (op->src[1] && !ggml_is_contiguous_rows(op->src[1])) ||
-                    (op->src[2] && !ggml_is_contiguous(op->src[2])) ||
+                    (op->src[2] && (!ggml_is_contiguous(op->src[2]) || op->src[2]->ne[3] != 1)) || // one map of the picks for all slices
                     (op->src[3] && !ggml_is_contiguous_rows(op->src[3]))) {
                     return false;
                 }

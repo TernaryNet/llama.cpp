@@ -30,7 +30,9 @@ public:
         const layer_filter_cb & filter_lid,
         const  layer_reuse_cb & reuse,
                  const char *   mmap_dir = nullptr,
-        const layer_filter_cb & filter_mmap = nullptr);
+        const layer_filter_cb & filter_mmap = nullptr,
+        // see llama_kv_cache: rows past the cells in the MLA cache
+        const llama_kv_cache::layer_tail_cb & tail_mla = nullptr);
 
     ~llama_kv_cache_dsa() = default;
 
@@ -63,6 +65,8 @@ public:
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const override;
 
     uint32_t n_layers_in_file() const override;
+
+    void reserve_seq_len(uint32_t n) override { kv_mla->reserve_seq_len(n); kv_lid->reserve_seq_len(n); }
 
     // state write/load
 

@@ -27,7 +27,8 @@ llama_kv_cache_dsa_iswa::llama_kv_cache_dsa_iswa(
     const layer_filter_cb & filter_lid,
     const  layer_reuse_cb & reuse,
                const char * mmap_dir,
-    const layer_filter_cb & filter_mmap) : unified(unified) {
+    const layer_filter_cb & filter_mmap,
+    const  layer_reuse_cb & bank_of) : unified(unified), banked(bank_of && unified && !v_trans) {
 
     const auto & hparams = model.hparams;
 
@@ -62,19 +63,34 @@ llama_kv_cache_dsa_iswa::llama_kv_cache_dsa_iswa(
         size_swa = size_dsa;
     }
 
+    // the windows that go to the end of a full-attention layer's K tensor
+    std::map<int32_t, uint32_t> tails;
+    if (banked) {
+        GGML_ASSERT(mmap_dir == nullptr);
+
+        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+            const int32_t il_bank = filter_swa(il) ? bank_of(il) : -1;
+            if (il_bank >= 0) {
+                tails[il_bank] = size_swa;
+            }
+        }
+    }
+
     LLAMA_LOG_INFO("%s: creating DSA KV cache, size = %u cells\n", __func__, size_dsa);
 
     kv_dsa = std::make_unique<llama_kv_cache_dsa>(
             model, no_alloc, type_k, type_v,
             v_trans, offload, unified, size_dsa, n_seq_max,
-            0, LLAMA_SWA_TYPE_NONE, filter_dsa, filter_lid, reuse, mmap_dir, filter_mmap);
+            0, LLAMA_SWA_TYPE_NONE, filter_dsa, filter_lid, reuse, mmap_dir, filter_mmap,
+            [&](int32_t il) { const auto it = tails.find(il); return it == tails.end() ? 0 : it->second; });
 
     LLAMA_LOG_INFO("%s: creating SWA KV cache, size = %u cells\n", __func__, size_swa);
 
     kv_swa = std::make_unique<llama_kv_cache>(
             model, no_alloc, hparams, type_k, type_v,
             v_trans, offload, unified, size_swa, n_seq_max,
-            hparams.n_swa, hparams.swa_type, nullptr, filter_swa, reuse, nullptr);
+            hparams.n_swa, hparams.swa_type, nullptr, filter_swa, reuse, nullptr, "", false, nullptr, nullptr, nullptr,
+            [&](int32_t il) { const int32_t il_bank = banked ? bank_of(il) : -1; return il_bank < 0 ? nullptr : kv_dsa->get_mla()->get_k_storage(il_bank); });
 }
 
 void llama_kv_cache_dsa_iswa::clear(bool data) {
@@ -137,8 +153,9 @@ llama_memory_context_ptr llama_kv_cache_dsa_iswa::init_batch(llama_batch_allocr 
 
     // first try simple split
     do {
-        if (!unified) {
+        if (!unified || banked) {
             // requires equal splits, so we skip the simple split
+            // (with attention through lists, a ubatch of runs of one sequence each has a list a sequence, not one for all)
             break;
         }
 
