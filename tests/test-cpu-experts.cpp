@@ -538,13 +538,14 @@ static void test_model(tester & t, const moe_params & c, double more, const std:
 
 // The rule of the memory for experts that are all of one size, in the order of their last use. A step needs distinct experts of one stack,
 // in the order of their numbers. If a prompt needs so many that those of all stacks would be more than 5/4 of the room, those that are there
-// keep their places, and those that it reads into a full memory are the first to go
+// keep their places, and those that it reads into a full memory are the first to go, but for the ones that the most outputs need, for 3/4 of
+// the stack's part of the room: these are the last ones used. n_out: the outputs by expert
 struct order_of_use {
     size_t               room;
     size_t               n_stack = 0;
     std::vector<int32_t> in; // the last one used first
 
-    size_t step(const std::vector<int32_t> & need, bool prompt) {
+    size_t step(const std::vector<int32_t> & need, const std::vector<int32_t> & n_out, bool prompt) {
         prompt = prompt && 4*need.size()*n_stack > 5*room;
         std::vector<int32_t> missing;
         for (int32_t e : need) {
@@ -565,6 +566,17 @@ struct order_of_use {
                 }
             }
             in.insert(prompt && full ? in.end() : in.begin(), e);
+        }
+        if (prompt) {
+            std::vector<size_t> by_use(need.size());
+            for (size_t i = 0; i < need.size(); i++) {
+                by_use[i] = i;
+            }
+            std::stable_sort(by_use.begin(), by_use.end(), [&](size_t a, size_t b) { return n_out[a] > n_out[b]; });
+            for (size_t i = std::min(need.size(), 3*room/(4*n_stack)); i-- > 0;) {
+                in.erase(std::find(in.begin(), in.end(), need[by_use[i]]));
+                in.insert(in.begin(), need[by_use[i]]);
+            }
         }
         return missing.size();
     }
@@ -626,7 +638,7 @@ static void test_order(tester & t, size_t more) {
             const int     a = t.rng() % n_stack;
             const bool    prompt = t.rng() % (i < 40 ? 2 : 5) == 0;
             const int64_t T = prompt ? 17 + t.rng() % 8 : 1, U = 1 + t.rng() % 4;
-            std::vector<int32_t> ids, order(E), need;
+            std::vector<int32_t> ids, order(E), need, n_out;
             for (int32_t e = 0; e < E; e++) {
                 order[e] = e;
             }
@@ -638,10 +650,11 @@ static void test_order(tester & t, size_t more) {
             for (int32_t e = 0; e < E; e++) {
                 if (std::find(ids.begin(), ids.end(), e) != ids.end()) {
                     need.push_back(a*E + e);
+                    n_out.push_back((int32_t) std::count(ids.begin(), ids.end(), e));
                 }
             }
             (prompt && 4*need.size()*n_stack <= 5*o.room ? n_short : n_long) += prompt;
-            const size_t want = o.step(need, prompt), have = reads(some, a, ids, T);
+            const size_t want = o.step(need, n_out, prompt), have = reads(some, a, ids, T);
             n_wrong += want != have;
             n_read  += have;
             n_steps += 1;

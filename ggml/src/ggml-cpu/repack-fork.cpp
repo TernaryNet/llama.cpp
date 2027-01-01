@@ -7427,10 +7427,19 @@ class expert_block {
     void request(const memory & m, const side * up, const side * dn) const {
         std::vector<experts::memory::use> & uses = mem->uses;
         uses.clear();
+        // the outputs of unit k and of those behind it with the same experts
+        auto outputs = [&](const side & a, int64_t k, int64_t n_units) {
+            int32_t n = 0;
+            for (int64_t l = k; l < n_units && same_experts(a, k, l); l++) {
+                n += a.units[l].cnt;
+            }
+            return n;
+        };
         if (up != nullptr) {
             for (int64_t k = 0; k < m.n_units[0]; k++) {
                 if (k == 0 || !same_experts(*up, k - 1, k)) {
-                    each_expert(*up, k, [&](const experts::stack & st, int32_t x) { uses.push_back({ &st, x, 0, (int32_t) st.groups }); });
+                    const int32_t n = outputs(*up, k, m.n_units[0]);
+                    each_expert(*up, k, [&](const experts::stack & st, int32_t x) { uses.push_back({ &st, x, 0, (int32_t) st.groups, n }); });
                 }
             }
         }
@@ -7439,7 +7448,8 @@ class expert_block {
             const int32_t g0 = (int32_t) round_at(r, n_round), g1 = (int32_t) round_at(r + 1, n_round);
             for (int64_t k = 0; k < m.n_units[1]; k++) {
                 if (k == 0 || !same_experts(*dn, k - 1, k)) {
-                    each_expert(*dn, k, [&](const experts::stack & st, int32_t x) { uses.push_back({ &st, x, g0, g1 }); });
+                    const int32_t n = outputs(*dn, k, m.n_units[1]);
+                    each_expert(*dn, k, [&](const experts::stack & st, int32_t x) { uses.push_back({ &st, x, g0, g1, n }); });
                 }
             }
         }

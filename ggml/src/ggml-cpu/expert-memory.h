@@ -63,6 +63,7 @@ class memory {
         const stack * st;
         int32_t       e;
         int32_t       g0, g1;
+        int32_t       n;      // outputs that need them
     };
 
     memory() = default;
@@ -80,8 +81,8 @@ class memory {
     void leave(int nth);
 
     // The first thread, while the others wait: all experts of `uses`, which are in the order in which the threads need them, are there
-    // or on their way afterwards. A long prompt needs nearly all experts of every layer: for the order of last use it does not count, and
-    // what it reads is the first to go. prompt: many tokens at once; whether they need too much is decided here
+    // or on their way afterwards. A long prompt needs nearly all experts of every layer: what it reads is the first to go, but for the
+    // experts that most of its tokens need. prompt: many tokens at once; whether they need too much is decided here
     std::vector<use> uses;
     void begin(bool prompt);
 
@@ -174,7 +175,8 @@ class memory {
         std::atomic<uint64_t> taken  { 0 };  // that a thread packs or has packed
         std::atomic<uint64_t> packed { 0 };  // and that are packed
         uint64_t              asked  = 0;    // the reads that were asked for
-        uint64_t              step   = 0;    // the last one that needs it
+        uint64_t              step   = 0;    // the last one that needs it,
+        int64_t               n      = 0;    // and for how many outputs
         int32_t               first_read = 0; // in landings
         int32_t               stack  = 0;
         int32_t               prev   = -1;   // in the order of last use, if it is not away
@@ -211,6 +213,7 @@ class memory {
     uint64_t                    n_step  = 0;
 
     // the reads of a step
+    std::vector<int32_t>                    needed;       // the experts, each once
     std::vector<int32_t>                    missing;
     std::vector<job>                        jobs;
     std::unique_ptr<landing[]>              landings;
@@ -253,6 +256,7 @@ class memory {
     void pack(expert & x, const stack & st, int64_t e, int p);
     void reader();
     void take_room(int32_t id, bool scan_like);
+    void keep_most_used(double room);
     void unlink(int32_t id);
     void to_front(int32_t id);
     void to_back(int32_t id);

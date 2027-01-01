@@ -336,6 +336,7 @@ void memory::begin(bool prompt) {
     GGML_ASSERT(n_full.load(std::memory_order_relaxed) == 0);
 
     n_step++;
+    needed.clear();
     missing.clear();
     int64_t used = 0, of = 0; // blocks: of the experts of this step, and of all in its stacks
     for (const use & u : uses) {
@@ -345,11 +346,16 @@ void memory::begin(bool prompt) {
             u.st->used_in = n_step;
             of += u.st->n_expert*u.st->n_blocks;
         }
+        if (x.step != n_step) {
+            x.n = 0;
+        }
+        x.n += u.g0 == 0 ? u.n : 0;
         if (x.step == n_step) {
             continue;
         }
         x.step = n_step;
         n_used++;
+        needed.push_back(id);
         used += u.st->n_blocks;
         const int8_t state = x.state.load(std::memory_order_relaxed);
         GGML_ASSERT(state != COMING);
@@ -361,8 +367,7 @@ void memory::begin(bool prompt) {
     // what the answers need. A short one is a part of the text like any other
     const bool scan_like = prompt && (double) used*n_blocks_all > 1.25*of*n_block;
     if (!scan_like) {
-        for (const use & u : uses) {
-            const int32_t id = u.st->first + u.e;
+        for (int32_t id : needed) {
             if (experts[id].state.load(std::memory_order_relaxed) == THERE) {
                 unlink(id);
                 to_front(id);
@@ -371,6 +376,9 @@ void memory::begin(bool prompt) {
     }
     renew();
     if (missing.empty()) {
+        if (scan_like) {
+            keep_most_used(0.75*n_block*of/n_blocks_all);
+        }
         return;
     }
 
@@ -381,6 +389,9 @@ void memory::begin(bool prompt) {
         take_room(id, scan_like);
         n_read  += 1;
         n_bytes += stacks[experts[id].stack]->groups*stacks[experts[id].stack]->file_group;
+    }
+    if (scan_like) {
+        keep_most_used(0.75*n_block*of/n_blocks_all);
     }
     max_done = std::max(max_done, n_landings);
     if (max_done > had) {
@@ -419,6 +430,19 @@ void memory::begin(bool prompt) {
         }
     }
     wake.notify_all();
+}
+
+// The experts that most tokens of a long prompt need, up to this number of blocks: the answer will need them, too
+void memory::keep_most_used(double room) {
+    std::stable_sort(needed.begin(), needed.end(), [&](int32_t a, int32_t b) { return experts[a].n > experts[b].n; });
+    size_t n = 0;
+    while (n < needed.size() && (room -= stacks[experts[needed[n]].stack]->n_blocks) >= 0) {
+        n++;
+    }
+    while (n-- > 0) {
+        unlink(needed[n]);
+        to_front(needed[n]);
+    }
 }
 
 // a thread that only reads
