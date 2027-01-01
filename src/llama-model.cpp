@@ -2375,6 +2375,7 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 
     load_tensors_hadamard();
     validate_tier_maps();
+    tier_maps_to_cpu();
 
     return true;
 }
@@ -2946,6 +2947,45 @@ void llama_model_base::validate_tier_maps() const {
             }
         }
     }
+}
+
+// fork: the lookup of an expert's row goes where its product is. On another device it would cut the experts of a layer into several parts
+void llama_model_base::tier_maps_to_cpu() {
+    std::vector<ggml_tensor **> maps;
+    for (auto & [lo, tier] : tiers.map) {
+        for (ggml_tensor ** m : { &tier.map_lo, &tier.map_hi }) {
+            if (llama_only_on_cpu(lo) && llama_only_on_cpu(tier.hi) && (*m)->buffer != nullptr && !ggml_backend_buffer_is_host((*m)->buffer)) {
+                maps.push_back(m);
+            }
+        }
+    }
+    if (maps.empty()) {
+        return;
+    }
+    ggml_init_params params = { maps.size()*ggml_tensor_overhead(), nullptr, true };
+    ggml_context_ptr ctx(ggml_init(params));
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> copies;
+    for (ggml_tensor ** m : maps) {
+        if (copies.count(*m) == 0) {
+            ggml_tensor * t = ggml_dup_tensor(ctx.get(), *m);
+            ggml_set_name(t, (*m)->name);
+            copies[*m] = t;
+        }
+    }
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type());
+    if (buf == nullptr) {
+        throw std::runtime_error("unable to allocate a buffer for the maps of the experts");
+    }
+    ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    for (const auto & [from, to] : copies) {
+        ggml_backend_tensor_get(from, to->data, 0, ggml_nbytes(to));
+    }
+    for (ggml_tensor ** m : maps) {
+        *m = copies.at(*m);
+    }
+    std::vector<ggml_backend_buffer_ptr> bufs;
+    bufs.emplace_back(buf);
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
 }
 
 ggml_tensor * llama_model_base::create_tensor_one(llama_model_loader & ml, const LLM_TN_IMPL & tn, const std::initializer_list<int64_t> & ne, int flags) {

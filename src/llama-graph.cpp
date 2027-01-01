@@ -2496,6 +2496,20 @@ ggml_tensor * llm_graph_context::build_ffn(
     return cur;
 }
 
+// fork: whether only the CPU can read these weights (those that are not null)
+bool llm_graph_context::only_on_cpu(std::initializer_list<const ggml_tensor *> weights) const {
+    for (const ggml_tensor * w : weights) {
+        if (w == nullptr) {
+            continue;
+        }
+        const llama_tier_stack * tier = tiers ? tiers->find(w) : nullptr;
+        if (!llama_only_on_cpu(w) || (tier != nullptr && !llama_only_on_cpu(tier->hi))) {
+            return false;
+        }
+    }
+    return backend_cpu != nullptr;
+}
+
 ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * cur,
          ggml_tensor * gate_inp,
@@ -2729,6 +2743,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
+
+    const int i_experts = ggml_graph_n_nodes(gf);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -2964,6 +2980,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     cb(moe_out, "ffn_moe_out", il);
+
+    // fork: the CPU computes the experts of a layer in one step if nothing between their products and the weighted sum is elsewhere
+    if (cache.slots == nullptr && loras->empty() && only_on_cpu({ up_exps, gate_exps, down_exps, gate_up_exps })) {
+        ggml_build_forward_expand(gf, moe_out);
+        for (int i = i_experts; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_tensor * node = ggml_graph_node(gf, i);
+            const bool is_view = node->op == GGML_OP_NONE || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE;
+            if (!is_view && ggml_backend_supports_op(backend_cpu, node)) {
+                ggml_backend_sched_set_tensor_backend(sched, node, backend_cpu);
+            }
+        }
+    }
 
     return moe_out;
 }
