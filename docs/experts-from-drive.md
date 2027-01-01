@@ -50,9 +50,10 @@ stay in the file only where the kernels pack them (on x86 with `vpdpbusd`): else
 `llama-server` shows the loader's lines about the experts only with `-lv 4`. Without it, the lines "experts read" after each request tell that
 the experts are in the file: there are none if everything is in RAM.
 
-Where only the CPU can read the experts (packed in RAM, or in the file), all of a layer's experts are one part of the graph on the CPU, from
-the lookup of their rows to the weighted sum. From the mapped file the weighted sum is the card's, and without `--no-op-offload` so are
-the products of a long prompt. The two round differently: to compare texts, both sides need the same place for the sum, and the option.
+Where the CPU computes the experts, all of a layer's experts are one part of the graph on the CPU, from the lookup of their rows to the
+weighted sum. This is so for experts that only the CPU can read (packed in RAM, or in the file), and for those in host memory or in the
+mapped file in steps of fewer tokens than a card takes over (32). Longer steps with the mapped file are computed on the card, and round
+differently: to compare texts, give both sides `--no-op-offload` and the same `-ub`.
 
 For speed: with `-b` and `-ub` of 2048 or more, as the card's memory allows, each expert is read less often for a long prompt. The card has little to do between the experts of two layers
 and may fall to low clocks: look at them during an answer, and lock them if they do.

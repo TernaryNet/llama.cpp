@@ -2965,13 +2965,17 @@ void llama_model_base::validate_tier_maps() const {
     }
 }
 
-// fork: the lookup of an expert's row goes where its product is. On another device it would cut the experts of a layer into several parts
+// fork: the lookup of an expert's row goes where its product is. On another device it would cut the experts of a layer into several parts.
+// So maps of experts in host memory that are on a device get a copy for the steps that the CPU computes
 void llama_model_base::tier_maps_to_cpu() {
-    std::vector<ggml_tensor **> maps;
+    std::vector<std::pair<const ggml_tensor *, ggml_tensor **>> maps;
+    auto on_cpu = [](const ggml_tensor * w) { return llama_only_on_cpu(w) || (w->buffer != nullptr && ggml_backend_buffer_is_host(w->buffer)); };
     for (auto & [lo, tier] : tiers.map) {
-        for (ggml_tensor ** m : { &tier.map_lo, &tier.map_hi }) {
-            if (llama_only_on_cpu(lo) && llama_only_on_cpu(tier.hi) && (*m)->buffer != nullptr && !ggml_backend_buffer_is_host((*m)->buffer)) {
-                maps.push_back(m);
+        if (on_cpu(lo) && on_cpu(tier.hi)) {
+            for (const auto & [m, copy] : { std::make_pair(tier.map_lo, &tier.map_lo_cpu), std::make_pair(tier.map_hi, &tier.map_hi_cpu) }) {
+                if (m->buffer != nullptr && !ggml_backend_buffer_is_host(m->buffer)) {
+                    maps.emplace_back(m, copy);
+                }
             }
         }
     }
@@ -2981,12 +2985,12 @@ void llama_model_base::tier_maps_to_cpu() {
     ggml_init_params params = { maps.size()*ggml_tensor_overhead(), nullptr, true };
     ggml_context_ptr ctx(ggml_init(params));
     std::unordered_map<const ggml_tensor *, ggml_tensor *> copies;
-    for (ggml_tensor ** m : maps) {
-        if (copies.count(*m) == 0) {
-            ggml_tensor * t = ggml_dup_tensor(ctx.get(), *m);
-            ggml_set_name(t, (*m)->name);
-            copies[*m] = t;
+    for (const auto & [m, copy] : maps) {
+        if (copies.count(m) == 0) {
+            copies[m] = ggml_dup_tensor(ctx.get(), m);
+            ggml_set_name(copies[m], m->name);
         }
+        *copy = copies[m];
     }
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type());
     if (buf == nullptr) {
@@ -2995,9 +2999,6 @@ void llama_model_base::tier_maps_to_cpu() {
     ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     for (const auto & [from, to] : copies) {
         ggml_backend_tensor_get(from, to->data, 0, ggml_nbytes(to));
-    }
-    for (ggml_tensor ** m : maps) {
-        *m = copies.at(*m);
     }
     std::vector<ggml_backend_buffer_ptr> bufs;
     bufs.emplace_back(buf);

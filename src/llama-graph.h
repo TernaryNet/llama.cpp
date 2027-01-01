@@ -1250,7 +1250,7 @@ struct llm_graph_context {
     // draft shares the target's token_embd / output), nullptr if it has none
     const llama_hadamard_transform * get_hadamard_rot(const ggml_tensor * w) const;
 
-    bool only_on_cpu(std::initializer_list<const ggml_tensor *> weights) const;
+    bool on_cpu(std::initializer_list<const ggml_tensor *> weights) const;
     const llama_hadamard_transform * get_hadamard_inv(const ggml_tensor * table) const;
 
     // scale tensor of a weight, nullptr if it has none
