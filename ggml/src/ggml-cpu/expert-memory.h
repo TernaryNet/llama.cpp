@@ -46,6 +46,7 @@ struct stack {
     // the rest is the memory's
     memory *             mem       = nullptr;
     int32_t              first     = 0; // number of its first expert among those of all stacks
+    mutable uint64_t     used_in   = 0; // the last step that needs some of it
     int64_t              per_block = 0; // groups in a block of memory
     int64_t              n_blocks  = 0; // blocks of an expert
     int64_t              step      = 0; // groups of a piece
@@ -79,8 +80,8 @@ class memory {
     void leave(int nth);
 
     // The first thread, while the others wait: all experts of `uses`, which are in the order in which the threads need them, are there
-    // or on their way afterwards. A prompt needs nearly all experts of every layer: for the order of last use it does not count, and
-    // what it reads is the first to go
+    // or on their way afterwards. A long prompt needs nearly all experts of every layer: for the order of last use it does not count, and
+    // what it reads is the first to go. prompt: many tokens at once; whether they need too much is decided here
     std::vector<use> uses;
     void begin(bool prompt);
 
@@ -201,6 +202,7 @@ class memory {
 
     size_t                      block   = 0;       // bytes of a block
     int64_t                     n_block = 0;
+    int64_t                     n_blocks_all = 0;  // that all experts would need
     uint8_t *                   base    = nullptr;
     std::vector<int32_t>        free;              // blocks
     int32_t                     head    = -1;      // the expert used last
@@ -250,7 +252,7 @@ class memory {
     bool help();
     void pack(expert & x, const stack & st, int64_t e, int p);
     void reader();
-    void take_room(int32_t id, bool prompt);
+    void take_room(int32_t id, bool scan_like);
     void unlink(int32_t id);
     void to_front(int32_t id);
     void to_back(int32_t id);

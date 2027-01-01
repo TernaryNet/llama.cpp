@@ -78,7 +78,8 @@ What the merge with upstream changed:
 3. An expert is read in pieces of about 256 KiB. The threads that read only read. The threads that compute pack each piece as
    `CPU_REPACK` would have and compute with it at once; what is there already is computed first.
 4. All missing experts of a layer are asked for before its first product.
-5. A prompt touches nearly every expert. What it reads goes to the back of the order, so that it does not push out what answers need.
+5. A long prompt touches nearly every expert. What it reads goes to the back of the order, so that it does not push out what answers need. A
+   short one, whose experts would have room, counts like any other text.
 6. The loader decides once, at the start, and says so in the log: if the experts, the rest of the model and a reserve fit into the free
    RAM, nothing changes.
 

@@ -176,6 +176,8 @@ bool memory::start(const ggml_cpu_experts_params & params) {
         all += st->n_expert*st->n_blocks;
     }
 
+    n_blocks_all = (int64_t) all;
+
     // the buffers are a part of the memory. A step may need all experts of a layer at once
     uint64_t most = 0, most_reads = 0;
     for (const auto & [layer, n] : layers) {
@@ -278,10 +280,10 @@ void memory::to_back(int32_t id) {
 }
 
 // room for an expert that is away: what this step needs stays
-void memory::take_room(int32_t id, bool prompt) {
+void memory::take_room(int32_t id, bool scan_like) {
     expert & x = experts[id];
     stack & st = *stacks[x.stack];
-    const bool back = prompt && (int64_t) free.size() < st.n_blocks;
+    const bool back = scan_like && (int64_t) free.size() < st.n_blocks;
     while ((int64_t) free.size() < st.n_blocks) {
         while (scan >= 0 && experts[scan].step == n_step) {
             scan = experts[scan].prev;
@@ -335,21 +337,36 @@ void memory::begin(bool prompt) {
 
     n_step++;
     missing.clear();
+    int64_t used = 0, of = 0; // blocks: of the experts of this step, and of all in its stacks
     for (const use & u : uses) {
         const int32_t id = u.st->first + u.e;
         expert & x = experts[id];
+        if (u.st->used_in != n_step) {
+            u.st->used_in = n_step;
+            of += u.st->n_expert*u.st->n_blocks;
+        }
         if (x.step == n_step) {
             continue;
         }
         x.step = n_step;
         n_used++;
+        used += u.st->n_blocks;
         const int8_t state = x.state.load(std::memory_order_relaxed);
         GGML_ASSERT(state != COMING);
         if (state == AWAY) {
             missing.push_back(id);
-        } else if (!prompt) {
-            unlink(id);
-            to_front(id);
+        }
+    }
+    // A prompt that needs more than there is room for, if the other layers are like this one: its experts would push out each other and
+    // what the answers need. A short one is a part of the text like any other
+    const bool scan_like = prompt && (double) used*n_blocks_all > 1.25*of*n_block;
+    if (!scan_like) {
+        for (const use & u : uses) {
+            const int32_t id = u.st->first + u.e;
+            if (experts[id].state.load(std::memory_order_relaxed) == THERE) {
+                unlink(id);
+                to_front(id);
+            }
         }
     }
     renew();
@@ -361,7 +378,7 @@ void memory::begin(bool prompt) {
     n_landings = 0;
     const size_t had = max_done;
     for (int32_t id : missing) {
-        take_room(id, prompt);
+        take_room(id, scan_like);
         n_read  += 1;
         n_bytes += stacks[experts[id].stack]->groups*stacks[experts[id].stack]->file_group;
     }

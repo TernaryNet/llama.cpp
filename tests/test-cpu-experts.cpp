@@ -536,13 +536,16 @@ static void test_model(tester & t, const moe_params & c, double more, const std:
     t.record(name + ", readers", m.file.most > n_readers ? "more reads at once" : "");
 }
 
-// The rule of the memory for experts that are all of one size, in the order of their last use. A step needs distinct experts, in the
-// order of their numbers. Those of a prompt that are there keep their places, and those that it reads into a full memory are the first to go
+// The rule of the memory for experts that are all of one size, in the order of their last use. A step needs distinct experts of one stack,
+// in the order of their numbers. If a prompt needs so many that those of all stacks would be more than 5/4 of the room, those that are there
+// keep their places, and those that it reads into a full memory are the first to go
 struct order_of_use {
     size_t               room;
+    size_t               n_stack = 0;
     std::vector<int32_t> in; // the last one used first
 
     size_t step(const std::vector<int32_t> & need, bool prompt) {
+        prompt = prompt && 4*need.size()*n_stack > 5*room;
         std::vector<int32_t> missing;
         for (int32_t e : need) {
             const auto it = std::find(in.begin(), in.end(), e);
@@ -604,7 +607,8 @@ static void test_order(tester & t, size_t more) {
         all_read = reads(all, i/E, { i % E }, 1) == 1 && all_read;
     }
     order_of_use o;
-    o.room = 0;
+    o.room    = 0;
+    o.n_stack = n_stack;
     while ((int32_t) o.room < n_all && reads(all, (n_all - 1 - (int32_t) o.room)/E, { (n_all - 1 - (int32_t) o.room) % E }, 1) == 0) {
         o.room++;
     }
@@ -613,7 +617,7 @@ static void test_order(tester & t, size_t more) {
 
     // Memories of this size from the start, one for many steps and others for a few: while there is room, what a prompt reads is used last
     // like all the rest, and it takes a while from there until something else has to go in its place
-    size_t n_wrong = 0, n_read = 0, n_steps = 0;
+    size_t n_wrong = 0, n_read = 0, n_steps = 0, n_short = 0, n_long = 0;
     for (int start = 0; start < 25; start++) {
         moe_model some(t, c);
         GGML_ASSERT(some.start(size, 3, 1));
@@ -636,6 +640,7 @@ static void test_order(tester & t, size_t more) {
                     need.push_back(a*E + e);
                 }
             }
+            (prompt && 4*need.size()*n_stack <= 5*o.room ? n_short : n_long) += prompt;
             const size_t want = o.step(need, prompt), have = reads(some, a, ids, T);
             n_wrong += want != have;
             n_read  += have;
@@ -643,7 +648,7 @@ static void test_order(tester & t, size_t more) {
         }
     }
     t.record(name + ", " + std::to_string(n_steps) + " steps", n_wrong ? std::to_string(n_wrong) + " of them with other reads than the order of last use has" :
-             n_read == 0 ? "nothing was read" : "");
+             n_read == 0 ? "nothing was read" : n_short == 0 || n_long == 0 ? "no prompts of both kinds" : "");
 }
 
 // graphs that are stopped between two nodes; the next one is right all the same
