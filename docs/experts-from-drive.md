@@ -60,6 +60,11 @@ differently: to compare texts, give both sides `--no-op-offload` and the same `-
 For speed: with `-b` and `-ub` of 2048 or more, as the card's memory allows, each expert is read less often for a long prompt. The card has little to do between the experts of two layers
 and may fall to low clocks: look at them during an answer, and lock them if they do.
 
+If the rest of the model does not fit on the card, leave a part of it in the card's host memory, e.g.
+`-ot "ffn_(up|down)_shexp=CUDA_Host"`: the CPU computes with it for single tokens, and the card takes over for a long prompt. With
+`=CPU` and `--no-host` it is packed, and the CPU computes long prompts, too. Leave a few hundred MiB of the card free: some memory is only
+taken when a long prompt comes.
+
 Tried without success, with T-DeepSeek V4.1 Flash: to guess the experts of the next layers for single tokens (of the missing ones too few are
 guessed), other orders than that of last use (a few percent at most), and to compute down's products of the experts that are there during the
 reads of up and gate (no gain on a real model).

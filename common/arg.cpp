@@ -236,6 +236,11 @@ static void parse_tensor_buffer_overrides(const std::string & value, std::vector
         if (buft) {
             buft_list[ggml_backend_buft_name(buft)] = buft;
         }
+        // fork: a device's host memory, where weights stay as they are in the file: the device can take over their products for a long prompt
+        auto * host = ggml_backend_dev_host_buffer_type(dev);
+        if (host) {
+            buft_list.emplace(ggml_backend_buft_name(host), host);
+        }
     }
 
     for (const auto & override : string_split<std::string>(value, ',')) {
