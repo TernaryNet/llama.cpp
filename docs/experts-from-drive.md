@@ -42,7 +42,9 @@ answers from the newer kernels for weights that are not packed, without any of t
 | Measuring | `llama_model_get_experts_stats`, `llama-bench`, `llama-server`, `tests/test-experts-file.cpp` | the counters of `ggml_backend_cpu_experts_get_stats` are in all formats of `llama-bench`, in the server's lines for a request (prompt and answer apart) and in `llama_perf_context_print`. The test writes small models and compares the bits, on the processor alone and with a card; on the processor alone it has no report from the thread, address and undefined-behaviour sanitizers |
 
 Known gaps of the loader: `--check-tensors` passes over the experts that stay in the file; the reserve for the context, the compute buffers
-and other programs is a guess (2 GiB, or a sixteenth of the free memory if that is more) and leaves little for other programs; with a graphics card a long prompt is computed by
+and other programs is a guess (2 GiB, or a sixteenth of the free memory if that is more) and leaves little for other programs. It does not
+know of the prompt cache of `llama-server`, which grows up to 8 GiB: where RAM is short, give `--cache-ram 0` and a small
+`--ctx-checkpoints`; with a graphics card a long prompt is computed by
 the processor when the experts stay in the file; on Windows and macOS it compiles, but nobody has loaded a model with it there. Q8_0 experts
 stay in the file only where the kernels pack them (on x86 with `vpdpbusd`): elsewhere they are loaded or mapped as a whole, whatever
 `--experts-ram` says, and `test-cpu-experts` has 713 cases instead of 716.
