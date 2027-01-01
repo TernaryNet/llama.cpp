@@ -124,9 +124,11 @@ def test_kv_preempt_same_answer(preempt_ram):
     server.n_ctx = N_CTX
     server.kv_unified_preempt_ram = preempt_ram
     server.start()
-    results = parallel_function_calls([(server.make_request, ("POST", "/completion", {"prompt": prompt, **data})) for prompt in prompts])
+    # the prompts of one request start together, separate requests may arrive too late to fill the pool
+    res = server.make_request("POST", "/completion", {"prompt": prompts, **data})
+    assert res.status_code == 200
     assert get_preempt_metrics()["kv_preemptions_total"] > 0
-    assert [res.body["tokens"] for res in results] == expected
+    assert [body["tokens"] for body in sorted(res.body, key=lambda body: body["index"])] == expected
 
 
 def test_kv_preempt_streams_without_errors():
