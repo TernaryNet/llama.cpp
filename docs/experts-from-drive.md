@@ -38,11 +38,11 @@ answers from the newer kernels for weights that are not packed, without any of t
 | Part | Files | State |
 |---|---|---|
 | The memory of the experts | `ggml/src/ggml-cpu/expert-memory.*`, `repack-fork.cpp`, `ggml-cpu.h` | `test-cpu-experts` passes on x86 with AVX-512, AVX2 and SSE4.2 and on emulated Arm; no report from the thread and address sanitizers |
-| The loader | `src/llama-experts.*`, `llama-model-loader.*`, `llama-model.cpp`, option `--experts-ram` | works with small generated models on Linux: experts in one stack or in two, of the types in T-DeepSeek and T-Qwen3.8, with and without scales, give the same bits as with all experts in RAM. The same holds with the rest of the model on a CUDA card, and for a model in several files. A released model, T-NemoChonk Nano, gives the same text at temperature 0 with half and with a quarter of its experts in RAM as with all of them, with a card and with `-ngl 0`, for short prompts and for one of 3,200 tokens; by itself (-1) it leaves Nano in RAM where it fits. Not tried yet: a released model that is larger than the RAM |
+| The loader | `src/llama-experts.*`, `llama-model-loader.*`, `llama-model.cpp`, option `--experts-ram` | works with small generated models on Linux: experts in one stack or in two, of the types in T-DeepSeek and T-Qwen3.8, with and without scales, give the same bits as with all experts in RAM. The same holds with the rest of the model on a CUDA card, and for a model in several files. A released model, T-NemoChonk Nano, gives the same text at temperature 0 with half and with a quarter of its experts in RAM as with all of them, with a card and with `-ngl 0`, for short prompts and for one of 3,200 tokens; by itself (-1) it leaves Nano in RAM where it fits. T-DeepSeek V4.1 Flash, larger than the RAM, turns it on by itself and gives the same text as the mapped file with the rest of the model on a card, for short prompts, a change of topic and a prompt of 3,300 tokens. Answers and prompts are faster than from the mapped file in each of three rounds, but the goal of twice as fast is reached only for prompts |
 | Measuring | `llama_model_get_experts_stats`, `llama-bench`, `llama-server`, `tests/test-experts-file.cpp` | the counters of `ggml_backend_cpu_experts_get_stats` are in all formats of `llama-bench`, in the server's lines for a request (prompt and answer apart) and in `llama_perf_context_print`. The test writes small models and compares the bits, on the processor alone and with a card; on the processor alone it has no report from the thread, address and undefined-behaviour sanitizers |
 
 Known gaps of the loader: `--check-tensors` passes over the experts that stay in the file; the reserve for the context, the compute buffers
-and other programs is a guess (2 GiB, or a sixteenth of the free memory if that is more); with a graphics card a long prompt is computed by
+and other programs is a guess (2 GiB, or a sixteenth of the free memory if that is more) and leaves little for other programs; with a graphics card a long prompt is computed by
 the processor when the experts stay in the file; on Windows and macOS it compiles, but nobody has loaded a model with it there. Q8_0 experts
 stay in the file only where the kernels pack them (on x86 with `vpdpbusd`): elsewhere they are loaded or mapped as a whole, whatever
 `--experts-ram` says, and `test-cpu-experts` has 713 cases instead of 716.
@@ -50,9 +50,12 @@ stay in the file only where the kernels pack them (on x86 with `vpdpbusd`): else
 `llama-server` shows the loader's lines about the experts only with `-lv 4`. Without it, the lines "experts read" after each request tell that
 the experts are in the file: there are none if everything is in RAM.
 
-To compare the text with the mapped file's while a card is in use, give both sides `--no-op-offload`. Without it the card computes the
-experts' products of a long prompt from the mapped file, as it can take unpacked weights, and rounds differently from the processor. With it
-Nano gives the same text from the mapped file, with all experts in RAM and with a part of them.
+Where only the CPU can read the experts (packed in RAM, or in the file), all of a layer's experts are one part of the graph on the CPU, from
+the lookup of their rows to the weighted sum. From the mapped file the weighted sum is the card's, and without `--no-op-offload` so are
+the products of a long prompt. The two round differently: to compare texts, both sides need the same place for the sum, and the option.
+
+For speed: `-b 2048 -ub 2048` reads each expert less often for a long prompt. The card has little to do between the experts of two layers
+and may fall to low clocks: look at them during an answer, and lock them if they do.
 
 What the merge with upstream changed:
 
