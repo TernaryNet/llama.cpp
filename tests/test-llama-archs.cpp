@@ -3585,11 +3585,14 @@ static void write_plain_gguf(const llm_arch arch, const bool moe, const std::str
     }
 }
 
-// the logits of a model file's draft layer on the CPU: a draft context reads the tokens and a random hidden state each
-static std::vector<float> get_draft_layer_logits(const std::string & path, const std::vector<llama_token> & tokens, const size_t seed) {
+// the logits of a model file's draft layer on the CPU or on devs: a draft context reads the tokens and a random hidden state each
+static std::vector<float> get_draft_layer_logits(const std::string & path, const std::vector<llama_token> & tokens, const size_t seed, std::vector<ggml_backend_dev_t> devs = {}) {
     llama_model_params model_params = llama_model_default_params();
     model_params.progress_callback = silent_model_load_progress;
-    model_params.n_gpu_layers = 0;
+    // on the CPU no device at all: with one in the list some products would run there, whose rounding is far above the CPU's limits
+    model_params.n_gpu_layers = devs.empty() ? 0 : 999;
+    devs.push_back(nullptr);
+    model_params.devices = devs.data();
     model_params.load_mtp = true;
     llama_model_ptr model(llama_model_load_from_file(path.c_str(), model_params));
     if (!model) {
@@ -3825,8 +3828,8 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
         LOG("%-12s %s %s\n", llama_arch_name(c.arch), ok ? "\033[1;32mOK\033[0m" : "\033[1;31mFAIL\033[0m", line.c_str());
     }
 
-    // draft layers (a copy of the last layer, with a head): these graphs read the model's token table and head themselves.
-    // On the CPU only
+    // draft layers (a copy of the last layer, with a head): these graphs read the model's token table and head themselves. On a
+    // device its own limit holds and the unlisted kinds are only reported, as above
     struct draft_case {
         llm_arch                 arch;
         std::vector<std::string> kinds;
@@ -3840,7 +3843,7 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
         { LLM_ARCH_QWEN4EXP,  { "ffn_down_exps", "output", "token_embd" } },
     };
     for (const draft_case & c : drafts) {
-        if (!devs.empty() || !arch_matches(arch_filter, c.arch)) {
+        if (!arch_matches(arch_filter, c.arch)) {
             continue;
         }
         const std::string path_plain = get_tmp_gguf_path();
@@ -3854,16 +3857,16 @@ static int test_hadamard(const std::string & arch_filter, const size_t seed, con
             if (!write_draft_layer_gguf(path_plain, path_draft, c.arch, /*with_head =*/ true, seed)) {
                 throw std::runtime_error("the fixture has a draft layer already");
             }
-            const std::vector<float> logits_ref = get_draft_layer_logits(path_draft, tokens, seed);
+            const std::vector<float> logits_ref = get_draft_layer_logits(path_draft, tokens, seed, devs);
             write_rotated_gguf(path_draft, path_rot, kinds, true, "", seed);
-            const double d = nmse(logits_ref, get_draft_layer_logits(path_rot, tokens, seed));
+            const double d = nmse(logits_ref, get_draft_layer_logits(path_rot, tokens, seed, devs));
             ok = d <= nmse_max;
             double d_ctrl_min = INFINITY;
             for (const std::string & kind : kinds) {
                 write_rotated_gguf(path_draft, path_rot, kinds, true, kind, seed);
-                const double dk = nmse(logits_ref, get_draft_layer_logits(path_rot, tokens, seed));
+                const double dk = nmse(logits_ref, get_draft_layer_logits(path_rot, tokens, seed, devs));
                 d_ctrl_min = std::min(d_ctrl_min, dk);
-                if (!(dk > std::max(1e3*d, 1e-12))) {
+                if (devs.empty() && !(dk > std::max(1e3*d, 1e-12))) {
                     ok = false;
                     line += kind + " unlisted does not change the logits; ";
                 }
