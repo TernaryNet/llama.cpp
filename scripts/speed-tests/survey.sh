@@ -68,7 +68,9 @@ tree() {  # tree NAME REF: fetched and built; REF is a commit, a branch or a tag
   [ -e "$d/CMakeLists.txt" ] || { bad "no clone of $2"; return 1; }
   local t=ON tests=(test-cpu-experts test-experts-file)
   [ -e "$d/tests/test-cpu-experts.cpp" ] || { t=OFF; tests=(); }
-  { cmake -S "$d" -B "$d/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_CUDA_CCCL_VERSION=v3.4.3 -DLLAMA_BUILD_TESTS=$t -DLLAMA_BUILD_EXAMPLES=OFF &&
+  # for this card only: all generations take three times as long
+  local cc; cc=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n 1 | tr -d '. ')
+  { cmake -S "$d" -B "$d/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON ${cc:+-DCMAKE_CUDA_ARCHITECTURES=$cc} -DGGML_CUDA_CCCL_VERSION=v3.4.3 -DLLAMA_BUILD_TESTS=$t -DLLAMA_BUILD_EXAMPLES=OFF &&
       ninja -C "$d/build" llama-bench llama-batched-bench llama-server "${tests[@]}"; } > "$L/build_$1.txt" 2>&1 &&
     say "built $1 at $(git -C "$d" rev-parse --short=9 HEAD)" || { bad "build of $1: $(grep -m 1 -iE 'error|failed' "$L/build_$1.txt" | cut -c1-150)"; return 1; }
 }
