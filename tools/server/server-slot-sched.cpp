@@ -1006,6 +1006,9 @@ std::vector<int> server_slot_sched::get_free_slots(const std::vector<server_slot
     return res;
 }
 
+// fork: fewer tokens are faster to process again than a slot state to save and load
+static constexpr int32_t SLOT_SAVE_MIN_TOKENS = 64;
+
 server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> & slots, const server_task & task, const std::vector<common_adapter_lora_info> & lora, const server_prompt_cache * prompt_cache) const {
     const server_slot_info * ret = nullptr;
 
@@ -1095,6 +1098,15 @@ server_slot_plan server_slot_sched::select(const std::vector<server_slot_info> &
 
             // if we are about to lose a large portion of the existing context - save it in the prompt cache
             if (f_keep < 0.5f) {
+                update_cache = true;
+            }
+
+            // fork: a task that goes on with the conversation of the slot has all tokens of its last request. One that has not is from another
+            // conversation with the same start, e.g. of an agent with the same system prompt: the tokens behind the start are worth saving, too
+            const int32_t n_keep = ret->prompt->tokens.get_common_prefix(task.tokens);
+            const int32_t n_last = std::min(ret->prompt->n_request, ret->prompt->n_tokens());
+            if (n_last - n_keep >= SLOT_SAVE_MIN_TOKENS) {
+                SLT_TRC(*ret, "another conversation: %d of %d tokens of the last request are not in the new one\n", n_last - n_keep, n_last);
                 update_cache = true;
             }
         }

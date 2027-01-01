@@ -748,8 +748,61 @@ static void test_server_slot_sched_donor(testing & t) {
     }
 }
 
+// fork: a slot with a conversation that the new task does not go on with is saved to the prompt cache, also if both have a long common start
+static void test_server_slot_sched_save(testing & t) {
+    // n tokens, the first n_same of them are common to all seeds
+    auto make_tokens = [](size_t n_same, size_t n, llama_token seed) {
+        llama_tokens res(n);
+        for (size_t i = 0; i < n; i++) {
+            res[i] = (i < n_same ? 0 : seed) + (llama_token) (i % 1000);
+        }
+        return server_tokens(res, false);
+    };
+
+    server_prompt_cache cache(100, 0);
+
+    server_slot_sched sched;
+    sched.slot_prompt_similarity = 0.1f;
+
+    // the slot has a request of 900 tokens, 600 of them a system prompt, and its answer of 100
+    server_prompt prompt;
+    prompt.tokens    = make_tokens(600, 1000, 2000);
+    prompt.n_request = 900;
+
+    server_slot_info slot;
+    slot.id     = 0;
+    slot.prompt = &prompt;
+
+    auto saves = [&](server_tokens tokens) {
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.tokens = std::move(tokens);
+        return sched.select({ slot }, task, {}, &cache).update_cache;
+    };
+
+    // tokens of the slot up to n, then other ones
+    auto part_at = [&](size_t n) {
+        server_tokens res = prompt.tokens.clone();
+        res.keep_first(n);
+        for (int i = 0; i < 200; i++) {
+            res.push_back(9000 + i);
+        }
+        return res;
+    };
+
+    t.assert_equal("the conversation goes on",                false, saves(part_at(1000)));
+    t.assert_equal("without the answer's thinking",           false, saves(part_at(905)));
+    t.assert_equal("the end of the request is written anew",  false, saves(part_at(890)));
+    t.assert_equal("another agent, the same system prompt",   true,  saves(make_tokens(600, 950, 5000)));
+    t.assert_equal("an earlier message was changed",          true,  saves(part_at(700)));
+
+    prompt.n_request = -1;
+    t.assert_equal("the request is not known, more than half stays", false, saves(make_tokens(600, 950, 5000)));
+    t.assert_equal("the request is not known, less than half stays", true,  saves(make_tokens(400, 950, 2000 + 1)));
+}
+
 static void test_server_slot_sched(testing & t) {
     t.test("donor", test_server_slot_sched_donor);
+    t.test("save", test_server_slot_sched_save);
 }
 
 //

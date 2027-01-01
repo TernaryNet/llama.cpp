@@ -2317,6 +2317,7 @@ private:
 
         slot.prompt.n_system = -1;
         slot.prompt.last_user_pos = task.params.message_spans.last_user_message_pos();
+        slot.prompt.n_request     = task.n_tokens();
         for (const auto & span : task.params.message_spans.spans) {
             if (span.role == COMMON_CHAT_ROLE_USER) {
                 slot.prompt.n_system = (int32_t) span.pos;
@@ -5207,6 +5208,7 @@ private:
         // of the new request if it waited with a cached prompt, they only tell which checkpoints are dropped first
         state.prompt.n_system      = slot.prompt.n_system;
         state.prompt.last_user_pos = slot.prompt.last_user_pos;
+        state.prompt.n_request     = slot.prompt.n_request;
         state.data                 = std::move(slot.preempt_data);
         slot.preempt_data = {};
 

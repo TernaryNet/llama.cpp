@@ -37,11 +37,15 @@ struct server_prompt {
     int32_t n_system = -1;
     int32_t last_user_pos = -1;
 
+    // fork: tokens of the last request, without its answer, -1 if not known
+    int32_t n_request = -1;
+
     void clear() {
         tokens.clear();
         checkpoints.clear();
         n_system = -1;
         last_user_pos = -1;
+        n_request = -1;
     }
 
     int n_tokens() const {
@@ -55,6 +59,7 @@ struct server_prompt {
             lora,
             n_system,
             last_user_pos,
+            n_request,
         };
     }
 
