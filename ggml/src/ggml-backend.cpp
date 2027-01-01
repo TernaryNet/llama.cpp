@@ -2390,6 +2390,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     int prev_backend_id = -1;
 
+    // fork: a device that may still read host memory for the split before this one
+    ggml_backend_t reads_host = NULL;
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
@@ -2416,7 +2419,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns
-        if (host_read_pending) {
+        // fork: if the CPU is next, it waits for the device anyway before it computes, and the copies of its inputs are queued behind these
+        ggml_backend_t reads_host_next = NULL;
+        if (host_read_pending && split_id + 1 < sched->n_splits && splits[split_id + 1].backend_id == sched->n_backends - 1) {
+            reads_host_next = split_backend;
+        } else if (host_read_pending) {
             ggml_backend_synchronize(split_backend);
         }
         // after the copies above, which may read host memory reused by the copies of the next split
@@ -2431,6 +2438,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         if (wait_for != NULL) {
             ggml_backend_synchronize(wait_for);
         }
+        if (reads_host != NULL && reads_host != wait_for) {
+            ggml_backend_synchronize(reads_host);
+        }
+        reads_host = reads_host_next;
 
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
