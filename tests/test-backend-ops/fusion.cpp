@@ -3916,6 +3916,43 @@ struct test_epilogue_alias : public test_case {
     }
 };
 
+// fork: a product computed in two parts of its rows, each with its part of the rows' factors, as two devices would
+struct test_mul_mat_row_parts : public test_case {
+    const ggml_type type;
+    const int64_t m, m0, n, k;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "MUL_MAT_ROW_PARTS";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR5(type, m, m0, n, k);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    test_mul_mat_row_parts(ggml_type type, int64_t m, int64_t m0, int64_t n, int64_t k) : type(type), m(m), m0(m0), n(n), k(k) {}
+
+    double max_nmse_err() override { return 5e-4; }
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * a = ggml_new_tensor_2d(ctx, type, k, m);
+        ggml_tensor * b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k, n);
+        ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, m);
+        ggml_set_name(a, "a");
+        ggml_set_name(b, "b");
+        ggml_set_name(s, "s");
+        auto part = [&](int64_t row, int64_t rows) {
+            return ggml_mul_mat_ext(ctx, ggml_view_2d(ctx, a, k, rows, a->nb[1], row*a->nb[1]), b,
+                ggml_view_1d(ctx, s, rows, row*s->nb[0]), nullptr);
+        };
+        ggml_tensor * out = ggml_concat(ctx, part(0, m0), part(m0, m - m0), 0);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 struct test_mul_mat_fusion : public test_case {
     const ggml_type type;
     const ggml_glu_op glu_op;
@@ -5220,6 +5257,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
                 test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, n_tok, rk.first, rk.second,
                     true, 16, 8, false, false, true, false, {1, 1}, true));
             }
+        }
+        // a product in two parts of its rows
+        for (int64_t n : {1, 2, 5, 8, 33}) {
+            test_cases.emplace_back(new test_mul_mat_row_parts(type, 1001, 512, n, 4096));
+            test_cases.emplace_back(new test_mul_mat_row_parts(type, 96, 33, n, 3*ggml_blck_size(type)));
         }
     }
 
