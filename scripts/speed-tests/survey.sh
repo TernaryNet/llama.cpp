@@ -33,7 +33,7 @@ about() {
     qwen4)    echo "T-Qwen4-35B-A3B-GGUF T-Qwen4-35B-A3B-8.9GB-* T-Qwen4-35B-A3B-8.9GB-00001-of-00002.gguf - 32 - table" ;;
     inkling)  echo "T-Inkling2-Mini-GGUF T-Inkling2-Mini.gguf T-Inkling2-Mini.gguf - 8 inkling-v1.4-e36e5bd -" ;;
     nano)     echo "T-NemoChonk-Nano-95B-A7B-Preview-GGUF T-NemoChonk-Nano-95B-A7B-Preview.gguf T-NemoChonk-Nano-95B-A7B-Preview.gguf - 25 - -" ;;
-    qwen38)   echo "T-Qwen3.8-Flash-Next-GGUF T-Qwen3.8-Flash-Next.gguf,T-Qwen3.8-Flash-Next-ngram-IQ4_NL.gguf_file T-Qwen3.8-Flash-Next.gguf T-Qwen3.8-Flash-Next-ngram-IQ4_NL.gguf_file 67 - -" ;;
+    qwen38)   echo "T-Qwen3.8-Flash-Next-GGUF T-Qwen3.8-Flash-Next.gguf,T-Qwen3.8-Flash-Next-ngram-IQ4_NL.gguf_file,mtp-T-Qwen3.8-Flash-Next-Q8_0.gguf T-Qwen3.8-Flash-Next.gguf T-Qwen3.8-Flash-Next-ngram-IQ4_NL.gguf_file 71 - -" ;;
     flash)    echo "T-NemoChonk-Flash-422B-A24B-Preview-GGUF T-NemoChonk-Flash-422B-A24B-Preview-0* T-NemoChonk-Flash-422B-A24B-Preview-00001-of-00003.gguf - 106 - -" ;;
     deepseek) echo "T-DeepSeek-V4.1-Flash-1214-GGUF T-DeepSeek-V4.1-Flash-1214-0* T-DeepSeek-V4.1-Flash-1214-00001-of-00005.gguf - 242 - table" ;;
     glm)      echo "T-GLM-5.4-GGUF T-GLM-5.4-TNQ2_0_S-0* T-GLM-5.4-TNQ2_0_S-00001-of-00005.gguf - 182 - -" ;;
