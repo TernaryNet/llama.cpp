@@ -94,6 +94,22 @@ static ggml_backend_buffer_type_t find_repack_buft(ggml_backend_dev_t dev) {
     return nullptr;
 }
 
+// C3_1, C9_1, C27_1: the step k of a block's sub-block s, in the last trits of its H bytes (ggml-coded.h)
+static void set_coded_step(ggml_type type, uint8_t * b, int s, int k) {
+    const int parts = type == GGML_TYPE_C27_1 ? 3 : type == GGML_TYPE_C9_1 ? 2 : 1;
+    const int n     = parts == 1 ? 4 : 2*parts;
+    for (int i = n - 1; i >= 0; i--, k /= 3) {
+        uint8_t * h = b + (type == GGML_TYPE_C3_1 ? i : type == GGML_TYPE_C9_1 ? 52*s + i : 6*s + i);
+        int x = *h, q = 0;
+        for (int j = 0; j < 4; j++) {
+            x *= 3;
+            q  = 3*q + (x >> 8);
+            x &= 255;
+        }
+        *h = (uint8_t) ((256*(3*q + k % 3) + 242)/243);
+    }
+}
+
 // wmode: 0 random bytes and fp16 scales; 1 every byte 0xFF (every digit at its maximum: the largest code), 2 every
 // byte 0x00 (the smallest code), 3 0xFF or 0x00 per byte (Q8_0, whose bytes are signed: 0x7F and 0x80); 1..3 with every fp16 scale 1/16
 // exact: every scale a power of two (T3_2: a grid code of a power of two, 2^-4 or 2^-3)
@@ -136,6 +152,16 @@ static void fill_weights(std::vector<uint8_t> & w, ggml_type type, int wmode, st
             // the grid's D[k] = 2^((k - 328) / 32): k = 200, 232 give 2^-4, 2^-3; the codes are a block's first bytes
             for (int s = 0; s < (type == GGML_TYPE_T3_2 ? 4 : 2); s++) {
                 w[off + s] = (rng() & 1) ? 200 : 232;
+            }
+        }
+        if (exact && type == GGML_TYPE_C5_1) {
+            for (int s = 0; s < 4; s++) {
+                w[off + s] = (uint8_t) (96*(rng() % 3));  // 1, 1/2, 1/4
+            }
+        } else if (exact && (type == GGML_TYPE_C3_1 || type == GGML_TYPE_C9_1 || type == GGML_TYPE_C27_1)) {
+            const int octave = type == GGML_TYPE_C3_1 ? 48 : type == GGML_TYPE_C9_1 ? 32 : 256;
+            for (int s = 0; s < (type == GGML_TYPE_C3_1 ? 1 : 2); s++) {
+                set_coded_step(type, &w[off], s, octave*(int) (rng() % (type == GGML_TYPE_C3_1 ? 2 : 3)));
             }
         }
     }
@@ -1381,6 +1407,10 @@ int main(int argc, char ** argv) {
         { GGML_TYPE_P5_1, 2560 }, { GGML_TYPE_P5_1, 640 }, { GGML_TYPE_P5_1, 128 },
         { GGML_TYPE_P5_2, 2560 }, { GGML_TYPE_P5_2, 640 }, { GGML_TYPE_P5_2, 128 },
         { GGML_TYPE_P5_4, 2560 }, { GGML_TYPE_P5_4, 640 },
+        { GGML_TYPE_C3_1, 2304 }, { GGML_TYPE_C3_1, 256 }, { GGML_TYPE_C3_1, 768 }, { GGML_TYPE_C3_1, 4096 }, { GGML_TYPE_C3_1, 6656 }, { GGML_TYPE_C3_1, 19968 },
+        { GGML_TYPE_C5_1, 1536 }, { GGML_TYPE_C5_1, 512 }, { GGML_TYPE_C5_1, 4096 }, { GGML_TYPE_C5_1, 6656 }, { GGML_TYPE_C5_1, 19968 },
+        { GGML_TYPE_C9_1, 2304 }, { GGML_TYPE_C9_1, 256 }, { GGML_TYPE_C9_1, 4096 }, { GGML_TYPE_C9_1, 6656 }, { GGML_TYPE_C9_1, 19968 },
+        { GGML_TYPE_C27_1, 1024 }, { GGML_TYPE_C27_1, 256 }, { GGML_TYPE_C27_1, 4096 }, { GGML_TYPE_C27_1, 6656 }, { GGML_TYPE_C27_1, 19968 },
         { GGML_TYPE_Q5_0, 1536 }, { GGML_TYPE_Q5_0, 320 }, { GGML_TYPE_Q5_0, 128 },
         { GGML_TYPE_Q8_0, 10240 }, { GGML_TYPE_Q8_0, 1536 }, { GGML_TYPE_Q8_0, 320 }, { GGML_TYPE_Q8_0, 128 },
         // the input widths of Muse Glimmer 1.5 30B's packed matrices

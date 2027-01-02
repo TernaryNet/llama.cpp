@@ -282,6 +282,14 @@ llama_test(
     ARGS --hadamard -s 1
 )
 
+# models in the coded types with a factor for each row, the token table and the head too, against the same values in F32
+llama_test(
+    test-llama-archs
+    NAME test-llama-archs-coded
+    LABEL "main behavior backend"
+    ARGS --coded -s 1
+)
+
 # sliding windows in a unified KV cache, the cells in another order than the tokens
 llama_test(
     test-llama-archs
@@ -489,6 +497,7 @@ if (NOT GGML_BACKEND_DL AND GGML_CPU)
     llama_build_and_test(test-cpu-conv-step.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-cpu-delta-net-cells.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-fork-p5-4-t3-7.cpp  LABEL "main behavior"  LINK ggml)
+    llama_build_and_test(test-fork-coded.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-repack-q6-k.cpp  LABEL "main behavior"  LINK ggml)
     llama_build_and_test(test-quantize-perf.cpp  LABEL "main behavior backend"  LINK ggml)
     llama_build_and_test(test-rope.cpp  LABEL "main behavior backend"  LINK ggml)

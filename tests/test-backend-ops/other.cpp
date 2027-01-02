@@ -4166,6 +4166,16 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         }
     }
 
+    // fork: the coded types: rows of a token table, and CPY to F32
+    for (ggml_type t : {GGML_TYPE_C3_1, GGML_TYPE_C5_1, GGML_TYPE_C9_1, GGML_TYPE_C27_1}) {
+        for (int b : {1, 7}) {
+            for (bool v : {false, true}) {
+                test_cases.emplace_back(new test_get_rows(t, 3*ggml_blck_size(t), 5, 4, b, 1, v, false));
+            }
+        }
+        test_cases.emplace_back(new test_cpy(t, GGML_TYPE_F32, {2*ggml_blck_size(t), 2, 3, 4}));
+    }
+
     // fork: T3_6 / U9_3 (64-weight blocks on T3_2's grid): blocks of random bytes (any grid code, see init_tensor_uniform).
     // The input widths: 64 (one block), 1856 (29 blocks, the routed experts' down projection of a nemotron_h model, whose
     // last MMQ step of 256 weights holds one block of the row and three past it), 2688 (42 blocks, its up projection),

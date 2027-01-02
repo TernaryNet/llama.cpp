@@ -18,6 +18,12 @@ typedef void (*ggml_cuda_mmq_vec_dot_t)(const int * __restrict__ x, const int * 
 #include "mmq-load-tiles.cuh"
 #include "mmq-vec-dot.cuh"
 
+// the weight scales a tile's write-back starts at: with ids that of the expert zt; the coded types have one a row, row the tile's first
+template <ggml_type type>
+static __device__ __forceinline__ const float * mmq_x_scale_tile(const float * x_scale, const bool ids, const int zt, const int row) {
+    return x_scale == nullptr ? nullptr : ggml_cuda_is_coded(type) ? x_scale + row : ids ? x_scale + zt : x_scale;
+}
+
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, ggml_type type_dst> static __device__ __forceinline__ void ggml_cuda_mmq_write_back_dp4a(
         const float * __restrict__ sum, const int32_t * __restrict__ ids_dst, ggml_cuda_float_type_t<type_dst> * __restrict__ dst,
         const float * __restrict__ y_scale, const int stride, const int i_max, const int j_sup,
@@ -27,6 +33,8 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, ggml_type t
 
     // NVFP4 weight scale (per tensor, or of the expert of this tile), 1 without.
     const float scale = type == GGML_TYPE_NVFP4 && x_scale ? *x_scale : 1.0f;
+    // the coded types: one a row, from the tile's first
+    const bool row_scales = ggml_cuda_is_coded(type) && x_scale != nullptr;
 
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps    = ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1) / warp_size;
@@ -59,7 +67,7 @@ template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, ggml_type t
             } else {
                 GGML_UNUSED(y_scale_used);
             }
-            dst[ids_dst[j]*stride + i] = ggml_cuda_cast<dst_t>(value * scale);
+            dst[ids_dst[j]*stride + i] = ggml_cuda_cast<dst_t>(value * (row_scales ? x_scale[i] : scale));
         }
     }
 }
@@ -91,6 +99,9 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
     constexpr bool fused_nvfp4 = has_fusion && type == GGML_TYPE_NVFP4;
     const float scale_up   = type == GGML_TYPE_NVFP4 && x_scale ? *x_scale : 1.0f;
     const float scale_gate = fused_nvfp4 && gate_scale ? *gate_scale : 1.0f;
+    // the coded types: one a row, from the tile's first (not with the fused gate)
+    static_assert(!(has_fusion && ggml_cuda_is_coded(type)), "the tiles of the coded types have no fused gate");
+    const bool row_scales = ggml_cuda_is_coded(type) && x_scale != nullptr;
 
 #pragma unroll
     for (int j0 = 0; j0 < J; j0 += ntx*tile_C::J) {
@@ -132,7 +143,7 @@ static __device__ __forceinline__ void ggml_cuda_mmq_write_back_mma(
                     } else {
                         GGML_UNUSED(y_scale_used);
                     }
-                    dst[ids_dst[j]*stride + i] = ggml_cuda_cast<dst_t>(value * scale_up);
+                    dst[ids_dst[j]*stride + i] = ggml_cuda_cast<dst_t>(value * (row_scales ? x_scale[i] : scale_up));
                 }
             }
         }
@@ -158,6 +169,10 @@ static constexpr __device__ ggml_cuda_mmq_load_tiles_t ggml_cuda_mmq_get_load_ti
         case GGML_TYPE_T3_3:    return ggml_cuda_mmq_load_tiles_t3_3<type, J, fallback>;
         case GGML_TYPE_T3_4:    return ggml_cuda_mmq_load_tiles_t3_4<type, J, fallback>;
         case GGML_TYPE_U9_2:    return ggml_cuda_mmq_load_tiles_u9_2<type, J, fallback>;
+        case GGML_TYPE_C3_1:
+        case GGML_TYPE_C5_1:
+        case GGML_TYPE_C9_1:
+        case GGML_TYPE_C27_1:   return ggml_cuda_mmq_load_tiles_coded<type, J, fallback>;
         case GGML_TYPE_T3_7:    return ggml_cuda_mmq_load_tiles_t3_7<type, J, fallback>;
         case GGML_TYPE_P5_0:    return ggml_cuda_mmq_load_tiles_p5_0<type, J, fallback>;
         case GGML_TYPE_P5_2:    return ggml_cuda_mmq_load_tiles_p5_2<type, J, fallback>;
@@ -493,7 +508,7 @@ static __global__ void mul_mat_q(
         const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I_dst*stride_row_x;
 
         // With ids the NVFP4 weight scales are per expert.
-        const float * x_scale_tile    = x_scale    && ids_dst ? x_scale    + zt : x_scale;
+        const float * x_scale_tile    = mmq_x_scale_tile<type>(x_scale, ids_dst != nullptr, zt, it*I_dst);
         const float * gate_scale_tile = gate_scale && ids_dst ? gate_scale + zt : gate_scale;
 
         constexpr bool fixup = false;
@@ -572,7 +587,7 @@ static __global__ void mul_mat_q(
 
         const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
 
-        const float * x_scale_tile = x_scale && ids_dst ? x_scale + zt : x_scale;
+        const float * x_scale_tile = mmq_x_scale_tile<type>(x_scale, ids_dst != nullptr, zt, it*I);
 
         constexpr bool fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
         mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false>
@@ -640,7 +655,7 @@ static __global__ void mul_mat_q(
 
     const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
 
-    const float * x_scale_tile = x_scale && ids_dst ? x_scale + zt : x_scale;
+    const float * x_scale_tile = mmq_x_scale_tile<type>(x_scale, ids_dst != nullptr, zt, it*I);
 
     constexpr bool fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
     mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, false>

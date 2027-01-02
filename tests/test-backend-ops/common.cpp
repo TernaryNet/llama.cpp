@@ -1,4 +1,5 @@
 #include "common.h"
+#include "../coded-blocks.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpp.h"
@@ -138,8 +139,15 @@ void init_tensor_uniform(ggml_tensor * tensor, float min, float max) {
         }
     }
 
-    if (tensor->type == GGML_TYPE_T3_4 || tensor->type == GGML_TYPE_U9_2 || tensor->type == GGML_TYPE_T3_6 ||
-        tensor->type == GGML_TYPE_U9_3) {
+    const bool coded = ggml_has_row_factors(tensor->type);
+    if (coded && min >= 0.0f) {
+        // fork: a caller that asks for positive numbers (a check that no product's sign is in doubt) gets them in the coded types too
+        std::vector<uint8_t> blocks(ggml_nbytes(tensor));
+        std::mt19937 gen(std::random_device{}());
+        coded_positive_blocks(tensor->type, blocks.data(), nels, gen);
+        ggml_backend_tensor_set(tensor, blocks.data(), 0, blocks.size());
+    } else if (tensor->type == GGML_TYPE_T3_4 || tensor->type == GGML_TYPE_U9_2 || tensor->type == GGML_TYPE_T3_6 ||
+        tensor->type == GGML_TYPE_U9_3 || coded) {
         // fork: blocks of random bytes. Quantized uniform data would clamp every sub-block to the top of the scale grid,
         // so a kernel that swapped or misread the grid codes would pass; every byte pattern is a valid block.
         std::vector<uint8_t> bytes(ggml_nbytes(tensor));

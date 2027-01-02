@@ -4,6 +4,7 @@
 #include "common-float.cuh"
 #include "convert.cuh"
 #include "quantize-unpack.cuh"
+#include "decode-coded.cuh"
 
 typedef void (*dequantize_kernel_t)(const void * vx, const int64_t ib, const int iqs, float2 & v);
 
@@ -236,6 +237,17 @@ static __device__ __forceinline__ void dequantize_u9_2(const void * vx, const in
     const float d = t3_2_grid[x->k[s]];
     v.x = (float) (3*u9_1_trit(xs->qsa, xs->qha, j + 0) + u9_1_trit(xs->qsb, xs->qhb, j + 0) - 4) * d;
     v.y = (float) (3*u9_1_trit(xs->qsa, xs->qha, j + 1) + u9_1_trit(xs->qsb, xs->qhb, j + 1) - 4) * d;
+}
+
+// The coded types (fork): weights iqs and iqs + 1 (iqs even: the same chunk of 32). The whole chunk is decoded for the two, which the
+// few rows of a token table bear
+template <ggml_type type>
+static __device__ __forceinline__ void dequantize_coded(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    int w[8];
+    const float d = coded_decode_chunk_values<type>((const char *) vx + ib*ggml_cuda_type_traits<type>::bs, iqs >> 7, (iqs >> 5) & 3, w);
+    const int8_t * c = (const int8_t *) w + (iqs & 31);
+    v.x = (float) c[0] * d;
+    v.y = (float) c[1] * d;
 }
 
 static __device__ __forceinline__ void dequantize_q2_0(const void * vx, const int64_t ib, const int iqs, float2 & v){

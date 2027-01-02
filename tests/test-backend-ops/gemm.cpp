@@ -2316,6 +2316,72 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
         }
     }
 
+    // fork: the coded types: blocks of random bytes (any digits, any scale step, see init_tensor_uniform). Rows of one block, of an odd
+    // number and of more than one pass of a thread block; one column, short batches (one decode for the columns), and the tiles from 8
+    // on, past the batch where other types go to the BLAS library; the factors of the rows; experts with skipped slots and factors
+    for (ggml_type t : {GGML_TYPE_C3_1, GGML_TYPE_C5_1, GGML_TYPE_C9_1, GGML_TYPE_C27_1}) {
+        const int64_t blck = ggml_blck_size(t);
+        for (ggml_type type_b : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+            for (int n : {1, 4, 16}) {
+                test_cases.emplace_back(new test_mul_mat(t, type_b, 16, n, 1024, {1, 1}, {1, 1}));
+                test_cases.emplace_back(new test_mul_mat(t, type_b, 16, n, 1024, {3, 2}, {2, 2}));
+                test_cases.emplace_back(new test_mul_mat(t, type_b, 16, n, 1024, {2, 3}, {1, 1}, {0, 2, 1, 3}));
+            }
+        }
+        for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 17, 33, 129, 1100}) {
+            for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{16, blck}, {7, 3*blck}, {48, 4096}, {1001, 6656}, {256, 19968}}) {
+                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+                // a factor for every row
+                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, 2));
+            }
+        }
+        // two products and an ADD behind them, with and without the factors: each product takes its factors once. The small matrix runs a
+        // block a column
+        for (int n : {1, 2, 3, 4, 5, 6, 7, 8}) {
+            for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{96, blck}, {1001, 4096}}) {
+                for (int scale_gran : {0, 2}) {
+                    test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 2, false, 0, 0, 0, false, scale_gran));
+                }
+            }
+            test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, 1001, n, 4096, {2, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, 2));
+        }
+        // the other forms of a factor, which the kernels must leave to the pass behind them: one for the whole matrix (of one row too), one
+        // that is not contiguous, one an expert, one an expert and row, one for all experts
+        for (int n : {1, 2, 5, 8, 33}) {
+            for (int64_t m : {1, 48, 1001}) {
+                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, m, n, 4096, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, 1));
+                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, m, n, 4096, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, 2));
+                test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, m, n, 4096, {1, 1}, {1, 1}, {0, 1, 2, 3}, 0, 1, false, 0, 0, 0, false, 2, true));
+            }
+            for (int scale_gran : {1, 2, 3}) {
+                for (bool scale_view : {false, true}) {
+                    if (scale_gran != 3 || !scale_view) {
+                        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 8, 2, false, 8, n, 4096, 0, false, false, scale_gran, scale_view));
+                        test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 8, 2, true, 256, n, 4096, 0, false, true, scale_gran, scale_view));
+                    }
+                }
+            }
+        }
+        for (int n : {1, 2, 4, 7, 8, 16, 33}) {
+            for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{7, 512}, {64, 2048}, {256, 4096}}) {
+                test_cases.emplace_back(new test_mul_mat_exact(t, mk.first, n, mk.second));
+            }
+        }
+        for (int n : {1, 4, 9, 33}) {
+            for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{256, 3*blck}, {512, 4096}}) {
+                test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 8, 2, false, mk.first, n, mk.second));
+                test_cases.emplace_back(new test_mul_mat_id(t, GGML_TYPE_F32, 8, 2, false, mk.first, n, mk.second, 0, false, true, 2));
+            }
+            test_cases.emplace_back(new test_mul_mat_id_folded(t, 8, 2, 3*blck, n, 4096));
+            test_cases.emplace_back(new test_mul_mat_id_folded(t, 8, 2, 4096, n, 3*blck));
+        }
+        for (int pattern = 0; pattern <= 5; ++pattern) {
+            for (int n : {1, 5, 16}) {
+                test_cases.emplace_back(new test_mul_mat_id_skip(t, 16, 6, false, 256, n, 3*blck, pattern));
+            }
+        }
+    }
+
     // fork: the routed experts of a rotated mistral-large5 file (orders/mistral5_rotation-1): the product on a folded input
     // at the previews' expert widths, NemoChonk Nano's up 768 (block 256: T3_4, U9_2) and down 4096, Flash's up 1536
     // (block 512) and down 7168, and 2048; mat-vec and MMQ batch sizes

@@ -42,6 +42,18 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
         case GGML_TYPE_U9_2:
             mul_mat_q_case<GGML_TYPE_U9_2, GGML_PREC_Q8>(ctx, args, stream);
             break;
+        case GGML_TYPE_C3_1:
+            mul_mat_q_case<GGML_TYPE_C3_1, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_C5_1:
+            mul_mat_q_case<GGML_TYPE_C5_1, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_C9_1:
+            mul_mat_q_case<GGML_TYPE_C9_1, GGML_PREC_Q8>(ctx, args, stream);
+            break;
+        case GGML_TYPE_C27_1:
+            mul_mat_q_case<GGML_TYPE_C27_1, GGML_PREC_Q8>(ctx, args, stream);
+            break;
         case GGML_TYPE_Q2_0:
             mul_mat_q_case<GGML_TYPE_Q2_0, GGML_PREC_Q8>(ctx, args, stream);
             break;
@@ -233,10 +245,11 @@ void ggml_cuda_mul_mat_q(
     ggml_cuda_mm_fusion_args_device fusion_device = {};
     if (fusion) {
         GGML_ASSERT(!fusion->x_bias && !fusion->gate_bias);
-        // NVFP4 weight scales (only applied for NVFP4): one value per tensor, or one per expert with ids.
+        // Weight scales (only applied for NVFP4 and the coded types): NVFP4's one value per tensor, or one per expert with ids, the coded
+        // types' one per row, without ids.
         for (const ggml_tensor * scale : { fusion->x_scale, fusion->gate_scale }) {
-            GGML_ASSERT(!scale || (src0->type == GGML_TYPE_NVFP4 && scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale) &&
-                ggml_nelements(scale) == (ids ? src0->ne[2] : 1)));
+            GGML_ASSERT(!scale || ((src0->type == GGML_TYPE_NVFP4 || (ggml_cuda_is_coded(src0->type) && !ids)) &&
+                scale->type == GGML_TYPE_F32 && ggml_is_contiguous(scale) && ggml_cuda_scale_fits_fusion(scale, src0, ids != nullptr)));
         }
         if (gate) {
             GGML_ASSERT(!fusion->x_scale == !fusion->gate_scale);
@@ -476,6 +489,10 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         case GGML_TYPE_T3_3:
         case GGML_TYPE_T3_4:
         case GGML_TYPE_U9_2:
+        case GGML_TYPE_C3_1:
+        case GGML_TYPE_C5_1:
+        case GGML_TYPE_C9_1:
+        case GGML_TYPE_C27_1:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_P5_0:
         case GGML_TYPE_P5_2:
@@ -528,6 +545,11 @@ bool ggml_cuda_should_use_mmq(enum ggml_type type, int cc, int64_t ne11, int64_t
         if (smpbo < 48 * 1024) {
             return false;
         }
+    }
+
+    // fork: the coded types stay in MMQ at every batch size: a chunk costs more to decode than a BLAS product gains
+    if (ggml_cuda_is_coded(type)) {
+        return true;
     }
 
     // sm_80: MMQ saturates earlier than cuBLAS.

@@ -491,6 +491,16 @@ typedef struct {
 } block_t3_7;
 static_assert(sizeof(block_t3_7) == 10*sizeof(ggml_half) + 128, "wrong t3_7 block size/padding");
 
+// C3_1, C5_1, C9_1, C27_1 (fork, ids 81 .. 84): the coded types, see ggml-coded.h
+#define QK_C3_1  256
+#define QK_C5_1  512
+#define QK_C9_1  256
+#define QK_C27_1 256
+typedef struct { uint8_t b[52];  } block_c3_1;
+typedef struct { uint8_t b[156]; } block_c5_1;
+typedef struct { uint8_t b[104]; } block_c9_1;
+typedef struct { uint8_t b[156]; } block_c27_1;
+
 #define QK4_0 32
 typedef struct {
     ggml_half d;           // delta

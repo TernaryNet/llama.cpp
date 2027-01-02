@@ -481,9 +481,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
 
-    // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales, few-row mmq for F8_E4M3
-    const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
-        (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3) && ggml_nelements(ggml_get_src_scale(dst, 0)) == 1;
+    // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales and the coded types' scales of
+    // the rows, few-row mmq for F8_E4M3
+    const ggml_tensor * scale = ggml_get_src_scale(dst, 0);
+    const bool scale_fold = scale != NULL &&
+        (src0->type == GGML_TYPE_NVFP4 || src0->type == GGML_TYPE_F8_E4M3 || (ggml_cuda_is_coded(src0->type) && ggml_is_contiguous(scale))) &&
+        ggml_cuda_scale_fits_fusion(scale, src0, /*ids =*/ false);
     ggml_cuda_mm_fusion_args_host fusion = {};
     if (scale_fold) {
         fusion.x_scale   = ggml_get_src_scale(dst, 0);
@@ -545,7 +548,8 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
-        const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
+        // the coded types' kernels take the scales of the rows with any number of columns
+        const bool fold = scale_fold && (ggml_cuda_should_fuse_mul_mat_vec_q(dst) || (ggml_cuda_is_coded(src0->type) && ne11 > 1));
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
         return fold;
     }

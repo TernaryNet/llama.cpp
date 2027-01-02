@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common-context.cuh"
+#include "quantize-types.cuh"
 
 struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * x_bias = nullptr; // F32, or BF16 for a BF16 result in MMVQ and MMVF without ids (e.g. the residual)
@@ -15,6 +16,15 @@ struct ggml_cuda_mm_fusion_args_host {
     const ggml_tensor * shared_gate = nullptr;
     ggml_tensor * shared_dst = nullptr;
 };
+
+// The values of a weight's scale that MMVQ and MMQ apply in their write-back: one a tensor (or expert), and for the coded types, whose
+// every weight has them, one a row (a vector along the rows, not just their number of values)
+static inline bool ggml_cuda_scale_fits_fusion(const ggml_tensor * scale, const ggml_tensor * src0, const bool ids) {
+    if (!ids && ggml_cuda_is_coded(src0->type)) {
+        return scale->ne[0] == src0->ne[1] && ggml_nelements(scale) == src0->ne[1];
+    }
+    return ggml_nelements(scale) == (ids ? src0->ne[2] : 1);
+}
 
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;

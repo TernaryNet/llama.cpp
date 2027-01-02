@@ -819,6 +819,34 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_t3_7,
         .from_float_ref           = (ggml_from_float_t) quantize_row_t3_7_ref,
     },
+    [GGML_TYPE_C3_1] = {
+        .type_name                = "c3_1",
+        .blck_size                = QK_C3_1,
+        .type_size                = sizeof(block_c3_1),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_c3_1,
+    },
+    [GGML_TYPE_C5_1] = {
+        .type_name                = "c5_1",
+        .blck_size                = QK_C5_1,
+        .type_size                = sizeof(block_c5_1),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_c5_1,
+    },
+    [GGML_TYPE_C9_1] = {
+        .type_name                = "c9_1",
+        .blck_size                = QK_C9_1,
+        .type_size                = sizeof(block_c9_1),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_c9_1,
+    },
+    [GGML_TYPE_C27_1] = {
+        .type_name                = "c27_1",
+        .blck_size                = QK_C27_1,
+        .type_size                = sizeof(block_c27_1),
+        .is_quantized             = true,
+        .to_float                 = (ggml_to_float_t) dequantize_row_c27_1,
+    },
     [GGML_TYPE_P5_0] = {
         .type_name                = "p5_0",
         .blck_size                = QK_P5_0,
@@ -1516,6 +1544,10 @@ bool ggml_is_quantized(enum ggml_type type) {
     assert(type >= 0);
     assert(type < GGML_TYPE_COUNT);
     return type_traits[type].is_quantized;
+}
+
+bool ggml_has_row_factors(enum ggml_type type) {
+    return type == GGML_TYPE_C3_1 || type == GGML_TYPE_C5_1 || type == GGML_TYPE_C9_1 || type == GGML_TYPE_C27_1;
 }
 
 bool ggml_needs_scale(enum ggml_type type) {
@@ -8652,6 +8684,11 @@ size_t ggml_quantize_chunk(
                 result = n * elemsize;
                 memcpy((uint8_t *)dst + start * elemsize, src + start, result);
             } break;
+        case GGML_TYPE_C3_1:
+        case GGML_TYPE_C5_1:
+        case GGML_TYPE_C9_1:
+        case GGML_TYPE_C27_1:
+            GGML_ABORT("files of type %s are made by TernaryNet's tools, this library only reads them", ggml_type_name(type));
         default:
             assert(false);
     }

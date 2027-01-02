@@ -278,6 +278,10 @@ extern "C" {
         GGML_TYPE_U9_3    = 78, // fork: nine-level on T3_2's 8-bit scale grid, 64-weight blocks in 27 bytes (3.375 bpw)
         GGML_TYPE_P5_4    = 79, // fork: five-level, P5_2's codes and scales in 640-weight blocks of 208 bytes (2.6 bpw)
         GGML_TYPE_T3_7    = 80, // fork: ternary, T3_3's codes and scales in 640-weight blocks of 148 bytes (1.85 bpw)
+        GGML_TYPE_C3_1    = 81, // fork: coded ternary, 256-weight blocks in 52 bytes (1.625 bpw), see ggml-coded.h
+        GGML_TYPE_C5_1    = 82, // fork: coded five-level, 512-weight blocks in 156 bytes (2.4375 bpw)
+        GGML_TYPE_C9_1    = 83, // fork: coded nine-level, 256-weight blocks in 104 bytes (3.25 bpw)
+        GGML_TYPE_C27_1   = 84, // fork: coded 27-level, 256-weight blocks in 156 bytes (4.875 bpw)
         GGML_TYPE_PTQ1_0  = 143, // ternary, group 128
         GGML_TYPE_COUNT   = 144,
     };
@@ -630,6 +634,8 @@ extern "C" {
 
     GGML_API bool    ggml_is_quantized(enum ggml_type type);
     GGML_API bool    ggml_needs_scale(enum ggml_type type);
+    // fork: a coded type's own scales end at 1, a model keeps a factor for each row beside the weight
+    GGML_API bool    ggml_has_row_factors(enum ggml_type type);
 
     // TODO: temporary until model loading of ggml examples is refactored
     GGML_API enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype);

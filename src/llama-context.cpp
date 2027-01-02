@@ -27,12 +27,45 @@
 // llama_context
 //
 
+using llama_row_factors = std::unordered_map<const ggml_tensor *, ggml_tensor *>;  // (llama_weight_scales::scale)
+
+// fork: the rows that m multiplies by their own table's factors (build_table_factors); null if m is anything else
+static const ggml_tensor * llama_rows_of_factors(const ggml_tensor * m, const llama_row_factors & scales) {
+    const ggml_tensor * rows = m != nullptr && m->op == GGML_OP_MUL ? m->src[0] : nullptr;
+    if (rows == nullptr || rows->op != GGML_OP_GET_ROWS) {
+        return nullptr;
+    }
+    const auto it = scales.find(rows->src[0]);
+    const ggml_tensor * f = m->src[1];
+    return it != scales.end() && f->op == GGML_OP_GET_ROWS && f->src[1] == rows->src[1] && f->src[0]->view_src == it->second ? rows : nullptr;
+}
+
+// fork: rows of a token table with factors must be multiplied by them. An arch that reads the table without the helpers would load and
+// compute wrong results
+static void llama_verify_table_factors(ggml_cgraph * gf, const llama_row_factors & scales) {
+    for (int i = 0; i < ggml_graph_n_nodes(gf); i++) {
+        const ggml_tensor * rows = ggml_graph_node(gf, i);
+        const auto it = rows->op == GGML_OP_GET_ROWS ? scales.find(rows->src[0]) : scales.end();
+        if (it == scales.end()) {
+            continue;
+        }
+        bool found = false;
+        for (int j = i + 1; j < ggml_graph_n_nodes(gf) && !found; j++) {
+            found = llama_rows_of_factors(ggml_graph_node(gf, j), scales) == rows;
+        }
+        if (!found) {
+            throw std::runtime_error(std::string("the graph reads rows of ") + rows->src[0]->name + " without their factors: not supported for this model");
+        }
+    }
+}
+
 // check that each folded weight in the graph gets its Hadamard transform, and each latent lookup gets the inverse
 // without this check, an arch that skips the transform helpers loads and computes wrong results
 static void llama_verify_hadamard_graph(
         ggml_cgraph * gf,
         const llama_hadamard_rotations & rotations,
         const llama_hadamard_rotations & inverses,
+        const llama_row_factors & scales,
         const llama_moe_cache * moe_cache) {
     // the MoE cache gives the matmul a copy of the expert weights, so the copy also needs the transform of its source
     llama_hadamard_rotations forward = rotations;
@@ -66,7 +99,12 @@ static void llama_verify_hadamard_graph(
         }
 
         if (node->op == GGML_OP_MUL_MAT && ((const int32_t *) node->op_params)[1] == GGML_HINT_SRC0_IS_HADAMARD) {
-            const auto lk = lookups.find(unwrap(node->src[1]));
+            const ggml_tensor * rows = unwrap(node->src[1]);
+            // between the lookup and the transform stand the factors of the table's rows, if it has any
+            if (const ggml_tensor * r = llama_rows_of_factors(rows, scales)) {
+                rows = r;
+            }
+            const auto lk = lookups.find(rows);
             if (lk != lookups.end()) {
                 lk->second = true;
             }
@@ -3483,15 +3521,19 @@ ggml_cgraph * llama_context::graph_reserve(
     if (!hadamard_verified && gf) {
         llama_hadamard_rotations rot = model.hdmd.rot;
         llama_hadamard_rotations inv = model.hdmd.inv;
+        llama_row_factors scales = model.w_scales.scale;
         // a drafter can read the target's token table and head, which need the target's transforms
         if (cparams.ctx_other) {
             const auto & hdmd_other = llama_get_model(cparams.ctx_other)->hdmd;
             rot.insert(hdmd_other.rot.begin(), hdmd_other.rot.end());
             inv.insert(hdmd_other.inv.begin(), hdmd_other.inv.end());
+            const auto & scales_other = llama_get_model(cparams.ctx_other)->w_scales.scale;
+            scales.insert(scales_other.begin(), scales_other.end());
         }
         if (!rot.empty() || !inv.empty()) {
-            llama_verify_hadamard_graph(gf, rot, inv, moe_cache.get());
+            llama_verify_hadamard_graph(gf, rot, inv, scales, moe_cache.get());
         }
+        llama_verify_table_factors(gf, scales);
         hadamard_verified = true;
     }
 

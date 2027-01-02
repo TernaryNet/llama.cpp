@@ -1536,3 +1536,321 @@ template <typename type4x4>
 void dequantize_p5_4(device const block_p5_4 * xb, short il, thread type4x4 & reg) {
     fork_dequantize<fork_p5_4>(xb, il, reg);
 }
+
+// The coded types C3_1, C5_1, C9_1 and C27_1 (fork). ggml-coded.h defines their bytes, digits and values: weight 8j + v of a chunk of 32 is lane j
+// of vector v, and the weight before is the same lane of the vector before. A value depends on the digits of up to seven weights before, so they
+// are decoded as integers, 16 weights at a time: half h of a chunk is its lanes 2h and 2h + 1, the two parts of a ushort2.
+
+// x mod 3 and x mod 5 for x up to 11
+static inline ushort2 coded_mod3(ushort2 x) { return x - ushort2(3)*((x*ushort2(43)) >> ushort2(7)); }
+static inline ushort2 coded_mod5(ushort2 x) { return x - ushort2(5)*((x*ushort2(52)) >> ushort2(8)); }
+
+// the next digit of the bytes whose b B^j mod 256 is m, and m for the digit after it
+template <short B>
+static inline ushort2 coded_digit(thread ushort2 & m) {
+    const ushort2 p = m*ushort2(B);
+    m = p & ushort2(255);
+    return p >> ushort2(8);
+}
+
+// the trits of half h of chunk e of a sub-block, in one part: its bytes w in W, the pair x = V, the part's pair H
+static inline void coded_trits(uchar2 w, uchar2 x, uchar2 qh, short e, short h, thread ushort2 * d) {
+    ushort2 m = ushort2(w);
+    d[4] = coded_digit<3>(m);
+    d[5] = coded_digit<3>(m);
+    d[6] = coded_digit<3>(m);
+    d[7] = coded_digit<3>(m);
+    d[3] = coded_digit<3>(m);
+    const ushort2 v = ushort2(x);
+    const ushort pe = e == 0 ? 1 : e == 1 ? 3 : e == 2 ? 9 : 27;
+    ushort2 m0 = (v*ushort2(h == 0 ? 1 : 3)) & ushort2(255);
+    ushort2 m1 = (v*ushort2(h == 0 ? 9 : 27)) & ushort2(255);
+    ushort2 m2 = (h == 0 ? v*ushort2(81) : ushort2(qh)*ushort2(pe)) & ushort2(255);
+    d[0] = coded_digit<3>(m0);
+    d[1] = coded_digit<3>(m1);
+    d[2] = coded_digit<3>(m2);
+}
+
+// four weights in a row: their values + 4 without the upper digits. sum and second: of the digits of the four before
+static inline void coded_finger(thread const ushort2 * d, ushort2 sum, ushort2 second, thread ushort2 * q) {
+    const ushort2 r = coded_mod3(sum);
+    q[0] = ushort2(3)*d[0] + r;
+    q[1] = ushort2(3)*coded_mod3(d[1] + ushort2(4) - second) + r;
+    q[2] = ushort2(3)*d[2] + r;
+    q[3] = ushort2(3)*coded_mod3(d[3] + r + ushort2(2)) + r;
+}
+
+// 2^(-k/n) for k < n
+constexpr constant static float coded_octave_32[32] = {
+    1.0f, 0.978572071f, 0.957603276f, 0.93708384f, 0.917004049f, 0.897354543f, 0.878126085f, 0.859309673f,
+    0.840896428f, 0.822877765f, 0.805245161f, 0.787990451f, 0.771105409f, 0.754582226f, 0.738413095f, 0.722590387f,
+    0.707106769f, 0.69195497f, 0.677127779f, 0.662618339f, 0.648419797f, 0.634525478f, 0.620928884f, 0.607623696f,
+    0.594603539f, 0.58186245f, 0.56939429f, 0.557193398f, 0.545253873f, 0.53357023f, 0.522136867f, 0.510948598f,
+};
+
+constexpr constant static float coded_octave_48[48] = {
+    1.0f, 0.985663176f, 0.971531928f, 0.957603276f, 0.9438743f, 0.930342197f, 0.917004049f, 0.903857112f,
+    0.890898705f, 0.878126085f, 0.865536571f, 0.853127539f, 0.840896428f, 0.828840673f, 0.816957712f, 0.805245161f,
+    0.793700516f, 0.782321393f, 0.771105409f, 0.760050237f, 0.749153554f, 0.738413095f, 0.727826595f, 0.717391908f,
+    0.707106769f, 0.696969151f, 0.68697685f, 0.677127779f, 0.66741991f, 0.657851279f, 0.648419797f, 0.639123499f,
+    0.629960537f, 0.620928884f, 0.612026751f, 0.603252292f, 0.594603539f, 0.586078823f, 0.577676356f, 0.56939429f,
+    0.561231017f, 0.553184748f, 0.545253873f, 0.537436664f, 0.529731572f, 0.522136867f, 0.51465112f, 0.507272661f,
+};
+
+constexpr constant static float coded_octave_96[96] = {
+    1.0f, 0.992805719f, 0.985663176f, 0.978572071f, 0.971531928f, 0.964542449f, 0.957603276f, 0.950713992f,
+    0.9438743f, 0.93708384f, 0.930342197f, 0.923649013f, 0.917004049f, 0.910406888f, 0.903857112f, 0.897354543f,
+    0.890898705f, 0.884489357f, 0.878126085f, 0.871808589f, 0.865536571f, 0.859309673f, 0.853127539f, 0.84698987f,
+    0.840896428f, 0.834846795f, 0.828840673f, 0.822877765f, 0.816957712f, 0.811080277f, 0.805245161f, 0.799452007f,
+    0.793700516f, 0.787990451f, 0.782321393f, 0.776693165f, 0.771105409f, 0.765557885f, 0.760050237f, 0.754582226f,
+    0.749153554f, 0.743763924f, 0.738413095f, 0.733100712f, 0.727826595f, 0.722590387f, 0.717391908f, 0.712230742f,
+    0.707106769f, 0.702019632f, 0.696969151f, 0.69195497f, 0.68697685f, 0.682034492f, 0.677127779f, 0.672256351f,
+    0.66741991f, 0.662618339f, 0.657851279f, 0.653118491f, 0.648419797f, 0.64375484f, 0.639123499f, 0.634525478f,
+    0.629960537f, 0.625428438f, 0.620928884f, 0.616461754f, 0.612026751f, 0.607623696f, 0.603252292f, 0.598912299f,
+    0.594603539f, 0.590325832f, 0.586078823f, 0.58186245f, 0.577676356f, 0.573520362f, 0.56939429f, 0.565297961f,
+    0.561231017f, 0.557193398f, 0.553184748f, 0.549205005f, 0.545253873f, 0.541331172f, 0.537436664f, 0.53357023f,
+    0.529731572f, 0.52592051f, 0.522136867f, 0.518380463f, 0.51465112f, 0.510948598f, 0.507272661f, 0.503623188f,
+};
+
+constexpr constant static float coded_octave_256[256] = {
+    1.0f, 0.997296035f, 0.994599402f, 0.9919101f, 0.98922801f, 0.986553192f, 0.983885586f, 0.981225252f,
+    0.978572071f, 0.975926042f, 0.973287225f, 0.970655501f, 0.96803087f, 0.965413392f, 0.962802947f, 0.960199594f,
+    0.957603276f, 0.95501399f, 0.952431679f, 0.949856341f, 0.947287977f, 0.944726586f, 0.94217211f, 0.939624488f,
+    0.93708384f, 0.934549987f, 0.932023048f, 0.929502904f, 0.926989555f, 0.924483061f, 0.921983302f, 0.919490278f,
+    0.917004049f, 0.914524496f, 0.912051678f, 0.909585536f, 0.907126069f, 0.904673278f, 0.902227104f, 0.899787486f,
+    0.897354543f, 0.894928157f, 0.892508328f, 0.890094995f, 0.88768822f, 0.885288f, 0.882894218f, 0.880506933f,
+    0.878126085f, 0.875751674f, 0.873383701f, 0.871022105f, 0.868666947f, 0.866318107f, 0.863975644f, 0.8616395f,
+    0.859309673f, 0.856986105f, 0.854668856f, 0.852357924f, 0.850053191f, 0.847754657f, 0.845462382f, 0.843176305f,
+    0.840896428f, 0.838622689f, 0.83635509f, 0.83409363f, 0.83183831f, 0.829589069f, 0.827345908f, 0.825108767f,
+    0.822877765f, 0.820652723f, 0.818433702f, 0.816220701f, 0.81401372f, 0.811812639f, 0.809617579f, 0.80742842f,
+    0.805245161f, 0.803067803f, 0.800896406f, 0.798730791f, 0.796571076f, 0.794417202f, 0.792269111f, 0.79012686f,
+    0.787990451f, 0.785859764f, 0.783734798f, 0.781615674f, 0.779502213f, 0.777394474f, 0.775292456f, 0.773196101f,
+    0.771105409f, 0.769020379f, 0.766941011f, 0.764867246f, 0.762799084f, 0.760736525f, 0.758679509f, 0.756628096f,
+    0.754582226f, 0.75254184f, 0.750507057f, 0.748477697f, 0.746453881f, 0.744435489f, 0.742422581f, 0.740415096f,
+    0.738413095f, 0.736416459f, 0.734425187f, 0.732439399f, 0.730458915f, 0.728483796f, 0.726513982f, 0.724549532f,
+    0.722590387f, 0.720636547f, 0.718688011f, 0.716744721f, 0.714806676f, 0.712873876f, 0.710946321f, 0.709023952f,
+    0.707106769f, 0.705194831f, 0.703288019f, 0.701386333f, 0.699489832f, 0.697598457f, 0.695712209f, 0.693831027f,
+    0.69195497f, 0.690083921f, 0.688217998f, 0.686357081f, 0.684501231f, 0.682650387f, 0.680804491f, 0.678963661f,
+    0.677127779f, 0.675296843f, 0.673470914f, 0.671649873f, 0.669833779f, 0.668022573f, 0.666216254f, 0.664414883f,
+    0.662618339f, 0.660826623f, 0.659039795f, 0.657257795f, 0.655480623f, 0.65370822f, 0.651940644f, 0.650177836f,
+    0.648419797f, 0.646666467f, 0.644917965f, 0.643174112f, 0.641435027f, 0.639700592f, 0.637970865f, 0.636245847f,
+    0.634525478f, 0.632809758f, 0.631098688f, 0.629392207f, 0.627690375f, 0.625993133f, 0.62430048f, 0.622612417f,
+    0.620928884f, 0.61924994f, 0.617575526f, 0.615905643f, 0.614240289f, 0.612579405f, 0.610922992f, 0.609271109f,
+    0.607623696f, 0.605980694f, 0.604342163f, 0.602708042f, 0.601078391f, 0.599453092f, 0.597832203f, 0.596215665f,
+    0.594603539f, 0.592995763f, 0.591392338f, 0.589793265f, 0.588198483f, 0.586608052f, 0.585021913f, 0.583440006f,
+    0.58186245f, 0.580289125f, 0.578720033f, 0.577155232f, 0.575594604f, 0.574038267f, 0.572486043f, 0.57093811f,
+    0.56939429f, 0.567854702f, 0.566319287f, 0.564787984f, 0.563260794f, 0.561737776f, 0.560218871f, 0.558704078f,
+    0.557193398f, 0.555686772f, 0.554184198f, 0.552685738f, 0.55119127f, 0.549700916f, 0.548214555f, 0.546732187f,
+    0.545253873f, 0.543779552f, 0.542309165f, 0.540842831f, 0.539380372f, 0.537921965f, 0.536467433f, 0.535016835f,
+    0.53357023f, 0.53212744f, 0.530688584f, 0.529253662f, 0.527822614f, 0.52639538f, 0.524972022f, 0.523552537f,
+    0.522136867f, 0.520725071f, 0.519317031f, 0.517912865f, 0.516512454f, 0.515115798f, 0.513722956f, 0.51233387f,
+    0.510948598f, 0.509567022f, 0.508189142f, 0.506815016f, 0.505444646f, 0.504077971f, 0.502714932f, 0.501355648f,
+};
+
+// 2^(-k/n) for k < 3n
+#define CODED_SCALE(n) \
+static inline float coded_scale_##n(ushort k) { \
+    const ushort o = k/(ushort) n; \
+    return coded_octave_##n[k - (ushort) n*o]*(o == 0 ? 1.0f : o == 1 ? 0.5f : 0.25f); \
+}
+CODED_SCALE(32)
+CODED_SCALE(48)
+CODED_SCALE(96)
+CODED_SCALE(256)
+#undef CODED_SCALE
+
+// the last trits of the n pairs of bytes at h as a number, the first the most significant
+template <short N>
+static inline ushort coded_step(device const uint8_t * h) {
+    ushort k = 0;
+    FOR_UNROLL (short i = 0; i < N; ++i) {
+        const ushort2 b = ushort2(fork_u8x2(h + 2*i));
+        const ushort2 t = ((b*ushort2(243)) >> ushort2(8)) - ushort2(3)*((b*ushort2(81)) >> ushort2(8));
+        k = 9*k + 3*t.x + t.y;
+    }
+    return k;
+}
+
+// how a mat-vec takes a chunk: p[v] has the values of vector v, z[v] the activations of its four lanes
+struct fork_coded {
+    static void inputs(thread const float4 * y, thread float4 * z) {
+        const float4x4 a = transpose(float4x4(y[0], y[2], y[4], y[6]));
+        const float4x4 b = transpose(float4x4(y[1], y[3], y[5], y[7]));
+        FOR_UNROLL (short i = 0; i < 4; ++i) {
+            z[i]     = a[i];
+            z[4 + i] = b[i];
+        }
+        z[8] = 0.0f;
+    }
+
+    static float product(thread const float4 * p, thread const float4 * z) {
+        return fork_base5_ab::product(p, z);
+    }
+};
+
+// C3_1, C9_1, C27_1: PARTS numbers in base 3, the lowest digits last
+template <typename B, short PARTS>
+struct fork_coded3 {
+    typedef B block;
+    typedef fork_coded layout;
+    enum { chunks = 8, parts = PARTS };
+
+    // where the pair H and the 24 bytes of part p of sub-block s are
+    static short h_at(short s, short p) { return PARTS == 1 ? 2*s : PARTS == 2 ? 52*s + 2*p : 6*s + 2*p; }
+    static short q_at(short s, short p) { return PARTS == 1 ? 4 + 24*s : PARTS == 2 ? 52*s + 4 + 24*p : 12 + 72*s + 24*p; }
+
+    static float scale(device const block * xb, short c) {
+        return PARTS == 1 ? coded_scale_48(coded_step<2>(xb->b)) :
+               PARTS == 2 ? coded_scale_32(coded_step<2>(xb->b + h_at(c/4, 0))) : coded_scale_256(coded_step<3>(xb->b + h_at(c/4, 0)));
+    }
+
+    // q[v]: the values of the weights v and 8 + v of half h of chunk c
+    static void values(device const block * xb, short c, short h, thread float2 * q) {
+        const short s = c/4;
+        const short e = c%4;
+
+        ushort2 d[8];
+        ushort2 u[8];
+        FOR_UNROLL (short v = 0; v < 8; ++v) {
+            u[v] = ushort2(0);
+        }
+        FOR_UNROLL (short p = 0; p < PARTS; ++p) {
+            device const uint8_t * w = xb->b + q_at(s, p);
+            coded_trits(fork_u8x2(w + 4*e + 2*h), fork_u8x2(w + 16 + 2*e), fork_u8x2(xb->b + h_at(s, p)), e, h, d);
+            if (p < PARTS - 1) {
+                FOR_UNROLL (short v = 0; v < 8; ++v) {
+                    u[v] = ushort2(3)*u[v] + d[v];
+                }
+            }
+        }
+
+        // the four weights before the half: the first four digits of the byte before in the lowest part; zeros before a sub-block
+        const short  o  = 4*e + 2*h;
+        const ushort b  = o == 0 ? 0x7F : (ushort) xb->b[q_at(s, PARTS - 1) + o - 1];
+        const ushort n1 = (b*3)  >> 8;
+        const ushort n2 = (b*9)  >> 8;
+        const ushort n3 = (b*27) >> 8;
+        const ushort n4 = (b*81) >> 8;
+        const ushort2 sa = d[0] + d[1] + d[2] + d[3];
+        const ushort2 sb = d[4] + d[5] + d[6] + d[7];
+
+        ushort2 r[8];
+        coded_finger(d,     ushort2(n4 - 2*(n1 + n2 + n3), sb.x), ushort2(n2 - 3*n1, d[5].x), r);
+        coded_finger(d + 4, sa, d[1], r + 4);
+
+        const float offset = PARTS == 1 ? 4.0f : PARTS == 2 ? 13.0f : 40.0f;
+        FOR_UNROLL (short v = 0; v < 8; ++v) {
+            q[v] = float2(r[v] + ushort2(9)*u[v]) - offset;
+        }
+    }
+};
+
+typedef fork_coded3<block_c3_1,  1> fork_c3_1;
+typedef fork_coded3<block_c9_1,  2> fork_c9_1;
+typedef fork_coded3<block_c27_1, 3> fork_c27_1;
+
+struct fork_c5_1 {
+    typedef block_c5_1 block;
+    typedef fork_coded layout;
+    enum { chunks = 16, parts = 1 };
+
+    static float scale(device const block * xb, short c) { return coded_scale_96(xb->b[c/4]); }
+
+    // the value + 4 for x = s - s2 and y = s1 + s3, both + 2 mod 5: a table of 25 half bytes
+    static ushort2 value(ushort2 x, ushort2 y) {
+        const uint2 i = uint2(ushort2(5)*x + y);
+        const uint2 w = select(select(uint2(0x14663524u), uint2(0x55048335u), i >= uint2(8)), select(uint2(0x63522473u), uint2(0x00000004u), i >= uint2(24)), i >= uint2(16));
+        return ushort2((w >> (uint2(4)*(i & uint2(7)))) & uint2(15));
+    }
+
+    static void values(device const block * xb, short c, short h, thread float2 * q) {
+        const short e = c%4;
+        device const uint8_t * w = xb->b + 4 + 8*c;  // the chunk's bytes A, then B
+
+        const ushort2 a = ushort2(fork_u8x2(w + 2*h));
+        const ushort2 b = ushort2(fork_u8x2(w + 4 + 2*h));
+        // the chunk's 12 bits of the pair field, three a lane: the bits 2 .. 4 of its pair, with bit 0 of A's and of B's byte below them
+        const ushort2 f = ushort2(fork_u8x2(xb->b + 132 + (3*c)/2));
+        const ushort  g = ((f.x | (f.y << 8)) >> (c%2 == 0 ? 0 : 4)) >> (6*h);
+        ushort2 t = ((ushort2(g << 2, g >> 1) & ushort2(28)) | (a & ushort2(1)) | ((b & ushort2(1)) << ushort2(1)))*ushort2(5);
+
+        // n[3 + v]: the digits + 2 of vector v
+        ushort2 n[11];
+        ushort2 m = a & ushort2(0xFE);
+        n[3] = coded_digit<5>(m);
+        n[4] = coded_digit<5>(m);
+        n[5] = coded_digit<5>(m);
+        n[6] = t >> ushort2(5);
+        n[7] = ((t & ushort2(31))*ushort2(5)) >> ushort2(5);
+        m = b & ushort2(0xFE);
+        n[8]  = coded_digit<5>(m);
+        n[9]  = coded_digit<5>(m);
+        n[10] = coded_digit<5>(m);
+
+        // the last three digits of the lane before; zeros before a sub-block
+        const ushort z  = h != 0 ? (ushort) (w[5] & 0xFE) : e != 0 ? (ushort) (w[-1] & 0xFE) : (ushort) 0x80;
+        const ushort z1 = (z*5)   >> 8;
+        const ushort z2 = (z*25)  >> 8;
+        const ushort z3 = (z*125) >> 8;
+        n[0] = ushort2(z1,        n[8].x);
+        n[1] = ushort2(z2 - 5*z1, n[9].x);
+        n[2] = ushort2(z3 - 5*z2, n[10].x);
+
+        FOR_UNROLL (short v = 0; v < 8; ++v) {
+            q[v] = float2(value(coded_mod5(n[v + 3] + ushort2(7) - n[v + 1]), coded_mod5(n[v + 2] + n[v] + ushort2(3)))) - 4.0f;
+        }
+    }
+};
+
+template <typename Q>
+static inline void coded_chunk(device const typename Q::block * xb, short c, thread float4 * p) {
+    float2 q0[8];
+    float2 q1[8];
+    Q::values(xb, c, 0, q0);
+    Q::values(xb, c, 1, q1);
+    FOR_UNROLL (short v = 0; v < 8; ++v) {
+        p[v] = float4(q0[v], q1[v]);
+    }
+    p[8] = 0.0f;
+}
+
+template <> inline void fork_prefixes<fork_c3_1> (device const block_c3_1  * xb, short c, thread float4 * p) { coded_chunk<fork_c3_1> (xb, c, p); }
+template <> inline void fork_prefixes<fork_c5_1> (device const block_c5_1  * xb, short c, thread float4 * p) { coded_chunk<fork_c5_1> (xb, c, p); }
+template <> inline void fork_prefixes<fork_c9_1> (device const block_c9_1  * xb, short c, thread float4 * p) { coded_chunk<fork_c9_1> (xb, c, p); }
+template <> inline void fork_prefixes<fork_c27_1>(device const block_c27_1 * xb, short c, thread float4 * p) { coded_chunk<fork_c27_1>(xb, c, p); }
+
+template <typename Q, typename type4x4>
+static inline void coded_dequantize(device const typename Q::block * xb, short il, thread type4x4 & reg) {
+    float2 q[8];
+    Q::values(xb, il/2, il%2, q);
+
+    const float d = Q::scale(xb, il/2);
+
+    float4x4 reg_f;
+    reg_f[0] = float4(q[0].x, q[1].x, q[2].x, q[3].x)*d;
+    reg_f[1] = float4(q[4].x, q[5].x, q[6].x, q[7].x)*d;
+    reg_f[2] = float4(q[0].y, q[1].y, q[2].y, q[3].y)*d;
+    reg_f[3] = float4(q[4].y, q[5].y, q[6].y, q[7].y)*d;
+
+    reg = (type4x4) reg_f;
+}
+
+template <typename type4x4>
+void dequantize_c3_1(device const block_c3_1 * xb, short il, thread type4x4 & reg) {
+    coded_dequantize<fork_c3_1>(xb, il, reg);
+}
+
+template <typename type4x4>
+void dequantize_c5_1(device const block_c5_1 * xb, short il, thread type4x4 & reg) {
+    coded_dequantize<fork_c5_1>(xb, il, reg);
+}
+
+template <typename type4x4>
+void dequantize_c9_1(device const block_c9_1 * xb, short il, thread type4x4 & reg) {
+    coded_dequantize<fork_c9_1>(xb, il, reg);
+}
+
+template <typename type4x4>
+void dequantize_c27_1(device const block_c27_1 * xb, short il, thread type4x4 & reg) {
+    coded_dequantize<fork_c27_1>(xb, il, reg);
+}

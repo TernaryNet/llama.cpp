@@ -2909,11 +2909,22 @@ ggml_tensor * llama_model_base::create_tensor_one(llama_model_loader & ml, const
         hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
         tn, ne, flags);
 
+    // fork: a coded weight whose rows have no factors would give wrong numbers without a word, and only the weights below can have them
+    auto need_factors = [&]() {
+        if (t != nullptr && ggml_has_row_factors(t->type) && w_scales.scale.count(t) == 0) {
+            throw std::runtime_error(format("tensor '%s' of type %s requires a factor for each row, but its scale tensor is missing", tn.str().c_str(), ggml_type_name(t->type)));
+        }
+    };
+
     if (tn.suffix == nullptr || strcmp(tn.suffix, "weight") != 0 || (flags & llama_model_loader::TENSOR_NO_SCALE)) {
+        need_factors();
         return t;
     }
     const ggml_op op = llm_tensor_info_for(tn.tensor).op;
-    if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID) {
+    // fork: the token table may have a factor for each row too (build_table_factors)
+    const bool is_table = op == GGML_OP_GET_ROWS && tn.tensor == LLM_TENSOR_TOKEN_EMBD;
+    if (op != GGML_OP_MUL_MAT && op != GGML_OP_MUL_MAT_ID && !is_table) {
+        need_factors();
         return t;
     }
     if (t == nullptr && !(flags & llama_model_loader::TENSOR_SKIP)) {
@@ -2946,6 +2957,9 @@ ggml_tensor * llama_model_base::create_tensor_one(llama_model_loader & ml, const
             if (s->type != GGML_TYPE_F32) {
                 throw std::runtime_error(format("scale tensor %s must be F32", s->name));
             }
+            if (is_table && (strcmp(suffix, "scale") != 0 || !ggml_is_vector(s) || s->ne[0] != t->ne[1])) {
+                throw std::runtime_error(format("scale tensor %s must have one value per row of the token table", s->name));
+            }
             if (strcmp(suffix, "input_scale") == 0 && !ggml_is_scalar(s) &&
                     !(op == GGML_OP_MUL_MAT_ID && ggml_is_vector(s) && s->ne[0] == t->ne[2])) {
                 throw std::runtime_error(format("input scale tensor %s must be scalar or have one value per expert", s->name));
@@ -2953,6 +2967,7 @@ ggml_tensor * llama_model_base::create_tensor_one(llama_model_loader & ml, const
             (*map)[t] = s;
         }
     }
+    need_factors();
 
     return t;
 }

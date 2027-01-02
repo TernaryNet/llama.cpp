@@ -5,6 +5,7 @@
 
 #include "mmq-config.cuh"
 #include "quantize-unpack.cuh"
+#include "decode-coded.cuh"
 
 // Fused gate/up/GLU: the weight tile alternates chunks of this many up and gate rows, so rows r and r + 8 of an MMA tile (same thread) pair up.
 static constexpr int GGML_CUDA_MMQ_FUSION_ROWS = 8;
@@ -534,6 +535,51 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         }
         constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
         x_df[i*sram_stride + txi + (staggered ? (i/8)%4 : 0)] = d;
+    }
+}
+
+// fork: the coded types: Q8_0-layout int8 tiles as T3_2's, one scale per 32, each thread decoding one 32-weight chunk into signed
+// values and writing its chunk's scale entry. kbx0 and stride count units of 256 weights: a block, or half a C5_1 block
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_coded(
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    GGML_UNUSED(x_gate);
+
+    // the loader tables take this function's address for every type
+    if constexpr (ggml_cuda_is_coded(type)) {
+        constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+        constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+        constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+        constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+        constexpr int units       = ggml_cuda_type_traits<type>::qk / MMQ_ITER_K;  // of a block
+        int   * x_qs = (int   *)  x_tile;
+        float * x_df = (float *) (x_qs + 2*MMQ_TILE_NE_K);
+
+        constexpr int threads_per_row = MMQ_ITER_K / QK8_0;
+        constexpr int nrows = warp_size / threads_per_row;
+
+        const int txi = threadIdx.x % threads_per_row;
+        const int sb  = 2*(kbx0 % units) + txi / 4;  // sub-block (the stride is whole blocks)
+        const int c   = txi % 4;                     // chunk in the sub-block
+
+#pragma unroll
+        for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+            int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+
+            if (fallback) {
+                i = min(i, i_max);
+            }
+
+            int v[8];
+            const float d = coded_decode_chunk_values<type>(x + (int64_t) ((kbx0 + i*stride) / units)*ggml_cuda_type_traits<type>::bs, sb, c, v);
+
+            const int dst_offset = txi*QI8_0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                x_qs[i*sram_stride + dst_offset + j] = v[j];
+            }
+            constexpr bool staggered = ggml_cuda_mmq_get_sram_staggered(type, J, fallback, GGML_PREC_Q8);
+            x_df[i*sram_stride + txi + (staggered ? (i/8)%4 : 0)] = d;
+        }
     }
 }
 

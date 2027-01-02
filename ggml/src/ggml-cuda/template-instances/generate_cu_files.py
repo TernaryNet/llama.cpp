@@ -62,6 +62,7 @@ TYPES_MMQ_FORK = [
     "GGML_TYPE_P5_0", "GGML_TYPE_P5_1", "GGML_TYPE_P5_2", "GGML_TYPE_P5_4",
     "GGML_TYPE_T3_1", "GGML_TYPE_T3_2", "GGML_TYPE_T3_3", "GGML_TYPE_T3_4", "GGML_TYPE_T3_7",
     "GGML_TYPE_U9_1", "GGML_TYPE_U9_2", "GGML_TYPE_U27_1", "GGML_TYPE_U27_2", "GGML_TYPE_U81_1",
+    "GGML_TYPE_C3_1", "GGML_TYPE_C5_1", "GGML_TYPE_C9_1", "GGML_TYPE_C27_1",
 ]
 
 SOURCE_MMQ_FORK = """// fork: the {name} MMQ instance (as generate_cu_files.py writes the others)

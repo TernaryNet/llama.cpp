@@ -3,6 +3,7 @@
 #include "common-float.cuh"
 #include "common-math.cuh"
 #include "quantize-unpack.cuh"
+#include "decode-coded.cuh"
 
 #include <cstdint>
 #include <type_traits>
@@ -24,6 +25,7 @@
 #define VDR_T3_3_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
 #define VDR_T3_4_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
 #define VDR_U9_2_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
+#define VDR_CODED_Q8_1_MMVQ 1  // fork: one 32-weight chunk at a time
 
 #define VDR_Q2_0_Q8_1_MMVQ 1  // Process one 32-element chunk at a time for parallelism
 
@@ -713,6 +715,50 @@ static __device__ __forceinline__ float vec_dot_u9_2_q8_1(
         sumi = ggml_cuda_dp4a(v[i], get_int_b4(by->qs, i), sumi);
     }
     return d * __low2float(by->ds) * ((float) sumi);
+}
+
+// The coded types (fork): iqs selects the 32-weight chunk of the block (sub-block iqs / 4, chunk iqs % 4), against ncols q8_1 blocks
+// stride_col_y apart: one decode, and dp4a on the signed values, so the integer sums are exact. tmp[j*stride_tmp] += the product
+// with column j
+template <ggml_type type, int ncols>
+static __device__ __forceinline__ void vec_dot_coded_q8_1_cols(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const uint32_t stride_col_y, const int kbx, const int iqs,
+    float * __restrict__ tmp, const int stride_tmp) {
+
+    const void * bx = (const char *) vbq + (int64_t) kbx*ggml_cuda_type_traits<type>::bs;
+    int v[8];
+    int u[8];
+    const float d = coded_decode_chunk<type>(bx, iqs >> 2, iqs & 3, v, u);
+    // C5_1's values come in two parts: the two products cost less than the sum, if there is one column
+    constexpr bool two = type == GGML_TYPE_C5_1 && ncols == 1;
+    if constexpr (type == GGML_TYPE_C5_1 && !two) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            v[i] = coded_add4(v[i], u[i]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < ncols; ++j) {
+        const block_q8_1 * by = bq8_1 + j*stride_col_y + iqs;
+        int sumi = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int y = get_int_b4(by->qs, i);
+            sumi = ggml_cuda_dp4a(v[i], y, sumi);
+            if constexpr (two) {
+                sumi = ggml_cuda_dp4a(u[i], y, sumi);
+            }
+        }
+        tmp[j*stride_tmp] += d * __low2float(by->ds) * ((float) sumi);
+    }
+}
+
+template <ggml_type type>
+static __device__ __forceinline__ float vec_dot_coded_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+    float sum = 0.0f;
+    vec_dot_coded_q8_1_cols<type, 1>(vbq, bq8_1, 0, kbx, iqs, &sum, 1);
+    return sum;
 }
 
 static __device__ __forceinline__ float vec_dot_q2_0_q8_1(

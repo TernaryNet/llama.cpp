@@ -37,10 +37,13 @@ FORK_X2_I(unpackhi_epi64)
 FORK_X2_I(cmpeq_epi8)
 FORK_X2_I(andnot_si128)
 FORK_X2_I(sign_epi8)
+FORK_X2_I(sub_epi8)
 FORK_X2_I(mulhi_epu16)
 FORK_X2_I(packus_epi32)
 #undef FORK_X2_I
 FORK_X2 fork_i256 fork256_abs_epi8(fork_i256 a) { return { _mm_abs_epi8(a.lo), _mm_abs_epi8(a.hi) }; }
+FORK_X2 fork_i256 fork256_cvtepu8_epi16(__m128i a) { return { _mm_cvtepu8_epi16(a), _mm_cvtepu8_epi16(_mm_srli_si128(a, 8)) }; }
+FORK_X2 void      fork256_store_si256(fork_i256 * p, fork_i256 a) { _mm_store_si128(&p->lo, a.lo); _mm_store_si128(&p->hi, a.hi); }
 FORK_X2 fork_i256 fork256_slli_epi16(fork_i256 a, int n) { return { _mm_slli_epi16(a.lo, n), _mm_slli_epi16(a.hi, n) }; }
 FORK_X2 fork_i256 fork256_srli_epi16(fork_i256 a, int n) { return { _mm_srli_epi16(a.lo, n), _mm_srli_epi16(a.hi, n) }; }
 FORK_X2 fork_i256 fork256_slli_epi32(fork_i256 a, int n) { return { _mm_slli_epi32(a.lo, n), _mm_slli_epi32(a.hi, n) }; }
@@ -117,6 +120,9 @@ FORK_X2 void fork256_in_reg(fork_i256 & v) {
 #undef _mm256_srli_epi32
 #define __m256i                        fork_i256
 #define __m256                         fork_f256
+#define _mm256_cvtepu8_epi16           fork256_cvtepu8_epi16
+#define _mm256_store_si256             fork256_store_si256
+#define _mm256_sub_epi8                fork256_sub_epi8
 #define _mm256_and_si256               fork256_and_si128
 #define _mm256_or_si256                fork256_or_si128
 #define _mm256_xor_si256               fork256_xor_si128
