@@ -1330,6 +1330,10 @@ void ggml_compute_forward_acc(
         case GGML_TYPE_P5_2:
         case GGML_TYPE_P5_4:
         case GGML_TYPE_T3_7:
+        case GGML_TYPE_C3_1:
+        case GGML_TYPE_C5_1:
+        case GGML_TYPE_C9_1:
+        case GGML_TYPE_C27_1:
         case GGML_TYPE_P5_1:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
@@ -5249,6 +5253,10 @@ void ggml_compute_forward_out_prod(
         case GGML_TYPE_P5_2:
         case GGML_TYPE_P5_4:
         case GGML_TYPE_T3_7:
+        case GGML_TYPE_C3_1:
+        case GGML_TYPE_C5_1:
+        case GGML_TYPE_C9_1:
+        case GGML_TYPE_C27_1:
         case GGML_TYPE_P5_1:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
@@ -5596,6 +5604,10 @@ void ggml_compute_forward_set(
         case GGML_TYPE_P5_2:
         case GGML_TYPE_P5_4:
         case GGML_TYPE_T3_7:
+        case GGML_TYPE_C3_1:
+        case GGML_TYPE_C5_1:
+        case GGML_TYPE_C9_1:
+        case GGML_TYPE_C27_1:
         case GGML_TYPE_P5_1:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
@@ -5839,6 +5851,10 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_P5_2:
         case GGML_TYPE_P5_4:
         case GGML_TYPE_T3_7:
+        case GGML_TYPE_C3_1:
+        case GGML_TYPE_C5_1:
+        case GGML_TYPE_C9_1:
+        case GGML_TYPE_C27_1:
         case GGML_TYPE_P5_1:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
@@ -6592,6 +6608,10 @@ void ggml_compute_forward_clamp(
         case GGML_TYPE_P5_2:
         case GGML_TYPE_P5_4:
         case GGML_TYPE_T3_7:
+        case GGML_TYPE_C3_1:
+        case GGML_TYPE_C5_1:
+        case GGML_TYPE_C9_1:
+        case GGML_TYPE_C27_1:
         case GGML_TYPE_P5_1:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:

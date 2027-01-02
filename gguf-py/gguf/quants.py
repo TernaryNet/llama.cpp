@@ -1909,6 +1909,107 @@ class T3_7(__Quant, qtype=GGMLQuantizationType.T3_7):
         return np.repeat(d, 64, axis=-1) * (t.reshape((m, 640)) - 1).astype(np.float32)
 
 
+class _Coded:
+    # fork (ids 81 .. 84): the coded types C3_1, C5_1, C9_1, C27_1; bytes, digits and values are defined in ggml-coded.h.
+    # Reading only
+    _F5 = np.array([[0, -2, 1, -1, 2], [2, 0, -3, 1, -1], [-1, 4, 0, -4, 1], [1, -1, 3, 0, -2], [-2, 1, -1, 2, 0]])
+
+    @staticmethod
+    def _mod3(a: np.ndarray) -> np.ndarray:
+        return (a + 1) % 3 - 1
+
+    @staticmethod
+    def _trits(b: np.ndarray) -> np.ndarray:
+        x = b.astype(np.int64)
+        t = np.empty((*b.shape, 5), dtype=np.int64)
+        for n in range(5):
+            x = x * 3
+            t[..., n] = x >> 8
+            x &= 255
+        return t
+
+    @classmethod
+    def _part(cls, h: np.ndarray, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        # a part's 128 trits as [block, chunk, lane, vector], and its two trits of k
+        m = h.shape[0]
+        t = np.empty((m, 4, 4, 8), dtype=np.int64)
+        t[..., [4, 5, 6, 7, 3]] = cls._trits(q[:, :16]).reshape((m, 4, 4, 5))
+        pair = cls._trits(q[:, 16:]).reshape((m, 4, 2, 5))
+        t[:, :, 0:2, 0], t[:, :, 2:4, 0] = pair[..., 0], pair[..., 1]
+        t[:, :, 0:2, 1], t[:, :, 2:4, 1] = pair[..., 2], pair[..., 3]
+        t[:, :, 0:2, 2] = pair[..., 4]
+        side = cls._trits(h)
+        t[:, :, 2:4, 2] = side[..., :4].transpose((0, 2, 1))
+        return t, side[..., 4]
+
+    @classmethod
+    def _values3(cls, s: np.ndarray) -> np.ndarray:
+        # s: the digits of sub-blocks, [n, 128]; the lowest digits after the sum of the finger before
+        t = cls._mod3(s).reshape((-1, 32, 4))
+        before = np.concatenate([np.zeros_like(t[:, :1]), t[:, :-1]], axis=1)
+        r = cls._mod3(before.sum(axis=-1))
+        new = t.copy()
+        new[..., 1] = cls._mod3(t[..., 1] - before[..., 1])
+        new[..., 3] = cls._mod3(t[..., 3] + r)
+        return (3 * (s.reshape(t.shape) - t + new) + r[..., None]).reshape(s.shape)
+
+    @classmethod
+    def _base3(cls, blocks: np.ndarray, parts: list[list[tuple[int, int]]], levels: int, octave: int) -> np.ndarray:
+        # parts: for each sub-block where its parts' H and other bytes begin
+        out, ks = [], []
+        for sub in parts:
+            d = np.zeros((blocks.shape[0], 128), dtype=np.int64)
+            k = np.zeros(blocks.shape[0], dtype=np.int64)
+            for h, q in sub:
+                t, kt = cls._part(blocks[:, h:h + 2], blocks[:, q:q + 24])
+                d = 3 * d + t.reshape(d.shape)
+                k = 9 * k + 3 * kt[:, 0] + kt[:, 1]
+            out.append(cls._values3(d - levels // 2))
+            ks.append(k)
+        if levels == 3:  # one step for both sub-blocks
+            ks = [9 * ks[0] + ks[1]] * 2
+        scale = [np.exp2(-k.astype(np.float64) / octave).astype(np.float32)[:, None] for k in ks]
+        return np.concatenate([v.astype(np.float32) * d for v, d in zip(out, scale)], axis=-1)
+
+
+class C3_1(_Coded, __Quant, qtype=GGMLQuantizationType.C3_1):
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        return cls._base3(blocks, [[(0, 4)], [(2, 28)]], 3, 48)
+
+
+class C9_1(_Coded, __Quant, qtype=GGMLQuantizationType.C9_1):
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        return cls._base3(blocks, [[(0, 4), (2, 28)], [(52, 56), (54, 80)]], 9, 32)
+
+
+class C27_1(_Coded, __Quant, qtype=GGMLQuantizationType.C27_1):
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        return cls._base3(blocks, [[(6 * s + 2 * p, 12 + 72 * s + 24 * p) for p in range(3)] for s in range(2)], 27, 256)
+
+
+class C5_1(_Coded, __Quant, qtype=GGMLQuantizationType.C5_1):
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        m = blocks.shape[0]
+        words = blocks[:, 4:132].astype(np.int64).reshape((m, 16, 2, 4))
+        bits = np.unpackbits(blocks[:, 132:156], axis=1, bitorder="little").astype(np.int64).reshape((m, 16, 4, 3))
+        d = np.empty((m, 16, 4, 8), dtype=np.int64)
+        pair = ((words[:, :, 0] & 1) | (words[:, :, 1] & 1) << 1 | (bits * np.array([4, 8, 16])).sum(axis=-1)) << 3
+        for first, x, n in ((0, words[:, :, 0] & 254, 3), (5, words[:, :, 1] & 254, 3), (3, pair, 2)):
+            for i in range(n):
+                x = x * 5
+                d[..., first + i] = (x >> 8) - 2
+                x = x & 255
+        s = d.reshape((m * 4, 128))
+        s1, s2, s3 = (np.concatenate([np.zeros((s.shape[0], n), dtype=np.int64), s[:, :-n]], axis=1) for n in (1, 2, 3))
+        v = cls._F5[(s - s2 + 2) % 5, (s1 + s3 + 2) % 5].reshape((m, 4, 128))
+        scale = np.exp2(-blocks[:, :4].astype(np.float64) / 96).astype(np.float32)
+        return (v.astype(np.float32) * scale[..., None]).reshape((m, 512))
+
+
 class MXFP4(__Quant, qtype=GGMLQuantizationType.MXFP4):
     # e2m1 values (doubled)
     # ref: https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf

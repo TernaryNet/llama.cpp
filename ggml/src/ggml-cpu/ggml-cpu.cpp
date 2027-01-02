@@ -462,7 +462,8 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 op->type != GGML_TYPE_IQ2_XS  &&
                 op->type != GGML_TYPE_IQ2_S   &&
                 op->type != GGML_TYPE_IQ1_S   &&
-                op->type != GGML_TYPE_IQ1_M; // missing type_traits.from_float
+                op->type != GGML_TYPE_IQ1_M   &&
+                !(ggml_has_row_factors(op->type) && src0->type != op->type); // missing type_traits.from_float
         case GGML_OP_MUL_MAT:
             if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
                 return false;
