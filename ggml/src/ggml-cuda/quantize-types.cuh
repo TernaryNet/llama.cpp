@@ -252,6 +252,44 @@ struct ggml_cuda_type_traits<GGML_TYPE_U9_2> {
     static constexpr int bs = sizeof(block_u9_2);
 };
 
+// fork: the coded types, a chunk of 32 weights a thread (decode-coded.cuh)
+static constexpr __host__ __device__ bool ggml_cuda_is_coded(const ggml_type type) {
+    return type == GGML_TYPE_C3_1 || type == GGML_TYPE_C5_1 || type == GGML_TYPE_C9_1 || type == GGML_TYPE_C27_1;
+}
+
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_C3_1> {
+    static constexpr int qk = QK_C3_1;
+    static constexpr int qr = 1;
+    static constexpr int qi = QK_C3_1/32;
+    static constexpr int bs = sizeof(block_c3_1);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_C5_1> {
+    static constexpr int qk = QK_C5_1;
+    static constexpr int qr = 1;
+    static constexpr int qi = QK_C5_1/32;
+    static constexpr int bs = sizeof(block_c5_1);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_C9_1> {
+    static constexpr int qk = QK_C9_1;
+    static constexpr int qr = 1;
+    static constexpr int qi = QK_C9_1/32;
+    static constexpr int bs = sizeof(block_c9_1);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_C27_1> {
+    static constexpr int qk = QK_C27_1;
+    static constexpr int qr = 1;
+    static constexpr int qi = QK_C27_1/32;
+    static constexpr int bs = sizeof(block_c27_1);
+};
+
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_U27_1> {
     static constexpr int qk = QK_U27_1;

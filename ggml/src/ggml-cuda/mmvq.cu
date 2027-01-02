@@ -64,6 +64,10 @@ static constexpr __device__ vec_dot_q_cuda_t get_vec_dot_q_cuda(ggml_type type) 
         case GGML_TYPE_T3_3:    return vec_dot_t3_3_q8_1;
         case GGML_TYPE_T3_4:    return vec_dot_t3_4_q8_1;
         case GGML_TYPE_U9_2:    return vec_dot_u9_2_q8_1;
+        case GGML_TYPE_C3_1:    return vec_dot_coded_q8_1<GGML_TYPE_C3_1>;
+        case GGML_TYPE_C5_1:    return vec_dot_coded_q8_1<GGML_TYPE_C5_1>;
+        case GGML_TYPE_C9_1:    return vec_dot_coded_q8_1<GGML_TYPE_C9_1>;
+        case GGML_TYPE_C27_1:   return vec_dot_coded_q8_1<GGML_TYPE_C27_1>;
         case GGML_TYPE_T3_7:    return vec_dot_t3_7_q8_1;
         case GGML_TYPE_P5_0:    return vec_dot_p5_0_q8_1;
         case GGML_TYPE_P5_2:    return vec_dot_p5_2_q8_1;
@@ -109,6 +113,10 @@ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
         case GGML_TYPE_T3_3:    return VDR_T3_3_Q8_1_MMVQ;
         case GGML_TYPE_T3_4:    return VDR_T3_4_Q8_1_MMVQ;
         case GGML_TYPE_U9_2:    return VDR_U9_2_Q8_1_MMVQ;
+        case GGML_TYPE_C3_1:
+        case GGML_TYPE_C5_1:
+        case GGML_TYPE_C9_1:
+        case GGML_TYPE_C27_1:   return VDR_CODED_Q8_1_MMVQ;
         case GGML_TYPE_T3_7:    return VDR_T3_7_Q8_1_MMVQ;
         case GGML_TYPE_P5_0:    return VDR_P5_0_Q8_1_MMVQ;
         case GGML_TYPE_P5_2:    return VDR_P5_2_Q8_1_MMVQ;
@@ -426,6 +434,10 @@ int ggml_cuda_mmvq_mmid_max_tokens(ggml_type type, int cc, int64_t ne00) {
 bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
     if (!ggml_is_quantized(type)) {
         return false;
+    }
+    // fork: the coded types: a decode is the largest part of a chunk's work, and a tile shares it among more rows and columns
+    if (ggml_cuda_is_coded(type)) {
+        return ne11 < MMVQ_MAX_BATCH_SIZE;
     }
     // k-quants cost more to decode and mvq redoes that per column, so MMQ wins sooner.
     // Only list quant-types MMQ supports, others would fall back to cuBLAS.
@@ -778,6 +790,11 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
     if ((type == GGML_TYPE_U27_1 || type == GGML_TYPE_U27_2 || type == GGML_TYPE_U81_1) && ncols_dst == 1) {
         return 1;
     }
+    // fork: the two coded types of the fewest bytes: a second row keeps more weights under way while a chunk is decoded
+    // (C9_1 and C27_1 wait for the memory at one row)
+    if ((type == GGML_TYPE_C3_1 || type == GGML_TYPE_C5_1) && ncols_dst == 1 && !small_k && table_id == MMVQ_PARAMETERS_GENERIC) {
+        return 2;
+    }
     // fork: P5_1 reads ~10 bytes a 32-weight chunk; at small K (the Inkling experts) eight rows a block instead of four
     // keep more bytes in flight (L4, batch 1: K=1152 -9 %, K=2304 unchanged)
     if (type == GGML_TYPE_P5_1 && small_k && ncols_dst == 1 && table_id == MMVQ_PARAMETERS_GENERIC) {
@@ -914,6 +931,8 @@ static __global__ void mul_mat_vec_q(
     constexpr int warp_size = ggml_cuda_get_physical_warp_size();
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
+    // the types whose weights' scales the write-back applies: one a tensor or expert, for the coded types one a row
+    constexpr bool fused_scale = type == GGML_TYPE_NVFP4 || ggml_cuda_is_coded(type);
 
     // in a group, find this block's matrix m, its first block and its row stride
     uint32_t block0 = 0;
@@ -1023,7 +1042,7 @@ static __global__ void mul_mat_vec_q(
         gate_bias     = (const float *) fusion.gate_bias;
         active_glu    = fusion.glu_op;
         glu_limit     = fusion.glu_limit;
-        if constexpr (type == GGML_TYPE_NVFP4) {
+        if constexpr (fused_scale) {
             use_scale      = fusion.x_scale    != nullptr;
             use_gate_scale = fusion.gate_scale != nullptr && use_gate;
             x_scale        = (const float *) fusion.x_scale;
@@ -1065,14 +1084,24 @@ static __global__ void mul_mat_vec_q(
                     gate_biases[j] = gate_bias[j * stride_col_dst + threadIdx.x];
                 }
             }
-            if constexpr (type == GGML_TYPE_NVFP4) {
+            if constexpr (fused_scale) {
                 if (use_scale) {
-                    x_scales = x_scale[ids ? channel_x : 0];
+                    x_scales = x_scale[ggml_cuda_is_coded(type) ? row0 + threadIdx.x : ids ? channel_x : 0];
                 }
                 if (use_gate_scale) {
-                    gate_scales = gate_scale[ids ? channel_x : 0];
+                    gate_scales = gate_scale[ggml_cuda_is_coded(type) ? row0 + threadIdx.x : ids ? channel_x : 0];
                 }
             }
+        }
+    }
+
+    // fork: the scales of a coded weight's rows with several columns (fusion proper is for one): loaded by the threads that write the rows
+    constexpr bool row_scales = ggml_cuda_is_coded(type) && !has_fusion && !is_group && (ncols_dst > 1 || split);
+    [[maybe_unused]] float row_scale = 1.0f;
+    if constexpr (row_scales) {
+        if (fusion.x_scale != nullptr && threadIdx.y == 0 && threadIdx.x < rows_per_cuda_block &&
+                (rows_per_cuda_block == 1 || uint32_t(row0 + threadIdx.x) < nrows_dst)) {
+            row_scale = ((const float *) fusion.x_scale)[row0 + threadIdx.x];
         }
     }
 
@@ -1111,16 +1140,25 @@ static __global__ void mul_mat_vec_q(
         }
 #endif
 
-#pragma unroll
-        for (int j = 0; j < ncols_dst; ++j) {
+        // fork: a chunk of a coded type is decoded once for the columns
+        if constexpr (ggml_cuda_is_coded(type) && ncols_dst > 1) {
 #pragma unroll
             for (int i = 0; i < rows_per_cuda_block; ++i) {
-                tmp[j][i] += vec_dot_q_cuda(
-                    vx, &y[j*stride_col_y + kby], kbx_offset + row_offset[i] + kbx, kqs);
-                if constexpr (has_fusion && !small_k) {
-                    if (use_gate) {
-                        tmp_gate[j][i] += vec_dot_q_cuda(
-                            vgate, &y[j*stride_col_y + kby], kbx_offset + row_offset[i] + kbx, kqs);
+                vec_dot_coded_q8_1_cols<type, ncols_dst>(
+                    vx, &y[kby], stride_col_y, kbx_offset + row_offset[i] + kbx, kqs, &tmp[0][i], rows_per_cuda_block);
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    tmp[j][i] += vec_dot_q_cuda(
+                        vx, &y[j*stride_col_y + kby], kbx_offset + row_offset[i] + kbx, kqs);
+                    if constexpr (has_fusion && !small_k) {
+                        if (use_gate) {
+                            tmp_gate[j][i] += vec_dot_q_cuda(
+                                vgate, &y[j*stride_col_y + kby], kbx_offset + row_offset[i] + kbx, kqs);
+                        }
                     }
                 }
             }
@@ -1195,14 +1233,17 @@ static __global__ void mul_mat_vec_q(
 
                 if (threadIdx.x == uint32_t(i) && (rows_per_cuda_block == 1 || uint32_t(row0 + i) < nrows_dst)) {
                     float result = tmp[j][i];
+                    if constexpr (row_scales) {
+                        result *= row_scale;
+                    }
                     if constexpr (has_fusion) {
-                        if constexpr (type == GGML_TYPE_NVFP4) {
+                        if constexpr (fused_scale) {
                             result *= x_scales;
                         }
                         result += x_biases[j];
                         if (use_gate) {
                             float gate_value = tmp_gate[j][i];
-                            if constexpr (type == GGML_TYPE_NVFP4) {
+                            if constexpr (fused_scale) {
                                 gate_value *= gate_scales;
                             }
                             gate_value += gate_biases[j];
@@ -1244,7 +1285,7 @@ static __global__ void mul_mat_vec_q(
     if constexpr (!has_fusion) {
         GGML_UNUSED_VARS(use_gate, use_bias, use_gate_bias, use_scale, use_gate_scale, active_glu, glu_limit, gate_bias, x_bias, x_scale, gate_scale, tmp_gate);
     }
-    if constexpr (type != GGML_TYPE_NVFP4) {
+    if constexpr (!fused_scale) {
         GGML_UNUSED_VARS(use_scale, use_gate_scale, x_scale, gate_scale, x_scales, gate_scales);
     }
 }
@@ -1920,6 +1961,10 @@ static bool mmvq_row_is_short(const ggml_type type, const int blocks_per_row_x, 
         case GGML_TYPE_U9_1:
         case GGML_TYPE_U9_2:
         case GGML_TYPE_U27_1:
+        case GGML_TYPE_C3_1:
+        case GGML_TYPE_C5_1:
+        case GGML_TYPE_C9_1:
+        case GGML_TYPE_C27_1:
         case GGML_TYPE_U27_2:
         case GGML_TYPE_U81_1:
         case GGML_TYPE_P5_0:
@@ -2028,7 +2073,9 @@ static void mul_mat_vec_q_switch_ncols_dst(
     const mmvq_parameter_table_id table_id  = get_device_table_id(cc);
 
     const bool has_ids    = ids != nullptr;
-    const bool has_fusion = mmvq_has_fusion(fusion);
+    // fork: with several columns the kernels take the scales of a coded weight's rows, and nothing else, without the fusion's code
+    const bool row_scales = ggml_cuda_is_coded(type) && ncols_dst > 1 && fusion.x_scale != nullptr;
+    const bool has_fusion = mmvq_has_fusion(fusion) && !row_scales;
 
     // fork: the rows layout (mul_mat_vec_q_rows) writes F32 results and takes no fusion
     if constexpr (mmvq_rows_layout(type)) {
@@ -2304,6 +2351,30 @@ static void mul_mat_vec_q_switch_type(
             break;
         case GGML_TYPE_U9_2:
             mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_U9_2>
+                (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_C3_1:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_C3_1>
+                (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_C5_1:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_C5_1>
+                (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_C9_1:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_C9_1>
+                (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
+                 nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
+                 nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
+            break;
+        case GGML_TYPE_C27_1:
+            mul_mat_vec_q_switch_ncols_dst<GGML_TYPE_C27_1>
                 (vx, vy, ids, fusion, dst, type_dst, ncols_x, nrows_x, ncols_dst, nrows_dst, stride_row_x, stride_col_y, stride_col_dst,
                  nchannels_x, nchannels_y, nchannels_dst, stride_channel_x, stride_channel_y, stride_channel_dst,
                  nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
@@ -4011,10 +4082,13 @@ void ggml_cuda_mul_mat_vec_q(
     if (fusion) {
         const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
         GGML_ASSERT( !ids || dst->ne[2] <= get_mmvq_mmid_max_batch(src0->type, cc));
-        GGML_ASSERT(  ids || dst->ne[1] == 1);
-        // Scale fusion is only allowed for NVFP4 currently as the cost of checking this at run-time in the prologue is
+        // several columns: only the scales of a coded weight's rows
+        GGML_ASSERT(  ids || dst->ne[1] == 1 || (ggml_cuda_is_coded(src0->type) && fusion->x_scale &&
+            !fusion->gate && !fusion->x_bias && !fusion->gate_bias && !fusion->gate_scale && !fusion->shared_up));
+        // Scale fusion is only allowed for NVFP4 and the coded types as the cost of checking this at run-time in the prologue is
         // non-negligible for some models such as gpt-oss-20b
-        GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_NVFP4);
+        GGML_ASSERT((fusion->x_scale == nullptr && fusion->gate_scale == nullptr) || src0->type == GGML_TYPE_NVFP4 ||
+            (ggml_cuda_is_coded(src0->type) && !ids));
 
         if (fusion->shared_up) {
             GGML_ASSERT(ids && fusion->gate && fusion->shared_gate && fusion->shared_dst);
@@ -4055,13 +4129,13 @@ void ggml_cuda_mul_mat_vec_q(
         if (fusion->x_scale) {
             GGML_ASSERT(fusion->x_scale->type == GGML_TYPE_F32);
             GGML_ASSERT(ggml_is_contiguous(fusion->x_scale));
-            GGML_ASSERT(ggml_nelements(fusion->x_scale) == (ids ? src0->ne[2] : 1));
+            GGML_ASSERT(ggml_cuda_scale_fits_fusion(fusion->x_scale, src0, ids != nullptr));
             fusion_local.x_scale = fusion->x_scale->data;
         }
         if (fusion->gate_scale) {
             GGML_ASSERT(fusion->gate_scale->type == GGML_TYPE_F32);
             GGML_ASSERT(ggml_is_contiguous(fusion->gate_scale));
-            GGML_ASSERT(ggml_nelements(fusion->gate_scale) == (ids ? src0->ne[2] : 1));
+            GGML_ASSERT(ggml_cuda_scale_fits_fusion(fusion->gate_scale, src0, ids != nullptr));
             fusion_local.gate_scale = fusion->gate_scale->data;
         }
         fusion_local.glu_op = fusion->glu_op;
