@@ -92,6 +92,7 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-fitc, --fit-ctx N` | minimum ctx size that can be set by --fit option, default: 4096<br/>(env: LLAMA_ARG_FIT_CTX) |
 | `--check-tensors` | check model tensor data for invalid values (default: false) |
 | `--override-kv KEY=TYPE:VALUE,...` | advanced option to override model metadata by key. to specify multiple overrides, either use comma-separated values.<br/>types: int, float, bool, str. example: --override-kv tokenizer.ggml.add_bos_token=bool:false,tokenizer.ggml.add_eos_token=bool:false |
+| `--loopcd W` | LoopCD, experimental, only for models with a loop (glm-loop): strengthen each prediction by W times its difference to the prediction after the first pass of the loop. 0.3 is the value to try. slower, and it needs a second KV cache for the layers after the loop (default: 0.0, 0 = off)<br/>(env: LLAMA_ARG_LOOPCD) |
 | `--op-offload, --no-op-offload` | whether to offload host tensor operations to device (default: true) |
 | `--lora FNAME` | path to LoRA adapter (use comma-separated values to load multiple adapters) |
 | `--lora-scaled FNAME:SCALE,...` | path to LoRA adapter with user defined scaling (format: FNAME:SCALE,...)<br/>note: use comma-separated values |
@@ -383,6 +384,20 @@ Notes:
 - In router mode, a model that is unloaded has `stop-timeout` seconds to save its prompts.
 - With `--metrics`, see the `llamacpp:prompt_cache_disk_*` metrics in [`/metrics`](#get-metrics-prometheus-compatible-metrics-exporter).
 
+### LoopCD (experimental)
+
+Some models run a group of their layers, a loop, more than once for each token. LoopCD compares the prediction after all passes with the one that the model would make after the first pass, and strengthens what the later passes changed: `z' = z + w (z - z1)`. It is off by default, and costs nothing then.
+
+```bash
+llama-server -m model.gguf --loopcd 0.3
+```
+
+- The number is the weight `w` for all requests. A request can set its own with the field `"loopcd"`, for example `"loopcd": 0` for an answer without it. Such a request is not faster, the extra layers run all the same.
+- It works for models with a loop, at present the architecture `glm-loop`. Any other model is not loaded with it, and the server says why.
+- It is slower: the layers after the loop run twice for each token. They also keep a second KV cache, so less context fits. If the context does not fit, the server says which one would.
+- `GET /props` shows it as `"loopcd"`, and each answer's `generation_settings` hold the weight that it was written with.
+- A slot that was saved with LoopCD can only be restored with it, and the other way round.
+
 ### Multimodal support
 
 Multimodal support was added in [#12898](https://github.com/ggml-org/llama.cpp/pull/12898) and is currently an experimental feature.
@@ -585,6 +600,8 @@ Note for `multimodal_data` in JSON object prompts. This should be an array of st
 `top_p`: Limit the next token selection to a subset of tokens with a cumulative probability above a threshold P. Default: `0.95`
 
 `min_p`: The minimum probability for a token to be considered, relative to the probability of the most likely token. Default: `0.05`
+
+`loopcd`: The weight of [LoopCD](#loopcd-experimental) for this request, `0` = off. Only on a server that was started with `--loopcd`. Default: the weight given there
 
 `n_predict`: Set the maximum number of tokens to predict when generating text. **Note:** May exceed the set limit slightly if the last token is a partial multibyte character. When 0, no tokens will be generated but the prompt is evaluated into the cache. Default: `-1`, where `-1` is infinity.
 

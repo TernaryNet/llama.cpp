@@ -1637,6 +1637,13 @@ struct llama_model_glm_dsa : public llama_model_base {
     ggml_tensor * loop_gate[2]   = {};
     ggml_tensor * loop_gate_b[2] = {};
 
+    // LoopCD (see llama_model_loopcd): its weight, and the layers after the loop that run on the first cycle too, 0: off
+    float    loopcd_w      = 0.0f;
+    uint32_t loopcd_n_coda = 0;
+
+    void load_loopcd(llama_model_loader & ml);
+    bool get_loopcd(float & w, uint32_t & n_layers) const override { w = loopcd_w; n_layers = loopcd_n_coda; return loopcd_n_coda > 0; }
+
     llama_rope_params get_rope_params(const llama_cparams & cparams, int il) const override;
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;

@@ -2072,6 +2072,14 @@ bool llama_context::get_causal_attn() const {
     return cparams.causal_attn;
 }
 
+void llama_context::set_loopcd_w(llama_seq_id seq_id, float w) {
+    if (std::isfinite(w)) {
+        loopcd_w[seq_id] = w;
+    } else {
+        loopcd_w.erase(seq_id);
+    }
+}
+
 bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
     if (!sampler && sampling.samplers.count(seq_id) == 0) {
         return true;
@@ -3546,6 +3554,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(),
         /*.res         =*/ res,
+        /*.loopcd_w    =*/ &loopcd_w,
     };
 }
 
@@ -5343,6 +5352,10 @@ float * llama_get_embeddings_layer_inp(llama_context * ctx, uint32_t lid) {
 
 bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler * smpl) {
     return ctx->set_sampler(seq_id, smpl);
+}
+
+void llama_set_loopcd_w(llama_context * ctx, llama_seq_id seq_id, float w) {
+    ctx->set_loopcd_w(seq_id, w);
 }
 
 llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {

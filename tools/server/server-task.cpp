@@ -29,6 +29,13 @@ json task_params::format_logit_bias(const std::vector<llama_logit_bias> & logit_
 }
 
 json task_params::to_json(bool only_metrics) const {
+    const auto with_loopcd = [this](json res) {
+        if (std::isfinite(loopcd)) {
+            res["loopcd"] = loopcd;
+        }
+        return res;
+    };
+
     std::vector<std::string> samplers;
     samplers.reserve(sampling.samplers.size());
     for (const auto & sampler : sampling.samplers) {
@@ -41,7 +48,7 @@ json task_params::to_json(bool only_metrics) const {
     }
 
     if (only_metrics) {
-        return json {
+        return with_loopcd(json {
             {"seed",                      sampling.seed},
             {"temperature",               sampling.temp},
             {"dynatemp_range",            sampling.dynatemp_range},
@@ -84,7 +91,7 @@ json task_params::to_json(bool only_metrics) const {
             {"post_sampling_probs",       post_sampling_probs},
             {"backend_sampling",          sampling.backend_sampling},
             {"lora",                      lora},
-        };
+        });
     }
 
     auto grammar_triggers = json::array();
@@ -93,7 +100,7 @@ json task_params::to_json(bool only_metrics) const {
         grammar_triggers.push_back(ct.to_json());
     }
 
-    return json {
+    return with_loopcd(json {
         {"seed",                      sampling.seed},
         {"temperature",               sampling.temp},
         {"dynatemp_range",            sampling.dynatemp_range},
@@ -143,7 +150,7 @@ json task_params::to_json(bool only_metrics) const {
         {"post_sampling_probs",       post_sampling_probs},
         {"backend_sampling",          sampling.backend_sampling},
         {"lora",                      lora},
-    };
+    });
 }
 
 //

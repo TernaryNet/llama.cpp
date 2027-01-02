@@ -1180,6 +1180,9 @@ struct llama_model {
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
 
+    // LoopCD, see llama_model_loopcd()
+    virtual bool get_loopcd(float & /*w*/, uint32_t & /*n_layers*/) const { return false; }
+
     ggml_cgraph * build_graph(const llm_graph_params & params) const;
 
     virtual void load_stats  (llama_model_loader & ml) = 0;

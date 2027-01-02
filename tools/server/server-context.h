@@ -59,6 +59,11 @@ struct server_context_meta {
     uint64_t model_n_params;
     uint64_t model_size;
     std::string model_ftype;
+
+    // LoopCD, see llama_model_loopcd()
+    bool     loopcd_on       = false;
+    float    loopcd_w        = 0.0f;
+    uint32_t loopcd_n_layers = 0;
 };
 
 using server_state_callback_t = std::function<void(server_state, json /* payload */)>;

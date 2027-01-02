@@ -999,6 +999,12 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
         }
     }
 
+    if (params.loopcd > 0.0f) {
+        // keys without an architecture: each looped model reads them, any other one refuses to load
+        string_parse_kv_override("loopcd.mode=str:logits", params.kv_overrides);
+        string_parse_kv_override(string_format("loopcd.w=float:%.9g", params.loopcd).c_str(), params.kv_overrides);
+    }
+
     if (!params.kv_overrides.empty()) {
         params.kv_overrides.emplace_back();
         params.kv_overrides.back().key[0] = 0;
@@ -3079,6 +3085,18 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             }
         }
     ));
+    add_opt(common_arg(
+        {"--loopcd"}, "W",
+        string_format("LoopCD, experimental, only for models with a loop (glm-loop): strengthen each prediction by W times its difference to the prediction "
+            "after the first pass of the loop. 0.3 is the value to try. slower, and it needs a second KV cache for the layers after the loop (default: %.1f, 0 = off)", (double) params.loopcd),
+        [](common_params & params, const std::string & value) {
+            const float w = std::stof(value);
+            if (!std::isfinite(w) || w < 0.0f) {
+                throw std::invalid_argument("loopcd: a weight of 0 (off) or more");
+            }
+            params.loopcd = w;
+        }
+    ).set_env("LLAMA_ARG_LOOPCD"));
     add_opt(common_arg(
         {"--op-offload"},
         {"--no-op-offload"},

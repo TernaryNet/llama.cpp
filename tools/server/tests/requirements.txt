@@ -5,6 +5,8 @@ numpy~=2.2.6; python_version < "3.14"
 numpy~=2.5.4; python_version >= "3.14"
 openai~=2.14.0
 prometheus-client~=0.20.0
+# gguf-py, for the tests that write their own model
+pyyaml~=6.0
 requests~=2.32.3
 websockets~=15.0
 wget~=3.2
