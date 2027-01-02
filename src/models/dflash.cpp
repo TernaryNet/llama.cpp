@@ -352,6 +352,18 @@ ggml_tensor * llama_model_dflash::get_lm_head(const llm_graph_context & g, const
     return model_other->output;
 }
 
+// the logits of cur [n_embd, n_outputs] from that head. The target's head may be two tensors of different precision (qwen4exp): the
+// products with both, and their rows in the order of the vocabulary
+static ggml_tensor * build_shared_head(const llm_graph_context & g, const llama_model & model, ggml_tensor * cur) {
+    const llama_model * model_other = model.output || !g.cparams.ctx_other ? nullptr : llama_get_model(g.cparams.ctx_other);
+    if (model_other && model_other->output_hi) {
+        ggml_tensor * hi = g.build_lora_mm(model_other->output_hi, cur);
+        ggml_tensor * lo = g.build_lora_mm(model_other->output_lo, cur);
+        return ggml_concat_gather0(g.ctx0, hi, lo, model_other->output_inv_perm);
+    }
+    return g.build_lora_mm(llama_model_dflash::get_lm_head(g, model), cur);
+}
+
 // DFlash decoder, dual-mode by batch type:
 //   * embd batch  -> fused target features: project + inject K/V into the cache.
 //   * token batch -> noise-block diffusion: attend over [committed, MASK...] to generate draft tokens
@@ -666,8 +678,7 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 }
 
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
-    auto * output = get_lm_head(*this, model);
-    cur = build_lora_mm(output, cur);
+    cur = build_shared_head(*this, model, cur);
 
     // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
     if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
