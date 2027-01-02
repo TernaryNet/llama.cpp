@@ -1,4 +1,3 @@
-import os
 import sys
 import tempfile
 import numpy as np
@@ -220,14 +219,14 @@ def test_loopcd_prompt_cache_on_disk(looped_model):
         assert words[None] != words[0.3]
 
 
-def test_loopcd_is_refused_by_other_models():
+def test_loopcd_is_refused_by_other_models(tmp_path):
     global server
     server = ServerPreset.tinyllama2()
     server.loopcd = 0.3
-    fd, server.log_path = tempfile.mkstemp(suffix=".log")
-    os.close(fd)
+    server.log_path = str(tmp_path / "server.log")
     with pytest.raises(RuntimeError):
         server.start()
+    # the log is closed by stop() only, and Windows lets nobody remove an open file
+    server.stop()
     with open(server.log_path, encoding="utf-8", errors="replace") as f:
         assert "LoopCD needs a model with a loop" in f.read()
-    os.remove(server.log_path)
