@@ -11,8 +11,8 @@
 #            agent:MODEL:EFFORT[,EFFORT]   agent_tasks.py: a few everyday jobs with tools, written down step by step, with the model on the card
 #            drafts:MODEL:MIB[,MIB...]   text_drafts.py: guesses from the text itself, with and without, on four texts
 #            page:MODEL:PC   the calculator's own commands for PC, word for word (page_commands.json)
-#            whole:MODEL:SIZES:LAYERS[:alone]   whole_model.py, for a model without experts: its files of these sizes (M,S), all on the card
-#                         and with so many layers there (40,26)
+#            whole:MODEL:SIZES:LAYERS[:WORDS]   whole_model.py, for a model without experts: its files of these sizes (M,S), all on the card
+#                         and with so many layers there (40,26; d30: beside the draft model); words: alone,only
 #            test         the tests of the experts and of the card's products that come with the build
 #
 # MODEL is a name from `about` below, or REPOSITORY/FIRST-FILE for one that is not there. Models are fetched one after the other,
@@ -127,12 +127,12 @@ measure() {  # measure PART
       local own; own=$(ls "$d"/mtp-*.gguf 2> /dev/null | head -n 1); [ -z "$own" ] || more+=(--drafter "$own")
       python3 "$HERE/text_drafts.py" out "$name" --server "$bin/llama-server" --model "$d/$first" --ram "${p##*:}" --tag "$tag" "${more[@]}" > "$L/drafts_$name.txt" 2>&1 || bad "$p"
       while IFS= read -r l; do say "$l"; done < <(grep -v '^Traceback' "$L/drafts_$name.txt" | cut -c1-420 | tail -n 12) ;;
-    whole:*)  # whole:MODEL:SIZES:LAYERS[:alone], for models without experts
-      local sizes parts alone f; IFS=: read -r _ _ sizes parts alone <<< "$p"
+    whole:*)  # whole:MODEL:SIZES:LAYERS[:WORDS], for models without experts
+      local sizes parts words f; IFS=: read -r _ _ sizes parts words <<< "$p"
       for size in ${sizes//,/ }; do
-        f=$(ls "$d"/T-*"_$size.gguf"); more=(--drafter "$(ls "$d"/dflash-*.gguf)" --vision "$(ls "$d"/mmproj-*.gguf)"); [ -z "$alone" ] || more+=(--alone)
+        f=$(ls "$d"/T-*"_$size.gguf"); more=(--drafter "$(ls "$d"/dflash-*.gguf)" --vision "$(ls "$d"/mmproj-*.gguf)"); [[ $words != *alone* ]] || more+=(--alone); [[ $words != *only* ]] || more+=(--only)
         python3 "$HERE/whole_model.py" out "${m%-l}-${size,,}" --server "$bin/llama-server" --model "$f" --parts "$parts" --tag "$tag" --draft-flags "--spec-type draft-dflash2 --spec-draft-n-max 3" --sampling '{"temperature": 1.0, "top_p": 0.95, "top_k": 64}' "${more[@]}" > "$L/whole_$size.txt" 2>&1 || bad "$p $size"
-        while IFS= read -r l; do say "$l"; done < <(grep -v '^Traceback' "$L/whole_$size.txt" | cut -c1-400 | tail -n 8)
+        while IFS= read -r l; do say "$l"; done < <(grep -v '^Traceback' "$L/whole_$size.txt" | cut -c1-400 | tail -n 12)
       done ;;
     page:*)
       python3 "$HERE/page_commands.py" "$W" "$HERE/page_commands.json" "${p##*:}" --only "$m " --tree "$tree" --out out/page > "$L/page_$name.txt" 2>&1 || bad "$p"

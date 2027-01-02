@@ -5,7 +5,9 @@ Every token needs all weights of such a model, so the question is what fits on t
   text      everything on the card, 32,768 tokens of context       draft     the same with the draft model (--drafter FILE)
   text 64k  the same with 65,536 tokens                            pictures  draft, and the vision encoder (--vision FILE)
   part N    N layers on the card, the others in RAM (--parts 40,26); the first one a second time as "packed", with --no-host
-  alone     no card (--alone)
+  draft part N   the same beside the draft model, which is whole on the card (--parts d30), also both ways
+  alone     no card (--alone), and a second time with the draft model
+--only leaves out the first four.
 Each one answers three questions, reads a text of about 4,000 and one of about 16,000 tokens and answers after the longer one. With a
 draft model the questions come a second time with the model's own sampling (--sampling), because guesses are right less often there.
 Results go to OUT/whole_model.jsonl, one line for each setup: speeds, guesses kept, and the card's memory before and at its peak.
@@ -91,7 +93,7 @@ def one(o, setup, flags, write, ctx=None):
             if "--mmproj" in flags:
                 row["picture"] = look()
             for size, chars, skip in (("4k", 16000, 0), ("16k", 64000, 20000)):
-                if chars / 3 < o.ctx and setup != "alone" or size == "4k":
+                if chars / 3 < o.ctx and setup[:5] != "alone" or size == "4k":
                     t = ask(page_commands.prose(o.repo, chars, skip), 128, {})
                     row["prompt_" + size] = {"n": t["prompt_n"], "tps": round(t["prompt_per_second"], 1), "answer_tps": round(t["predicted_per_second"], 2)}
         except (OSError, ValueError, KeyError) as e:
@@ -130,6 +132,7 @@ def main():
     p.add_argument("--ctx", type=int, default=32768)
     p.add_argument("--threads", type=int, default=len(experts_drive.run_corners.cores_to_use()))
     p.add_argument("--alone", action="store_true")
+    p.add_argument("--only", action="store_true")
     o = p.parse_args()
     o.repo = o.repo or os.path.dirname(os.path.dirname(HERE))
     os.makedirs(os.path.join(o.out, "logs"), exist_ok=True)
@@ -140,10 +143,16 @@ def main():
         setups.append(("draft", whole + draft))
     if draft and o.vision:
         setups.append(("pictures", whole + draft + ["--mmproj", o.vision]))
-    parts = [n for n in o.parts.split(",") if n]
+    if o.only:
+        setups = []
+    parts = [n for n in o.parts.split(",") if n and n[0] != "d"]
     setups += [(f"part {n}", ["-ngl", n, "-fa", "on"]) for n in parts] + [(f"part {n} packed", ["-ngl", n, "-fa", "on", "--no-host"]) for n in parts[:1]]
+    for n in [n[1:] for n in o.parts.split(",") if n[:1] == "d" and draft]:
+        setups += [(f"draft part {n}", ["-ngl", n, "-fa", "on", *draft]), (f"draft part {n} packed", ["-ngl", n, "-fa", "on", "--no-host", *draft])]
     if o.alone:
         setups.append(("alone", ["-ngl", "0", "-dev", "none"]))
+        if draft:  # (the draft model goes where the model goes)
+            setups.append(("alone draft", ["-ngl", "0", "-dev", "none", "-md", o.drafter, "-ngld", "0", *shlex.split(o.draft_flags)]))
 
     def write(row):
         with open(os.path.join(o.out, "whole_model.jsonl"), "a", encoding="utf-8") as f:
