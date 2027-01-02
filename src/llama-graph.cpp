@@ -2161,8 +2161,9 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
         ggml_tensor * cur_hi = build_hadamard_input(tier->hi, cur);
         ggml_build_forward_expand(gf, cur_mm);
         ggml_build_forward_expand(gf, cur_hi);
-        ggml_tensor * ids_lo = tier_ids(tier->map_lo);
-        ggml_tensor * ids_hi = tier_ids(tier->map_hi);
+        const bool cpu = loras->empty() && on_cpu({ w });
+        ggml_tensor * ids_lo = tier_ids(cpu && tier->map_lo_cpu ? tier->map_lo_cpu : tier->map_lo);
+        ggml_tensor * ids_hi = tier_ids(cpu && tier->map_hi_cpu ? tier->map_hi_cpu : tier->map_hi);
         // each stack has its own weight scale (<stack>.scale), in its own row order: the mapped ids select it
         ggml_tensor * res_lo = ggml_mul_mat_id_ext(ctx0, w,        cur_mm, ids_lo, w_s, nullptr);
         ggml_tensor * res_hi = ggml_mul_mat_id_ext(ctx0, tier->hi, cur_hi, ids_hi, get_weight_scale(tier->hi), nullptr);
@@ -2565,6 +2566,31 @@ ggml_tensor * llm_graph_context::build_ffn(
     return cur;
 }
 
+// fork: whether the CPU computes the products with these weights (those that are not null): only it can read them, or they are in host memory
+// and the step is too small for a device to take them over
+bool llm_graph_context::on_cpu(std::initializer_list<const ggml_tensor *> weights) const {
+    // such a product, to ask the devices
+    ggml_tensor op = {};
+    op.op    = GGML_OP_MUL_MAT_ID;
+    op.ne[0] = op.ne[1] = op.ne[3] = 1;
+    op.ne[2] = ubatch.n_tokens;
+    bool few = true;
+    for (int i = 0; cparams.op_offload && few && i < ggml_backend_sched_get_n_backends(sched); i++) {
+        few = !ggml_backend_offload_op(ggml_backend_sched_get_backend(sched, i), &op);
+    }
+    auto is = [&](const ggml_tensor * w) { return llama_only_on_cpu(w) || (few && w->buffer != nullptr && ggml_backend_buffer_is_host(w->buffer)); };
+    for (const ggml_tensor * w : weights) {
+        if (w == nullptr) {
+            continue;
+        }
+        const llama_tier_stack * tier = tiers ? tiers->find(w) : nullptr;
+        if (!is(w) || (tier != nullptr && !is(tier->hi))) {
+            return false;
+        }
+    }
+    return backend_cpu != nullptr;
+}
+
 ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * cur,
          ggml_tensor * gate_inp,
@@ -2798,6 +2824,8 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // the experts of host-resident layers may be read from the MoE cache (see llama_moe_cache::build_lookup)
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn, up_exps_b || gate_exps_b || gate_up_exps_b }, selected_experts);
+
+    const int i_experts = ggml_graph_n_nodes(gf);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -3033,6 +3061,18 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     cb(moe_out, "ffn_moe_out", il);
+
+    // fork: the CPU computes the experts of a layer in one step if nothing between their products and the weighted sum is elsewhere
+    if (cache.slots == nullptr && loras->empty() && on_cpu({ up_exps, gate_exps, down_exps, gate_up_exps })) {
+        ggml_build_forward_expand(gf, moe_out);
+        for (int i = i_experts; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_tensor * node = ggml_graph_node(gf, i);
+            const bool is_view = node->op == GGML_OP_NONE || node->op == GGML_OP_RESHAPE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE;
+            if (!is_view && ggml_backend_supports_op(backend_cpu, node)) {
+                ggml_backend_sched_set_tensor_backend(sched, node, backend_cpu);
+            }
+        }
+    }
 
     return moe_out;
 }
