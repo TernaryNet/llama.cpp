@@ -59,12 +59,6 @@ common_chat_params ministral_3_dialect::init(
     auto extract_reasoning    = inputs.reasoning_format != COMMON_REASONING_FORMAT_NONE;
     auto include_grammar      = true;
 
-    // fork: lets the server find user turns and tool results in the prompt and place context checkpoints there
-    data.message_delimiters = {
-        { COMMON_CHAT_ROLE_USER, "[INST]" },
-        { COMMON_CHAT_ROLE_TOOL, "[TOOL_RESULTS]" },
-    };
-
     data.supports_thinking  = true;
     data.thinking_start_tag = "[THINK]";
     data.thinking_end_tags  = {"[/THINK]", "[TOOL_CALLS]"};
@@ -76,6 +70,11 @@ common_chat_params ministral_3_dialect::init(
         "[/THINK]",
         "[TOOL_CALLS]",
         "[ARGS]",
+    };
+
+    data.message_delimiters = {
+        { COMMON_CHAT_ROLE_USER, "[INST]" },
+        { COMMON_CHAT_ROLE_TOOL, "[TOOL_RESULTS]" },
     };
 
     if (inputs.has_continuation()) {
