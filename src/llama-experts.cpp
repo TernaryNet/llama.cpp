@@ -46,8 +46,9 @@ size_t llama_experts_memory_size(int64_t ram_mib, size_t experts, size_t others,
     if (available == 0) {
         return 0;
     }
-    // for the context, the compute buffers, and other programs
-    const size_t reserve = std::max<size_t>((size_t) 2 << 30, available/16);
+    // for the context, the compute buffers, and programs that start later: without it the system ends one of them, often this one
+    constexpr size_t GiB = (size_t) 1 << 30;
+    const size_t reserve = std::max(4*GiB, std::min(available/8, 16*GiB));
     if (others >= available || available - others <= reserve) {
         // not even the rest of the model fits. A size too small for a layer: the caller hears it from the start of the memory
         return 1;
