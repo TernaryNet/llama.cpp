@@ -11,6 +11,8 @@
 #            agent:MODEL:EFFORT[,EFFORT]   agent_tasks.py: a few everyday jobs with tools, written down step by step, with the model on the card
 #            drafts:MODEL:MIB[,MIB...]   text_drafts.py: guesses from the text itself, with and without, on four texts
 #            page:MODEL:PC   the calculator's own commands for PC, word for word (page_commands.json)
+#            whole:MODEL:SIZES:LAYERS[:alone]   whole_model.py, for a model without experts: its files of these sizes (M,S), all on the card
+#                         and with so many layers there (40,26)
 #            test         the tests of the experts and of the card's products that come with the build
 #
 # MODEL is a name from `about` below, or REPOSITORY/FIRST-FILE for one that is not there. Models are fetched one after the other,
@@ -18,7 +20,7 @@
 # Wants Linux and CUDA's compiler, for example the image nvidia/cuda:13.2.1-devel-ubuntu24.04. It goes on after a failure, and the
 # same line again goes on where it stopped. WORK/results.tar.gz is written anew after each part; the last line says PC_DONE.
 set -uo pipefail
-[ $# -ge 3 ] || { sed -n '2,17p' "$0" >&2; exit 2; }
+[ $# -ge 3 ] || { sed -n '2,19p' "$0" >&2; exit 2; }
 HERE=$(cd "$(dirname "$0")" && pwd); W=$1; COMMIT=$2; shift 2
 [[ $COMMIT =~ ^[0-9a-f]{40}$ ]] || { echo "COMMIT has 40 digits" >&2; exit 2; }
 mkdir -p "$W/out/logs" "$W/models" "$W/src" && cd "$W" || exit 2
@@ -37,12 +39,14 @@ about() {
     qwen38)   echo "T-Qwen3.8-Flash-Next-GGUF T-Qwen3.8-Flash-Next.gguf,T-Qwen3.8-Flash-Next-ngram-IQ4_NL.gguf_file,mtp-T-Qwen3.8-Flash-Next-Q8_0.gguf T-Qwen3.8-Flash-Next.gguf T-Qwen3.8-Flash-Next-ngram-IQ4_NL.gguf_file 71 - -" ;;
     flash)    echo "T-NemoChonk-Flash-422B-A24B-Preview-GGUF T-NemoChonk-Flash-422B-A24B-Preview-0* T-NemoChonk-Flash-422B-A24B-Preview-00001-of-00003.gguf - 106 - -" ;;
     deepseek) echo "T-DeepSeek-V4.1-Flash-1214-GGUF T-DeepSeek-V4.1-Flash-1214-0* T-DeepSeek-V4.1-Flash-1214-00001-of-00005.gguf - 242 - table" ;;
+    glimmer)  echo "T-Muse-Glimmer-1.5-30B-GGUF T-Muse-Glimmer-1.5-30B-TNQ2_0_M.gguf,T-Muse-Glimmer-1.5-30B-TNQ2_0_S.gguf,dflash-T-Muse-Glimmer-1.5-30B.gguf,mmproj-T-Muse-Glimmer-1.5-30B.gguf T-Muse-Glimmer-1.5-30B-TNQ2_0_M.gguf - 23 - -" ;;
+    glimmer-l) echo "T-Muse-Glimmer-1.5-30B-GGUF T-Muse-Glimmer-1.5-30B-TNQ2_0_L.gguf,dflash-T-Muse-Glimmer-1.5-30B.gguf,mmproj-T-Muse-Glimmer-1.5-30B.gguf T-Muse-Glimmer-1.5-30B-TNQ2_0_L.gguf - 17 - -" ;;
     glm)      echo "T-GLM-5.4-GGUF T-GLM-5.4-TNQ2_0_S-0* T-GLM-5.4-TNQ2_0_S-00001-of-00005.gguf - 182 - -" ;;
     */*.gguf) local f=${1#*/}; echo "${1%%/*} ${f/00001-of-/*} $f - ${GB:-100} - -" ;;
     *)        return 1 ;;
   esac
 }
-model_of() { case $1 in test) ;; drive:* | alone:* | same:* | users:* | agent:* | page:* | drafts:*) local x=${1#*:}; echo "${x%%:*}" ;; *) echo "$1" ;; esac; }
+model_of() { case $1 in test) ;; drive:* | alone:* | same:* | users:* | agent:* | page:* | drafts:* | whole:*) local x=${1#*:}; echo "${x%%:*}" ;; *) echo "$1" ;; esac; }
 for p; do m=$(model_of "$p"); [ -z "$m" ] || about "$m" > /dev/null || { echo "unknown model in $p" >&2; exit 2; }; done
 
 command -v nvcc > /dev/null || [ -x /usr/local/cuda/bin/nvcc ] || { echo "no CUDA compiler: choose a -devel image" >&2; exit 3; }
@@ -123,6 +127,13 @@ measure() {  # measure PART
       local own; own=$(ls "$d"/mtp-*.gguf 2> /dev/null | head -n 1); [ -z "$own" ] || more+=(--drafter "$own")
       python3 "$HERE/text_drafts.py" out "$name" --server "$bin/llama-server" --model "$d/$first" --ram "${p##*:}" --tag "$tag" "${more[@]}" > "$L/drafts_$name.txt" 2>&1 || bad "$p"
       while IFS= read -r l; do say "$l"; done < <(grep -v '^Traceback' "$L/drafts_$name.txt" | cut -c1-420 | tail -n 12) ;;
+    whole:*)  # whole:MODEL:SIZES:LAYERS[:alone], for models without experts
+      local sizes parts alone f; IFS=: read -r _ _ sizes parts alone <<< "$p"
+      for size in ${sizes//,/ }; do
+        f=$(ls "$d"/T-*"_$size.gguf"); more=(--drafter "$(ls "$d"/dflash-*.gguf)" --vision "$(ls "$d"/mmproj-*.gguf)"); [ -z "$alone" ] || more+=(--alone)
+        python3 "$HERE/whole_model.py" out "${m%-l}-${size,,}" --server "$bin/llama-server" --model "$f" --parts "$parts" --tag "$tag" --draft-flags "--spec-type draft-dflash2 --spec-draft-n-max 3" --sampling '{"temperature": 1.0, "top_p": 0.95, "top_k": 64}' "${more[@]}" > "$L/whole_$size.txt" 2>&1 || bad "$p $size"
+        while IFS= read -r l; do say "$l"; done < <(grep -v '^Traceback' "$L/whole_$size.txt" | cut -c1-400 | tail -n 8)
+      done ;;
     page:*)
       python3 "$HERE/page_commands.py" "$W" "$HERE/page_commands.json" "${p##*:}" --only "$m " --tree "$tree" --out out/page > "$L/page_$name.txt" 2>&1 || bad "$p"
       while IFS= read -r l; do say "page, $l"; done < <(grep -v '^Traceback' "$L/page_$name.txt" | cut -c1-330 | tail -n 9) ;;
