@@ -1,0 +1,52 @@
+name: Coded types on a hosted Mac
+
+# runs on this branch only; not for a merge
+on:
+  push:
+    branches:
+      - coded-mac-check
+
+permissions:
+  contents: read
+
+jobs:
+  decode:
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Clone
+        uses: actions/checkout@v6
+
+      - name: Build
+        run: |
+          sysctl -n machdep.cpu.brand_string
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_METAL_EMBED_LIBRARY=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_UI=OFF -DLLAMA_BUILD_SERVER=OFF
+          time cmake --build build --config Release -j $(sysctl -n hw.logicalcpu) --target test-backend-ops
+
+      # the hosted Mac's GPU has no simdgroup reduction, so the products are not supported there. Reading rows and copying to F32 are, and
+      # both go through the decoders of the types. First types that are known to be right on Apple GPUs, as a control
+      - name: Test
+        run: |
+          set -o pipefail
+          count() {
+            rc=0; ./build/bin/test-backend-ops test -b MTL0 -o "$2" -p "$3" > out.txt 2>&1 || rc=$?
+            perl -pe 's/\e\[[0-9;]*m//g' out.txt > "$1.txt"
+            ok=$(grep -c '): OK' "$1.txt" || true); no=$(grep -c 'not supported' "$1.txt" || true); bad=$(grep -c 'FAIL' "$1.txt" || true)
+            echo "RESULT $1: OK $ok, not supported $no, FAIL lines $bad, exit $rc"
+          }
+          ./build/bin/test-backend-ops support -b MTL0 2>&1 | head -n 40 | grep -i -E 'gpu|device|family|simdgroup' || true
+          known='(t3_2|u9_2|u27_1|p5_1|q4_0|q8_0)'; coded='c(3|5|9|27)_1'
+          count known-get-rows GET_ROWS "type=$known"
+          count known-cpy      CPY      "type_src=$known.*type_dst=f32"
+          count coded-get-rows GET_ROWS "type=$coded"
+          count coded-cpy      CPY      "$coded"
+          count coded-mul-mat  MUL_MAT  "type_a=$coded"
+          grep -h -E 'c(3|5|9|27)_1' coded-get-rows.txt coded-cpy.txt
+          grep -h -i -E 'GPU name|GPU family|simdgroup|Metal' known-get-rows.txt | head -n 12 || true
+          # at least so many cases have to be right: one of each control, and every case of the coded types
+          for x in known-get-rows:1 known-cpy:1 coded-get-rows:16 coded-cpy:4; do
+            f=${x%:*}.txt
+            if grep -q FAIL $f || [ "$(grep -c '): OK' $f || true)" -lt ${x#*:} ]; then echo "NOT RIGHT: $x"; tail -n 30 $f; bad_any=1; fi
+          done
+          [ -z "${bad_any:-}" ]
