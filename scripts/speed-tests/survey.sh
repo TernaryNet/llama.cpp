@@ -9,6 +9,7 @@
 #            same:MODEL:MIB,mapped      are the answers the same as from the mapped file? Two questions and a long text
 #            users:MODEL  several chats at once on the card
 #            agent:MODEL:EFFORT[,EFFORT]   agent_tasks.py: a few everyday jobs with tools, written down step by step, with the model on the card
+#            page:MODEL:PC   the calculator's own commands for PC, word for word (page_commands.json)
 #            test         the tests of the experts and of the card's products that come with the build
 #
 # MODEL is a name from `about` below, or REPOSITORY/FIRST-FILE for one that is not there. Models are fetched one after the other,
@@ -40,7 +41,7 @@ about() {
     *)        return 1 ;;
   esac
 }
-model_of() { case $1 in test) ;; drive:* | alone:* | same:* | users:* | agent:*) local x=${1#*:}; echo "${x%%:*}" ;; *) echo "$1" ;; esac; }
+model_of() { case $1 in test) ;; drive:* | alone:* | same:* | users:* | agent:* | page:*) local x=${1#*:}; echo "${x%%:*}" ;; *) echo "$1" ;; esac; }
 for p; do m=$(model_of "$p"); [ -z "$m" ] || about "$m" > /dev/null || { echo "unknown model in $p" >&2; exit 2; }; done
 
 command -v nvcc > /dev/null || [ -x /usr/local/cuda/bin/nvcc ] || { echo "no CUDA compiler: choose a -devel image" >&2; exit 3; }
@@ -60,7 +61,7 @@ awk -v b="$B" -v n="$(grep -c ^processor /proc/cpuinfo)" 'BEGIN{exit !(b > 0.06*
 
 tree() {  # tree NAME REF: fetched and built; REF is a commit, a branch or a tag
   local d=src/$1 i
-  [ ! -x "$d/build/bin/llama-server" ] || return 0
+  [ ! -x "$d/build/bin/llama-server" ] || { touch models/configured; return 0; }
   for i in 1 2 3 4 5; do
     rm -rf "$d"; git init -q "$d" && git -C "$d" fetch -q --depth 1 https://github.com/TernaryNet/llama.cpp "$2" > "$L/clone_$1.txt" 2>&1 && git -C "$d" checkout -q FETCH_HEAD && break
     sleep $((10 * i))
@@ -116,6 +117,9 @@ measure() {  # measure PART
       [ "$table" = - ] || more+=(--ple "$d/$table")
       python3 "$HERE/agent_tasks.py" out --server "$bin/llama-server" --model "$d/$first" --name "$name" --tag "$tag" --effort "${p##*:}" --flags "-ngl 999 -fit off -fa on$([ "$rest" = table ] || [ "$table" != - ] && echo ' -ot per_layer_token_embd=CPU')" "${more[@]}" > "$L/agent_$name.txt" 2>&1 || bad "$p: not every job passed"
       while IFS= read -r l; do say "agent, $l"; done < <(grep -v '^Traceback' "$L/agent_$name.txt" | tail -n 14) ;;
+    page:*)
+      python3 "$HERE/page_commands.py" "$W" "$HERE/page_commands.json" "${p##*:}" --only "$m " --tree "$tree" --out out/page > "$L/page_$name.txt" 2>&1 || bad "$p"
+      while IFS= read -r l; do say "page, $l"; done < <(grep -v '^Traceback' "$L/page_$name.txt" | cut -c1-330 | tail -n 9) ;;
     users:*)
       python3 "$HERE/run_corners.py" out --new "$d/$first" --id "$name" --tag "$tag" --tools "$bin" --short --users --source "rented home PC" || bad "$p" ;;
     *)

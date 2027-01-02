@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""page_commands.py WORK COMMANDS.json PC [--only TEXT] -- the calculator's own commands, started word for word on a real PC.
+"""page_commands.py WORK COMMANDS.json PC [--only TEXT] [--tree NAME] [--out DIR] -- the calculator's own commands, started word for word on a real PC.
 
 COMMANDS.json is a list of {pc, model, name, clone, files, run}; only the entries of PC are run. Each command gets a folder with
 `build` and the model's files, as somebody would have who followed the page. For each one: does the server start, how much
 memory does it take, how fast does it read and write. WORK is the folder of home_pc.sh: programs in src/BRANCH/build, models
-in models/. Results go to WORK/out_page/results.jsonl, one line for each command. Python's standard library only."""
+in models/. Results go to DIR or WORK/out_page, results.jsonl, one line for each command. NAME is the folder in src/ whose program is
+started, if it is not the one that the command names. Python's standard library only."""
 import json
 import os
 import re
@@ -22,7 +23,7 @@ from serve_test import ASK  # noqa: E402  (the file beside this one)
 PORT = "18082"
 # the page names a release's branch; these are the folders in which home_pc.sh built it
 SAME = {"qwen4": ["qwen4", "q4-kv-in-ram"], "inkling": ["inkling", "inkling-v1.2-c653d2e"]}
-FOLDER = {"qwen4": "qwen4", "inkling": "inkling", "nano": "nano", "qwen38": "qwen38", "flash": "flash", "deepseek": "deepseek"}
+FOLDER = {"qwen4": "qwen4", "inkling": "inkling", "nano": "nano", "qwen38": "qwen38", "flash": "flash", "deepseek": "deepseek", "glm": "glm"}
 
 
 def card_mib():
@@ -73,10 +74,10 @@ def prose(repo, size, skip):
     return "Summarise this text in one sentence.\n\n" + text[skip:skip + size]
 
 
-def one(work, c, log_path):
+def one(work, c, log_path, name=""):
     folder = os.path.join(work, "page", c["model"])
     os.makedirs(folder, exist_ok=True)
-    tree = next((t for t in SAME.get(c["clone"], [c["clone"]]) if os.path.exists(os.path.join(work, "src", t, "build", "CMakeCache.txt"))), None)
+    tree = next((t for t in ([name] if name else SAME.get(c["clone"], [c["clone"]])) if os.path.exists(os.path.join(work, "src", t, "build", "CMakeCache.txt"))), None)
     if not tree:
         return {"problem": "no build of " + c["clone"]}
     build = os.path.join(work, "src", tree, "build")
@@ -167,8 +168,8 @@ def main():
     if len(sys.argv) < 4:
         sys.exit(__doc__)
     work, listed, pc = os.path.abspath(sys.argv[1]), sys.argv[2], sys.argv[3]
-    only = sys.argv[sys.argv.index("--only") + 1] if "--only" in sys.argv else ""
-    results = os.path.join(work, "out_page")
+    only, tree, out = (sys.argv[sys.argv.index(k) + 1] if k in sys.argv else "" for k in ("--only", "--tree", "--out"))
+    results = os.path.abspath(out or os.path.join(work, "out_page"))
     os.makedirs(results, exist_ok=True)
     path = os.path.join(results, "results.jsonl")
     done = set()
@@ -181,7 +182,7 @@ def main():
     for i, c in enumerate(todo):
         if (c["pc"], c["model"], c["name"]) in done:
             continue
-        r = one(work, c, os.path.join(results, f"{c['model']}_{re.sub('[^a-z0-9]+', '_', c['name'].lower())}.log"))
+        r = one(work, c, os.path.join(results, f"{c['model']}_{re.sub('[^a-z0-9]+', '_', c['name'].lower())}.log"), tree)
         bad += "problem" in r
         with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps({"pc": c["pc"], "model": c["model"], "name": c["name"], **r}) + "\n")
