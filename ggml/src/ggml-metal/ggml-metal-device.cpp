@@ -1375,6 +1375,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
         case GGML_TYPE_T3_1:
         case GGML_TYPE_T3_4:
         case GGML_TYPE_U9_2:
+        case GGML_TYPE_C3_1:
+        case GGML_TYPE_C5_1:
+        case GGML_TYPE_C9_1:
+        case GGML_TYPE_C27_1:
         case GGML_TYPE_T3_7:
         case GGML_TYPE_P5_4:
             {
@@ -1761,6 +1765,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
         case GGML_TYPE_T3_1:
         case GGML_TYPE_T3_4:
         case GGML_TYPE_U9_2:
+        case GGML_TYPE_C3_1:
+        case GGML_TYPE_C5_1:
+        case GGML_TYPE_C9_1:
+        case GGML_TYPE_C27_1:
         case GGML_TYPE_T3_7:
         case GGML_TYPE_P5_4:
             {

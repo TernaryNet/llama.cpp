@@ -53,6 +53,10 @@ static int64_t ggml_metal_mul_mm_id_rows_min(enum ggml_type type) {
         case GGML_TYPE_P5_1:
         case GGML_TYPE_T3_4:
         case GGML_TYPE_U9_2:
+        case GGML_TYPE_C3_1:
+        case GGML_TYPE_C5_1:
+        case GGML_TYPE_C9_1:
+        case GGML_TYPE_C27_1:
         case GGML_TYPE_T3_7:
         case GGML_TYPE_P5_4:
             return 2;
@@ -129,6 +133,10 @@ static bool ggml_metal_mul_mv_mma_type_supported(enum ggml_type type) {
         case GGML_TYPE_T3_1:
         case GGML_TYPE_T3_4:
         case GGML_TYPE_U9_2:
+        case GGML_TYPE_C3_1:
+        case GGML_TYPE_C5_1:
+        case GGML_TYPE_C9_1:
+        case GGML_TYPE_C27_1:
         case GGML_TYPE_T3_7:
         case GGML_TYPE_P5_4:
         case GGML_TYPE_F8_E4M3:
@@ -177,6 +185,10 @@ static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
         case GGML_TYPE_P5_1:
         case GGML_TYPE_T3_4:
         case GGML_TYPE_U9_2:
+        case GGML_TYPE_C3_1:
+        case GGML_TYPE_C5_1:
+        case GGML_TYPE_C9_1:
+        case GGML_TYPE_C27_1:
         case GGML_TYPE_T3_7:
         case GGML_TYPE_P5_4:
             return 3;

@@ -325,6 +325,10 @@ template [[host_name("kernel_cpy_u9_1_f32")]] kernel cpy_q_f_t kernel_cpy_q_f32<
 template [[host_name("kernel_cpy_t3_1_f32")]] kernel cpy_q_f_t kernel_cpy_q_f32<float4x4, block_t3_1, 8, dequantize_t3_1>;
 template [[host_name("kernel_cpy_t3_4_f32")]] kernel cpy_q_f_t kernel_cpy_q_f32<float4x4, block_t3_4, 16, dequantize_t3_4>;
 template [[host_name("kernel_cpy_u9_2_f32")]] kernel cpy_q_f_t kernel_cpy_q_f32<float4x4, block_u9_2, 16, dequantize_u9_2>;
+template [[host_name("kernel_cpy_c3_1_f32")]] kernel cpy_q_f_t kernel_cpy_q_f32<float4x4, block_c3_1, 16, dequantize_c3_1>;
+template [[host_name("kernel_cpy_c5_1_f32")]] kernel cpy_q_f_t kernel_cpy_q_f32<float4x4, block_c5_1, 32, dequantize_c5_1>;
+template [[host_name("kernel_cpy_c9_1_f32")]] kernel cpy_q_f_t kernel_cpy_q_f32<float4x4, block_c9_1, 16, dequantize_c9_1>;
+template [[host_name("kernel_cpy_c27_1_f32")]] kernel cpy_q_f_t kernel_cpy_q_f32<float4x4, block_c27_1, 16, dequantize_c27_1>;
 template [[host_name("kernel_cpy_t3_7_f32")]] kernel cpy_q_f_t kernel_cpy_q_f32<float4x4, block_t3_7, 40, dequantize_t3_7>;
 template [[host_name("kernel_cpy_p5_4_f32")]] kernel cpy_q_f_t kernel_cpy_q_f32<float4x4, block_p5_4, 40, dequantize_p5_4>;
 
@@ -347,6 +351,10 @@ template [[host_name("kernel_cpy_u9_1_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<
 template [[host_name("kernel_cpy_t3_1_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_t3_1, 8, dequantize_t3_1>;
 template [[host_name("kernel_cpy_t3_4_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_t3_4, 16, dequantize_t3_4>;
 template [[host_name("kernel_cpy_u9_2_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_u9_2, 16, dequantize_u9_2>;
+template [[host_name("kernel_cpy_c3_1_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_c3_1, 16, dequantize_c3_1>;
+template [[host_name("kernel_cpy_c5_1_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_c5_1, 32, dequantize_c5_1>;
+template [[host_name("kernel_cpy_c9_1_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_c9_1, 16, dequantize_c9_1>;
+template [[host_name("kernel_cpy_c27_1_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_c27_1, 16, dequantize_c27_1>;
 template [[host_name("kernel_cpy_t3_7_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_t3_7, 40, dequantize_t3_7>;
 template [[host_name("kernel_cpy_p5_4_f16")]] kernel cpy_q_f_t kernel_cpy_q_f32<half4x4, block_p5_4, 40, dequantize_p5_4>;
 
@@ -647,6 +655,10 @@ template [[host_name("kernel_get_rows_u9_1")]]    kernel get_rows_q_t kernel_get
 template [[host_name("kernel_get_rows_t3_1")]]    kernel get_rows_q_t kernel_get_rows_q<block_t3_1,    8,     dequantize_t3_1>;
 template [[host_name("kernel_get_rows_t3_4")]]    kernel get_rows_q_t kernel_get_rows_q<block_t3_4,    16,    dequantize_t3_4>;
 template [[host_name("kernel_get_rows_u9_2")]]    kernel get_rows_q_t kernel_get_rows_q<block_u9_2,    16,    dequantize_u9_2>;
+template [[host_name("kernel_get_rows_c3_1")]]    kernel get_rows_q_t kernel_get_rows_q<block_c3_1,    16,    dequantize_c3_1>;
+template [[host_name("kernel_get_rows_c5_1")]]    kernel get_rows_q_t kernel_get_rows_q<block_c5_1,    32,    dequantize_c5_1>;
+template [[host_name("kernel_get_rows_c9_1")]]    kernel get_rows_q_t kernel_get_rows_q<block_c9_1,    16,    dequantize_c9_1>;
+template [[host_name("kernel_get_rows_c27_1")]]    kernel get_rows_q_t kernel_get_rows_q<block_c27_1,    16,    dequantize_c27_1>;
 template [[host_name("kernel_get_rows_t3_7")]]    kernel get_rows_q_t kernel_get_rows_q<block_t3_7,    40,    dequantize_t3_7>;
 template [[host_name("kernel_get_rows_p5_4")]]    kernel get_rows_q_t kernel_get_rows_q<block_p5_4,    40,    dequantize_p5_4>;
 

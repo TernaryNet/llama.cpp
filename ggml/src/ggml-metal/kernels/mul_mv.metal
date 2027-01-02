@@ -3855,6 +3855,10 @@ template [[host_name("kernel_mul_mv_u9_1_f32")]] kernel kernel_mul_mv_fork_f32_t
 template [[host_name("kernel_mul_mv_t3_1_f32")]] kernel kernel_mul_mv_fork_f32_t kernel_mul_mv_fork_f32<fork_t3_1>;
 template [[host_name("kernel_mul_mv_t3_4_f32")]] kernel kernel_mul_mv_fork_f32_t kernel_mul_mv_fork_f32<fork_t3_4>;
 template [[host_name("kernel_mul_mv_u9_2_f32")]] kernel kernel_mul_mv_fork_f32_t kernel_mul_mv_fork_f32<fork_u9_2>;
+template [[host_name("kernel_mul_mv_c3_1_f32")]] kernel kernel_mul_mv_fork_f32_t kernel_mul_mv_fork_f32<fork_c3_1>;
+template [[host_name("kernel_mul_mv_c5_1_f32")]] kernel kernel_mul_mv_fork_f32_t kernel_mul_mv_fork_f32<fork_c5_1>;
+template [[host_name("kernel_mul_mv_c9_1_f32")]] kernel kernel_mul_mv_fork_f32_t kernel_mul_mv_fork_f32<fork_c9_1>;
+template [[host_name("kernel_mul_mv_c27_1_f32")]] kernel kernel_mul_mv_fork_f32_t kernel_mul_mv_fork_f32<fork_c27_1>;
 template [[host_name("kernel_mul_mv_t3_7_f32")]] kernel kernel_mul_mv_fork_f32_t kernel_mul_mv_fork_f32<fork_t3_7>;
 template [[host_name("kernel_mul_mv_p5_4_f32")]] kernel kernel_mul_mv_fork_f32_t kernel_mul_mv_fork_f32<fork_p5_4>;
 
@@ -4154,6 +4158,10 @@ template [[host_name("kernel_mul_mv_id_u9_1_f32")]]    kernel kernel_mul_mv_id_t
 template [[host_name("kernel_mul_mv_id_t3_1_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_fork_f32_disp<fork_t3_1, ggml_metal_kargs_mul_mv>>>;
 template [[host_name("kernel_mul_mv_id_t3_4_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_fork_f32_disp<fork_t3_4, ggml_metal_kargs_mul_mv>>>;
 template [[host_name("kernel_mul_mv_id_u9_2_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_fork_f32_disp<fork_u9_2, ggml_metal_kargs_mul_mv>>>;
+template [[host_name("kernel_mul_mv_id_c3_1_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_fork_f32_disp<fork_c3_1, ggml_metal_kargs_mul_mv>>>;
+template [[host_name("kernel_mul_mv_id_c5_1_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_fork_f32_disp<fork_c5_1, ggml_metal_kargs_mul_mv>>>;
+template [[host_name("kernel_mul_mv_id_c9_1_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_fork_f32_disp<fork_c9_1, ggml_metal_kargs_mul_mv>>>;
+template [[host_name("kernel_mul_mv_id_c27_1_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_fork_f32_disp<fork_c27_1, ggml_metal_kargs_mul_mv>>>;
 template [[host_name("kernel_mul_mv_id_t3_7_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_fork_f32_disp<fork_t3_7, ggml_metal_kargs_mul_mv>>>;
 template [[host_name("kernel_mul_mv_id_p5_4_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_fork_f32_disp<fork_p5_4, ggml_metal_kargs_mul_mv>>>;
 template [[host_name("kernel_mul_mv_id_tq1_0_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_tq1_0_f32_impl  <N_R0_TQ1_0>>>;
