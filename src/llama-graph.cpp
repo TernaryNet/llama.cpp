@@ -1928,7 +1928,17 @@ const llama_hadamard_transform * llm_graph_context::get_hadamard_inv(const ggml_
     return t;
 }
 
+ggml_tensor * llm_graph_context::build_table_factors(const ggml_tensor * table, ggml_tensor * rows) const {
+    ggml_tensor * s = get_weight_scale(table);
+    if (s == nullptr) {
+        return rows;
+    }
+    GGML_ASSERT(rows->op == GGML_OP_GET_ROWS && rows->src[0] == table);
+    return ggml_mul(ctx0, rows, ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, s, 1, ggml_nelements(s)), rows->src[1]));
+}
+
 ggml_tensor * llm_graph_context::build_hadamard_latent_rows(const ggml_tensor * table, ggml_tensor * rows) const {
+    rows = build_table_factors(table, rows);
     // a Hadamard-latent table stores rotated rows: restore the primal basis, h = s * (H z)
     if (const llama_hadamard_transform * t = get_hadamard_inv(table)) {
         rows = llama_mul_mat_hadamard(ctx0, rows, t->rot);

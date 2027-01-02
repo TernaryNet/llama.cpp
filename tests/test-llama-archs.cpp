@@ -2,6 +2,7 @@
 #include "log.h"
 #include "ggml-backend.h"
 #include "../ggml/src/ggml-backend-impl.h"
+#include "coded-blocks.h"
 #include "ggml.h"
 #include "gguf.h"
 #include "ggml-cpp.h"
@@ -24,6 +25,7 @@
 #include <numeric>
 #include <random>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -202,6 +204,7 @@ static void usage(char ** argv) {
     LOG("  --tiers                  Check MoE models with their expert stacks split into plain and rich stacks\n");
     LOG("  --swa-unified            Check sliding windows in a unified KV cache (CPU only)\n");
     LOG("  --hadamard               Check models with Hadamard-folded weights (prism.hadamard) against the unfolded model\n");
+    LOG("  --coded                  Check models in the coded types (C3_1, C5_1, C9_1, C27_1) against the same values in F32\n");
     LOG("  --kv-rows                Check the models that read a unified KV cache through lists of cells against masks over the whole cache\n");
     LOG("  -h, --help               Show this help message\n\n");
     LOG("Examples:\n");
@@ -3634,6 +3637,172 @@ static std::vector<float> get_draft_layer_logits(const std::string & path, const
     return logits;
 }
 
+// rewrites the F32 model file src with its matrices, token table and head in the coded types in turn (those whose blocks divide the
+// row length): random blocks, and a factor for each row that gives it the size it had. twin gets the same values as F32. fault: 1 the
+// factors of the table are left out, 2 that of row fault_row of fault_name is doubled, 3 the first norm, which can have no factors, is
+// in a coded type. Returns the number of matrices, and adds the types used to types
+static int write_coded_gguf(const std::string & src, const std::string & dst, const std::string & twin, const int fault, const std::string & fault_name,
+        const int64_t fault_row, std::set<ggml_type> & types) {
+    ggml_context * ctx_src_raw = nullptr;
+    gguf_context_ptr gguf_src(gguf_init_from_file(src.c_str(), { /*no_alloc =*/ false, /*ctx =*/ &ctx_src_raw }));
+    if (!gguf_src) {
+        throw std::runtime_error("failed to read " + src);
+    }
+    ggml_context_ptr ctx_src(ctx_src_raw);
+    const int64_t n_tensors = gguf_get_n_tensors(gguf_src.get());
+    size_t mem = 0;
+    for (int64_t i = 0; i < n_tensors; i++) {
+        mem += 3*(ggml_nbytes(ggml_get_tensor(ctx_src.get(), gguf_get_tensor_name(gguf_src.get(), i))) + ggml_tensor_overhead() + GGML_MEM_ALIGN);
+    }
+    ggml_context_ptr ctx_dst(ggml_init({ mem, nullptr, /*no_alloc =*/ false }));
+    gguf_context_ptr gguf_dst(gguf_init_empty()), gguf_twin(gguf_init_empty());
+    gguf_set_kv(gguf_dst.get(),  gguf_src.get());
+    gguf_set_kv(gguf_twin.get(), gguf_src.get());
+    const ggml_type coded[] = { GGML_TYPE_C3_1, GGML_TYPE_C5_1, GGML_TYPE_C9_1, GGML_TYPE_C27_1 };
+    std::mt19937 rng(1);
+    const std::regex re(R"(^(token_embd|output|blk\.\d+\.(attn_(q|k|v|output|gate|kv|q_a|qkv)|ffn_(gate|up|down|gate_up)(_exps|_shexp)?))\.weight$)");
+    int n = 0, at = 0;
+    bool norm_done = false;
+    for (int64_t i = 0; i < n_tensors; i++) {
+        const std::string name = gguf_get_tensor_name(gguf_src.get(), i);
+        ggml_tensor * t = ggml_get_tensor(ctx_src.get(), name.c_str());
+        const int64_t K = t->ne[0], R = ggml_nrows(t);
+        int c = 0;
+        if (fault == 3 && !norm_done && name.find("norm.weight") != std::string::npos && K % ggml_blck_size(GGML_TYPE_C3_1) == 0) {
+            norm_done = true;
+            ggml_tensor * q = ggml_new_tensor(ctx_dst.get(), GGML_TYPE_C3_1, ggml_n_dims(t), t->ne);
+            ggml_set_name(q, name.c_str());
+            coded_random_blocks(q->type, q->data, K*R, rng);
+            gguf_add_tensor(gguf_dst.get(),  q);
+            gguf_add_tensor(gguf_twin.get(), t);
+            continue;
+        }
+        if (t->type == GGML_TYPE_F32 && ggml_n_dims(t) > 1 && std::regex_match(name, re)) {
+            for (c = 1; c <= 4 && K % ggml_blck_size(coded[(at + c - 1) % 4]) != 0; c++) {}
+            c = c > 4 ? 0 : c;
+        }
+        if (c == 0) {
+            gguf_add_tensor(gguf_dst.get(),  t);
+            gguf_add_tensor(gguf_twin.get(), t);
+            continue;
+        }
+        const ggml_type ct = coded[(at + c - 1) % 4];
+        at += c;
+        types.insert(ct);
+        ggml_tensor * q = ggml_new_tensor_3d(ctx_dst.get(), ct, K, t->ne[1], t->ne[2]);
+        ggml_tensor * f = ggml_new_tensor_2d(ctx_dst.get(), GGML_TYPE_F32, t->ne[1], t->ne[2]);
+        ggml_tensor * y = ggml_new_tensor_3d(ctx_dst.get(), GGML_TYPE_F32, K, t->ne[1], t->ne[2]);
+        ggml_set_name(q, name.c_str());
+        ggml_set_name(y, name.c_str());
+        ggml_set_name(f, (name.substr(0, name.size() - strlen("weight")) + "scale").c_str());
+        std::vector<float> row(K);
+        for (int64_t r = 0; r < R; r++) {
+            const float * x = (const float *) t->data + r*K;
+            coded_random_blocks(ct, (char *) q->data + r*q->nb[1], K, rng);
+            ggml_get_type_traits(ct)->to_float((char *) q->data + r*q->nb[1], row.data(), K);
+            double size = 0, size_coded = 0;
+            for (int64_t k = 0; k < K; k++) {
+                size       += (double) x[k]*x[k];
+                size_coded += (double) row[k]*row[k];
+            }
+            const float s = (float) std::sqrt(size/size_coded);
+            for (int64_t k = 0; k < K; k++) {
+                ((float *) y->data)[r*K + k] = row[k]*s;
+            }
+            ((float *) f->data)[r] = s;
+        }
+        if (fault == 2 && name == fault_name) {
+            ((float *) f->data)[fault_row] *= 2;
+        }
+        gguf_add_tensor(gguf_dst.get(), q);
+        if (fault != 1 || name != "token_embd.weight") {
+            gguf_add_tensor(gguf_dst.get(), f);
+        }
+        gguf_add_tensor(gguf_twin.get(), y);
+        n++;
+    }
+    if (!gguf_write_to_file(gguf_dst.get(), dst.c_str(), /*only_meta =*/ false) || !gguf_write_to_file(gguf_twin.get(), twin.c_str(), /*only_meta =*/ false)) {
+        throw std::runtime_error("failed to write " + dst);
+    }
+    return n;
+}
+
+// models whose matrices, token table and head are in the coded types (C3_1, C5_1, C9_1, C27_1) against the same values in F32: only the
+// activations' rounding to 8 bits may differ. Controls: a doubled factor of a token's row in the table must show
+// (of its output in Muse Glimmer, which normalizes the rows it has read), missing factors must be refused
+static int test_coded(const std::string & arch_filter, const size_t seed, const float stdev, const char * target_backend) {
+    std::vector<ggml_backend_dev_t> devs;
+    if (target_backend != nullptr) {
+        devs.push_back(ggml_backend_dev_by_name(target_backend));
+    }
+    const std::vector<llama_token> tokens = get_tokens(64, 128, seed);
+    const double nmse_max = 2e-3;
+    std::set<ggml_type> types;
+    int n_tests = 0, n_failed = 0;
+    // rotated: a file whose weights of these names are Hadamard-folded; `token_embd` is a table whose rows are stored rotated, so its
+    // factors stand between the lookup and the transform back
+    const struct { llm_arch arch; std::vector<std::string> rotated; } cases[] = {
+        { LLM_ARCH_MUSE_GLIMMER,   {} },
+        { LLM_ARCH_MUSE_GLIMMER,   { "attn_q", "attn_k", "attn_v", "attn_gate", "attn_output", "ffn_gate", "ffn_up", "ffn_down", "output", "token_embd" } },
+        { LLM_ARCH_QWEN3MOE,       {} },
+        { LLM_ARCH_QWEN3MOE,       { "attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate_exps", "ffn_up_exps", "ffn_down_exps" } },
+        { LLM_ARCH_MISTRAL_LARGE5, {} },
+        { LLM_ARCH_DEEPSEEK41,     {} },
+        { LLM_ARCH_QWEN4EXP,       {} },
+    };
+    for (const auto & [arch, rotated] : cases) {
+        if (!arch_matches(arch_filter, arch)) {
+            continue;
+        }
+        const std::string path = get_tmp_gguf_path(), path_plain = get_tmp_gguf_path(), path_coded = get_tmp_gguf_path(), path_twin = get_tmp_gguf_path();
+        std::string status = "OK";
+        int    n = 0;
+        double d = NAN, d_fault = NAN;
+        try {
+            {
+                gguf_context_ptr gguf_ctx = get_gguf_ctx(arch, moe_mandatory(arch) || arch == LLM_ARCH_QWEN3MOE);
+                llama_model_ptr  model    = get_model(gguf_ctx.get(), nullptr, seed, stdev, {});
+                llama_model_save_to_file(model.get(), rotated.empty() ? path.c_str() : path_plain.c_str());
+            }
+            if (!rotated.empty() && write_rotated_gguf(path_plain, path, rotated, true, "", seed) == 0) {
+                throw std::runtime_error("nothing to rotate");
+            }
+            n = write_coded_gguf(path, path_coded, path_twin, 0, "", 0, types);
+            const std::vector<float> ref = get_file_logits(path_twin, seed, stdev, devs, tokens);
+            d = nmse(ref, get_file_logits(path_coded, seed, stdev, devs, tokens));
+            write_coded_gguf(path, path_coded, path_twin, 2, arch == LLM_ARCH_MUSE_GLIMMER ? "output.weight" : "token_embd.weight", tokens[tokens.size()/2], types);
+            d_fault = nmse(ref, get_file_logits(path_coded, seed, stdev, devs, tokens));
+            if (n == 0 || !(d <= nmse_max)) {
+                status = "FAIL (differs)";
+            } else if (!(d_fault > 5*d)) {
+                status = "FAIL (a doubled factor does not show)";
+            }
+            for (const int fault : { 1, 3 }) {
+                write_coded_gguf(path, path_coded, path_twin, fault, "", 0, types);
+                try {
+                    get_file_logits(path_coded, seed, stdev, devs, tokens);
+                    status = fault == 1 ? "FAIL (a token table without its factors is taken)" : "FAIL (a norm in a coded type is taken)";
+                } catch (const std::runtime_error &) {
+                }
+            }
+        } catch (const std::exception & e) {
+            status = std::string("FAIL: ") + e.what();
+        }
+        for (const std::string & f : { path, path_plain, path_coded, path_twin }) {
+            std::remove(f.c_str());
+        }
+        n_tests++;
+        n_failed += status != "OK";
+        LOG("%-16s %-8s %3d matrices, nmse %.2e, with a doubled factor %.2e: %s\n", llama_arch_name(arch), rotated.empty() ? "" : "rotated", n, d, d_fault, status.c_str());
+    }
+    if (arch_filter.empty() && types.size() != 4) {
+        LOG("not every coded type was used\n");
+        n_failed++;
+    }
+    LOG("Summary: %d of %d test(s) passed\n", n_tests - n_failed, n_tests);
+    return n_failed == 0 ? 0 : 1;
+}
+
 // the archs whose graph is verified to put every folded weight through build_lora_mm / build_lora_mm_id, with the kinds
 // this check folds (all on one file: experts split into tiers with per-stack scales where the arch has expert stacks);
 // then the draft layer of glm-dsa, which has a graph of its own, and files the loader must refuse (an arch off its list, a
@@ -3976,6 +4145,7 @@ int main(int argc, char ** argv) {
     const char * target_backend = nullptr;
     bool kv_shift = false;
     bool tiers = false;
+    bool coded = false;
     bool hadamard = false;
     bool swa_unified = false;
     bool kv_rows = false;
@@ -4064,6 +4234,8 @@ int main(int argc, char ** argv) {
             swa_unified = true;
         } else if (strcmp(argv[i], "--hadamard") == 0) {
             hadamard = true;
+        } else if (strcmp(argv[i], "--coded") == 0) {
+            coded = true;
         } else if (strcmp(argv[i], "--kv-rows") == 0) {
             kv_rows = true;
         } else {
@@ -4092,6 +4264,9 @@ int main(int argc, char ** argv) {
         }
         if (swa_unified) {
             return test_swa_unified(arch_filter, seed, stdev);
+        }
+        if (coded) {
+            return test_coded(arch_filter, seed, stdev, target_backend);
         }
         if (hadamard) {
             return test_hadamard(arch_filter, seed, stdev, verbosity, target_backend);

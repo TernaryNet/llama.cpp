@@ -1274,7 +1274,11 @@ struct llm_graph_context {
               ggml_tensor * w,
               ggml_tensor * cur) const;
 
-    // rows looked up in a Hadamard-latent table (stored rotated) back in the primal basis; the rows as they are otherwise
+    // fork: rows, as GET_ROWS took them from a token table, times the factors of these rows, if the table has any
+    ggml_tensor * build_table_factors(const ggml_tensor * table, ggml_tensor * rows) const;
+
+    // rows looked up in a Hadamard-latent table (stored rotated) back in the primal basis, the rows as they are otherwise; both with
+    // the rows' factors
     ggml_tensor * build_hadamard_latent_rows(
         const ggml_tensor * table,
               ggml_tensor * rows) const;

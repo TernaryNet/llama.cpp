@@ -4053,7 +4053,9 @@ struct test_mul_mat_fusion : public test_case {
             } else {
                 ggml_tensor * sw = nullptr;
                 if (with_lane_scale || ggml_needs_scale(type)) {
-                    sw = ggml_new_tensor_1d(ids ? ctx_weights : ctx, GGML_TYPE_F32, ids ? n_mats : 1);
+                    // fork: a coded weight has a scale for every row
+                    const bool rows = !ids && (type == GGML_TYPE_C3_1 || type == GGML_TYPE_C5_1 || type == GGML_TYPE_C9_1 || type == GGML_TYPE_C27_1);
+                    sw = ggml_new_tensor_1d(ids ? ctx_weights : ctx, GGML_TYPE_F32, ids ? n_mats : rows ? n : 1);
                 }
                 mm = ids ? ggml_mul_mat_id_ext(ctx, w, cur, ids, sw, nullptr) : ggml_mul_mat_ext(ctx, w, cur, sw, nullptr);
             }
@@ -5197,6 +5199,29 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         }
     }
 
+
+    // fork: the coded types: gate, up and GLU with a scale for every row of each weight (fused in MMVQ), without, and with skipped experts
+    for (ggml_type type : {GGML_TYPE_C3_1, GGML_TYPE_C5_1, GGML_TYPE_C9_1, GGML_TYPE_C27_1}) {
+        // a product with its factors and the ADD of a bias behind it, a short batch included
+        for (int64_t n_tok : {1, 2, 5, 7, 9}) {
+            for (bool with_lane_scale : {false, true}) {
+                test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, n_tok, 1001, 4096,
+                    false, 1, 1, false, false, false, with_lane_scale, {1, 1}));
+                test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, n_tok, 1001, 4096,
+                    false, 1, 1, false, true, false, with_lane_scale, {1, 1}));
+            }
+        }
+        for (int64_t n_tok : {1, 4, 16}) {
+            for (auto rk : std::vector<std::pair<int64_t, int64_t>>{{1001, 3*ggml_blck_size(type)}, {1024, 6656}}) {
+                for (bool with_lane_scale : {false, true}) {
+                    test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, n_tok, rk.first, rk.second,
+                        false, 1, 1, false, false, true, with_lane_scale, {1, 1}));
+                }
+                test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, n_tok, rk.first, rk.second,
+                    true, 16, 8, false, false, true, false, {1, 1}, true));
+            }
+        }
+    }
 
     // fused relu + sqr (squared ReLU)
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32}) {
