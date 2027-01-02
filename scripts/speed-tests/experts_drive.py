@@ -197,8 +197,8 @@ def one(o, ram, write):
             card.close()
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0], epilog="More at the top of the file.")
+def options(more=None):
+    ap = argparse.ArgumentParser(description=(more or __doc__).split("\n")[0], epilog="More at the top of the file.")
     ap.add_argument("out")
     ap.add_argument("name")
     for k in ("server", "model", "ram"):
@@ -216,10 +216,15 @@ def main():
     ap.add_argument("--same", action="store_true")
     ap.add_argument("--effort", default="low")
     ap.add_argument("--tag", default="")
+    ap.add_argument("--drafter", default="")
     o = ap.parse_args()
     os.makedirs(os.path.join(o.out, "logs"), exist_ok=True)
-    use = run_corners.cores_to_use()
-    o.threads = o.threads or len(use)
+    o.threads = o.threads or len(run_corners.cores_to_use())
+    return o
+
+
+def main():
+    o = options()
     table = {}
 
     def write(row):

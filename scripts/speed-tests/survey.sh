@@ -9,6 +9,7 @@
 #            same:MODEL:MIB,mapped      are the answers the same as from the mapped file? Two questions and a long text
 #            users:MODEL  several chats at once on the card
 #            agent:MODEL:EFFORT[,EFFORT]   agent_tasks.py: a few everyday jobs with tools, written down step by step, with the model on the card
+#            drafts:MODEL:MIB[,MIB...]   text_drafts.py: guesses from the text itself, with and without, on four texts
 #            page:MODEL:PC   the calculator's own commands for PC, word for word (page_commands.json)
 #            test         the tests of the experts and of the card's products that come with the build
 #
@@ -41,7 +42,7 @@ about() {
     *)        return 1 ;;
   esac
 }
-model_of() { case $1 in test) ;; drive:* | alone:* | same:* | users:* | agent:* | page:*) local x=${1#*:}; echo "${x%%:*}" ;; *) echo "$1" ;; esac; }
+model_of() { case $1 in test) ;; drive:* | alone:* | same:* | users:* | agent:* | page:* | drafts:*) local x=${1#*:}; echo "${x%%:*}" ;; *) echo "$1" ;; esac; }
 for p; do m=$(model_of "$p"); [ -z "$m" ] || about "$m" > /dev/null || { echo "unknown model in $p" >&2; exit 2; }; done
 
 command -v nvcc > /dev/null || [ -x /usr/local/cuda/bin/nvcc ] || { echo "no CUDA compiler: choose a -devel image" >&2; exit 3; }
@@ -117,6 +118,11 @@ measure() {  # measure PART
       [ "$table" = - ] || more+=(--ple "$d/$table")
       python3 "$HERE/agent_tasks.py" out --server "$bin/llama-server" --model "$d/$first" --name "$name" --tag "$tag" --effort "${p##*:}" --flags "-ngl 999 -fit off -fa on$([ "$rest" = table ] || [ "$table" != - ] && echo ' -ot per_layer_token_embd=CPU')" "${more[@]}" > "$L/agent_$name.txt" 2>&1 || bad "$p: not every job passed"
       while IFS= read -r l; do say "agent, $l"; done < <(grep -v '^Traceback' "$L/agent_$name.txt" | tail -n 14) ;;
+    drafts:*)
+      [ "$table" = - ] || more+=(--ple "$d/$table"); [ "$rest" != table ] || more+=(--table)
+      local own; own=$(ls "$d"/mtp-*.gguf 2> /dev/null | head -n 1); [ -z "$own" ] || more+=(--drafter "$own")
+      python3 "$HERE/text_drafts.py" out "$name" --server "$bin/llama-server" --model "$d/$first" --ram "${p##*:}" --tag "$tag" "${more[@]}" > "$L/drafts_$name.txt" 2>&1 || bad "$p"
+      while IFS= read -r l; do say "$l"; done < <(grep -v '^Traceback' "$L/drafts_$name.txt" | cut -c1-420 | tail -n 12) ;;
     page:*)
       python3 "$HERE/page_commands.py" "$W" "$HERE/page_commands.json" "${p##*:}" --only "$m " --tree "$tree" --out out/page > "$L/page_$name.txt" 2>&1 || bad "$p"
       while IFS= read -r l; do say "page, $l"; done < <(grep -v '^Traceback' "$L/page_$name.txt" | cut -c1-330 | tail -n 9) ;;
